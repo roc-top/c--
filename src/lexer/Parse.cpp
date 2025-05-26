@@ -362,6 +362,7 @@ StatementNode* Parser::parseFunctionDeclaration(bool STATIC, TokEnum SHOW, Objec
             if (!isTypeToken(current->tokenType)) {
                 throw ParseException(lexer, current, "无效的参数类型");
             }
+            advance();
             Token* paramName = consume(TokEnum::IDENTIFIER, "无效的参数名称");
             params.emplace_back(paramType, paramName);
         } while (match(TokEnum::COMMA) && (advance(), true));

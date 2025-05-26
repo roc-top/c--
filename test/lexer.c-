@@ -27,8 +27,8 @@ class Int : cc {
     public static int main(){
         return a+2;
     }
-    static public int main2(){
-        return a+2;
+    static public int main2(int num){
+        return a+2+num;
     }
 }
 
