@@ -1,7 +1,7 @@
 <p align="center">
 <h1 align="center" style="margin: 30px 0 30px; font-weight: bold;">The C-- Programming Language</h1>
 
-<p align="right">—— 致敬`c`语言</p>
+<p align="right">—— 致敬 c 语言</p>
 </p>
 
 ## 项目简介
