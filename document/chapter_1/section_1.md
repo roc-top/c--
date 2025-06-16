@@ -28,7 +28,7 @@ int main(){
 ```shell
 c-- hello.world.c--
 ```
-编译器会将源代码生成可执行文件(`unix`、`linux`操作系统会生成`a.out，`windows`会生成`a.exe`)
+编译器会将源代码生成可执行文件(`unix`、`linux`操作系统会生成`a.out`，`windows`会生成`a.exe`)
 然后，我们运行`a.out`或`a.exe`就会看到屏幕中输出：
 ```
 hello, world

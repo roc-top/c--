@@ -27,7 +27,7 @@
 ### 第一章 导言
 
 * [**1.1 入门**](document/chapter_1/section_1.md)
-* [**1.2 变量与算数表达式**](document/chapter_1/section_2.md)
+* [**1.2 变量与算术表达式**](document/chapter_1/section_2.md)
 * [**1.3 for 语句**](document/todo.md)
 * [**1.4 输入/输出**](document/todo.md)
     * [1.4.1 文件复制](document/todo.md)
@@ -49,7 +49,7 @@
 * [**2.3 常量**](document/todo.md)
 * [**2.4 声明**](document/todo.md)
 * [**2.5 数组**](document/todo.md)
-* [**2.6 算数运算符**](document/todo.md)
+* [**2.6 算术运算符**](document/todo.md)
 * [**2.7 关系运算符与逻辑运算符**](document/todo.md)
 * [**2.8 类型转换**](document/todo.md)
 * [**2.9 自增运算符与自减运算符**](document/todo.md)
