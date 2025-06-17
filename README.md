@@ -22,7 +22,7 @@ c-- 是一个年轻且生气蓬勃的程序设计语言, c--语言继承了c语�
 ### 第一章 导言
 1. [**1.1 入门**](document/chapte_1/section_1.md)
 2. [**1.2 变量与算数表达式**](document/chapte_1/section_2.md)
-3. [**1.3 for语句**](document/todo.md)
+3. [**1.3 for语句**](document/chapte_1/section_3.md)
 4. [**1.4 输入/输出**](document/todo.md)
     - [1.4.1 文件复制](document/todo.md)
     - [1.4.2 字符统计](document/todo.md)
