@@ -26,10 +26,10 @@
 
 ### 第一章 导言
 
-- [**1.1 入门**](document/chapte_1/section_1.md)
-- [**1.2 变量与算术表达式**](document/chapte_1/section_2.md)
-- [**1.3 for语句**](document/chapte_1/section_3.md)
-- [**1.4 常量**](document/chapte_1/section_4.md)
+- [**1.1 入门**](document/chapter_1/section_1.md)
+- [**1.2 变量与算术表达式**](document/chapter_1/section_2.md)
+- [**1.3 for语句**](document/chapter_1/section_3.md)
+- [**1.4 常量**](document/chapter_1/section_4.md)
 - [**1.5 输入/输出**](document/todo.md)
     - [1.5.1 文件复制](document/todo.md)
     - [1.5.2 字符统计](document/todo.md)
