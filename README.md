@@ -80,7 +80,7 @@
 * [**4.8 初始化**](document/todo.md)
 * [**4.9 递归**](document/todo.md)
 
-### 第五章 面相对象编程
+### 第五章 面向对象编程
 
 * [**5.1 类的基本概念**](document/todo.md)
 * [**5.2 类的成员属性**](document/todo.md)
