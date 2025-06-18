@@ -26,9 +26,11 @@ import {getChar, putChar} from @"c--/stdio";
 // 将输入复制到输出。
 int main(){
     int c; 
+    
+    c = getChar();
     while(c != '0'){
-        c = getChar();
         putChar(c);
+        c = getChar();
     }
     
     return 0;
