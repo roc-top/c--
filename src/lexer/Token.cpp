@@ -4,6 +4,8 @@
 // 初始化特殊字符和运算符优先级。
 std::map<char, int> Token::specialChars;
 std::map<TokEnum, int> Token::binOpPrecedence;
+std::map<TokEnum, int> Token::isAssignment;
+
 
 void Token::setBinOpPrecedence(){
     int weight = 999;
@@ -73,6 +75,19 @@ void Token::setBinOpPrecedence(){
     binOpPrecedence[TokEnum::XOR_ASS] = weight; // ^=
     binOpPrecedence[TokEnum::SHL_ASS] = weight; // <<=
     binOpPrecedence[TokEnum::SHR_ASS] = weight; // >>=
+
+
+    isAssignment[TokEnum::ASSIGN]  = 1; // =
+    isAssignment[TokEnum::ADD_ASS] = 1; // +=
+    isAssignment[TokEnum::MIN_ASS] = 1; // -=
+    isAssignment[TokEnum::MUL_ASS] = 1; // *=
+    isAssignment[TokEnum::DIV_ASS] = 1; // /=
+    isAssignment[TokEnum::MOD_ASS] = 1; // %=
+    isAssignment[TokEnum::AND_ASS] = 1; // &=
+    isAssignment[TokEnum::OR_ASS]  = 1; // |=
+    isAssignment[TokEnum::XOR_ASS] = 1; // ^=
+    isAssignment[TokEnum::SHL_ASS] = 1; // <<=
+    isAssignment[TokEnum::SHR_ASS] = 1; // >>=
 }
 
 void Token::setSpecialChars() {

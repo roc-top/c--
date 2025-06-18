@@ -55,8 +55,14 @@ ExprNode* Parser::parseBinOp(int minPrec) {
     while (true) {
         Token* op = current;
         int prec = Token::getPrecedence(op);
-        if(prec == -1){
+        if(!prec){
             return left;
+        }
+        if(Token::getAssignment(op)){ // 赋值表达式，
+            advance();
+            ExprNode* right = parseBinOp(prec + 1);
+            left = new BinaryExpr(op, left, right);
+            break;
         }
         if (prec < minPrec) break;
         advance();

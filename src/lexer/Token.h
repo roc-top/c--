@@ -111,6 +111,7 @@ public:
 
     static std::map<char, int> specialChars;
     static std::map<TokEnum, int> binOpPrecedence;
+    static std::map<TokEnum, int> isAssignment;
 
     Token(int index, int row, int col, TokEnum tokenType, std::string value)
             : index(index), row(row), col(col), tokenType(tokenType), value(value), next(nullptr) {}
@@ -122,7 +123,11 @@ public:
     static void setBinOpPrecedence();
     static int getPrecedence(Token* token) {
         auto it = binOpPrecedence.find(token->tokenType);
-        return (it != Token::binOpPrecedence.end()) ? it->second : -1;
+        return (it != Token::binOpPrecedence.end()) ? it->second : 0;
+    }
+    static int getAssignment(Token* token) {
+        auto it = isAssignment.find(token->tokenType);
+        return (it != Token::isAssignment.end()) ? it->second : 0;
     }
     std::string toString() const {
         std::ostringstream oss;
