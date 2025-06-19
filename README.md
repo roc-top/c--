@@ -35,7 +35,7 @@
     - [1.5.2 字符统计](document/chapter_1/section_5.md)
     - [1.5.3 行计数](document/chapter_1/section_5.md)
     - [1.5.4 单词统计](document/chapter_1/section_5.md)
-- [**1.6 数组**](document/todo.md)
+- [**1.6 数组**](document/chapter_1/section_6.md)
 - [**1.7 函数**](document/todo.md)
     - [1.7.1 lambda表达式](document/todo.md)
     - [1.7.2 匿名函数](document/todo.md)
