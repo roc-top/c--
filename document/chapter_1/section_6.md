@@ -50,7 +50,7 @@ int main(){
 for(i, k : chars){
     
 }
-和下面的是等价的。
+// 和下面的是等价的。
 for(i : chars){ // 下标k可选
     
 }
