@@ -1,13 +1,16 @@
 // Parser.h
-#ifndef lexer__Parse_h
-#define lexer__Parse_h
+#ifndef parse__Parse_h
+#define parse__Parse_h
 
-#include "Lexer.h"
 #include "ExprNode.h"
-#include "StatementNode.h"
-#include "../exception/ParseException.h"
 #include <vector>
-#include "./SymbolTable.h"
+#include "./Helper.h"
+#include "../lexer/Token.h"
+
+class Lexer;
+class ObjectDeclaration;
+class FunctionDeclaration;
+class VarDeclarator;
 
 /**
  * 这个地方代码理解起来就稍微复杂了一些，主要分两部分。
@@ -21,38 +24,39 @@
  *
  */
 class Parser {
+private:
+    Token* current;
 public:
     Lexer* lexer;
-    Token* current;
-    Packages* pkg;
+    // 包内的对象
+    std::map<std::string, ObjectDeclaration*> objectsTable;
+    // 包内方法
+    std::map<std::string, FunctionDeclaration*> methodsTable;
+    // 包内全局变量。
+    std::map<std::string, VarDeclarator*> variablesTable;
 
-    Packages* parse(Lexer* l) {
-        this->lexer = l;
-        this->current = l->token;
-        std::vector<StatementNode*> body;
-        this->pkg = new Packages(l, "main");
-        parsePackages();
+    std::vector<ExprNode*> body;
 
-        return this->pkg;
-    }
+    Parser(Lexer* l);
+    ~Parser();
 private:
     // 按包的形式解析整个文件
     int parsePackages();
     std::string parsePackageName();
     // 语句。
-    StatementNode* parseStatement(BlockStatement* b = 0);
+    ExprNode* parseStatement(BlockStatement* b = 0);
     // 类声明。
-    StatementNode* parseObjectDeclaration(TokEnum SHOW = TokEnum::PRIVATE);
+    ExprNode* parseObjectDeclaration(TokEnum SHOW = TokEnum::PRIVATE);
     // 函数声明
-    StatementNode* parseFunctionDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, ObjectDeclaration* o = 0);
+    ExprNode* parseFunctionDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, ObjectDeclaration* o = 0);
     // 变量声明
-    StatementNode* parseVarDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, BlockStatement* b = 0, ObjectDeclaration* o = 0);
+    ExprNode* parseVarDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, BlockStatement* b = 0, ObjectDeclaration* o = 0);
     // 块语句解析
     BlockStatement* parseBlockStatement(BlockStatement* b = 0);
-    StatementNode* parseReturnStatement();
-    StatementNode* parseIfStatement(BlockStatement* b = 0);
-    StatementNode* parseWhileStatement(BlockStatement* b = 0);
-    StatementNode* parseDoWhileStatement(BlockStatement* b = 0);
+    ExprNode* parseReturnStatement();
+    ExprNode* parseIfStatement(BlockStatement* b = 0);
+    ExprNode* parseWhileStatement(BlockStatement* b = 0);
+    ExprNode* parseDoWhileStatement(BlockStatement* b = 0);
 
     // 表达式解析方法
     // 解析后缀链式 如 a() a[10] a.b
@@ -81,6 +85,10 @@ private:
     // 辅助方法
     Token* consume(TokEnum type, const std::string& errMsg);
     Token* advance() {current = current->next; return current;}
+    int pushObject(Token* name, ObjectDeclaration* o);
+    int pushMethods(Token* name, FunctionDeclaration* f, ObjectDeclaration* o = 0);
+    int pushVariable(Token* name, VarDeclarator* v, ObjectDeclaration* o = 0);
+
     bool match(TokEnum type) { return current->tokenType == type; }
     bool isTypeCastStart(){
         // 保存当前状态
@@ -119,4 +127,4 @@ private:
     }
 };
 
-#endif // lexer__Parse_h
+#endif // parse__Parse_h

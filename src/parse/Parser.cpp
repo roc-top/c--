@@ -1,5 +1,19 @@
 // Parser.cpp
-#include "Parse.h"
+#include "Parser.h"
+#include "./ExprNode.h"
+#include "../lexer/Token.h"
+#include "../lexer/Lexer.h"
+#include "../exception/ParseException.h"
+
+Parser::Parser(Lexer* l) {
+    this->lexer = l;
+    this->current = l->token;
+
+    parsePackages();
+}
+Parser::~Parser(){
+    delete this->lexer;
+}
 
 Token* Parser::consume(TokEnum expected, const std::string& errMsg) {
     if (current->tokenType == expected) {
@@ -9,6 +23,38 @@ Token* Parser::consume(TokEnum expected, const std::string& errMsg) {
     }
     throw ParseException(lexer, current, errMsg);
 }
+int Parser::pushObject(Token* t, ObjectDeclaration* o){
+    if(objectsTable[t->value]){
+        throw ParseException(lexer, t, "Repeatedly declaring class " + t->value);
+    }
+    objectsTable[t->value] = o;
+    return 0;
+}
+int Parser::pushMethods(Token* t, FunctionDeclaration* f, ObjectDeclaration* o){
+    std::string fName = t->value;
+    if(o){
+        fName = o->name->value + "::" + t->value;
+    }
+
+    if(methodsTable[fName]){
+        throw ParseException(lexer, t, "Repeatedly declaring functions " + fName);
+    }
+    methodsTable[fName] = f;
+    return 0;
+}
+int Parser::pushVariable(Token* t, VarDeclarator* v, ObjectDeclaration* o){
+    std::string vName = t->value;
+    if(o){
+        vName = o->name->value + "::" + t->value;
+    }
+
+    if(variablesTable[vName]){
+        throw ParseException(lexer, t, "Repeatedly declaring variables " + vName);
+    }
+    variablesTable[vName] = v;
+    return 0;
+}
+
 
 // 解析后缀链式 如 a() a[10] a.b
 ExprNode* Parser::parsePostfix(ExprNode* expr) {
@@ -195,13 +241,9 @@ ExprNode* Parser::parseTypeCast(){
 // 按包的形式解析整个文件
 int Parser::parsePackages() {
     while (!match(TokEnum::RESERVED)) {
-        if(match(TokEnum::MODULE)){
-            pkg->name = parsePackageName();
-            continue;
-        }
-        if(match(TokEnum::IMPORT)){
-            pkg->name = parsePackageName();
-            continue;
+        if(match(TokEnum::IMPORT)){ // Todo
+//            pkg->name = parsePackageName();
+//            continue;
         }
         if (match(TokEnum::SEMICOLON)) {
             advance();
@@ -213,7 +255,7 @@ int Parser::parsePackages() {
             advance();
         }
         if (match(TokEnum::CLASS)) {
-            pkg->body.push_back(parseObjectDeclaration());
+            this->body.push_back(parseObjectDeclaration());
             continue;
         }
         // 检测类型关键字（需要根据实际关键字调整）
@@ -225,9 +267,9 @@ int Parser::parsePackages() {
             }
             lookahead = lookahead->next;
             if (lookahead->tokenType == TokEnum::L_PAREN) {
-                pkg->body.push_back(parseFunctionDeclaration(true, SHOW));
+                body.push_back(parseFunctionDeclaration(true, SHOW));
             } else {
-                pkg->body.push_back(parseVarDeclaration(true, SHOW, 0, 0));
+                body.push_back(parseVarDeclaration(true, SHOW, 0, 0));
             }
             continue;
         }
@@ -238,26 +280,8 @@ int Parser::parsePackages() {
     return 0;
 }
 
-std::string Parser::parsePackageName(){
-    std::string name = "";
-
-    Token* tmp = advance();
-    name += tmp->value;
-    consume(TokEnum::IDENTIFIER, "请提供正确的包名称");
-
-    while (match(TokEnum::DOT)){
-        name += current->value;
-        advance();
-        tmp = consume(TokEnum::IDENTIFIER, "请提供正确的包名称");
-        name += tmp->value;
-    }
-
-    consume(TokEnum::SEMICOLON, "包声明需要 ';' 结束");
-    return name;
-}
-
 // 块内语句
-StatementNode* Parser::parseStatement(BlockStatement* b) {
+ExprNode* Parser::parseStatement(BlockStatement* b) {
     // 处理空语句
     if (match(TokEnum::SEMICOLON)) {
         advance();
@@ -299,7 +323,7 @@ StatementNode* Parser::parseStatement(BlockStatement* b) {
 }
 
 // 类声明解析
-StatementNode* Parser::parseObjectDeclaration(TokEnum SHOW) {
+ExprNode* Parser::parseObjectDeclaration(TokEnum SHOW) {
     advance(); // 跳过class关键字
     Token* name = consume(TokEnum::IDENTIFIER, "无效的类名");
     Token* extends = 0;
@@ -308,7 +332,7 @@ StatementNode* Parser::parseObjectDeclaration(TokEnum SHOW) {
         extends = consume(TokEnum::IDENTIFIER, "无效的类名");
     }
     ObjectDeclaration* o = new ObjectDeclaration(name, extends);
-    SymbolTable::pushObject(name, o, pkg);
+    pushObject(name, o);
 
     consume(TokEnum::L_CURLY, "需要 '{' 声明类");
 
@@ -354,7 +378,7 @@ StatementNode* Parser::parseObjectDeclaration(TokEnum SHOW) {
 }
 
 // 函数声明解析
-StatementNode* Parser::parseFunctionDeclaration(bool STATIC, TokEnum SHOW, ObjectDeclaration* o) {
+ExprNode* Parser::parseFunctionDeclaration(bool STATIC, TokEnum SHOW, ObjectDeclaration* o) {
     Token* returnType = current;
     advance(); // 跳过返回类型
     Token* name = consume(TokEnum::IDENTIFIER, "无效的函数名称");
@@ -378,12 +402,12 @@ StatementNode* Parser::parseFunctionDeclaration(bool STATIC, TokEnum SHOW, Objec
     // 解析函数体
     BlockStatement* body = dynamic_cast<BlockStatement*>(parseBlockStatement(0));
     auto res = new FunctionDeclaration(returnType, name, params, body);
-    SymbolTable::pushMethods(name, res, pkg, o);
+    pushMethods(name, res, o);
     return res;
 }
 
 // 变量声明解析
-StatementNode* Parser::parseVarDeclaration(bool STATIC, TokEnum SHOW, BlockStatement* b, ObjectDeclaration* o) {
+ExprNode* Parser::parseVarDeclaration(bool STATIC, TokEnum SHOW, BlockStatement* b, ObjectDeclaration* o) {
     Token* type = current;
     advance(); // 跳过类型token
 
@@ -413,11 +437,11 @@ StatementNode* Parser::parseVarDeclaration(bool STATIC, TokEnum SHOW, BlockState
 
         auto v = new VarDeclarator(name, dims, init);
         if(o){
-            SymbolTable::pushVariable(name, v, pkg, o);
+            pushVariable(name, v, o);
         } else if(b){
             b->pushVariable(name, v, lexer);
         } else {
-            SymbolTable::pushVariable(name, v, pkg);
+            pushVariable(name, v);
         }
         decls.push_back(v);
     } while (match(TokEnum::COMMA) && (advance(), true));
@@ -429,7 +453,7 @@ StatementNode* Parser::parseVarDeclaration(bool STATIC, TokEnum SHOW, BlockState
 // 块语句解析
 BlockStatement* Parser::parseBlockStatement(BlockStatement* b) {
     consume(TokEnum::L_CURLY, "需要 '{'");
-    std::vector<StatementNode*> statements;
+    std::vector<ExprNode*> statements;
 
     auto block = new BlockStatement(statements, b);
     while (!match(TokEnum::R_CURLY)) {
@@ -446,7 +470,7 @@ BlockStatement* Parser::parseBlockStatement(BlockStatement* b) {
     return block;
 }
 
-StatementNode* Parser::parseReturnStatement() {
+ExprNode* Parser::parseReturnStatement() {
     advance(); // 消费 return
     // 解析返回值表达式（如果存在）
     ExprNode* returnValue = nullptr;
@@ -459,7 +483,7 @@ StatementNode* Parser::parseReturnStatement() {
     return new ReturnStatement(returnValue);
 }
 
-StatementNode* Parser::parseIfStatement(BlockStatement* b) {
+ExprNode* Parser::parseIfStatement(BlockStatement* b) {
     consume(TokEnum::IF, "需要 'if' 关键字");
 
     // 解析条件表达式
@@ -468,9 +492,9 @@ StatementNode* Parser::parseIfStatement(BlockStatement* b) {
     consume(TokEnum::R_PAREN, "需要 ')'");
 
     // 解析 then 分支
-    StatementNode* thenBranch = parseStatement(b);
+    ExprNode* thenBranch = parseStatement(b);
     // 解析 else 分支（可选）
-    StatementNode* elseBranch = nullptr;
+    ExprNode* elseBranch = nullptr;
     if (match(TokEnum::ELSE)) {
         advance(); // 跳过 else
         elseBranch = parseStatement(b);
@@ -479,20 +503,20 @@ StatementNode* Parser::parseIfStatement(BlockStatement* b) {
     return new IfStatement(condition, thenBranch, elseBranch);
 }
 
-StatementNode* Parser::parseWhileStatement(BlockStatement* b) {
+ExprNode* Parser::parseWhileStatement(BlockStatement* b) {
     consume(TokEnum::WHILE, "需要 'while' 关键字");
     // 解析条件表达式
     consume(TokEnum::L_PAREN, "需要 '('");
     ExprNode* condition = parseBinOp();  // 使用现有表达式解析
     consume(TokEnum::R_PAREN, "需要 ')'");
     // 解析 body 分支
-    StatementNode* body = parseStatement(b);
+    ExprNode* body = parseStatement(b);
     return new WhileStatement(condition, body);
 }
 
-StatementNode* Parser::parseDoWhileStatement(BlockStatement* b) {
+ExprNode* Parser::parseDoWhileStatement(BlockStatement* b) {
     consume(TokEnum::DO, "需要 'do' 关键字");
-    StatementNode* body = parseStatement();
+    ExprNode* body = parseStatement();
     consume(TokEnum::WHILE, "需要 'while'");
     consume(TokEnum::L_PAREN, "需要 '('");
     ExprNode* condition = parseBinOp();

@@ -1,7 +1,6 @@
-#include <iostream>
-#include "lexer/Lexer.h"
-#include "lexer/Parse.h"
-#include "lexer/SemanticAnalyzer.h"
+#include <string>
+#include "lexer/Token.h"
+#include "parse/Helper.h"
 
 /**
  * 朋友，终于来了。非常感谢您会对c--项目感兴趣并阅读。
@@ -17,22 +16,13 @@ int main(int argc, char* argv[]){
     Token::setSpecialChars();
     Token::setBinOpPrecedence();
 
-    // 语法分析器
-    Parser parser;
-
     std::vector<Packages*> p;
     // 解析指定的文件。
     for (int i = 1; i < argc; ++i) {
-        std::cout << argv[i] << std::endl;
-        // 分词，然后交给parser解析成语法树。
-        Lexer* l = new Lexer(argv[i]);
-        p.push_back(parser.parse(l));
+        Helper::drive(argv[i]);
     }
-    // 开始进行语义分析
-    SemanticAnalyzer analyzer;
-    for (auto i : p) {
-        analyzer.analyze(i);
-    }
+
+    Helper::debug();
 
     return 0;
 }
