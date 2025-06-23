@@ -1,5 +1,10 @@
 // Lexer.cpp
 #include "Lexer.h"
+#include "Token.h"
+#include <string>
+#include "../exception/LexerException.h"
+#include <fstream>
+#include <cstdint>
 
 /**
  * 构造函数会检测并跳过 UTF-8 BOM 头 (EF BB FF)
@@ -40,6 +45,27 @@ Lexer::Lexer(std::string path){
         current = current->next;
     }
 }
+
+Token* Lexer::nextToken() {
+    if(token->tokenType != TokEnum::RESERVED) {
+        token = token->next;
+    }
+
+    return token;
+}
+// 获取当前token
+Token* Lexer::currentToken() {
+    return token;
+}
+Lexer::~Lexer() {
+    Token* current = token;
+    while (current) {
+        Token* t = current->next;
+        delete current;
+        current = t;
+    }
+}
+
 void Lexer::debug() {
     Token* current = token;
     while (current->tokenType != TokEnum::RESERVED) {

@@ -1,16 +1,13 @@
 // Lexer.h
 #ifndef lexer__Lexer_h
 #define lexer__Lexer_h
-#include "Token.h"
 #include <string>
-#include "../exception/LexerException.h"
-#include <vector>
-#include <fstream>
-#include <cstdint>
 
 /**
  * Lexer 将源代码拆解分词，如a+b将拆分为 a + b 三个token。
  */
+
+class Token;
 class Lexer {
 public:
     std::string filePath;
@@ -22,25 +19,11 @@ public:
     Lexer(std::string filePath);
     void debug();
     // 获取下一个token
-    Token* nextToken() {
-        if(token->tokenType != TokEnum::RESERVED) {
-            token = token->next;
-        }
-
-        return token;
-    }
+    Token* nextToken();
     // 获取当前token
-    Token* currentToken() {
-        return token;
-    }
-    ~Lexer() {
-        Token* current = token;
-        while (current) {
-            Token* t = current->next;
-            delete current;
-            current = t;
-        }
-    }
+    Token* currentToken();
+    ~Lexer();
+
 private:
     Token* next();
     Token* lexStringLiteral();
