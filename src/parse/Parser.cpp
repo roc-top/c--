@@ -95,7 +95,7 @@ ExprNode* Parser::parseTernary() {
     return cond;
 }
 
-// 算数表达式
+// 算术表达式
 ExprNode* Parser::parseBinOp(int minPrec) {
     ExprNode* left = parseTernary();
     while (true) {
