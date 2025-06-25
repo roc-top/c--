@@ -1,4 +1,3 @@
-#include <string>
 #include "lexer/Token.h"
 #include "parse/Helper.h"
 
@@ -16,13 +15,12 @@ int main(int argc, char* argv[]){
     Token::setSpecialChars();
     Token::setBinOpPrecedence();
 
-    std::vector<Packages*> p;
     // 解析指定的文件。
     for (int i = 1; i < argc; ++i) {
         Helper::drive(argv[i]);
     }
 
-    Helper::debug();
+    Helper::semanticAnalysis();
 
     return 0;
 }

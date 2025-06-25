@@ -20,7 +20,7 @@ class VarDeclarator;
  * parsePrimary会先判断一些高优先级权重的前缀表达式，如 +a !a 的一元表达式，
  * 同时 parsePrimary还会尝试获取后缀表达式，如 a() a[] a.b.c 等。
  *
- * 第二部分 StatementNode 这几个都是解析特定语法的，而且会相对来说比较简单。
+ * 第二部分 StatementNode 这几个都是解析特定语法的，相对来说理解起来比较简单。
  *
  */
 class Parser {
@@ -28,12 +28,14 @@ private:
     Token* current;
 public:
     Lexer* lexer;
+    // 引入成员。
+    std::map<std::string, std::string> importsTable; // asName => file::varName
     // 包内的对象
-    std::map<std::string, ObjectDeclaration*> objectsTable;
+    std::map<std::string, ObjectDeclaration*> classTable;
     // 包内方法
-    std::map<std::string, FunctionDeclaration*> methodsTable;
+    std::map<std::string, FunctionDeclaration*> funcTable;
     // 包内全局变量。
-    std::map<std::string, VarDeclarator*> variablesTable;
+    std::map<std::string, VarDeclarator*> varTable;
 
     std::vector<ExprNode*> body;
 
@@ -42,21 +44,20 @@ public:
 private:
     // 按包的形式解析整个文件
     int parsePackages();
-    std::string parsePackageName();
     // 语句。
-    ExprNode* parseStatement(BlockStatement* b = 0);
+    bool parseStatement(BlockExprNode* b = 0);
     // 类声明。
-    ExprNode* parseObjectDeclaration(TokEnum SHOW = TokEnum::PRIVATE);
+    ObjectDeclaration* parseObjectDeclaration(TokEnum SHOW = TokEnum::PRIVATE);
     // 函数声明
-    ExprNode* parseFunctionDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, ObjectDeclaration* o = 0);
+    FunctionDeclaration* parseFunctionDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, BlockExprNode* o = 0);
     // 变量声明
-    ExprNode* parseVarDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE, BlockStatement* b = 0, ObjectDeclaration* o = 0);
+    std::vector<VarDeclarator*> parseVarDeclaration(bool STATIC = false, TokEnum SHOW = TokEnum::PRIVATE);
+    ReturnStatement* parseReturnStatement();
     // 块语句解析
-    BlockStatement* parseBlockStatement(BlockStatement* b = 0);
-    ExprNode* parseReturnStatement();
-    ExprNode* parseIfStatement(BlockStatement* b = 0);
-    ExprNode* parseWhileStatement(BlockStatement* b = 0);
-    ExprNode* parseDoWhileStatement(BlockStatement* b = 0);
+    BlockStatement* parseBlockStatement(BlockExprNode* b = 0);
+    ExprNode* parseIfStatement(BlockExprNode* b);
+    ExprNode* parseWhileStatement(BlockExprNode* b);
+    ExprNode* parseDoWhileStatement(BlockExprNode* b);
 
     // 表达式解析方法
     // 解析后缀链式 如 a() a[10] a.b

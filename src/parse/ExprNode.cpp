@@ -1,11 +1,12 @@
 #include "./ExprNode.h"
 #include "../lexer/Token.h"
 #include "../lexer/Lexer.h"
+#include "../parse/Parser.h"
 #include "../exception/ParseException.h"
 
 /**
  * 整个文件分两部分，上半部分只是用来管理每个Expr基本信息的，
- * 下半部分是用来语义分析并生成IR的。
+ * 下半部分代码在 src/parse/SemanticAnalysis.cpp 中。
  */
 
 // 字面量表达式（整数、浮点数、字符串等）
@@ -140,68 +141,56 @@ std::string VarDeclarator::toString() const {
         dimStr += "[" + dim->toString() + "]";
     }
     std::string initStr = initExpr ? " = " + initExpr->toString() : "";
-    return name->value + dimStr + initStr;
+    return "(" + type->value + ")" + name->value + dimStr + initStr;
 }
 VarDeclarator::~VarDeclarator() {
     for (auto dim : dimensions) delete dim;
     delete initExpr; // 释放初始化表达式内存
 }
 
-// 变量声明语句（如 int a, b; 或 float x = 5; int a[10], b[2][3];）
-std::string VarDeclStatement::toString() const {
-    std::string declStr;
-    for (const auto& decl : declarators) {
-        declStr += decl->toString() + ", ";
+int BlockExprNode::pushVariable(Token* name, VarDeclarator* v, Lexer* l){
+    std::string vName = name->value;
+    if(varTable[vName]){
+        throw ParseException(l, name, "重复声明的变量 " + vName);
     }
-    if (!declarators.empty()) declStr = declStr.substr(0, declStr.size() - 2);
-    return "VarDecl(" + type->value + " " + declStr + ");";
-}
-VarDeclStatement::~VarDeclStatement(){
-    for (auto d : declarators) delete d;
+    varTable[vName] = v;
+    body.push_back(v);
+    return 0;
 }
 
 // 块语句（如 { a = 1; b = 2; }）
 std::string BlockStatement::toString() const {
     std::string result = "{\n";
-    for (const auto& stmt : statements) {
+    for (const auto& stmt : body) {
         result += "  " + stmt->toString() + "\n";
     }
     result += "}";
     return result;
 }
-int BlockStatement::pushVariable(Token* name, VarDeclarator* v, Lexer* l){
-    std::string vName = name->value;
-    if(variables[vName]){
-        throw ParseException(l, name, "Repeatedly declaring variables " + vName);
-    }
-    variables[vName] = v;
-    return 0;
-}
 BlockStatement::~BlockStatement(){
     delete parent;
-    for (auto d : variables) delete d.second;
-    for (auto d : statements) delete d;
+    for (auto d : varTable) delete d.second;
+    for (auto d : body) delete d;
 }
-
-// 函数参数节点
-std::string FunctionParam::toString() const {
-    std::string defStr = defaultValue ? " = " + defaultValue->toString() : "";
-    return type->value + " " + name->value + defStr;
-}
-FunctionParam::~FunctionParam() { delete defaultValue; }
 
 // 函数声明语句
 std::string FunctionDeclaration::toString() const {
     std::string paramStr;
     for (const auto& param : params) {
-        paramStr += param.toString() + ", ";
+        paramStr += param.second->value + " " + param.first + ", ";
     }
     if (!params.empty()) paramStr = paramStr.substr(0, paramStr.size()-2);
 
+    std::string bodyStr;
+    for (const auto& b : body) {
+        bodyStr += b->toString() + "\n";
+    }
     return "FunctionDeclaration: " + returnType->value + " " + name->value
-           + "(" + paramStr + ") " + body->toString();
+           + "(" + paramStr + ") {\n" + bodyStr + "\n}";
 }
-FunctionDeclaration::~FunctionDeclaration() { delete body; }
+FunctionDeclaration::~FunctionDeclaration() {
+    for (const auto& b : body) delete b;
+}
 
 // Return语句节点
 std::string ReturnStatement::toString() const {
@@ -248,75 +237,4 @@ std::string DoWhileStatement::toString() const {
 DoWhileStatement::~DoWhileStatement() {
     delete condition;
     delete body;
-}
-
-
-
-/**
- * 从这部分开始，项目将开始和编译后端有所衔接。
- * 基本思想是先检查语义是否争取，然后调用IR生成一个简单的三地址符。
- */
-
-bool LiteralExpr::semanticAnalysis() const {
-    return true;
-}
-bool VariableExpr::semanticAnalysis() const {
-    return true;
-}
-bool BinaryExpr::semanticAnalysis() const {
-    return true;
-}
-bool UnaryExpr::semanticAnalysis() const {
-    return true;
-}
-bool CallExpr::semanticAnalysis() const {
-    return true;
-}
-bool ArrayAccessExpr::semanticAnalysis() const {
-    return true;
-}
-bool MemberAccessExpr::semanticAnalysis() const {
-    return true;
-}
-bool PostfixExpr::semanticAnalysis() const {
-    return true;
-}
-bool TernaryExpr::semanticAnalysis() const {
-    return true;
-}
-bool ArrayLiteralExpr::semanticAnalysis() const {
-    return true;
-}
-bool NewExpr::semanticAnalysis() const {
-    return true;
-}
-bool TypeCastExpr::semanticAnalysis() const {
-    return true;
-}
-bool ExpressionStatement::semanticAnalysis() const {
-    return true;
-}
-bool VarDeclStatement::semanticAnalysis() const {
-    return true;
-}
-bool BlockStatement::semanticAnalysis() const {
-    return true;
-}
-bool FunctionDeclaration::semanticAnalysis() const {
-    return true;
-}
-bool ReturnStatement::semanticAnalysis() const {
-    return true;
-}
-bool ObjectDeclaration::semanticAnalysis() const {
-    return true;
-}
-bool IfStatement::semanticAnalysis() const {
-    return true;
-}
-bool WhileStatement::semanticAnalysis() const {
-    return true;
-}
-bool DoWhileStatement::semanticAnalysis() const {
-    return true;
 }
