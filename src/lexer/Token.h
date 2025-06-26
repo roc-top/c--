@@ -20,7 +20,7 @@ public:
     static std::map<TokEnum, int> isAssignment;
 
     Token(int index, int row, int col, TokEnum tokenType, std::string value)
-            : index(index), row(row), col(col), tokenType(tokenType), value(value), next(nullptr) {}
+            : index(index), row(row), col(col), tokenType(tokenType), value(value), next(0) {}
 
     // 设置这些特殊字符用于判断是否为变量开始。
     static void setSpecialChars();

@@ -470,7 +470,7 @@ std::string Lexer::lexChar() {
                 break;
             }
         }
-        int value = std::stoi(octalStr, nullptr, 8);
+        int value = std::stoi(octalStr, 0, 8);
         if (value > 0xFF) {
             throw LexerException(index - octalStr.length(), row, col - octalStr.length(), source, filePath,"八进制值超过 0xFF");
         }
@@ -492,7 +492,7 @@ std::string Lexer::lexChar() {
         if(hexStr.empty()){
             throw LexerException(index, row, col, source, filePath,"空的十六进制描述");
         }
-        charValue += static_cast<char>(std::stoi(hexStr, nullptr, 16));
+        charValue += static_cast<char>(std::stoi(hexStr, 0, 16));
         return charValue;
     }
     // 处理 Unicode 转义
@@ -509,7 +509,7 @@ std::string Lexer::lexChar() {
         }
 
         try {
-            std::uint32_t codePoint = std::stoul(hexStr, nullptr, 16);
+            std::uint32_t codePoint = std::stoul(hexStr, 0, 16);
             // 码点有效性检查
             if (codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
                 throw std::runtime_error("无效的 Unicode 码点");

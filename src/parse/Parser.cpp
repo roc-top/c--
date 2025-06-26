@@ -464,7 +464,7 @@ std::vector<VarDeclarator*> Parser::parseVarDeclaration(bool STATIC, TokEnum SHO
         }
 
         // 解析初始化表达式
-        ExprNode* init = nullptr;
+        ExprNode* init = 0;
         if (match(TokEnum::ASSIGN)) {
             advance();
             init = parseBinOp();
@@ -497,7 +497,7 @@ BlockStatement* Parser::parseBlockStatement(BlockExprNode* b) {
 ReturnStatement* Parser::parseReturnStatement() {
     advance(); // 消费 return
     // 解析返回值表达式（如果存在）
-    ExprNode* returnValue = nullptr;
+    ExprNode* returnValue = 0;
     if (current->tokenType != TokEnum::SEMICOLON) {
         returnValue = parseBinOp();
     }
@@ -519,10 +519,10 @@ ExprNode* Parser::parseIfStatement(BlockExprNode* b) {
     // 解析 then 分支
     BlockStatement* thenBranch = parseBlockStatement(b);
     // 解析 else 分支（可选）
-    BlockStatement* elseBranch = nullptr;
+    BlockStatement* elseBranch = 0;
     if (match(TokEnum::ELSE)) {
         advance(); // 跳过 else
-        auto elseBranch = new BlockStatement(b);
+        elseBranch = new BlockStatement(b);
         parseStatement(elseBranch);
     }
 
@@ -542,7 +542,7 @@ ExprNode* Parser::parseWhileStatement(BlockExprNode* b) {
 // do while循环
 ExprNode* Parser::parseDoWhileStatement(BlockExprNode* b) {
     consume(TokEnum::DO, "需要 'do' 关键字");
-    BlockStatement* body = parseBlockStatement();
+    BlockStatement* body = parseBlockStatement(b);
     consume(TokEnum::WHILE, "需要 'while'");
     consume(TokEnum::L_PAREN, "需要 '('");
     ExprNode* condition = parseBinOp();

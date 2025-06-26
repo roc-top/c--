@@ -194,7 +194,7 @@ public:
 };
 
 
-// 表达式语句（如 a = 1;）
+// 表达式语句（如 a = 1; 3 +2;）等
 class ExpressionStatement : public ExprNode {
 public:
     ExprNode* expr;
@@ -213,12 +213,12 @@ public:
     Token* name;                // 变量名
     Token* type;                // 变量类型
     std::vector<ExprNode*> dimensions; // 数组维度
-    ExprNode* initExpr = nullptr; // 初始化表达式
+    ExprNode* initExpr = 0;     // 初始化表达式
 
     // 修改构造函数
     VarDeclarator(Token* type, Token* name,
                   const std::vector<ExprNode*>& dims = {},
-                  ExprNode* init = nullptr)
+                  ExprNode* init = 0)
             : type(type), name(name), dimensions(dims), initExpr(init) {}
 
     std::string toString() const override;
@@ -292,7 +292,7 @@ class ReturnStatement : public ExprNode {
 public:
     ExprNode* value;    // 返回值表达式（可为空）
 
-    ReturnStatement(ExprNode* val = nullptr)
+    ReturnStatement(ExprNode* val = 0)
             : value(val) {}
     std::string toString() const override;
 
@@ -323,7 +323,7 @@ public:
     BlockStatement* thenBranch;
     BlockStatement* elseBranch;
 
-    IfStatement(ExprNode* cond, BlockStatement* then, BlockStatement* els = nullptr)
+    IfStatement(ExprNode* cond, BlockStatement* then, BlockStatement* els = 0)
             : condition(cond), thenBranch(then), elseBranch(els) {}
 
     std::string toString() const override;

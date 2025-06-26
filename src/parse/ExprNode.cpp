@@ -186,7 +186,7 @@ std::string FunctionDeclaration::toString() const {
         bodyStr += b->toString() + "\n";
     }
     return "FunctionDeclaration: " + returnType->value + " " + name->value
-           + "(" + paramStr + ") {\n" + bodyStr + "\n}";
+           + "(" + paramStr + ") {\n" + bodyStr + "}";
 }
 FunctionDeclaration::~FunctionDeclaration() {
     for (const auto& b : body) delete b;
