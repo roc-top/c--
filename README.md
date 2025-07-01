@@ -28,7 +28,7 @@
 
 - [**1.1 入门**](document/chapter_1/section_1.md)
 - [**1.2 变量与算术表达式**](document/chapter_1/section_2.md)
-- [**1.3 for语句**](document/chapter_1/section_3.md)
+- [**1.3 for 语句**](document/chapter_1/section_3.md)
 - [**1.4 常量**](document/chapter_1/section_4.md)
 - [**1.5 输入/输出**](document/chapter_1/section_5.md)
     - [1.5.1 文件复制](document/chapter_1/section_5.md)
@@ -37,7 +37,7 @@
     - [1.5.4 单词统计](document/chapter_1/section_5.md)
 - [**1.6 数组**](document/chapter_1/section_6.md)
 - [**1.7 函数**](document/todo.md)
-    - [1.7.1 lambda表达式](document/todo.md)
+    - [1.7.1 lambda 表达式](document/todo.md)
     - [1.7.2 匿名函数](document/todo.md)
 - [**1.8 参数**](document/todo.md)
 - [**1.9 包引入**](document/todo.md)

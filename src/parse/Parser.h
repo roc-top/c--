@@ -63,7 +63,7 @@ private:
     // 解析后缀链式 如 a() a[10] a.b
     ExprNode* parsePostfix(ExprNode* expr);
     // 三元表达式 ? :
-    ExprNode* parseTernary();
+    ExprNode* parseTernary(int minPrec = 0);
     // 算术表达式
     ExprNode* parseBinOp(int minPrec = 0);
     // 一般性表达式
