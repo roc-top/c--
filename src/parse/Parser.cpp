@@ -84,13 +84,13 @@ ExprNode* Parser::parsePostfix(ExprNode* expr) {
 }
 
 // 三元表达式 ? :
-ExprNode* Parser::parseTernary() {
-    ExprNode* cond = parsePrimary();
+ExprNode* Parser::parseTernary(int minPrec) {
+    ExprNode* cond = parseBinOp();
     if (match(TokEnum::QUESTION)) {
         advance();
-        ExprNode* thenExpr = parseBinOp();
+        ExprNode* thenExpr = parseTernary();
         consume(TokEnum::COLON, "三元运算符中缺少 ':'");
-        ExprNode* elseExpr = parseBinOp();
+        ExprNode* elseExpr = parseTernary();
         return new TernaryExpr(cond, thenExpr, elseExpr);
     }
     return cond;
@@ -98,7 +98,7 @@ ExprNode* Parser::parseTernary() {
 
 // 算术表达式
 ExprNode* Parser::parseBinOp(int minPrec) {
-    ExprNode* left = parseTernary();
+    ExprNode* left = parsePrimary();
     while (true) {
         Token* op = current;
         int prec = Token::getPrecedence(op);
@@ -107,7 +107,7 @@ ExprNode* Parser::parseBinOp(int minPrec) {
         }
         if(Token::getAssignment(op)){ // 赋值表达式，
             advance();
-            ExprNode* right = parseBinOp(prec + 1);
+            ExprNode* right = parseTernary(prec + 1);
             left = new BinaryExpr(op, left, right);
             break;
         }
@@ -167,7 +167,7 @@ ExprNode* Parser::parsePrimary() {
 //                 return parseLambda(); // Todo lambda表达式
             }
             advance();
-            ExprNode* expr = parseBinOp();
+            ExprNode* expr = parseTernary();
             consume(TokEnum::R_PAREN, "未找到匹配的 ')' 符号");
             return expr;
         }
@@ -175,7 +175,7 @@ ExprNode* Parser::parsePrimary() {
             std::vector<ExprNode*> elements;
             advance();
             while (!match(TokEnum::R_CURLY)) {
-                elements.push_back(parseBinOp(0));
+                elements.push_back(parseTernary(0));
                 if (!match(TokEnum::COMMA)) break;
                 advance();
             }
@@ -191,7 +191,7 @@ std::vector<ExprNode*> Parser::parseArguments() {
     std::vector<ExprNode*> args;
     if (!match(TokEnum::R_PAREN)) {
         do {
-            args.push_back(parseBinOp());
+            args.push_back(parseTernary());
         } while (match(TokEnum::COMMA) && (advance(), true));
     }
     return args;
@@ -215,7 +215,7 @@ ExprNode* Parser::parseFunctionCall(ExprNode* callee){
 // 数组寻址
 ExprNode* Parser::parseArrayAccess(ExprNode* array){
     consume(TokEnum::L_BRACKET, "在函数调用中，未匹配的 '[' 符号");
-    ExprNode* index = parseBinOp();
+    ExprNode* index = parseTernary();
     consume(TokEnum::R_BRACKET, "未找到匹配的 ']' 符号");
     return new ArrayAccessExpr(array, index);
 }
@@ -283,7 +283,7 @@ int Parser::parsePackages() {
             continue;
         }
 
-        throw ParseException(lexer, current, "Unknow token " + current->toString());
+        throw ParseException(lexer, current, "Unknown token " + current->toString());
     }
 
     return 0;
@@ -336,7 +336,7 @@ bool Parser::parseStatement(BlockExprNode* b) {
     }
 
     // 处理表达式语句
-    ExprNode* expr = parseBinOp();
+    ExprNode* expr = parseTernary();
     consume(TokEnum::SEMICOLON, "表达式需要 ';' 结尾");
     b->body.push_back(new ExpressionStatement(expr));
     return true;
@@ -467,7 +467,7 @@ std::vector<VarDeclarator*> Parser::parseVarDeclaration(bool STATIC, TokEnum SHO
         ExprNode* init = 0;
         if (match(TokEnum::ASSIGN)) {
             advance();
-            init = parseBinOp();
+            init = parseTernary();
         }
 
         decls.push_back(new VarDeclarator(type, name, dims, init));
@@ -499,7 +499,7 @@ ReturnStatement* Parser::parseReturnStatement() {
     // 解析返回值表达式（如果存在）
     ExprNode* returnValue = 0;
     if (current->tokenType != TokEnum::SEMICOLON) {
-        returnValue = parseBinOp();
+        returnValue = parseTernary();
     }
 
     // 3. 强制要求分号结尾
@@ -513,7 +513,7 @@ ExprNode* Parser::parseIfStatement(BlockExprNode* b) {
 
     // 解析条件表达式
     consume(TokEnum::L_PAREN, "需要 '('");
-    ExprNode* condition = parseBinOp();  // 使用现有表达式解析
+    ExprNode* condition = parseTernary();  // 使用现有表达式解析
     consume(TokEnum::R_PAREN, "需要 ')'");
 
     // 解析 then 分支
@@ -533,7 +533,7 @@ ExprNode* Parser::parseWhileStatement(BlockExprNode* b) {
     consume(TokEnum::WHILE, "需要 'while' 关键字");
     // 解析条件表达式
     consume(TokEnum::L_PAREN, "需要 '('");
-    ExprNode* condition = parseBinOp();  // 使用现有表达式解析
+    ExprNode* condition = parseTernary();  // 使用现有表达式解析
     consume(TokEnum::R_PAREN, "需要 ')'");
     // 解析 body 分支
     BlockStatement* body = parseBlockStatement(b);
@@ -545,7 +545,7 @@ ExprNode* Parser::parseDoWhileStatement(BlockExprNode* b) {
     BlockStatement* body = parseBlockStatement(b);
     consume(TokEnum::WHILE, "需要 'while'");
     consume(TokEnum::L_PAREN, "需要 '('");
-    ExprNode* condition = parseBinOp();
+    ExprNode* condition = parseTernary();
     consume(TokEnum::R_PAREN, "需要 ')'");
     consume(TokEnum::SEMICOLON, "需要 ';'");
     return new DoWhileStatement(body, condition);

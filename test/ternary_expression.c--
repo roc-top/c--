@@ -1,0 +1,18 @@
+int foo = 1 == 2 ? (3 == 4 ? 5 : 6) * 7 : (8 == 9 ? 10 + 11 : 12 * 13);
+int simple = 1 == 2 ? 3 : 4;
+
+int bar() {
+    int i = 0;
+    if (i == 2 ? true : false) {
+
+    }
+
+    while (i < 10 ? true : false) {
+        i++;    
+    }
+
+    i = 0;
+    do {
+        i++;
+    } while (i < 10 ? true : false);
+}
