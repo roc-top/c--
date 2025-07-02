@@ -3,8 +3,9 @@ int simple = 1 == 2 ? 3 : 4;
 
 int bar() {
     int i = 0;
+    
     if (i == 2 ? true : false) {
-
+        printf("Hello world\n");
     }
 
     while (i < 10 ? true : false) {
@@ -15,4 +16,19 @@ int bar() {
     do {
         i++;
     } while (i < 10 ? true : false);
+
+    // todo: 看要不要支持，c 语言是支持的
+    // int arr[1 == 2 ? 3 : 4]; 
+
+    int arr[5] = {1, 2 == 2 ? 666 : 888, 3, 4, 5};
+
+    int x = arr[2 == 2 ? 0 : 1];
+
+    1 == 1 ? 0 : 1;
+
+    int ret = func(1 == 1 ? 0 : 1);
+
+    new Hello(1 == 1 ? 0 : 1);
+
+    return 2 == 2 ? 0 : 1;
 }
