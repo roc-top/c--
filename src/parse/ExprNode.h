@@ -17,6 +17,8 @@ public:
     virtual ~ExprNode() = default;
     // 助手函数，将当前类格式化为字符串。
     virtual std::string toString() const = 0;
+    // 递归输出 JSON 字符串，带缩进
+    virtual std::string toJsonString(int indent = 0) const = 0;
     // 语义分析器，
 
     // 语义分析时的助手函数
@@ -31,6 +33,7 @@ public:
     Token* token;
     explicit LiteralExpr(Token* token) : token(token) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -43,6 +46,7 @@ public:
     Token* token;
     explicit VariableExpr(Token* token) : token(token) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -58,6 +62,7 @@ public:
     BinaryExpr(Token* op, ExprNode* l, ExprNode* r)
             : opToken(op), left(l), right(r) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -72,6 +77,7 @@ public:
     UnaryExpr(Token* op, ExprNode* expr)
             : opToken(op), operand(expr) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -87,6 +93,7 @@ public:
     CallExpr(ExprNode* callee, Token* paren, std::vector<ExprNode*> args)
             : callee(callee), parenToken(paren), arguments(std::move(args)) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -101,6 +108,7 @@ public:
     ArrayAccessExpr(ExprNode* arr, ExprNode* idx)
             : array(arr), index(idx) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -116,6 +124,7 @@ public:
     MemberAccessExpr(ExprNode* obj, Token* op, Token* member)
             : object(obj), opToken(op), memberName(member) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -129,6 +138,7 @@ public:
     Token* opToken; // ++ 或 --
     PostfixExpr(ExprNode* expr, Token* op) : left(expr), opToken(op) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -144,6 +154,7 @@ public:
     TernaryExpr(ExprNode* cond, ExprNode* tExpr, ExprNode* eExpr)
             : condition(cond), thenExpr(tExpr), elseExpr(eExpr) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -159,6 +170,7 @@ public:
             : elements(elems) {}
 
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -174,6 +186,7 @@ public:
     NewExpr(Token* name, const std::vector<ExprNode*> args)
             : constructorName(name), arguments(args) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -187,6 +200,7 @@ public:
     ExprNode* expr;
     TypeCastExpr(Token* type, ExprNode* e) : typeToken(type), expr(e) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -200,6 +214,7 @@ public:
     ExprNode* expr;
     explicit ExpressionStatement(ExprNode* expr) : expr(expr) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -222,6 +237,7 @@ public:
             : type(type), name(name), dimensions(dims), initExpr(init) {}
 
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -249,6 +265,7 @@ public:
         this->parent = p;
     }
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -260,6 +277,9 @@ class EmptyStatement : public ExprNode {
 public:
     std::string toString() const override {
         return ";";
+    }
+    std::string toJsonString(int indent = 0) const override {
+        return std::string(indent, ' ') + ";";
     }
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override {
@@ -281,6 +301,7 @@ public:
         parent = p; returnType = retType; name = id;
     }
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -295,6 +316,7 @@ public:
     ReturnStatement(ExprNode* val = 0)
             : value(val) {}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -310,6 +332,7 @@ public:
     ObjectDeclaration(Token* id, Token* extends)
             : name(id), extends(extends){}
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -327,6 +350,7 @@ public:
             : condition(cond), thenBranch(then), elseBranch(els) {}
 
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -343,6 +367,7 @@ public:
             : condition(cond), body(b) {}
 
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
@@ -359,6 +384,7 @@ public:
             : condition(cond), body(b) {}
 
     std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
 
     TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;

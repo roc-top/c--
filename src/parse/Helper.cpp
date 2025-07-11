@@ -25,6 +25,7 @@ void Helper::semanticAnalysis(){
         }
     }
 }
+
 void Helper::debug() {
     for (auto i : Helper::pkg) {
         std::cout << "\033[1;31m" << i.first << "\033[0m" << std::endl;
@@ -34,4 +35,22 @@ void Helper::debug() {
             std::cout << b->toString() << std::endl;
         }
     }
+}
+
+void Helper::jsonAST() {
+    std::cout << "{\n";
+    size_t cnt = 0;
+    for (auto i = Helper::pkg.begin(); i != Helper::pkg.end(); ++i) {
+        std::cout << "  \"" << i->first << "\": [\n";
+        auto body = i->second->body;
+        for (size_t j = 0; j < body.size(); ++j) {
+            std::cout << body[j]->toJsonString(4);
+            if (j + 1 < body.size()) std::cout << ",";
+            std::cout << "\n";
+        }
+        std::cout << "  ]";
+        if (++cnt < Helper::pkg.size()) std::cout << ",";
+        std::cout << "\n";
+    }
+    std::cout << "}\n";
 }

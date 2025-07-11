@@ -15,11 +15,29 @@ std::string LiteralExpr::toString() const {
 }
 LiteralExpr::~LiteralExpr(){ }
 
+std::string LiteralExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Literal\",\n";
+    s += pad + "    \"value\": \"" + token->value + "\"\n";
+    s += pad + "}";
+    return s;
+}
+
 // 变量表达式（标识符）
 std::string VariableExpr::toString() const {
     return "Var(" + token->value + ")";
 }
 VariableExpr::~VariableExpr() { }
+
+std::string VariableExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Variable\",\n";
+    s += pad + "    \"name\": \"" + token->value + "\"\n";
+    s += pad + "}";
+    return s;
+}
 
 // 二元运算表达式（如 a + b）
 std::string BinaryExpr::toString() const {
@@ -30,11 +48,32 @@ BinaryExpr::~BinaryExpr(){
     delete right;
 }
 
+std::string BinaryExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Binary\",\n";
+    s += pad + "    \"op\": \"" + opToken->value + "\",\n";
+    s += pad + "    \"left\": " + left->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"right\": " + right->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
+}
+
 // 一元运算表达式（如 -x, !flag）
 std::string UnaryExpr::toString() const {
     return "Unary(" + opToken->value + operand->toString() + ")";
 }
 UnaryExpr::~UnaryExpr() { }
+
+std::string UnaryExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Unary\",\n";
+    s += pad + "    \"op\": \"" + opToken->value + "\",\n";
+    s += pad + "    \"operand\": " + operand->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
+}
 
 // 函数调用表达式（如 foo(1, 2)）
 std::string CallExpr::toString() const {
@@ -52,6 +91,22 @@ CallExpr::~CallExpr(){
     }
 }
 
+std::string CallExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Call\",\n";
+    s += pad + "    \"callee\": " + callee->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"arguments\": [\n";
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        s += pad + "        " + arguments[i]->toJsonString(indent + 8);
+        if (i + 1 < arguments.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "    ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // 数组下标访问表达式（如 arr[5]）
 std::string ArrayAccessExpr::toString() const {
     return "ArrayAccess(" + array->toString() + "[" + index->toString() + "])";
@@ -59,6 +114,16 @@ std::string ArrayAccessExpr::toString() const {
 ArrayAccessExpr::~ArrayAccessExpr(){
     delete array;
     delete index;
+}
+
+std::string ArrayAccessExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"ArrayAccess\",\n";
+    s += pad + "    \"array\": " + array->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"index\": " + index->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
 }
 
 // 成员访问表达式（如 obj.member 或 ptr->member）
@@ -69,12 +134,32 @@ MemberAccessExpr::~MemberAccessExpr(){
     delete object;
 }
 
+std::string MemberAccessExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"MemberAccess\",\n";
+    s += pad + "    \"object\": " + object->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"member\": \"" + memberName->value + "\"\n";
+    s += pad + "}";
+    return s;
+}
+
 // 后缀自增/自减表达式（如 a++、b--）
 std::string PostfixExpr::toString() const {
     return "Postfix(" + left->toString() + opToken->value + ")";
 }
 PostfixExpr::~PostfixExpr(){
     delete left;
+}
+
+std::string PostfixExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Postfix\",\n";
+    s += pad + "    \"op\": \"" + opToken->value + "\",\n";
+    s += pad + "    \"left\": " + left->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
 }
 
 // 三目条件表达式（如 a ? b : c）
@@ -86,6 +171,17 @@ TernaryExpr::~TernaryExpr(){
     delete condition;
     delete thenExpr;
     delete elseExpr;
+}
+
+std::string TernaryExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Ternary\",\n";
+    s += pad + "    \"condition\": " + condition->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"then\": " + thenExpr->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"else\": " + elseExpr->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
 }
 
 // 数组字面量表达式（如 {1, 2, 3}）
@@ -103,6 +199,21 @@ ArrayLiteralExpr::~ArrayLiteralExpr() {
     }
 }
 
+std::string ArrayLiteralExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"ArrayLiteral\",\n";
+    s += pad + "    \"elements\": [\n";
+    for (size_t i = 0; i < elements.size(); ++i) {
+        s += pad + "        " + elements[i]->toJsonString(indent + 8);
+        if (i + 1 < elements.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "    ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // new Object
 std::string NewExpr::toString() const {
     std::string elemStr;
@@ -118,6 +229,22 @@ NewExpr::~NewExpr() {
     }
 }
 
+std::string NewExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"NewExpr\",\n";
+    s += pad + "    \"class\": \"" + constructorName->value + "\",\n";
+    s += pad + "    \"arguments\": [\n";
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        s += pad + "        " + arguments[i]->toJsonString(indent + 8);
+        if (i + 1 < arguments.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "  ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // 类型转换表达式 (Type)expr
 std::string TypeCastExpr::toString() const {
     return "Cast<" + typeToken->value + ">(" + expr->toString() + ")";
@@ -126,12 +253,31 @@ TypeCastExpr::~TypeCastExpr(){
     delete expr;
 }
 
+std::string TypeCastExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"TypeCast\",\n";
+    s += pad + "    \"castType\": \"" + typeToken->value + "\",\n";
+    s += pad + "    \"expr\": " + expr->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
+}
+
 // 表达式语句（如 a = 1;）
 std::string ExpressionStatement::toString() const {
     return expr->toString() + ";";
 }
 ExpressionStatement::~ExpressionStatement(){
     delete expr;
+}
+
+std::string ExpressionStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"ExpressionStatement\",\n";
+    s += pad + "    \"expr\": " + expr->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
 }
 
 // 变量声明中的单个声明符（如 a[10] 或 matrix[3][4]）
@@ -146,6 +292,27 @@ std::string VarDeclarator::toString() const {
 VarDeclarator::~VarDeclarator() {
     for (auto dim : dimensions) delete dim;
     delete initExpr; // 释放初始化表达式内存
+}
+
+std::string VarDeclarator::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"VarDeclarator\",\n";
+    s += pad + "    \"varType\": \"" + type->value + "\",\n";
+    s += pad + "    \"name\": \"" + name->value + "\",\n";
+    s += pad + "    \"dimensions\": [\n";
+    for (size_t i = 0; i < dimensions.size(); ++i) {
+        s += pad + "    " + dimensions[i]->toJsonString(indent + 4);
+        if (i + 1 < dimensions.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "    ],\n";
+    s += pad + "    \"init\": ";
+    if (initExpr) s += initExpr->toJsonString(indent + 4);
+    else s += "null";
+    s += "\n";
+    s += pad + "}";
+    return s;
 }
 
 int BlockExprNode::pushVariable(Token* name, VarDeclarator* v, Lexer* l){
@@ -173,6 +340,21 @@ BlockStatement::~BlockStatement(){
     for (auto d : body) delete d;
 }
 
+std::string BlockStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{\n";
+    s += pad + "    \"type\": \"Block\",\n";
+    s += pad + "    \"body\": [\n";
+    for (size_t i = 0; i < body.size(); ++i) {
+        s += body[i]->toJsonString(indent + 4);
+        if (i + 1 < body.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "    ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // 函数声明语句
 std::string FunctionDeclaration::toString() const {
     std::string paramStr;
@@ -192,11 +374,47 @@ FunctionDeclaration::~FunctionDeclaration() {
     for (const auto& b : body) delete b;
 }
 
+std::string FunctionDeclaration::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "  \"type\": \"FunctionDeclaration\",\n";
+    s += pad + "  \"returnType\": \"" + returnType->value + "\",\n";
+    s += pad + "  \"name\": \"" + name->value + "\",\n";
+    s += pad + "  \"params\": [";
+    size_t cnt = 0;
+    for (const auto& param : params) {
+        if (cnt++) s += ", ";
+        s += "{\"name\": \"" + param.first + "\", \"type\": \"" + param.second->value + "\"}";
+    }
+    s += "],\n";
+    s += pad + "  \"body\": [\n";
+    for (size_t i = 0; i < body.size(); ++i) {
+        s += body[i]->toJsonString(indent + 4);
+        if (i + 1 < body.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "  ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // Return语句节点
 std::string ReturnStatement::toString() const {
     return "return" + (value ? " " + value->toString() : "") + ";";
 }
 ReturnStatement::~ReturnStatement() { delete value; }
+
+std::string ReturnStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"Return\",\n";
+    s += pad + "    \"value\": ";
+    if (value) s += value->toJsonString(indent + 4);
+    else s += "null";
+    s += "\n";
+    s += pad + "}";
+    return s;
+}
 
 // 类声明语句
 std::string ObjectDeclaration::toString() const {
@@ -211,6 +429,23 @@ ObjectDeclaration::~ObjectDeclaration() {
     for (auto d : body) delete d;
 }
 
+std::string ObjectDeclaration::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "  \"type\": \"ObjectDeclaration\",\n";
+    s += pad + "  \"name\": \"" + name->value + "\",\n";
+    s += pad + "  \"extends\": \"" + (extends ? extends->value : "") + "\",\n";
+    s += pad + "  \"body\": [\n";
+    for (size_t i = 0; i < body.size(); ++i) {
+        s += body[i]->toJsonString(indent + 4);
+        if (i + 1 < body.size()) s += ",";
+        s += "\n";
+    }
+    s += pad + "  ]\n";
+    s += pad + "}";
+    return s;
+}
+
 // IF语句
 std::string IfStatement::toString() const {
     return "if (" + condition->toString() + ")" + thenBranch->toString() + (elseBranch ? (" else " + elseBranch->toString()) : "");
@@ -219,6 +454,22 @@ IfStatement::~IfStatement() {
     delete condition;
     delete thenBranch;
     delete elseBranch;
+}
+
+std::string IfStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"If\",\n";
+    s += pad + "    \"condition\": " + condition->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"then\": " + thenBranch->toJsonString(indent + 4);
+    if (elseBranch) {
+        s += ",\n";
+        s += pad + "    \"else\": " + elseBranch->toJsonString(indent + 4) + "\n";
+    } else {
+        s += "\n";
+    }
+    s += pad + "}";
+    return s;
 }
 
 // while语句
@@ -230,6 +481,16 @@ WhileStatement::~WhileStatement() {
     delete body;
 }
 
+std::string WhileStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"While\",\n";
+    s += pad + "    \"condition\": " + condition->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"body\": " + body->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
+}
+
 // do...while语句
 std::string DoWhileStatement::toString() const {
     return "do " + body->toString() + " while " + condition->toString();
@@ -237,4 +498,14 @@ std::string DoWhileStatement::toString() const {
 DoWhileStatement::~DoWhileStatement() {
     delete condition;
     delete body;
+}
+
+std::string DoWhileStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"DoWhile\",\n";
+    s += pad + "    \"condition\": " + condition->toJsonString(indent + 4) + ",\n";
+    s += pad + "    \"body\": " + body->toJsonString(indent + 4) + "\n";
+    s += pad + "}";
+    return s;
 }
