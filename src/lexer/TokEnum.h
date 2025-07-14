@@ -20,6 +20,7 @@ enum class TokEnum{
     TILDE,      // ~
     AT,         // @
     DOT,        // .
+    DOT_DOT_DOT,        // ...
     COLON,      // :
     FIND_STATIC,// ::
     COMMA,      // ,

@@ -121,7 +121,17 @@ Token* Lexer::next(){
                 return new Token(index++, row, col++, TokEnum::AT, "@");
             }
             case '.': {
-                return new Token(index++, row, col++, TokEnum::DOT, ".");
+                Token* t = new Token(index++, row, col++, TokEnum::DOT, ".");
+                if (index < source.length() && source[index] == '.') {
+                    int i = index + 1;
+                    if (i < source.length() && source[i] == '.') {
+                        t->tokenType = TokEnum::DOT_DOT_DOT;
+                        t->value = "...";
+                        index+=2; col+=2;
+                        return t;
+                    }
+                }
+                return t;
             }
             case ',': {
                 return new Token(index++, row, col++, TokEnum::COMMA, ",");
