@@ -9,6 +9,19 @@
  * 下半部分代码在 src/parse/SemanticAnalysis.cpp 中。
  */
 
+// 包引用
+std::string ImportExpr::toString() const {
+    return "ImportExpr()";
+}
+ImportExpr::~ImportExpr(){ }
+
+std::string ImportExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string s = "{";
+    s += pad + "ImportExpr() }";
+    return s;
+}
+
 // 字面量表达式（整数、浮点数、字符串等）
 std::string LiteralExpr::toString() const {
     return "Literal(" + token->value + ")";

@@ -10,8 +10,6 @@ Parser::Parser(Lexer* l) {
     this->current = l->token;
 
     parsePackages();
-    // Todo 解析要引入的文件。
-
 }
 Parser::~Parser(){
     delete this->lexer;
@@ -242,9 +240,11 @@ ExprNode* Parser::parseTypeCast(){
 // 按包的形式解析整个文件
 int Parser::parsePackages() {
     while (!match(TokEnum::RESERVED)) {
-        if(match(TokEnum::IMPORT)){ // Todo
-//            pkg->name = parsePackageName();
-//            continue;
+        // 包引用。
+        if(match(TokEnum::IMPORT)){
+            // 当前包
+            this->body.push_back(parseImport());
+            continue;
         }
         if (match(TokEnum::SEMICOLON)) {
             advance();
@@ -284,6 +284,107 @@ int Parser::parsePackages() {
         }
 
         throw ParseException(lexer, current, "Unknown token " + current->toString());
+    }
+
+    return 0;
+}
+
+
+ImportExpr* Parser::parseImport() {
+    // 必须有关键字 import
+    consume(TokEnum::IMPORT, "需要 'import' 关键字");
+    bool inProject = true;
+    if(match(TokEnum::AT)){
+        inProject = false;
+        advance();
+    }
+    ImportExpr* importExpr = new ImportExpr(inProject);
+    // 解析目录 path.path  。先拿到第一个path, 后面的都是 .  path 同组
+    if(current->tokenType < TokEnum::IDENTIFIER || current->tokenType >= TokEnum::KEYWORDS_END){
+        throw ParseException(lexer, current, "非法的包路径");
+    }
+    importExpr->path.push_back(current);
+    advance();
+
+    while(current->tokenType == TokEnum::DOT){
+        advance();
+        if(current->tokenType < TokEnum::IDENTIFIER || current->tokenType >= TokEnum::KEYWORDS_END){
+            throw ParseException(lexer, current, "非法的包路径");
+        }
+        importExpr->path.push_back(current);
+        advance();
+    }
+
+
+    // 此时只能遇到三种情况， 分号;结尾 {}解包 和 as对包重命名。
+    if(current->tokenType == TokEnum::AS){
+        advance();
+        if(current->tokenType != TokEnum::IDENTIFIER){
+            throw ParseException(lexer, current, "检查别名命名规则");
+        }
+        importExpr->asName = current->value;
+        advance();
+        if(current->tokenType != TokEnum::SEMICOLON){
+            throw ParseException(lexer, current, "需要 ';' 结尾");
+        }
+        advance();
+        return importExpr;
+    }
+
+    if(current->tokenType == TokEnum::L_CURLY){
+        importExpr->importAll = false;
+        advance();
+        // 解析引入的分包目录。
+        // 先解析一个，然后 后面每一组都是 , xx（ as xxx） 的情况
+        Token* name   = current;
+        Token* asName = current;
+        if(current->tokenType == TokEnum::DOT_DOT_DOT || current->tokenType == TokEnum::IDENTIFIER){
+            if(current->tokenType == TokEnum::IDENTIFIER){
+                name = current;
+                advance();
+                if(current->tokenType == TokEnum::AS){
+                    advance();
+                    asName = consume(TokEnum::IDENTIFIER, "检查别名命名规则11");
+                    importExpr->symbolTable[asName->value] = name->value;
+                }
+            } else {
+                importExpr->importAll = true;
+                advance();
+            }
+        } else {
+            throw ParseException(lexer, current, "检查引入成员命名规则");
+        }
+
+        while (current->tokenType == TokEnum::COMMA){
+            advance();
+            if(current->tokenType == TokEnum::DOT_DOT_DOT){
+                if(importExpr->importAll){
+                    throw ParseException(lexer, current, "已整包引入不需要再通过...展开");
+                }
+                advance();
+                importExpr->importAll = true;
+                continue;
+            }
+            name   = consume(TokEnum::IDENTIFIER, "检查引入成员命名规则");
+            asName = name;
+            if(match(TokEnum::AS)){
+                advance();
+                asName = consume(TokEnum::IDENTIFIER, "检查别名命名规则");
+            }
+            auto it = importExpr->symbolTable.find(asName->value);
+            if(it != importExpr->symbolTable.end()){
+                throw ParseException(lexer, asName, "重复的别名，检查别名命名规则");
+            }
+            importExpr->symbolTable[asName->value] = name->value;
+        }
+        consume(TokEnum::R_CURLY, "需要 '}' ");
+        consume(TokEnum::SEMICOLON, "需要 ';' 结束");
+        return importExpr;
+    }
+
+    if(current->tokenType == TokEnum::SEMICOLON){
+        advance();
+        return importExpr;
     }
 
     return 0;

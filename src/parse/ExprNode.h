@@ -26,6 +26,25 @@ public:
     virtual bool semanticAnalysis(Parser* p, BlockExprNode* b) const = 0;
 };
 
+// 导入语句
+class ImportExpr : public ExprNode {
+public:
+    bool inProject = true;    // 引入的是项目内文件
+    bool importAll = true;    // 引入全部符号表
+    std::vector<Token*> path; // 路径
+    std::string asName;       // 别名
+    std::map<std::string, std::string> symbolTable; // 引入符号表，asName => name;
+
+    ImportExpr(bool inProject)
+            : inProject(inProject){}
+
+    std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
+
+    TokEnum getVarTypeLevel(Parser* p, BlockExprNode* b) const override;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
+    ~ImportExpr();
+};
 
 // 字面量表达式（整数、浮点数、字符串等）
 class LiteralExpr : public ExprNode {

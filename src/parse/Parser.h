@@ -28,8 +28,6 @@ private:
     Token* current;
 public:
     Lexer* lexer;
-    // 引入成员。
-    std::map<std::string, std::string> importsTable; // asName => file::varName
     // 包内的对象
     std::map<std::string, ObjectDeclaration*> classTable;
     // 包内方法
@@ -46,6 +44,7 @@ private:
     int parsePackages();
     // 语句。
     bool parseStatement(BlockExprNode* b = 0);
+    ImportExpr* parseImport();
     // 类声明。
     ObjectDeclaration* parseObjectDeclaration(TokEnum SHOW = TokEnum::PRIVATE);
     // 函数声明

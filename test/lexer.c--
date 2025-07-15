@@ -1,5 +1,18 @@
-// import a from "./path.fileName";
-// import {b, c as d} from @"path.fileName";
+// 导入整个模块
+import utils.math;
+import utils.math as uName;
+
+// 选择性导入符号
+import utils.math {calculate, PI as s, abb, abc, abcd};
+
+// ... 用于解决 符号冲突，除了as别名之外的其他成员，都用原名。
+import utils.math {PI as s, cc as c, d as s1, ...};
+
+import utils.math {...};
+
+// 引入三方依赖
+import @std.io;
+import @std.io as c;
 
 int a = (1+2)*(3 - (int)cc + 2) * new array(1, 2, 3).method()[0], b[0][1] = {{1,2}, {1,2}, {1,2}};
 public double c = a ? IntAdmin::ccc() * IntAdmin.ccc : ccc;

@@ -39,6 +39,15 @@ Token* findVar(std::string vName, Parser* p, BlockExprNode* b){
 // 自顶向下，我们先从包、类、函数开始分析。
 
 // 类
+TokEnum ImportExpr::getVarTypeLevel(Parser* p, BlockExprNode* b) const {
+    return TokEnum::RESERVED;
+}
+bool ImportExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
+
+    return true;
+}
+
+// 类
 TokEnum ObjectDeclaration::getVarTypeLevel(Parser* p, BlockExprNode* b) const {
     return TokEnum::RESERVED;
 }
@@ -146,7 +155,7 @@ bool VariableExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     // 从当前作用域往上找，
     Token* v = findVar(this->token->value, p, b);
     if(!v){
-        throw ParseException(p->lexer, this->token, "未申明的变量无法使用");
+        throw ParseException(p->lexer, this->token, "未声明的变量无法使用");
     }
     return true;
 }
