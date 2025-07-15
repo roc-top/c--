@@ -14,7 +14,7 @@ public:
     static std::map<std::string, Parser*> pkg;
     static int drive(std::string file);
     static void debug();
-    static void jsonAST();
+    static void printJsonAst();
     static void semanticAnalysis();
 };
 
