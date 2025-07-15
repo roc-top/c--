@@ -6,6 +6,8 @@
 #include <map>
 #include "../lexer/TokEnum.h"
 
+const int JsonIdent = 4;
+
 class Lexer;
 class Token;
 class Parser;
