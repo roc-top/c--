@@ -17,8 +17,25 @@ ImportExpr::~ImportExpr(){ }
 
 std::string ImportExpr::toJsonString(int indent) const {
     std::string pad(indent, ' ');
-    std::string s = "{";
-    s += pad + "ImportExpr() }";
+    std::string s = pad + "{\n";
+    s += pad + "    \"type\": \"Import\",\n";
+    s += pad + "    \"inProject\": " + std::string(inProject ? "true" : "false") + ",\n";
+    s += pad + "    \"importAll\": " + std::string(importAll ? "true" : "false") + ",\n";
+    s += pad + "    \"path\": [";
+    for (size_t i = 0; i < path.size(); ++i) {
+        s += "\"" + path[i]->value + "\"";
+        if (i + 1 < path.size()) s += ", ";
+    }
+    s += "],\n";
+    s += pad + "    \"asName\": \"" + asName + "\",\n";
+    s += pad + "    \"symbolTable\": {";
+    size_t cnt = 0;
+    for (auto& kv : symbolTable) {
+        if (cnt++) s += ", ";
+        s += "\"" + kv.first + "\": \"" + kv.second + "\"";
+    }
+    s += "}\n";
+    s += pad + "}";
     return s;
 }
 

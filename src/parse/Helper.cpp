@@ -37,7 +37,7 @@ void Helper::debug() {
     }
 }
 
-void Helper::jsonAST() {
+void Helper::printJsonAst() {
     std::cout << "{\n";
     size_t cnt = 0;
     for (auto i = Helper::pkg.begin(); i != Helper::pkg.end(); ++i) {

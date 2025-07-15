@@ -346,6 +346,8 @@ ImportExpr* Parser::parseImport() {
                     advance();
                     asName = consume(TokEnum::IDENTIFIER, "检查别名命名规则11");
                     importExpr->symbolTable[asName->value] = name->value;
+                } else {
+                    importExpr->symbolTable[name->value] = name->value;
                 }
             } else {
                 importExpr->importAll = true;
