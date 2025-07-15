@@ -344,11 +344,10 @@ ImportExpr* Parser::parseImport() {
                 advance();
                 if(current->tokenType == TokEnum::AS){
                     advance();
-                    asName = consume(TokEnum::IDENTIFIER, "检查别名命名规则11");
+                    asName = consume(TokEnum::IDENTIFIER, "检查别名命名规则");
                     importExpr->symbolTable[asName->value] = name->value;
-                } else {
-                    importExpr->symbolTable[name->value] = name->value;
                 }
+                importExpr->symbolTable[asName->value] = name->value;
             } else {
                 importExpr->importAll = true;
                 advance();
