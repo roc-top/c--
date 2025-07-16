@@ -388,7 +388,7 @@ ImportExpr* Parser::parseImport() {
         return importExpr;
     }
 
-    return 0;
+    throw ParseException(lexer, current, "import 语法错误，未能正确解析");
 }
 
 // 块内语句
