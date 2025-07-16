@@ -180,8 +180,9 @@ ExprNode* Parser::parsePrimary() {
             consume(TokEnum::R_CURLY, "未找到匹配的 '}' 符号");
             return new ArrayLiteralExpr(elements);
         }
+        default:
+            throw ParseException(lexer, current, "无法处理的token " + current->toString());
     }
-    throw ParseException(lexer, current, "无法处理的token " + current->toString());
 }
 
 // 参数集合
