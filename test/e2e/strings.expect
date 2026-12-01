@@ -1,0 +1,10 @@
+0
+foobar
+len 6
+eq true
+ne true
+lt true
+big 2000
+total 16890
+keep foobar 2000
+idx o

@@ -1,0 +1,64 @@
+int base = 10;
+int bump(int v) { return v + base; }
+class Boom { public int v = fail(); }
+int fail() {
+    throw new RuntimeError("init failed");
+}
+class Config {
+    public int a = 7;
+    public int b = bump(5);
+    public int c = a + b;
+    public string name = "cfg";
+    public string label = name ~ "!";
+    public double ratio = 1.5;
+    public bool on = true;
+    public int plain;
+    public int table[4];
+    public int seeded[3] = {1, 2, 3};
+    public string words[2] = {"x", "y"};
+    public int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};
+}
+class Child : Config {
+    public int extra = 100;
+    public string tag = "child";
+}
+class Grand : Child {
+    public int deep = 3;
+}
+class Quiet : Config {
+    public int plain2;
+}
+class Err : RuntimeError {
+    public int code = 42;
+    public string note = "n";
+}
+int main() {
+    Config k = new Config();
+    println("k " ~ k.a ~ " " ~ k.b ~ " " ~ k.c ~ " " ~ k.name ~ " " ~ k.label ~ " " ~ k.ratio ~ " " ~ k.on ~ " " ~ k.plain);
+    println("arrays " ~ k.table.capacity ~ " " ~ k.seeded[2] ~ " " ~ k.words[1] ~ " " ~ k.grid.length ~ " " ~ k.grid[1].length);
+    k.table[3] = 9;
+    k.grid[1][2] = 8;
+    println("write " ~ k.table[3] ~ " " ~ k.grid[1][2]);
+    Config j = new Config();
+    println("separate " ~ j.table[3]);
+    Child ch = new Child();
+    println("child " ~ ch.a ~ " " ~ ch.c ~ " " ~ ch.extra ~ " " ~ ch.tag ~ " " ~ ch.seeded[1]);
+    Grand g = new Grand();
+    println("grand " ~ g.label ~ " " ~ g.extra ~ " " ~ g.deep ~ " " ~ g.table.capacity);
+    Quiet q = new Quiet();
+    println("quiet " ~ q.b ~ " " ~ q.plain2);
+    Err e = new Err("boom");
+    println("err " ~ e.code ~ " " ~ e.note ~ " " ~ e.message);
+    try {
+        Boom bm = new Boom();
+        println("unreachable");
+    } catch (RuntimeError x) {
+        println("caught " ~ x.message);
+    }
+    for (int i = 0; i < 20000; i++) {
+        Config junk = new Config();
+        junk.table[0] = i;
+    }
+    println("done " ~ k.words[0] ~ k.label);
+    return 0;
+}

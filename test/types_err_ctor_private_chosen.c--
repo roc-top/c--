@@ -1,0 +1,2 @@
+class P { private P(int a) { } public P(string s) { } }
+int main() { P p = new P(1); return 0; }

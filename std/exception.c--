@@ -1,0 +1,4 @@
+// @std.exception：标准异常类。
+//
+// Exception、RuntimeError、TimeoutError、CancelledError 由编译器预置声明，
+// 导入本模块可显式表明依赖或通过 `import @std.exception { ... };` 选择性引用。

@@ -1,0 +1,10 @@
+class Base {
+    public int run(int n) { return n; }
+}
+class Derived : Base {
+    public int run(string s) { return 0; }
+}
+int main() {
+    Base b = new Derived();
+    return b.run(1);
+}

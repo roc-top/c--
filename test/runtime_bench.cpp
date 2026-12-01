@@ -1,0 +1,210 @@
+#include "../src/runtime/Runtime.h"
+#include "../src/runtime/Atomic.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+struct Sample {
+    const char* name;
+    double ns;
+    const char* where;
+};
+
+std::vector<Sample> samples;
+
+template <class T>
+void keep(T value) {
+    asm volatile("" : "+r"(value) : : "memory");
+}
+
+template <class F>
+void bench(const char* name, const char* where, int n, F body) {
+    body(std::max(1, n / 8));
+    auto start = std::chrono::steady_clock::now();
+    body(n);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    double ns = std::chrono::duration<double, std::nano>(elapsed).count() / n;
+    samples.push_back(Sample{name, ns, where});
+}
+
+runtime::Scheduler::Action done() {
+    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
+}
+runtime::Scheduler::Action ready() {
+    return runtime::Scheduler::Action{runtime::Scheduler::Action::Ready};
+}
+}
+
+int main() {
+    std::puts("运行时性能剖析（-O2，单次耗时含该路径上的锁和分配）");
+
+    bench("malloc 64B", "对照：裸分配", 200000, [](int n) {
+        for (int i = 0; i < n; ++i) {
+            void* p = std::malloc(64);
+            keep(p);
+            std::free(p);
+        }
+    });
+
+    bench("堆分配 64B（未触发回收）", "大小类空闲链表", 700, [](int n) {
+        runtime::Heap heap;
+        for (int i = 0; i < n; ++i) heap.allocate(64);
+    });
+
+    bench("堆分配 64B（含回收）", "分配路径上的标记辅助和清扫", 30000, [](int n) {
+        runtime::Heap heap;
+        for (int i = 0; i < n; ++i) heap.allocate(64);
+    });
+
+    bench("引用写入（空闲）", "Heap 锁，未进入标记", 100000, [](int n) {
+        runtime::Heap heap;
+        void* slot = heap.allocate(16);
+        runtime::Heap::Root root(heap, slot);
+        for (int i = 0; i < n; ++i) heap.store(slot, slot);
+    });
+
+    bench("引用写入（标记中）", "混合写屏障，页表定位对象", 20000, [](int n) {
+        runtime::Heap heap;
+        void* slot = heap.allocate(16);
+        runtime::Heap::Root root(heap, slot);
+        heap.begin();
+        for (int i = 0; i < n; ++i) heap.store(slot, slot);
+        heap.collect();
+    });
+
+    {
+        runtime::Heap::Scanner scan = [](void* block, const std::function<void(void*)>& visit) {
+            visit(*static_cast<void**>(block));
+        };
+        runtime::Heap heap;
+        void* head = nullptr;
+        void* tail = nullptr;
+        runtime::Heap::Root root(heap, head);
+        const int objects = 4000;
+        for (int i = 0; i < objects; ++i) {
+            void* node = heap.allocate(sizeof(void*), scan);
+            if (!head) heap.store(head, node);
+            else heap.store(*static_cast<void**>(tail), node);
+            tail = node;
+        }
+        heap.collect();
+        if (heap.objects() != static_cast<size_t>(objects)) std::abort();
+        const int rounds = 20;
+        auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < rounds; ++i) heap.collect();
+        keep(heap.objects());
+        double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count() / rounds;
+        samples.push_back(Sample{"回收一轮（4000 个存活）", ns, "整轮停在堆锁上"});
+        samples.push_back(Sample{"回收摊到每个对象", ns / objects, "标记和清扫的单对象成本"});
+    }
+
+    bench("提交并等待 1 个空任务", "宿主队列交给正在自旋的 P", 800, [](int n) {
+        runtime::Scheduler scheduler(1);
+        for (int i = 0; i < n; ++i) scheduler.join(scheduler.submit([] { return done(); }));
+    });
+
+    bench("批量提交 1 个空任务", "队列入队，摊薄线程唤醒", 4000, [](int n) {
+        runtime::Scheduler scheduler(2);
+        std::vector<runtime::Scheduler::Handle> tasks;
+        tasks.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) tasks.push_back(scheduler.submit([] { return done(); }));
+        for (auto& task : tasks) scheduler.join(task);
+    });
+
+    bench("任务内本地提交", "当前 P 的本地队列", 4000, [](int n) {
+        runtime::Scheduler scheduler(2);
+        std::vector<runtime::Scheduler::Handle> kids;
+        auto parent = scheduler.submit([&] {
+            for (int i = 0; i < n; ++i) kids.push_back(scheduler.submit([] { return done(); }));
+            return done();
+        });
+        scheduler.join(parent);
+        for (auto& kid : kids) scheduler.join(kid);
+    });
+
+    bench("让出一次（Ready）", "调度锁，排到本地队列尾", 20000, [](int n) {
+        runtime::Scheduler scheduler(1);
+        int left = n;
+        scheduler.join(scheduler.submit([&] {
+            if (left-- > 0) return ready();
+            return done();
+        }));
+    });
+
+    bench("原生调用交接 P", "放下 P、唤醒备用线程、再取回", 200, [](int n) {
+        runtime::Scheduler scheduler(1);
+        scheduler.join(scheduler.submit([&] {
+            for (int i = 0; i < n; ++i) {
+                scheduler.enterNative();
+                scheduler.leaveNative();
+            }
+            return done();
+        }));
+    });
+
+    bench("atomic 无冲突获取/释放", "无等待者时直接占用", 100000, [](int n) {
+        runtime::AtomicDomain domain;
+        for (int i = 0; i < n; ++i) {
+            domain.acquire(1, {static_cast<runtime::AtomicDomain::Target>(i)});
+            domain.release(1);
+        }
+    });
+
+    bench("atomic 冲突后重试", "等待队列扫描 + 定向唤醒", 20000, [](int n) {
+        runtime::AtomicDomain domain;
+        domain.acquire(1, {1});
+        int woke = 0;
+        for (int i = 0; i < n; ++i) {
+            if (domain.acquire(2, {1})) std::abort();
+            domain.watch(2, [&] { ++woke; });
+            domain.release(1);
+            if (!domain.acquire(2, {1})) std::abort();
+            domain.release(2);
+            if (!domain.acquire(1, {1})) std::abort();
+        }
+        domain.release(1);
+        if (woke != n) std::abort();
+    });
+
+    std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {
+        return a.ns > b.ns;
+    });
+
+    std::puts("");
+    std::printf("%-4s %-28s %12s %12s  %s\n", "排名", "路径", "ns/次", "次/秒", "时间花在");
+    int rank = 1;
+    for (const auto& sample : samples) {
+        double perSec = sample.ns > 0 ? 1e9 / sample.ns : 0;
+        std::printf("%-4d %-28s %12.1f %12.0f  %s\n", rank++, sample.name, sample.ns, perSec, sample.where);
+    }
+    const Sample* pause = nullptr;
+    const Sample* perObject = nullptr;
+    const Sample* perCall = nullptr;
+    const Sample* baseline = nullptr;
+    const Sample* alloc = nullptr;
+    for (const auto& sample : samples) {
+        std::string name(sample.name);
+        if (name.find("一轮") != std::string::npos) pause = &sample;
+        else if (name.find("每个对象") != std::string::npos) perObject = &sample;
+        else if (!perCall) perCall = &sample;
+        if (name == "malloc 64B") baseline = &sample;
+        if (name.find("堆分配") == 0 && (!alloc || sample.ns > alloc->ns)) alloc = &sample;
+    }
+    std::puts("");
+    if (pause && perObject) {
+        std::printf("最长停顿是「%s」，%.0f µs。%s，摊到每个对象 %.0f ns。\n",
+                    pause->name, pause->ns / 1000.0, pause->where, perObject->ns);
+    }
+    if (perCall) {
+        std::printf("单次调用最慢的是「%s」，%.0f ns。%s。\n",
+                    perCall->name, perCall->ns, perCall->where);
+    }
+    if (alloc && baseline && baseline->ns > 1) {
+        std::printf("较慢的一次堆分配 %.0f ns，约是 malloc 的 %.1f 倍。\n",
+                    alloc->ns, alloc->ns / baseline->ns);
+    }
+    return 0;
+}

@@ -1,0 +1,5 @@
+import helpers {plus1};
+
+public int twice(int x) {
+    return plus1(x * 2 - 1);
+}

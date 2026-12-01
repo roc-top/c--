@@ -1,0 +1,64 @@
+# 模块、依赖与项目构建
+
+[文档中心](../README.md) · [发行与平台说明](../../README.md) · [依赖规范](../../design/package.md) · [项目配置设计](../../design/project-build.md)
+
+## 项目根与导入
+
+入口向上最近的 config.json 定义项目根；没有配置时入口目录为根。build 从当前目录向上找配置。tools/report.c-- 的 import common.math 仍对应项目根 common/math.c--，不在 tools 下另找。
+
+import common.math; 引入公开成员；as math 建立限定别名；{add,square as squared} 选择或改名；{...,square as squared} 展开其余公开成员。private 不可导入，导入不自动重新导出依赖，循环导入拒绝。同一模块别名不复制状态。
+
+## 配置
+
+```json
+{
+  "defaultTarget": "app",
+  "targets": {
+    "app": {
+      "entry": "app.c--",
+      "args": "--platform=linux --arch=x86_64 -o build/bin/app",
+      "dependencies": {
+        "shared": { "path": "../shared" }
+      }
+    },
+    "report": {
+      "entry": "tools/report.c--",
+      "args": "--type=obj -o build/obj/report.o"
+    }
+  }
+}
+```
+
+顶层只允许 `defaultTarget` 与 `targets`。目标只有三个字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| `entry` | 必填，入口源文件，相对项目根 |
+| `args` | 编译选项字符串，与直接编译的选项相同，不含源文件 |
+| `dependencies` | 该目标的依赖 |
+
+严格 JSON，不写注释、尾逗号或重复键。其他字段（例如 `output`、`platform`、`link`、`type`、`check`）会报未知字段。
+
+`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj`、`--check`、`-o 路径`、`--platform=windows|linux|macos`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
+
+```sh
+c-- build app
+c-- build report app
+c-- build --all
+c-- build --config=ci.json app
+c-- app.c--                 # 直接编译，不读取目标的 args
+```
+
+`c-- build` 只接受 `--all`、目标名与 `--config=路径`。编译选项不能写在命令行，需要写到目标的 `args` 中；多目标不能共用同一个输出路径。
+
+直接编译时 `-o` 与 `--link` 相对当前目录。输出不得冲突或覆盖源码、配置、锁及链接输入。
+
+## 依赖
+
+path 相对于声明配置目录，version 从本地 Hub 精确目录解析，二选一。导入写 @shared.module；std 为保留包。递归闭包中同名包必须统一来源和版本，当前没有网络下载或版本范围求解。
+
+提交 config.json 与 cminus.lock，忽略 .cminus 生成缓存。锁校验阻止已锁定版本悄悄改内容；path 源码变化后更新快照。缓存不是源码的人工编辑入口。
+
+## 平台与选项
+
+目标平台与架构通过 `--platform`、`--arch` 指定（或写在目标的 `args` 中）。可用组合以当前编译器 `c-- --help` 与项目 README 为准；目标资源和链接器需要另行准备。`--type=obj` 只产出目标文件，完整链接另需对应工具与运行时。

@@ -1,0 +1,172 @@
+import @std.task;
+import @std.exception;
+
+int gCounter = 0;
+int gArr[2] = {0, 0};
+int gReady = 0;
+
+class Pair {
+    public int a;
+    public int b;
+}
+
+class Account {
+    public static int moves = 0;
+    public int bal;
+}
+
+class Slot {
+    public static Account active;
+}
+
+void incGlobal() {
+    for (int i = 0; i < 150; i++) {
+        atomic (gCounter) {
+            gCounter++;
+        }
+    }
+}
+
+void incA(Pair p) {
+    for (int i = 0; i < 120; i++) {
+        atomic (p.a) {
+            p.a++;
+        }
+    }
+}
+
+void incB(Pair p) {
+    for (int i = 0; i < 120; i++) {
+        atomic (p.b) {
+            p.b++;
+        }
+    }
+}
+
+void transfer(Account x, Account y) {
+    for (int i = 0; i < 80; i++) {
+        atomic (x.bal, y.bal, Account::moves) {
+            x.bal -= 1;
+            y.bal += 1;
+            Account::moves += 1;
+        }
+    }
+}
+
+void holdArrayAndScalar(Pair p) {
+    atomic (p.a, gArr) {
+        p.a = 1;
+        gArr[0] = 1;
+        gReady = 1;
+        for (int i = 0; i < 500; i++) {
+            gArr[1] = i;
+        }
+        p.a = 2;
+        gArr[0] = 2;
+    }
+}
+
+int readProtected(Pair p) {
+    while (gReady == 0) {
+        sleep(1);
+    }
+    int s = p.a;
+    int e = gArr[0];
+    if (s == 1 || e == 1) {
+        throw new RuntimeError("partial-read " ~ s ~ "," ~ e);
+    }
+    return s * 10 + e;
+}
+
+void spinInAtomic(Pair p) {
+    atomic (p.a) {
+        while (true) {
+            p.a++;
+        }
+    }
+}
+
+void cancelSoon(Canceller c) {
+    sleep(25);
+    c.cancel();
+}
+
+void bumpActive() {
+    for (int i = 0; i < 60; i++) {
+        atomic (Slot::active.bal) {
+            Slot::active.bal++;
+        }
+    }
+}
+
+void swapActive(Account second) {
+    sleep(5);
+    Slot::active = second;
+}
+
+int main() {
+    // 1. 多协程标量互斥累加
+    await {
+        go incGlobal();
+        go incGlobal();
+        go incGlobal();
+    }
+    println("gCounter " ~ gCounter);
+
+    // 2. 同一对象不同字段互不阻塞且结果精确
+    Pair p = new Pair();
+    await {
+        go incA(p);
+        go incB(p);
+    }
+    println("fields " ~ p.a ~ " " ~ p.b);
+
+    // 3. 逆序多目标全有或全无准入(无死锁)
+    Account acc1 = new Account();
+    Account acc2 = new Account();
+    acc1.bal = 500;
+    acc2.bal = 500;
+    await {
+        go transfer(acc1, acc2);
+        go transfer(acc2, acc1);
+    }
+    println("transfer " ~ (acc1.bal + acc2.bal) ~ " moves=" ~ Account::moves);
+
+    // 4. 普通标量/数组读取必须等待正在持有目标的 atomic 完成，绝不读到中间态 1
+    Pair shared = new Pair();
+    int seen = 0;
+    await {
+        go holdArrayAndScalar(shared);
+        seen = go readProtected(shared);
+    }
+    println("coordinated " ~ seen);
+
+    // 5. 路径切换复验：Slot::active 在并发更新期间切换，更新不丢失
+    Account s1 = new Account();
+    Account s2 = new Account();
+    Slot::active = s1;
+    await {
+        go bumpActive();
+        go bumpActive();
+        go swapActive(s2);
+    }
+    println("revalidated " ~ (s1.bal + s2.bal));
+
+    // 6. atomic 内死循环被取消后立即释放目标，后续再次进入畅通无阻
+    Pair cancelBox = new Pair();
+    Canceller c = new Canceller();
+    try {
+        await (c) {
+            go spinInAtomic(cancelBox);
+            go cancelSoon(c);
+        }
+    } catch (CancelledError e) {
+        println("cancelled-atomic");
+    }
+    atomic (cancelBox.a) {
+        cancelBox.a = 42;
+    }
+    println("recovered " ~ cancelBox.a);
+
+    return 0;
+}

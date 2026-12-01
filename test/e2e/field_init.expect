@@ -1,0 +1,11 @@
+0
+k 7 15 22 cfg cfg! 1.5 true 0
+arrays 4 3 y 2 3
+write 9 8
+separate 0
+child 7 22 100 child 2
+grand cfg! 100 3 4
+quiet 15 0
+err 42 n boom
+caught init failed
+done xcfg!

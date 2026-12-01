@@ -1,0 +1,7 @@
+class Counter {
+    public static int total;
+}
+int main() {
+    Counter c = new Counter();
+    return c.total;
+}

@@ -11,6 +11,12 @@
 #define RESET_COLOR   "\033[0m"      // 重置颜色
 
 int Tips::print(Lexer* lexer, Token* token, std::string message, char level){
+    // 没有定位记号时只输出消息，避免空指针。
+    if (!token || !lexer) {
+        const char* tag = level == 3 ? "致命错误" : level == 2 ? "警告" : "提示";
+        printf("[%s]: %s\n", tag, message.c_str());
+        return 0;
+    }
     // 展示报错的源码
     std::string buff;
     std::string errBuff;

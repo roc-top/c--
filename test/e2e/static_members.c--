@@ -1,0 +1,53 @@
+int seed = 5;
+class Counter {
+    public static int total;
+    public static int start = seed * 2;
+    public static int next = start + 1;
+    public static string log = "log:";
+    public static double scale = 0.5;
+    public static int table[3] = {4, 5, 6};
+    public static Counter shared;
+    public int id;
+    public static int bump(int n) {
+        total += n;
+        return total;
+    }
+    public static void note(string text) {
+        log ~= text;
+    }
+    public static Counter make(int id) {
+        Counter c = new Counter();
+        c.id = id;
+        shared = c;
+        return c;
+    }
+    public int mine() { return this.id + Counter::total; }
+}
+class Child : Counter {
+    public static int own = 77;
+}
+int main() {
+    println("init " ~ Counter::start ~ " " ~ Counter::next ~ " " ~ Counter::log ~ " " ~ Counter::scale ~ " " ~ Counter::table[2]);
+    int x = Counter::bump(4);
+    println("x " ~ x ~ " " ~ Counter::total);
+    Counter::total = 10;
+    Counter::total += 5;
+    Counter::total++;
+    println("total " ~ Counter::total);
+    Counter::note("a");
+    Counter::note("b");
+    println(Counter::log);
+    Counter::table[1] = 50;
+    println("table " ~ Counter::table[1] ~ " " ~ Counter::table.length);
+    Counter c = Counter::make(3);
+    println("mine " ~ c.mine());
+    for (int i = 0; i < 30000; i++) {
+        Counter junk = new Counter();
+        junk.id = i;
+    }
+    println("shared " ~ Counter::shared.id);
+    Counter::shared = new Counter();
+    println("replaced " ~ Counter::shared.id);
+    println("child " ~ Child::own ~ " " ~ Child::total ~ " " ~ Child::bump(1));
+    return 0;
+}

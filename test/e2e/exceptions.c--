@@ -1,0 +1,87 @@
+class MyError : RuntimeError {
+    public int code;
+}
+int risky(int n) {
+    if (n > 2) {
+        throw new RuntimeError("too big " ~ n);
+    }
+    return n * 10;
+}
+int viaDefer(int n) {
+    int x = 1;
+    defer {
+        println("cleanup " ~ n);
+    }
+    if (n == 0) {
+        return x;
+    }
+    int r = risky(n);
+    return r;
+}
+int deferValue() {
+    int x = 1;
+    defer {
+        x = 2;
+    }
+    return x;
+}
+void order() {
+    defer println("first");
+    defer println("second");
+    println("body");
+}
+int main() {
+    try {
+        println("a " ~ risky(1));
+        println("b " ~ risky(5));
+        println("unreached");
+    } catch (MyError e) {
+        println("my");
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+    try {
+        viaDefer(3);
+    } catch (Exception e) {
+        println("outer " ~ e.message);
+    }
+    println("dv " ~ deferValue());
+    order();
+    try {
+        try {
+            throw new MyError("inner");
+        } catch (RuntimeError e) {
+            println("re");
+            throw;
+        }
+    } catch (Exception e) {
+        println("got " ~ e.message);
+    }
+    for (int i = 0; i < 4; i++) {
+        defer println("iter end " ~ i);
+        if (i == 1) {
+            continue;
+        }
+        if (i == 3) {
+            break;
+        }
+        println("body " ~ i);
+    }
+    try {
+        MyError m = new MyError("x");
+        m.code = 7;
+        throw m;
+    } catch (MyError e) {
+        println("code " ~ e.code);
+    }
+    int c = 0;
+    for (int i = 0; i < 2000; i++) {
+        try {
+            risky(i % 5);
+        } catch (RuntimeError e) {
+            c++;
+        }
+    }
+    println("count " ~ c);
+    throw new Exception("fatal");
+}

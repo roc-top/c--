@@ -1,0 +1,7 @@
+void boom() {
+    throw new RuntimeError("background failure");
+}
+int main() {
+    await boom();
+    return 0;
+}

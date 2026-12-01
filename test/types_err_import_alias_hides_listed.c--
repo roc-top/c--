@@ -1,0 +1,2 @@
+import modules.imp_math {calc, PI as pi};
+int main() { int x = PI; return 0; }

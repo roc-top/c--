@@ -1,0 +1,24 @@
+Runtime audit 2026-11-30, current code. No runtime sources changed.
+Command: python3 test/runtime_suite.py --build /tmp/cminus-latest-audit --repeat 100 --tasks 1000000
+Initial suite 30/30 passed. Repeat runtime cases until-fail:100: blocking_handoff
+timed out at 5 seconds; the other 19 runtime cases completed 100 passes each.
+Added atomic_watch_boundary after initial suite configure; rebuilt runtime_cases
+and ran all tests: 30/31 passed, atomic_watch_boundary failed CHECK(woke).
+The deterministic sequence is acquire owner1, fail owner2, release owner1,
+watch owner2. No future release is required, but watch never notifies owner2.
+This reproduces the admission/notification-registration lost-wakeup boundary.
+
+Million tasks/s P1=1564337 P2=1690455 P4=1897471 P8=1651153.
+Independent idle stores/s threads1=104090171 threads2=205584645
+threads4=362042095 threads8=614316366.
+Million live nodes GC: 19.350,19.688,19.342 ms. Dead nodes 40.071 ms, zero remain.
+All three growth/budget probes passed. Timing is aggregate wall time, not p99.
+CPU quota/topology and RSS not measured; no TSAN/ASAN run in this pass.
+
+Code findings: per-Heap recursive execution gate still serializes mapped language
+calls and heap slow paths. StackfulBody::resume holds scheduler P while waiting
+for a dedicated body thread; blockingCall from that thread sees no worker TLS,
+so directly executes the blocking operation. submitStackful creates unbounded
+threads, independent of maxM. Atomic acquire/watch are separate with no readiness
+recheck. Blocking handoff timeout has test evidence but no debugger trace proving
+the exact cause. TaskGroup commit still relies on no-throw callback contract.

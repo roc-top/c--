@@ -1,0 +1,13 @@
+class Point {
+    public int x;
+    public int get() {
+        return this.x;
+    }
+}
+int main() {
+    Point p = new Point();
+    p.x = 3;
+    Point q = p;
+    bool same = p == q;
+    return p.get() + (same ? 1 : 0);
+}

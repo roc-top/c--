@@ -1,0 +1,12 @@
+import @std.task;
+
+void late() {
+    sleep(300);
+    println("late done");
+}
+
+int main() {
+    go late();
+    println("before");
+    throw new Exception("boom");
+}

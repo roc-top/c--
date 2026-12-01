@@ -1,0 +1,9 @@
+void work() {}
+int main() {
+    await {
+        if (true) {
+            go work();
+        }
+    }
+    return 0;
+}

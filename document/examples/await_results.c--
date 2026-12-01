@@ -1,0 +1,11 @@
+import @std.exception;
+int square(int n) {return n*n;}
+int fail() {throw new Exception("failure");}
+int main() {
+    int a=7,b=8;
+    await {a=go square(3);b=go square(4);}
+    if(a!=9 || b!=16) {return 1;}
+    try {await {a=go square(5);b=go fail();}}
+    catch(Exception error) {return a==9 && b==16 ? 0 : 2;}
+    return 3;
+}

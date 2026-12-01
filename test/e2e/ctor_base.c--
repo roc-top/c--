@@ -1,0 +1,26 @@
+int a;
+int b;
+int c;
+
+class Base {
+    public int value;
+    public Base(int n) { a = 1; value = n; }
+}
+
+class Child : Base {
+    public int extra = (b = a + 10);
+    public Child(int n) : Base(n) { c = b + 100; }
+}
+
+class Plain : Base {
+    public int v;
+    public Plain() : Base(4) { v = this.value; }
+}
+
+int main() {
+    Child x = new Child(7);
+    println("order " ~ a ~ " " ~ b ~ " " ~ c ~ " " ~ x.value ~ " " ~ x.extra);
+    Plain p = new Plain();
+    println("plain " ~ p.value ~ " " ~ p.v);
+    return 0;
+}

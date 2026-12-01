@@ -1,0 +1,34 @@
+import @std.io;
+import @std.time;
+
+int work(int id, int ms) {
+    sleep(ms);
+    println("done " ~ id);
+    return id * 10;
+}
+
+void failing(int ms) {
+    sleep(ms);
+    throw new RuntimeError("task failed");
+}
+
+int main() {
+    // 睡眠只挂起任务：三个任务的等待时间重叠，按到期顺序完成。
+    go work(2, 100);
+    int r = await work(3, 350);
+    println("r " ~ r);
+    try {
+        await failing(50);
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+    try {
+        sleep(0 - 1);
+    } catch (RuntimeError e) {
+        println(e.message);
+    }
+    sleep(0);
+    println("end");
+    await work(1, 600);
+    return 0;
+}

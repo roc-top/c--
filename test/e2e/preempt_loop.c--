@@ -1,0 +1,35 @@
+import @std.task;
+
+int gStarted = 0;
+int gFlag = 0;
+int gSpins = 0;
+
+// 循环体内没有调用：此处只有循环头的安全点能让出执行。
+// 不依赖两个任务的启动顺序（语言未承诺 go 的启动次序）：
+// 无论哪一方先运行，都必须被循环头抢占，另一方才能推进，程序才会结束。
+void spinUntilSet() {
+    gStarted = 1;
+    gSpins++;
+    while (gFlag == 0) {
+        gSpins++;
+    }
+}
+
+void setLater() {
+    while (gStarted == 0) {
+    }
+    gFlag = 1;
+}
+
+int main() {
+    await {
+        go spinUntilSet();
+        go setLater();
+    }
+    if (gSpins > 0) {
+        println("released");
+    } else {
+        println("never spun");
+    }
+    return 0;
+}

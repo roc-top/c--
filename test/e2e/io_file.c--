@@ -1,0 +1,28 @@
+import @std.io;
+import @std.file;
+
+int main() {
+    writeFile("a.txt", "第一行\nhello\n\n最后一行");
+    println("exists " ~ exists("a.txt"));
+    Stream f = open("a.txt", "r");
+    defer f.close();
+    int n = 0;
+    while (!f.eof()) {
+        string line = f.readLine();
+        n++;
+        println(n ~ ": [" ~ line ~ "]");
+    }
+    f.seek(0);
+    println("read " ~ f.read(4));
+    println("size " ~ f.size());
+    string all = readFile("a.txt");
+    println("all " ~ all.length);
+    remove("a.txt");
+    println("exists " ~ exists("a.txt"));
+    try {
+        open("nope/missing.txt", "r");
+    } catch (IOError e) {
+        println("caught " ~ e.message ~ " code " ~ e.code);
+    }
+    return 0;
+}

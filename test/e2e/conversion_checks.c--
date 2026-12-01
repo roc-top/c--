@@ -1,0 +1,37 @@
+double big() { return 1e20; }
+double nan_value() { return 0.0 / 0.0; }
+int surrogate() { return 55296; }
+
+class Point { public int x; }
+int sq(int x) { return x * x; }
+
+int main() {
+    // 字符串相邻字面量合并
+    string s = "ab" "cd"
+        "ef";
+    println(s);
+
+    // UFCS：自由函数按接收者调用
+    int y = 3;
+    println("ufcs " ~ y.sq());
+
+    // 浮点转整数超范围：动态转换报告可捕获的运行时错误
+    double d = big();
+    try {
+        int j = (int)d;
+        println("no error " ~ j);
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+
+    // 边界值：截断后仍在范围内
+    println("edge " ~ (int)(-2147483648.5) ~ " " ~ (int)2147483647.9);
+    uint64 top = (uint64)(18446744073709549568.0);
+    println("u64 " ~ top);
+
+    // 合法的整数转 wchar
+    int code = surrogate() - 55296 + 65;
+    wchar w = (wchar)code;
+    println("wchar " ~ (int)w);
+    return 0;
+}

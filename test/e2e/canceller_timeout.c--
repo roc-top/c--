@@ -1,0 +1,131 @@
+import @std.task;
+import @std.exception { RuntimeError, CancelledError, TimeoutError };
+
+int slowLoop(Canceller c) {
+    defer {
+        c.cancel();
+        println("loop-clean");
+    }
+    while (true) {
+    }
+    return 99;
+}
+
+void triggerCancel(Canceller c) {
+    sleep(20);
+    c.cancel();
+    c.cancel();
+}
+
+void cleanHelper() {
+    sleep(10);
+    println("shield-helper");
+}
+
+void shieldedWorker() {
+    defer {
+        await cleanHelper();
+        go cleanHelper();
+    }
+    sleep(5000);
+}
+
+void cleanupThrows() {
+    throw new RuntimeError("cleanup-err");
+}
+
+void workerWithBadCleanup() {
+    defer cleanupThrows();
+    sleep(5000);
+}
+
+int fastFive() { return 5; }
+
+int main() {
+    // 1. 前置取消：不启动任何任务，报告 CancelledError；重复绑定报告 RuntimeError
+    Canceller pre = new Canceller();
+    pre.cancel();
+    pre.cancel();
+    try {
+        await (pre) {
+            go cleanHelper();
+        }
+    } catch (CancelledError e) {
+        println("pre-cancelled");
+    }
+    try {
+        await (pre) {}
+    } catch (RuntimeError e) {
+        println("reused-err");
+    }
+
+    // 2. 空取消器引用报告 RuntimeError
+    Canceller empty;
+    try {
+        await (empty) {}
+    } catch (RuntimeError e) {
+        println("null-canceller");
+    }
+    try {
+        empty.cancel();
+    } catch (RuntimeError e) {
+        println("null-cancel-call");
+    }
+
+    // 3. 零超时：启动前即到期，报告 TimeoutError
+    Canceller zero = Canceller::withTimeout(0);
+    try {
+        await (zero) {
+            go cleanHelper();
+        }
+    } catch (TimeoutError e) {
+        println("zero-timeout");
+    }
+
+    // 4. 超时起算于绑定时：构造后先休眠，再绑定仍有效
+    Canceller delayed = Canceller::withTimeout(2000);
+    sleep(40);
+    int v = 0;
+    await (delayed) {
+        v = go fastFive();
+    }
+    delayed.cancel(); // 已关闭：无操作
+    println("delayed " ~ v);
+
+    // 5. 实际超时打断纯计算循环，defer 中再调 cancel 不改变已裁定的 TimeoutError，且不写回接收变量
+    int keep = 7;
+    Canceller to = Canceller::withTimeout(60);
+    try {
+        await (to) {
+            keep = go slowLoop(to);
+        }
+    } catch (TimeoutError e) {
+        println("timed-out " ~ keep);
+    }
+
+    // 6. 带超时的取消器被手动提前取消：报告 CancelledError
+    Canceller manual = Canceller::withTimeout(5000);
+    try {
+        await (manual) {
+            go shieldedWorker();
+            go triggerCancel(manual);
+        }
+    } catch (CancelledError e) {
+        println("manual-cancelled");
+    }
+
+    // 7. 清理期间抛出的真实异常优先于取消通知
+    Canceller c2 = new Canceller();
+    try {
+        await (c2) {
+            go workerWithBadCleanup();
+            go triggerCancel(c2);
+        }
+    } catch (CancelledError e) {
+        println("wrong-cancel");
+    } catch (RuntimeError e) {
+        println("upgraded " ~ e.message);
+    }
+
+    return 0;
+}

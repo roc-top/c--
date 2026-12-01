@@ -1,0 +1,55 @@
+class Cell {
+    public int v;
+    public Cell next;
+}
+
+int walk(Cell head, int expect) {
+    int n = 0;
+    int top = expect;
+    Cell cur = head;
+    while (cur) {
+        if (cur.v != top) {
+            return -1;
+        }
+        top--;
+        n++;
+        cur = cur.next;
+    }
+    if (n != expect + 1) {
+        return -2;
+    }
+    return n;
+}
+
+int main() {
+    Cell keep = new Cell();
+    keep.v = 42;
+    int seen = 0;
+    for (int round = 0; round < 12; round++) {
+        Cell head;
+        for (int i = 0; i < 8000; i++) {
+            Cell n = new Cell();
+            n.v = i;
+            n.next = head;
+            head = n;
+        }
+        Cell a = new Cell();
+        Cell b = new Cell();
+        a.v = round;
+        b.v = round;
+        a.next = b;
+        b.next = a;
+        if (walk(head, 7999) != 8000) {
+            throw new RuntimeError("chain broken");
+        }
+        if (a.next != b || b.next != a) {
+            throw new RuntimeError("cycle broken");
+        }
+        seen++;
+    }
+    if (!keep || keep.v != 42) {
+        throw new RuntimeError("live object lost");
+    }
+    println("churn " ~ seen ~ " " ~ keep.v);
+    return 0;
+}

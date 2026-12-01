@@ -1,0 +1,13 @@
+2MiB language stack regression fixes.
+Darwin native stack-check fault localized to ___chkstk_darwin with an alternate
+signal stack. -fno-stack-check avoids the native pthread-oriented probe on custom
+stacks. Propagated via cminus_runtime and runtime test CMake targets. Existing
+language frame checks/guard pages remain. Idle unpublished stack shrink no longer
+fails merely because another task holds a shared execution lease.
+768KiB contiguous local data, 1MiB->2MiB, 200 samples per task:
+1P cold637.111us warm median31.222us p99 83.007us max86.725us.
+4P cold661.374-857.179us warm median37.437us p99 87.207us max147.768us.
+Data checked after moving. Allocation/growth overflow boundaries checked.
+Targeted runtime, language_parallel, stack_large:20 repetitions passed each.
+First full 34-test suite: capacity_queue segfaulted. Second full suite:34/34 pass.
+That intermittent capacity failure remains unresolved; do not claim full stability.

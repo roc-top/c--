@@ -1,0 +1,146 @@
+import @std.io;
+import @std.net;
+import @std.text;
+import @std.time;
+
+// 回显服务：读满 5 字节后原样写回，关闭写方向让客户端读到 EOF。
+void echoOnce(TcpListener server) {
+    TcpStream conn = server.accept();
+    char data[] = conn.readExactly(5);
+    conn.writeAll(data);
+    conn.closeWrite();
+    conn.close();
+}
+
+void echoClient(int64 port) {
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    client.writeAll(encodeUTF8("hello"));
+    char echo[] = client.readExactly(5);
+    println("echo " ~ decodeUTF8(echo));
+    char tail[] = client.read(10);
+    println("eof " ~ tail.length);
+    client.close();
+}
+
+// 对端只接受连接、不写任何数据。
+void silentPeer(TcpListener server) {
+    TcpStream conn = server.accept();
+    sleep(400);
+    conn.close();
+}
+
+void timeoutClient(int64 port) {
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    client.setReadDeadline(monotonicMilliseconds() + 50);
+    try {
+        client.read(10);
+        println("unexpected data");
+    } catch (TimeoutError e) {
+        println("timeout");
+    }
+    client.clearReadDeadline();
+    client.close();
+}
+
+// 按行协议回复：读到的每行原样加上前缀 "> " 后写回。
+void lineServer(TcpListener server) {
+    TcpStream conn = server.accept();
+    BufferedReader reader = new BufferedReader(conn);
+    int count = 0;
+    while (count < 2) {
+        char line[] = reader.readUntil('\n', 1024);
+        char reply[] = encodeUTF8("> " ~ decodeUTF8(line) ~ "\n");
+        conn.writeAll(reply);
+        count = count + 1;
+    }
+    conn.close();
+}
+
+void lineClient(int64 port) {
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    client.writeAll(encodeUTF8("ab\ncd\n"));
+    BufferedReader reader = new BufferedReader(client);
+    println(decodeUTF8(reader.readUntil('\n', 1024)));
+    println(decodeUTF8(reader.readUntil('\n', 1024)));
+    client.close();
+}
+
+// 分两次写入一行，再写一行超长内容：验证跨读取拼接与 maxLength 检查。
+void splitWriter(TcpListener server) {
+    TcpStream conn = server.accept();
+    conn.writeAll(encodeUTF8("sp"));
+    sleep(30);
+    conn.writeAll(encodeUTF8("lit\n0123456789\n"));
+    conn.close();
+}
+
+void splitReader(int64 port) {
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    BufferedReader reader = new BufferedReader(client);
+    println("joined " ~ decodeUTF8(reader.readUntil('\n', 1024)));
+    try {
+        reader.readUntil('\n', 5);
+        println("unexpected long line");
+    } catch (RuntimeError e) {
+        println("too long");
+    }
+    client.close();
+}
+
+int main() {
+    // 1. 回显：读满、写回、半关闭后读到 EOF（空数组）
+    TcpListener echoServer = TcpListener::listen("127.0.0.1", 0);
+    int64 echoPort = echoServer.localPort();
+    await {
+        go echoOnce(echoServer);
+        go echoClient(echoPort);
+    }
+    echoServer.close();
+
+    // 2. 行协议：BufferedReader 按分隔符切分，保留缓冲中的剩余字节
+    TcpListener lineListener = TcpListener::listen("127.0.0.1", 0);
+    int64 linePort = lineListener.localPort();
+    await {
+        go lineServer(lineListener);
+        go lineClient(linePort);
+    }
+    lineListener.close();
+
+    // 3. 读期限：对端不写数据，期限到达抛出 TimeoutError，连接仍可关闭
+    TcpListener silentListener = TcpListener::listen("127.0.0.1", 0);
+    int64 silentPort = silentListener.localPort();
+    await {
+        go silentPeer(silentListener);
+        go timeoutClient(silentPort);
+    }
+    silentListener.close();
+
+    // 3b. 行跨两次读取到达；超过 maxLength 的行抛出 RuntimeError
+    TcpListener splitListener = TcpListener::listen("127.0.0.1", 0);
+    int64 splitPort = splitListener.localPort();
+    await {
+        go splitWriter(splitListener);
+        go splitReader(splitPort);
+    }
+    splitListener.close();
+
+    // 4. 连接被拒绝：没有监听者的端口
+    TcpListener closedServer = TcpListener::listen("127.0.0.1", 0);
+    int64 deadPort = closedServer.localPort();
+    closedServer.close();
+    try {
+        TcpStream::connect("127.0.0.1", deadPort);
+        println("unexpected connect");
+    } catch (RuntimeError e) {
+        println("refused");
+    }
+
+    // 5. 参数校验：端口越界在调用时抛出 RuntimeError
+    try {
+        TcpListener::listen("127.0.0.1", 70000);
+    } catch (RuntimeError e) {
+        println("bad port");
+    }
+    println("done");
+    return 0;
+}

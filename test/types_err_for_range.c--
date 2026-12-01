@@ -1,0 +1,6 @@
+int main() {
+    int n = 3;
+    for (int v : n) {
+    }
+    return 0;
+}

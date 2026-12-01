@@ -1,0 +1,16 @@
+import modules.imp_math as m;
+import modules.imp_other as o;
+import modules.imp_other {Pair as P, make as mk};
+
+int main() {
+    println("a " ~ m.calc(1) ~ " " ~ o.calc(1) ~ " " ~ m.PI ~ " " ~ o.PI ~ " " ~ m.hour);
+    m.Counter c = new m.Counter(4);
+    println("b " ~ c.next());
+    o.Pair p = o.make(1, 2);
+    P q = mk(3, 4);
+    P r = p;
+    println("c " ~ p.sum() ~ " " ~ q.sum() ~ " " ~ r.sum());
+    int calc = 5;
+    println("d " ~ calc ~ " " ~ m.idOf());
+    return 0;
+}

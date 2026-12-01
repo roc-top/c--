@@ -1,0 +1,27 @@
+int g = 5;
+int total = 0;
+
+int use() {
+    total = g;
+    int g = 7;
+    total = total * 10 + g;
+    return total;
+}
+
+int main() {
+    println("first " ~ g);
+    int before = g;
+    int g = 9;
+    println("shadow " ~ before ~ " " ~ g);
+    println("fn " ~ use());
+    int x = 1;
+    {
+        int y = x + 1;
+        println("inner " ~ y);
+    }
+    {
+        int y = 40;
+        println("again " ~ (y + x));
+    }
+    return 0;
+}

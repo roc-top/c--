@@ -1,0 +1,4 @@
+public int PI = 314;
+public int calc(int x) { return x + 1000; }
+public class Pair { public int a; public int b; public Pair(int a, int b) { this.a = a; this.b = b; } public int sum() { return this.a + this.b; } }
+public Pair make(int a, int b) { return new Pair(a, b); }

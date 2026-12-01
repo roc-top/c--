@@ -1,0 +1,17 @@
+// @std.time：休眠与单调时钟。
+//
+// 等待期间只挂起当前任务，线程继续运行其他任务。任务被取消时在这里展开。
+
+// 休眠 milliseconds 毫秒；0 只是让出一次。负数抛 RuntimeError。
+public void sleep(int64 milliseconds) {
+    if (milliseconds < 0) {
+        throw new RuntimeError("sleep: 时长不能为负数");
+    }
+    __io_sleep(milliseconds);
+}
+
+// 单调时钟的当前值，单位毫秒。不随系统时间调整而回退，只用于计算期限与耗时。
+// @std.net 的期限参数就是这个时钟上的绝对时间点。
+public int64 monotonicMilliseconds() {
+    return __time_monotonic_ms();
+}

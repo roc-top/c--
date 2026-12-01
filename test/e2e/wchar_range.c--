@@ -1,0 +1,29 @@
+int main() {
+    int code = 55296;
+    try {
+        wchar w = (wchar)code;
+        println("no error " ~ (int)w);
+    } catch (RuntimeError e) {
+        println("surrogate " ~ e.message);
+    }
+    code = 1114112;
+    try {
+        wchar w = (wchar)code;
+        println("no error " ~ (int)w);
+    } catch (RuntimeError e) {
+        println("too big " ~ e.message);
+    }
+    code = -1;
+    try {
+        wchar w = (wchar)code;
+        println("no error " ~ (int)w);
+    } catch (RuntimeError e) {
+        println("negative " ~ e.message);
+    }
+    code = 1114111;
+    wchar top = (wchar)code;
+    code = 65;
+    wchar a = (wchar)code;
+    println("ok " ~ (int)top ~ " " ~ (int)a);
+    return 0;
+}

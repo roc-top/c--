@@ -1,0 +1,9 @@
+int a(int n) { if (n > 0) { return 1; } else { return 2; } }
+int b(int n) { for (;;) { if (n > 3) { return n; } n++; } }
+int c(int n) { while (true) { return n; } }
+int d(int n) { do { return n; } while (n < 3); }
+int e(int n) { throw new Exception("x"); }
+int f(int n) { try { return n; } catch (Exception ex) { throw ex; } }
+int g(int n) { { return n; } }
+int h(int n) { if (n > 0) { return 1; } return 2; }
+int main() { return 0; }

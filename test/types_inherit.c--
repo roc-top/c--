@@ -1,0 +1,10 @@
+class Base {
+    public int x;
+}
+class Sub : Base {
+}
+int main() {
+    Base b = new Sub();
+    b.x = 1;
+    return b.x;
+}

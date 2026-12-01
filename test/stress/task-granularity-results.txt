@@ -1,0 +1,13 @@
+Current implementation, O2 C++14, sequential runs.
+Compile test/stress/task_granularity.cpp with -pthread, arguments P work.
+P1 work0 N300000 submit .2347s total .2431s rate1234198 steals0 machines1
+P4 work0 N300000 submit .2599s total .2689s rate1115526 steals4003 machines8
+P8 work0 N300000 submit .2608s total .2689s rate1115777 steals18836 machines14
+P1 work100000 N20000 submit .0096s total2.7747s rate7208 steals0 machines1
+P4 work100000 N20000 submit .0110s total .6882s rate29063 steals58 machines4
+P8 work100000 N20000 submit .0106s total .3550s rate56344 steals296 machines8
+No shared atomic increment in task bodies. Compute tasks have a serial integer
+recurrence and compiler barriers to retain it. Empty tasks remain producer-bound:
+submission finishes close to completion. This does not quantify isolated submit
+cost since producer and workers run concurrently. Multi-P empty work also starts
+more Ms than Ps. Runtime sources unchanged in this diagnostic pass.

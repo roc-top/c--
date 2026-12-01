@@ -1,0 +1,34 @@
+const int gLimit = 10;
+int one() { return 1; }
+int bump(int x) { println("bump " ~ x); return x; }
+
+class Box {
+    public const int fixed = 3;
+    public static const int sfixed = 7;
+}
+
+int main() {
+    // const 变量的写入被静默忽略：变量保持初值，右侧仍然求值。
+    const int a = 1;
+    a = 2;
+    a += 5;
+    a++;
+    ++a;
+    a--;
+    --a;
+    a += bump(4);
+    println("local " ~ a);
+    int y = (a = 3) + 10;
+    println("expr " ~ y);
+    int post = a++;
+    int pre = ++a;
+    println("incdec " ~ post ~ " " ~ pre ~ " " ~ a);
+    gLimit = 20;
+    gLimit++;
+    println("global " ~ gLimit);
+    Box b = new Box();
+    b.fixed = 9;
+    Box::sfixed = 8;
+    println("field " ~ b.fixed ~ " " ~ Box::sfixed);
+    return a;
+}

@@ -1,0 +1,9 @@
+class Account {
+    int balance;
+    public int peek() { return this.balance; }
+}
+int main() {
+    Account a = new Account();
+    a.balance = 5;
+    return 0;
+}

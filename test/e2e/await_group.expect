@@ -1,0 +1,12 @@
+0
+ok 16 25 14 23 ok:9 36
+rollback 11 20 boom
+arg-imm 55 arg-immediate
+peer-defer
+arg-abort 77 arg-boom
+grand
+parent
+caught tree-fail
+parent-clean
+prop implicit-child
+cycle 42

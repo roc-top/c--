@@ -1,0 +1,9 @@
+int f(int n) { return n; }
+int main() {
+    int a = 0;
+    await {
+        a = go f(1);
+        a = go f(2);
+    }
+    return 0;
+}

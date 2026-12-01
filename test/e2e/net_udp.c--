@@ -1,0 +1,109 @@
+import @std.io;
+import @std.net;
+import @std.text;
+import @std.time;
+
+// 回显：收到报文后原样发回给来源地址。
+void udpEcho(UdpSocket server) {
+    UdpPacket p = server.receiveFrom(64);
+    server.sendTo(p.host, p.port, p.data);
+}
+
+void udpPing(UdpSocket client, int64 port) {
+    client.sendTo("127.0.0.1", port, encodeUTF8("ping"));
+    char reply[] = client.receive(64);
+    println("reply " ~ decodeUTF8(reply));
+}
+
+// 报文长于 maxBytes：该报文被丢弃并报错，下一个报文照常收到。
+void truncServer(UdpSocket server) {
+    try {
+        server.receive(3);
+        println("unexpected");
+    } catch (RuntimeError e) {
+        println("truncated");
+    }
+    char d[] = server.receive(3);
+    println("got " ~ decodeUTF8(d));
+}
+
+void truncSender(UdpSocket client, int64 port) {
+    client.sendTo("127.0.0.1", port, encodeUTF8("toolong"));
+    client.sendTo("127.0.0.1", port, encodeUTF8("ok"));
+}
+
+// 关闭套接字唤醒正在等待的接收者。
+void waiter(UdpSocket s) {
+    try {
+        s.receive(10);
+        println("unexpected");
+    } catch (RuntimeError e) {
+        println("woken");
+    }
+}
+
+void closer(UdpSocket s) {
+    sleep(50);
+    s.close();
+}
+
+int main() {
+    // 1. 回显：来源地址是数值 IP，端口是真实端口
+    UdpSocket server = UdpSocket::listen("127.0.0.1", 0);
+    UdpSocket client = UdpSocket::listen("127.0.0.1", 0);
+    int64 serverPort = server.localPort();
+    await {
+        go udpEcho(server);
+        go udpPing(client, serverPort);
+    }
+    client.close();
+    server.close();
+
+    // 2. 截断：报文被丢弃并报错，之后的报文照常接收
+    UdpSocket tServer = UdpSocket::listen("127.0.0.1", 0);
+    UdpSocket tClient = UdpSocket::listen("127.0.0.1", 0);
+    int64 tPort = tServer.localPort();
+    await {
+        go truncServer(tServer);
+        go truncSender(tClient, tPort);
+    }
+    tClient.close();
+    tServer.close();
+
+    // 3. 关联模式：只与指定对端收发
+    UdpSocket peer = UdpSocket::listen("127.0.0.1", 0);
+    int64 peerPort = peer.localPort();
+    UdpSocket connected = UdpSocket::connect("127.0.0.1", peerPort);
+    connected.send(encodeUTF8("hi"));
+    UdpPacket got = peer.receiveFrom(16);
+    println("connected " ~ decodeUTF8(got.data));
+    try {
+        peer.send(encodeUTF8("x"));
+        println("unexpected");
+    } catch (RuntimeError e) {
+        println("send needs connect");
+    }
+    connected.close();
+    peer.close();
+
+    // 4. 读期限：没有报文时到期抛出 TimeoutError
+    UdpSocket quiet = UdpSocket::listen("127.0.0.1", 0);
+    quiet.setReadDeadline(monotonicMilliseconds() + 50);
+    try {
+        quiet.receive(10);
+        println("unexpected");
+    } catch (TimeoutError e) {
+        println("timeout");
+    }
+    quiet.clearReadDeadline();
+    quiet.close();
+
+    // 5. 关闭唤醒等待者
+    UdpSocket pending = UdpSocket::listen("127.0.0.1", 0);
+    await {
+        go waiter(pending);
+        go closer(pending);
+    }
+    println("done");
+    return 0;
+}

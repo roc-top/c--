@@ -1,0 +1,2 @@
+int f() { for (;;) { break; } }
+int main() { return f(); }

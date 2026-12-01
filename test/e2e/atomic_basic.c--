@@ -1,0 +1,103 @@
+import @std.exception;
+
+int gCount = 10;
+
+class Counter {
+    public static int sharedTotal = 100;
+    public int value;
+    public int arr[3];
+
+    public int bump(int delta) {
+        atomic (this.value, Counter::sharedTotal) {
+            this.value += delta;
+            Counter::sharedTotal += delta;
+            return this.value;
+        }
+    }
+}
+
+class Holder {
+    public Counter inner;
+}
+
+int main() {
+    int local = 3;
+    atomic (local, gCount) {
+        local += 4;
+        gCount += local;
+    }
+    println("scalars " ~ local ~ " " ~ gCount);
+
+    Counter c = new Counter();
+    Counter alias = c;
+    // 重复目标去重
+    atomic (c.value, alias.value) {
+        c.value = 5;
+    }
+    int r = c.bump(7);
+    println("counter " ~ r ~ " " ~ Counter::sharedTotal);
+
+    // 数组目标与块内局部数组
+    int nums[3] = {1, 2, 3};
+    atomic (nums, c.arr) {
+        int scratch[2] = {10, 20};
+        nums[0] = scratch[0] + nums[2];
+        c.arr[1] = scratch[1] + nums[0];
+    }
+    println("arrays " ~ nums[0] ~ " " ~ c.arr[1]);
+
+    // 异常退出释放独占权，已发生的修改不回滚
+    Exception prebuilt = new RuntimeError("abort-atomic");
+    try {
+        atomic (c.value) {
+            c.value = 88;
+            throw prebuilt;
+        }
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message ~ " val=" ~ c.value);
+    }
+    atomic (c.value) {
+        c.value += 1;
+    }
+    println("after-throw " ~ c.value);
+
+    // 循环内 break / continue 正常释放
+    for (int i = 0; i < 4; i++) {
+        atomic (gCount) {
+            gCount += 1;
+            if (i == 1) {
+                continue;
+            }
+            if (i == 2) {
+                break;
+            }
+            gCount += 10;
+        }
+    }
+    println("loop-exit " ~ gCount);
+
+    // 空路径目标 -> RuntimeError
+    Counter nullCounter;
+    try {
+        atomic (nullCounter.value) {
+            gCount = 0;
+        }
+    } catch (RuntimeError e) {
+        println("null-target");
+    }
+
+    // 别名写入入口中间路径 -> RuntimeError
+    Holder h1 = new Holder();
+    h1.inner = c;
+    Holder h2 = h1;
+    Counter other = new Counter();
+    try {
+        atomic (h1.inner.value) {
+            h2.inner = other;
+        }
+    } catch (RuntimeError e) {
+        println("aliased-path-blocked");
+    }
+
+    return 0;
+}

@@ -1,0 +1,45 @@
+class Node {
+    public int value;
+    public Node next;
+}
+class Animal {
+    public int legs;
+    public int count() {
+        return this.legs;
+    }
+}
+class Dog : Animal {
+    public string name;
+    public int twice() {
+        return this.legs * 2;
+    }
+}
+int sumList(Node head) {
+    int total = 0;
+    Node cur = head;
+    while (cur) {
+        total += cur.value;
+        cur = cur.next;
+    }
+    return total;
+}
+int main() {
+    Node head;
+    for (int i = 0; i < 30000; i++) {
+        Node n = new Node();
+        n.value = i % 10;
+        n.next = head;
+        head = n;
+        Node junk = new Node();
+        junk.value = i;
+    }
+    println("sum " ~ sumList(head));
+    Dog d = new Dog();
+    d.legs = 4;
+    d.name = "rex";
+    Animal a = d;
+    println(d.name ~ " " ~ a.count() ~ " " ~ d.twice());
+    Dog back = (Dog)a;
+    println("cast " ~ back.legs);
+    return 0;
+}

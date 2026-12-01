@@ -1,0 +1,44 @@
+// @std.file：按路径操作整个文件。需要流式读写时使用 @std.io 的 open。
+//
+// 所有失败抛出 @std.io 的 IOError；要捕获它，同时 import @std.io。
+import @std.io;
+
+// 与 @std.io 里的私有 fail 相同：把运行时返回的负数错误码变成 IOError。
+void fail(string what, int64 result) {
+    IOError error = new IOError(what ~ ": " ~ __io_strerror(result));
+    error.code = 0 - result;
+    throw error;
+}
+
+public bool exists(string path) {
+    return __io_exists(path) == 1;
+}
+
+// 删除文件。文件不存在也是错误。
+public void remove(string path) {
+    int64 result = __io_remove(path);
+    if (result < 0) {
+        fail("无法删除 " ~ path, result);
+    }
+}
+
+// 读出整个文件。内容必须是有效的 UTF-8。
+public string readFile(string path) {
+    Stream file = open(path, "r");
+    defer file.close();
+    return file.readAll();
+}
+
+// 用 text 覆盖整个文件。
+public void writeFile(string path, string text) {
+    Stream file = open(path, "w");
+    defer file.close();
+    file.write(text);
+}
+
+// 在文件末尾追加，文件不存在时创建。
+public void appendFile(string path, string text) {
+    Stream file = open(path, "a");
+    defer file.close();
+    file.write(text);
+}

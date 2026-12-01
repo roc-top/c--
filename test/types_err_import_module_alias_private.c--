@@ -1,0 +1,2 @@
+import modules.imp_math as m;
+int main() { int x = m.hidden; return 0; }

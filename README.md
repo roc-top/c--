@@ -1,101 +1,77 @@
-<p align="center">
-<h1 align="center" style="margin: 30px 0 30px; font-weight: bold;">The C-- Programming Language</h1>
+# The C-- Programming Language
 
-<p align="right">—— 致敬 c 语言</p>
-</p>
+C-- 是一门原生编译语言，提供类与模块、动态数组、GC、协程、结构化并发、异常处理和标准库。编译器直接生成目标机器码与目标文件，再调用发行链接器生成程序。
 
-## 项目简介
+## 开始使用
 
-`c--`是一个年轻且生气蓬勃的程序设计语言, `c--`语言继承了`c`语言简洁的表述能力，同时又富有现代语言的便利。同时我们在语法设计上更小心翼翼：在没有引入更多语法的同时让代码依旧富有表现力。
+- [从源码构建编译器](document/guides/build-from-source.md)：macOS、Linux、Windows 的依赖、构建、测试与发行包制作。
+- [命令行用法](document/guides/command-line.md)：源码编译、项目目标、调试和移动打包。
+- [入门教程](document/tutorial.md)：运行第一个程序并学习主要语法。
+- [文档中心](document/README.md)：章节教程、语言参考和专题指南。
 
-## 成为开发者
+当前仓库提供源码构建流程。不同平台请按构建指南准备工具链，构建成功后使用对应目录下的编译器。
 
-**硬性要求：**
+保存 `hello.c--`：
 
-- 对技术的执着和对编译原理的热爱
-- 对技术的执着和对编译原理的热爱
-- 对技术的执着和对编译原理的热爱
-- 你需要有一定的`c++`基础
+```cpp
+import @std.io;
+int main() {
+    println("你好，C--！");
+    return 0;
+}
+```
 
-## 安装
+macOS / Linux（将路径替换为实际构建目录）：
 
-1. [从官网获取]()
-2. [手动编译]()
+```sh
+./build/c-- hello.c-- -o hello
+./hello
+```
 
-## 语言简介
+Windows PowerShell：
 
-### 第一章 导言
+```powershell
+.\build-windows\c--.exe hello.c-- -o hello.exe
+.\hello.exe
+```
 
-- [**1.1 入门**](document/chapter_1/section_1.md)
-- [**1.2 变量与算术表达式**](document/chapter_1/section_2.md)
-- [**1.3 for 语句**](document/chapter_1/section_3.md)
-- [**1.4 常量**](document/chapter_1/section_4.md)
-- [**1.5 输入/输出**](document/chapter_1/section_5.md)
-    - [1.5.1 文件复制](document/chapter_1/section_5.md)
-    - [1.5.2 字符统计](document/chapter_1/section_5.md)
-    - [1.5.3 行计数](document/chapter_1/section_5.md)
-    - [1.5.4 单词统计](document/chapter_1/section_5.md)
-- [**1.6 数组**](document/chapter_1/section_6.md)
-- [**1.7 函数**](document/todo.md)
-    - [1.7.1 lambda 表达式](document/todo.md)
-    - [1.7.2 匿名函数](document/todo.md)
-- [**1.8 参数**](document/todo.md)
-- [**1.9 包引入**](document/todo.md)
-- [**1.10 类**](document/todo.md)
+无参数运行 `c--` 显示帮助。编译成功通常不输出信息；编译与运行是两个独立步骤。
 
-### 第二章 类型、运算符与表达式
+## 平台与发行范围
 
-- [**2.1 变量名**](document/todo.md)
-- [**2.2 数据类型及长度**](document/todo.md)
-- [**2.3 常量**](document/todo.md)
-- [**2.4 声明**](document/todo.md)
-- [**2.5 数组**](document/todo.md)
-- [**2.6 算术运算符**](document/todo.md)
-- [**2.7 关系运算符与逻辑运算符**](document/todo.md)
-- [**2.8 类型转换**](document/todo.md)
-- [**2.9 自增运算符与自减运算符**](document/todo.md)
-- [**2.10 按位运算符**](document/todo.md)
-- [**2.11 赋值运算符与表达式**](document/todo.md)
-- [**2.12 条件运算符**](document/todo.md)
-- [**2.13 运算符优先级与求值次序**](document/todo.md)
+| 编译器宿主 | 构建方式 | 状态 |
+| --- | --- | --- |
+| macOS Intel / Apple Silicon | Apple Clang + macOS SDK | 已有构建验证 |
+| Linux GNU/glibc | GCC + GNU 链接资源 | Linux 原生构建已获实机确认，含 Fedora 42 |
+| Windows x64 | MSYS2 UCRT64 / MinGW-w64 POSIX | Windows 原生构建已获实机确认 |
 
-### 第三章 控制流
+Windows 宿主暂不支持 MSVC 或 Windows ARM64。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
 
-- [**3.1 语句与程序块**](document/todo.md)
-- [**3.2 if-else 语句**](document/todo.md)
-- [**3.3 else-if 语句**](document/todo.md)
-- [**3.4 switch 语句**](document/todo.md)
-- [**3.5 while 循环与 for 循环**](document/todo.md)
-- [**3.6 do-while 语句**](document/todo.md)
-- [**3.7 break 语句与 continue 语句**](document/todo.md)
+目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。Android/iOS/iPadOS 与移动打包尚未实现，`--platform=android|ios|ipados` 会报错。跨平台链接需要匹配目标的运行时、系统库和可在宿主执行的链接器；选择 `--platform` 不会自动下载这些资源。移动真机交互和部分 ARM64/RISC-V 运行时验收仍有待办，见 [平台验收范围](TODO.md#多架构与移动平台设备测试暂缓)。
 
-### 第四章 包、函数与程序结构
+发行时分发 `cmake --install` 生成的完整目录，保留标准库和链接资源。普通用户编译源码不依赖仓库的 Python 脚本；移动打包仍需对应 SDK、JDK 和签名工具。详情见 [构建与发行指南](document/guides/build-from-source.md)。
 
-- [**4.1 包的基本概念**](document/todo.md)
-- [**4.2 函数的基本知识**](document/todo.md)
-- [**4.3 函数的返回值**](document/todo.md)
-- [**4.4 外部变量**](document/todo.md)
-- [**4.5 作用域规则**](document/todo.md)
-- [**4.6 静态变量**](document/todo.md)
-- [**4.7 程序块结构**](document/todo.md)
-- [**4.8 初始化**](document/todo.md)
-- [**4.9 递归**](document/todo.md)
+## 文档导航
 
-### 第五章 面向对象编程
+| 内容 | 入口 |
+| --- | --- |
+| 完整语言规则 | [语言参考](document/reference.md) |
+| 模块、依赖与多目标配置 | [项目指南](document/guides/projects.md) |
+| 原生代码、类型和外部调用 | [原生后端与运行时](document/guides/native-backend.md) |
+| 异常、defer 与清理 | [异常指南](document/guides/exceptions.md) |
+| go、await 与取消 | [并发指南](document/guides/await.md) |
+| 文件与网络 | [文件指南](document/guides/files.md) · [网络指南](document/guides/network.md) |
+| 源码断点与调试限制 | [调试指南](document/guides/debugging.md) |
+| 可编译示例 | [示例目录](document/examples/) |
+| IO 与标准库实现 | [IO 与 std 设计](design/io.md) |
+| 开发工具 | [工具说明](tools/README.md) |
+| 未完成能力与设备验证 | [待办清单](TODO.md) |
 
-- [**5.1 类的基本概念**](document/todo.md)
-- [**5.2 类的成员属性**](document/todo.md)
-- [**5.3 类的成员函数**](document/todo.md)
-- [**5.4 类的初始化**](document/todo.md)
+## 参与开发
 
-### 第六章 GUI
+修改前请先查阅当前语言规则和相关 [设计文档](design/)。新增功能应同步实现、回归测试与使用说明。
 
-- [**6.1 hello world**](document/todo.md)
-
-
-## 加入我们
-
-| 联系方式       | 信息                 |
-|------------|--------------------|
-| **QQ 群**    | 588702081          |
-| **E-Mail** | little.c@roc.top |
+| 联系方式 | 信息 |
+| --- | --- |
+| QQ 群 | 588702081 |
+| E-mail | little.c@roc.top |

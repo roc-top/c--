@@ -1,0 +1,19 @@
+class Vec {
+    public int x;
+    public int y = 100;
+    public string tag;
+    public Vec(int a, string t) {
+        this.x = a + this.y;
+        this.tag = t;
+        if (a < 0) { throw new RuntimeError("negative"); }
+    }
+}
+class Plain { public int v = 1; }
+int main() {
+    Vec v = new Vec(5, "five");
+    println("vec " ~ v.x ~ " " ~ v.tag ~ " " ~ v.y);
+    Plain p = new Plain();
+    println("plain " ~ p.v);
+    try { Vec bad = new Vec(-1, "x"); println("no"); } catch (RuntimeError e) { println("caught " ~ e.message); }
+    return 0;
+}

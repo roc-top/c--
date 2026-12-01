@@ -1,0 +1,42 @@
+import @std.net;
+import @std.task;
+import @std.exception { RuntimeError, TimeoutError };
+
+// 对端保持连接但不写数据：读操作会一直挂起，直到被取消。
+void holdOpen(TcpListener server) {
+    TcpStream conn = server.accept();
+    sleep(300);
+    conn.close();
+}
+
+int readCount(TcpStream s) {
+    char d[] = s.read(10);
+    return d.length;
+}
+
+void cancelCase(int64 port) {
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    Canceller c = Canceller::withTimeout(50);
+    int n = 0;
+    try {
+        await (c) {
+            n = go readCount(client);
+        }
+        println("read " ~ n);
+    } catch (TimeoutError e) {
+        println("read cancelled");
+    }
+    client.close();
+}
+
+int main() {
+    TcpListener server = TcpListener::listen("127.0.0.1", 0);
+    int64 port = server.localPort();
+    await {
+        go holdOpen(server);
+        go cancelCase(port);
+    }
+    server.close();
+    println("done");
+    return 0;
+}

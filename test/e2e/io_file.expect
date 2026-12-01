@@ -1,0 +1,11 @@
+0
+exists true
+1: [第一行]
+2: [hello]
+3: []
+4: [最后一行]
+read 第一
+size 29
+all 15
+exists false
+caught 无法打开 nope/missing.txt: No such file or directory code 2

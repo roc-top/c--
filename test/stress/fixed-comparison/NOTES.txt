@@ -1,0 +1,19 @@
+Release run: python3 test/runtime_suite.py --build /tmp/cminus-fixed-comparison --repeat 30 --tasks 1000000
+Fixes: step() now attempts mark termination after releasing metadata lock.
+callOnLanguage reserves at least 96KB for native C++ callback/library/exception
+frames. This is native compatibility headroom, not a guarantee for arbitrary
+recursion or a replacement for generated-language prologue stack checks.
+LLDB launch unavailable (no such process); Bus error localized using temporary
+progress instrumentation to cancellation cleanup after an 8KB language entry.
+Original runtime and gc_zero cases passed 30 repeats; initial CTest 33/33 passed.
+Repeated suite failed language_parallel after its two-second progress deadline.
+This new intermittent failure remains unresolved; no claim of full stability.
+
+Previous audit/current vs this run:
+Tasks/s 1P 1564337 -> 1093845; 4P 1897471 -> 1244916; 8P 1651153 -> 1242257.
+Stores/s 8 threads 614316366 -> 402716078.
+Million live GC 19.342-19.688 -> 22.489-24.685 ms.
+Million dead GC 40.071 -> 42.545 ms.
+Same workloads, different code and execution times; no isolated CPU allocation,
+so differences cannot be attributed solely to these two fixes. All scaling and
+GC configuration probes completed successfully. See summary.json and logs.

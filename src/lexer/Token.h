@@ -1,4 +1,4 @@
-// Token.h
+// Token.h：词法单元的声明
 #ifndef lexer__Token_h
 #define lexer__Token_h
 #include <string>
@@ -38,7 +38,7 @@ public:
     std::string toString() const {
         std::ostringstream oss;
         oss << "Token: [" << row << ":" << col << "]@{"
-            << "tokenType=" << std::to_string((int)tokenType)
+            << "tokenType=" << tokenName(tokenType)
             << ", value=\"" << value << "\"}";
         return oss.str();
     }

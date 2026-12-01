@@ -1,0 +1,9 @@
+class Account {
+    void audit() { }
+    public void run() { this.audit(); }
+}
+int main() {
+    Account a = new Account();
+    a.audit();
+    return 0;
+}

@@ -1,0 +1,1 @@
+{ "targets": { "app": { "entry": "app/project_root.c--" } } }

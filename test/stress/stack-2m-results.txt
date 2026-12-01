@@ -1,0 +1,11 @@
+Language stack maximum changed from 1GiB to 2MiB; protected page is additional.
+Size classes limited to 11 (2KiB through 2MiB). Invalid create order rejected.
+Full existing Release suite:33/33 passed. Direct pool allocation at 2MiB succeeds,
+2MiB+1 rejected. Explicit growth beyond cap raises runtime_error in single-P probe.
+Compile probes with -O2 -fno-omit-frame-pointer -std=c++14 -pthread.
+1MiB->2MiB with ~32KiB live bytes, 200 warm samples:
+first18.111us; median0.809us; p99 18.418us; max18.774us.
+Large live-frame stress (~768KiB, previously ~896KiB) segfaulted, preserved as
+stack_large_repro.cpp; no reliable large-copy worst-case timing can be claimed.
+Multi-P probe also observed unexpected starting capacity; do not claim it passed.
+These are C++ callback gateway tests, not compiler-generated language ABI tests.

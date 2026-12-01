@@ -1,0 +1,37 @@
+int main() {
+    int a = 17;
+    int b = 5;
+    println("add " ~ (a + b));
+    println("sub " ~ (a - b));
+    println("mul " ~ (a * b));
+    println("div " ~ (a / b));
+    println("mod " ~ (a % b));
+    println("neg " ~ (-a / b));
+    println("negmod " ~ (-a % b));
+    int zero = 0;
+    println("div0 " ~ (a / zero));
+    println("mod0 " ~ (a % zero));
+    int min = -2147483648;
+    int m1 = -1;
+    println("minneg " ~ (min / m1));
+    int64 big = 9223372036854775807;
+    int64 bm1 = -1;
+    println("big " ~ (big + 1));
+    println("bigdiv " ~ ((big + 1) / bm1));
+    println("shl " ~ (1 << 10));
+    println("shr " ~ (-1024 >> 3));
+    uint u = 4000000000;
+    println("u " ~ (u + 500000000));
+    println("udiv " ~ (u / 3));
+    uint8 c = 250;
+    c += 10;
+    println("wrap " ~ c);
+    int8 s = 127;
+    s++;
+    println("swrap " ~ s);
+    println("bits " ~ ((a & b) | (a ^ b)));
+    println("not " ~ (~a));
+    bool t = a > b && b > 0 || false;
+    println("bool " ~ t);
+    return 0;
+}

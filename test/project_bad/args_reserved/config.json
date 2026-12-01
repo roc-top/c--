@@ -1,0 +1,9 @@
+{
+  "defaultTarget": "app",
+  "targets": {
+    "app": {
+      "entry": "app.c--",
+      "args": "--deep-optimize"
+    }
+  }
+}

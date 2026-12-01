@@ -1,0 +1,3 @@
+class Box { private int v; private int secret() { return v; } }
+int secret(Box b) { return 1; }
+int main() { Box b = new Box(); return b.secret(); }

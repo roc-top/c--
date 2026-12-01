@@ -1,0 +1,2 @@
+import modules.imp_math {calc, calc};
+int main() { return 0; }

@@ -1,0 +1,3 @@
+int sq(int x) { return x * x; }
+int g(int sq) { int y = 2; return y.sq(); }
+int main() { return g(1); }

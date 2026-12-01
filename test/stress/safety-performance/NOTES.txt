@@ -1,0 +1,17 @@
+Current safety/per-M-note implementation, Release/O2, one million tasks per P setting.
+Command: python3 test/runtime_suite.py --build /tmp/cminus-safety-performance --repeat 30 --tasks 1000000
+Initial CTest 33/33; all 23 runtime tests passed 30 repeats; all stress/config probes passed.
+Comparison with fixed-comparison (same workload, different execution time):
+1P tasks/s 1093845 -> 245256; 2P current 777185;
+4P 1244916 -> 857355; 8P 1242257 -> 889609.
+8-thread stores/s 402716078 -> 347429353.
+Million live GC 22.489-24.685 -> 22.496-23.893 ms.
+Million dead GC 42.545 -> 35.469 ms.
+Follow-up repeats: 1P tasks 55659/s (17.9666s), 49279/s (20.2924s);
+8P tasks 825391/s (1.2115s).
+Idle stores follow-up 1 thread ~60.4-60.6M/s; 8 threads 317.7M/s.
+Thus single-P scheduling has a large unstable regression, not a reliable 245K/s
+capacity. No CPU isolation, RSS or lock profile; causality not established.
+Code candidates include per-execute scheduler mutex acquisition for owner routing,
+searcher atomic bookkeeping and publication locking, native-context switch costs,
+and per-M park/wakeup behavior. Do not attribute all loss to thread pinning alone.

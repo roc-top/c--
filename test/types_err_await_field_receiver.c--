@@ -1,0 +1,12 @@
+int f() { return 1; }
+class Work {
+    public int x;
+    public void run() {
+        await {
+            x = go f();
+        }
+    }
+}
+int main() {
+    return 0;
+}

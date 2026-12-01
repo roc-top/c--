@@ -1,0 +1,180 @@
+import @std.exception;
+import @std.task;
+
+int gRecv = 5;
+
+class Base {
+    public int v;
+    public int compute(int k) { return this.v + k; }
+}
+
+class Sub : Base {
+    public int compute(int k) { return this.v + k * 10; }
+}
+
+int square(int n) { return n * n; }
+string tag(string s, int n) { return s ~ ":" ~ n; }
+int twice(int n) { return n * 2; }
+
+int failTask() {
+    throw new RuntimeError("boom");
+}
+
+int peerStarted = 0;
+
+int argImmediate() {
+    throw new RuntimeError("arg-immediate");
+}
+
+void neverRuns() {
+    println("unexpected-body");
+}
+
+int argBoom() {
+    while (peerStarted == 0) {
+        sleep(1);
+    }
+    throw new RuntimeError("arg-boom");
+}
+
+int slowReturn(int v) {
+    defer println("peer-defer");
+    peerStarted = 1;
+    sleep(2000);
+    return v;
+}
+
+void grandChild() {
+    defer println("grand");
+    sleep(2000);
+}
+
+void parentTask() {
+    defer println("parent");
+    go grandChild();
+    sleep(20);
+    sleep(2000);
+}
+
+void stopperAfterChildStarts() {
+    sleep(50);
+    throw new Exception("tree-fail");
+}
+
+void childError() {
+    sleep(10);
+    throw new Exception("implicit-child");
+}
+
+void parentImplicitFail() {
+    defer println("parent-clean");
+    go childError();
+}
+
+int paramTarget(int p) {
+    await {
+        p = go square(6);
+    }
+    return p;
+}
+
+class Cycle {
+    public Cycle next;
+    public int payload;
+}
+
+Cycle makeCycle(int v) {
+    Cycle c = new Cycle();
+    c.next = c;
+    c.payload = v;
+    return c;
+}
+
+int main() {
+    // 1. 空块与正常多结果提交(局部、全局、形参、UFCS、虚分派)
+    await {}
+    int a = 1, b = 2, m = 0;
+    string label = "";
+    Base poly = new Sub();
+    poly.v = 3;
+    int seed = 7;
+    await {
+        a = go square(4);
+        gRecv = go square(5);
+        b = go seed.twice();
+        m = go poly.compute(2);
+        label = go tag("ok", 9);
+    }
+    println("ok " ~ a ~ " " ~ gRecv ~ " " ~ b ~ " " ~ m ~ " " ~ label ~ " " ~ paramTarget(1));
+
+    // 2. 兄弟失败时结果不部分提交；纯赋值实参副作用保留
+    int x = 10, y = 20;
+    try {
+        await {
+            x = go square(x = 11);
+            y = go failTask();
+        }
+        println("unreached");
+    } catch (RuntimeError e) {
+        println("rollback " ~ x ~ " " ~ y ~ " " ~ e.message);
+    }
+
+    // 3a. 实参立即抛错时，尚未启动运行的兄弟不会进入函数体(除非在多核上已抢跑，故测试无副作用接收变量保持不变)
+    int r0 = 55;
+    try {
+        await {
+            r0 = go square(3);
+            go square(argImmediate());
+        }
+    } catch (RuntimeError e) {
+        println("arg-imm " ~ r0 ~ " " ~ e.message);
+    }
+
+    // 3b. 后续实参求值在前面兄弟已启动后抛错：取消并等待已启动兄弟完成 defer，且保留实参异常为主异常
+    int r1 = 77;
+    try {
+        await {
+            r1 = go slowReturn(99);
+            go square(argBoom());
+        }
+    } catch (RuntimeError e) {
+        println("arg-abort " ~ r1 ~ " " ~ e.message);
+    }
+
+    // 4. 隐式子任务组按层级先收束后代再跑父入口 defer
+    try {
+        await {
+            go parentTask();
+            go stopperAfterChildStarts();
+        }
+    } catch (Exception e) {
+        println("caught " ~ e.message);
+    }
+
+    // 5. 隐式子任务未处理错误先完成子任务，再跑父入口 defer，再传给外层组
+    try {
+        await {
+            go parentImplicitFail();
+        }
+    } catch (Exception e) {
+        println("prop " ~ e.message);
+    }
+
+    // 6. GC 压力下的对象返回与失败清理
+    for (int i = 0; i < 8; i++) {
+        Cycle c1;
+        try {
+            await {
+                c1 = go makeCycle(i);
+                go failTask();
+            }
+        } catch (RuntimeError e) {
+        }
+    }
+    Cycle good;
+    await {
+        good = go makeCycle(42);
+    }
+    println("cycle " ~ good.payload);
+    return 0;
+}

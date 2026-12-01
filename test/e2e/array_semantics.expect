@@ -1,0 +1,32 @@
+0
+a 0 8
+a 4 040
+a 5 8 50
+d 0 32
+g 3 4
+g 4 4
+g 5 8
+c 3 4
+alias 6 60
+h 7 12
+oob 0 0
+write oob caught
+slice 2 20 3 2
+sl 2 2 5 0 5
+repl 1 20 30 4
+overlap 20 30 30 4
+mismatch caught 30
+func 3 3 3
+mk 3 6
+m 2 3 5 2
+rows 1 2 32 32
+dup 10
+names 3 c
+box 1 5
+holder 2 4
+loop 3 6
+inc 2 1 6
+joined 3 3
+lit 3 32 6
+bytes 3 9
+many 1000 1024 999

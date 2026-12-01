@@ -1,0 +1,27 @@
+class Box {
+    public int items[4];
+    public int more[];
+    public int grid[][];
+    public int[] pick(int a[], int b[]) { return a; }
+    protected int guarded;
+    private int hidden;
+    public int reveal() { return this.hidden + this.guarded; }
+}
+class Sub : Box {
+    public int viaProtected() { return this.guarded; }
+}
+int[] ident(int values[]) { return values; }
+int[][] ident2(int values[][]) { return values; }
+int main() {
+    int a[] = {1, 2, 3};
+    int b[] = a;
+    int c[2][2] = {{1, 2}, {3, 4}};
+    int d[][] = c;
+    b[] = 4;
+    a[0:2] = {7, 8};
+    int e[] = a[1:];
+    uint64 n = a.length + a.capacity;
+    int f[] = ident(a);
+    int g[][] = ident2(c);
+    return e.length;
+}

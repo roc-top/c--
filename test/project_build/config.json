@@ -1,0 +1,18 @@
+{
+  "defaultTarget": "app",
+  "targets": {
+    "app": {
+      "entry": "app/main.c--",
+      "dependencies": {
+        "mathx": { "path": "libs/mathx" }
+      }
+    },
+    "tool": {
+      "entry": "app/main.c--",
+      "args": "--check",
+      "dependencies": {
+        "mathx": { "path": "libs/mathx" }
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+class Plain {
+    public int v;
+}
+int main() {
+    throw new Plain();
+}

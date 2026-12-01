@@ -1,0 +1,4 @@
+uncaught RuntimeError: array index out of range
+exc_location.c--:3:6 in inner
+exc_location.c--:7:12 in middle
+exc_location.c--:18:5 in main

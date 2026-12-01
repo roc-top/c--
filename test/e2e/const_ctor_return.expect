@@ -1,0 +1,16 @@
+0
+L5 60 3600 86400 hi
+none 0
+int 3
+int 7
+int64 64
+int 2
+txt 1
+two 3
+array 3
+base 11
+derived 22
+base 33
+7 9 3
+-101 2 6 4 -100 2
+caught bad

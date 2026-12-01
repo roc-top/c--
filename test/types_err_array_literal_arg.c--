@@ -1,0 +1,4 @@
+int total(int xs[]) { return xs.length; }
+int main() {
+    return total({1, 2, 3});
+}

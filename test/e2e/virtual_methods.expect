@@ -1,0 +1,8 @@
+1
+sides 0 4 4 3
+area 18 0
+a:shape b:square c:cube d:shape
+twice 0 8 6
+total 7
+cube as square 4-cube
+caught no sides

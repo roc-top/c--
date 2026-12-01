@@ -1,0 +1,44 @@
+class Shape {
+    public int sides() { return 0; }
+    public int twice() { return this.sides() * 2; }
+}
+class Square : Shape {
+    public int sides() { return 4; }
+}
+class Danger : Shape {
+    public int sides() {
+        throw new RuntimeError("no sides");
+    }
+}
+class Counter {
+    public static int total;
+    public static int bump(int n) {
+        total += n;
+        return total;
+    }
+}
+class Vec {
+    public int x;
+    public Vec(int a) { this.x = a * 2; }
+}
+int main() {
+    Shape s = new Square();
+    int r = await s.twice();
+    println("await virtual " ~ r);
+    go s.sides();
+    try {
+        Shape bad = new Danger();
+        int v = await bad.twice();
+        println("unreachable " ~ v);
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+    int t = await Counter::bump(3);
+    println("await static " ~ t);
+    await Counter::bump(4);
+    println("total " ~ Counter::total);
+    go Counter::bump(100);
+    Vec v = new Vec(21);
+    println("ctor " ~ v.x);
+    return 0;
+}

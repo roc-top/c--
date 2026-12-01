@@ -1,0 +1,7 @@
+class Counter {
+    public int value;
+    public static int total;
+}
+int main() {
+    return Counter::value;
+}

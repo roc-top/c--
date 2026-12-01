@@ -1,0 +1,13 @@
+0
+encode 10 true
+copy A你😀é a你😀é
+nul 3 3
+err ab
+err c
+err d
+err e
+err f
+ok:你g
+empty [] 0
+nfc false true 9 6
+same true 0

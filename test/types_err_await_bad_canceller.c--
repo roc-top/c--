@@ -1,0 +1,11 @@
+class Canceller {
+    public int x;
+}
+void work() {}
+int main() {
+    Canceller fake = new Canceller();
+    await (fake) {
+        go work();
+    }
+    return 0;
+}

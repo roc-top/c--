@@ -1,0 +1,29 @@
+double half(double x) {
+    return x / 2;
+}
+int main() {
+    double d = 10;
+    float f = 2.5;
+    println("d " ~ d);
+    println("f " ~ f);
+    println("sum " ~ (d + f));
+    println("half " ~ half(d));
+    int i = (int)(d * f);
+    println("trunc " ~ i);
+    double huge = 1.0e308;
+    double inf = huge * 10.0;
+    double nan = inf - inf;
+    println("nan eq " ~ (nan == nan));
+    println("nan ne " ~ (nan != nan));
+    println("nan lt " ~ (nan < 1.0));
+    println("lt " ~ (f < d));
+    println("ge " ~ (d >= d));
+    println("neg " ~ (-f));
+    uint64 big = 18446744073709551615;
+    double bd = big;
+    println("u64 " ~ bd);
+    float g = 0.1;
+    double gd = g;
+    println("widen " ~ gd);
+    return 0;
+}

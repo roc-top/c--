@@ -1,0 +1,81 @@
+Test project /tmp/cminus-now-review
+      Start  1: lexer_tokens
+ 1/34 Test  #1: lexer_tokens ......................   Passed    0.02 sec
+      Start  2: types_class
+ 2/34 Test  #2: types_class .......................   Passed    0.02 sec
+      Start  3: types_err_char_wide
+ 3/34 Test  #3: types_err_char_wide ...............   Passed    0.04 sec
+      Start  4: types_err_return
+ 4/34 Test  #4: types_err_return ..................   Passed    0.04 sec
+      Start  5: types_err_shift
+ 5/34 Test  #5: types_err_shift ...................   Passed    0.05 sec
+      Start  6: types_err_this
+ 6/34 Test  #6: types_err_this ....................   Passed    0.04 sec
+      Start  7: types_err_void_cond
+ 7/34 Test  #7: types_err_void_cond ...............   Passed    0.04 sec
+      Start  8: types_err_wchar_arith
+ 8/34 Test  #8: types_err_wchar_arith .............   Passed    0.04 sec
+      Start  9: types_inherit
+ 9/34 Test  #9: types_inherit .....................   Passed    0.02 sec
+      Start 10: types_ok
+10/34 Test #10: types_ok ..........................   Passed    0.02 sec
+      Start 11: runtime
+11/34 Test #11: runtime ...........................   Passed    0.42 sec
+      Start 12: runtime_gc_graph
+12/34 Test #12: runtime_gc_graph ..................   Passed    0.37 sec
+      Start 13: runtime_gc_barrier
+13/34 Test #13: runtime_gc_barrier ................   Passed    0.00 sec
+      Start 14: runtime_gc_buffer
+14/34 Test #14: runtime_gc_buffer .................   Passed    0.00 sec
+      Start 15: runtime_gc_zero
+15/34 Test #15: runtime_gc_zero ...................   Passed    0.00 sec
+      Start 16: runtime_timer
+16/34 Test #16: runtime_timer .....................   Passed    0.03 sec
+      Start 17: runtime_await_race
+17/34 Test #17: runtime_await_race ................   Passed    0.01 sec
+      Start 18: runtime_cancel_cleanup
+18/34 Test #18: runtime_cancel_cleanup ............   Passed    0.01 sec
+      Start 19: runtime_foreign_handle
+19/34 Test #19: runtime_foreign_handle ............   Passed    0.01 sec
+      Start 20: runtime_cross_scheduler
+20/34 Test #20: runtime_cross_scheduler ...........   Passed    0.01 sec
+      Start 21: runtime_shutdown
+21/34 Test #21: runtime_shutdown ..................   Passed    0.01 sec
+      Start 22: runtime_group_failure
+22/34 Test #22: runtime_group_failure .............   Passed    0.01 sec
+      Start 23: runtime_cleanup_errors
+23/34 Test #23: runtime_cleanup_errors ............   Passed    0.00 sec
+      Start 24: runtime_atomic_fairness
+24/34 Test #24: runtime_atomic_fairness ...........   Passed    0.00 sec
+      Start 25: runtime_stackful_nested
+25/34 Test #25: runtime_stackful_nested ...........   Passed    0.01 sec
+      Start 26: runtime_await_cancel_boundary
+26/34 Test #26: runtime_await_cancel_boundary .....   Passed    0.01 sec
+      Start 27: runtime_heap_detach
+27/34 Test #27: runtime_heap_detach ...............   Passed    0.01 sec
+      Start 28: runtime_invalid_await
+28/34 Test #28: runtime_invalid_await .............   Passed    0.01 sec
+      Start 29: runtime_blocking_handoff
+29/34 Test #29: runtime_blocking_handoff ..........   Passed    0.01 sec
+      Start 30: runtime_compute_checkpoint
+30/34 Test #30: runtime_compute_checkpoint ........   Passed    0.01 sec
+      Start 31: runtime_atomic_watch_boundary
+31/34 Test #31: runtime_atomic_watch_boundary .....   Passed    0.00 sec
+      Start 32: runtime_language_parallel
+32/34 Test #32: runtime_language_parallel .........   Passed    0.01 sec
+      Start 33: runtime_stackful_capacity_queue
+33/34 Test #33: runtime_stackful_capacity_queue ...***Exception: SegFault  0.18 sec
+
+      Start 34: runtime_stack_large
+34/34 Test #34: runtime_stack_large ...............   Passed    0.40 sec
+
+97% tests passed, 1 tests failed out of 34
+
+Label Time Summary:
+cminus     =   0.34 sec*proc (10 tests)
+runtime    =   1.52 sec*proc (24 tests)
+
+Total Test time (real) =   1.91 sec
+
+The following tests FAILED:
+	 33 - runtime_stackful_capacity_queue (SEGFAULT)        runtime

@@ -1,0 +1,1062 @@
+#include "Project.h"
+
+#include "Json.h"
+#include "Sha256.h"
+#include "../parse/Helper.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+
+#ifndef _WIN32
+#include <climits>
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
+
+namespace build {
+
+const TargetSpec* ProjectConfig::find(const std::string& name) const {
+    for (const TargetSpec& t : targets) {
+        if (t.name == name) return &t;
+    }
+    return nullptr;
+}
+
+#ifdef _WIN32
+
+int runBuild(const std::vector<std::string>&, const std::string&, const backend::Options&, const CompileFn&) {
+    std::cerr << "build 子命令尚未在 Windows 上实现\n";
+    return 1;
+}
+
+void prepareDirectCompile(const std::string&, std::map<std::string, std::string>&, std::string&) {}
+
+#else
+
+namespace {
+
+// ---------- 基础工具 ----------
+
+[[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
+
+// 错误说明：原因与处理方法，附在错误消息后面的两行。
+std::string note(const std::string& reason, const std::string& action) {
+    return "\n  原因: " + reason + "\n  处理: " + action;
+}
+
+bool isDirectory(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool isRegularFile(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::string currentDirectory() {
+    char buf[PATH_MAX];
+    if (!getcwd(buf, sizeof buf)) fail("无法获取当前目录");
+    return buf;
+}
+
+std::string joinPath(const std::string& base, const std::string& rel) {
+    if (!rel.empty() && rel[0] == '/') return rel;
+    if (base.empty()) return rel;
+    if (rel.empty()) return base;
+    return base + "/" + rel;
+}
+
+// 词法规范化：去掉 "." 与多余的 "/"，消解 ".."。不访问文件系统。
+std::string normalizePath(const std::string& path) {
+    bool absolute = !path.empty() && path[0] == '/';
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos) end = path.size();
+        std::string part = path.substr(start, end - start);
+        start = end + 1;
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!absolute) parts.push_back("..");
+            continue;
+        }
+        parts.push_back(part);
+    }
+    std::string out = absolute ? "/" : "";
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += "/";
+        out += parts[i];
+    }
+    if (out.empty()) out = ".";
+    return out;
+}
+
+std::string absolutePath(const std::string& base, const std::string& rel) {
+    return normalizePath(joinPath(base, rel));
+}
+
+std::string canonicalPath(const std::string& path) {
+    char buf[PATH_MAX];
+    if (realpath(path.c_str(), buf)) return buf;
+    return normalizePath(path);
+}
+
+std::string parentPath(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return path.substr(0, slash);
+}
+
+bool isInside(const std::string& root, const std::string& path) {
+    return path.size() > root.size() && path.compare(0, root.size(), root) == 0 && path[root.size()] == '/';
+}
+
+bool readFile(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream buffer;
+    buffer << f.rdbuf();
+    out = buffer.str();
+    return true;
+}
+
+void writeFileAtomic(const std::string& path, const std::string& text) {
+    std::string temp = path + ".tmp";
+    {
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        if (!f) fail("无法写入 " + path);
+        f.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!f) fail("无法写入 " + path);
+    }
+    if (std::rename(temp.c_str(), path.c_str()) != 0) {
+        std::remove(temp.c_str());
+        fail("无法写入 " + path);
+    }
+}
+
+void makeDirs(const std::string& path) {
+    if (path.empty() || isDirectory(path)) return;
+    makeDirs(parentPath(path));
+    if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) fail("无法创建目录: " + path);
+}
+
+std::vector<std::string> listDirectory(const std::string& path) {
+    std::vector<std::string> names;
+    DIR* dir = opendir(path.c_str());
+    if (!dir) fail("无法读取目录: " + path);
+    while (struct dirent* entry = readdir(dir)) {
+        std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        names.push_back(name);
+    }
+    closedir(dir);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+void removeTree(const std::string& path) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        for (const std::string& name : listDirectory(path)) removeTree(path + "/" + name);
+        if (rmdir(path.c_str()) != 0) fail("无法删除目录: " + path);
+    } else if (unlink(path.c_str()) != 0) {
+        fail("无法删除文件: " + path);
+    }
+}
+
+// 运行固定命令（不经过 shell），返回退出码。
+int runProcess(const std::vector<std::string>& argv) {
+    std::vector<char*> args;
+    for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+    args.push_back(nullptr);
+    pid_t pid;
+    if (posix_spawnp(&pid, args[0], nullptr, nullptr, args.data(), environ) != 0) {
+        std::cerr << "无法启动 " << argv[0] << "\n";
+        return 127;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+// ---------- 源码树与摘要 ----------
+
+struct SourceFile {
+    std::string rel;
+    std::string abs;
+};
+
+bool isSourceName(const std::string& name) {
+    if (name == "config.json") return true;
+    return name.size() > 4 && name.compare(name.size() - 4, 4, ".c--") == 0;
+}
+
+// 收集 .c-- 与 config.json。跳过隐藏项和名为 build 的目录。
+// strict 为真（包）时遇到符号链接报错；否则忽略符号链接。
+void collectSources(const std::string& dir, const std::string& rel, bool strict, std::vector<SourceFile>& out) {
+    for (const std::string& name : listDirectory(dir)) {
+        if (name[0] == '.') continue;
+        std::string abs = dir + "/" + name;
+        std::string relPath = rel.empty() ? name : rel + "/" + name;
+        struct stat st;
+        if (lstat(abs.c_str(), &st) != 0) fail("无法读取: " + abs);
+        if (S_ISLNK(st.st_mode)) {
+            if (strict) fail("包中不允许符号链接: " + relPath);
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (name == "build") continue;
+            collectSources(abs, relPath, strict, out);
+        } else if (S_ISREG(st.st_mode) && isSourceName(name)) {
+            out.push_back(SourceFile{relPath, abs});
+        }
+    }
+}
+
+std::string hashFiles(const std::vector<SourceFile>& files) {
+    Sha256 h;
+    for (const SourceFile& f : files) {
+        std::string content;
+        if (!readFile(f.abs, content)) fail("无法读取: " + f.abs);
+        h.update(f.rel);
+        h.update("\0", 1);
+        h.update(std::to_string(content.size()));
+        h.update("\0", 1);
+        h.update(content);
+    }
+    return h.finish();
+}
+
+std::string hashDirectory(const std::string& dir, bool strict) {
+    std::vector<SourceFile> files;
+    collectSources(dir, "", strict, files);
+    std::sort(files.begin(), files.end(),
+              [](const SourceFile& a, const SourceFile& b) { return a.rel < b.rel; });
+    return hashFiles(files);
+}
+
+std::string shaOfFile(const std::string& path) {
+    std::string bytes;
+    if (!readFile(path, bytes)) fail("无法读取: " + path);
+    return sha256Hex(bytes);
+}
+
+// 按内容摘要复制源码快照。快照目录已存在且摘要匹配时直接复用。
+void ensureSnapshot(const std::string& source, const std::string& snapshot, const std::string& sha) {
+    if (isDirectory(snapshot) && hashDirectory(snapshot, true) == sha) return;
+    removeTree(snapshot);
+    std::vector<SourceFile> files;
+    collectSources(source, "", true, files);
+    for (const SourceFile& f : files) {
+        std::string content;
+        if (!readFile(f.abs, content)) fail("无法读取: " + f.abs);
+        std::string dest = snapshot + "/" + f.rel;
+        makeDirs(parentPath(dest));
+        std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+        if (!out) fail("无法写入: " + dest);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        if (!out) fail("无法写入: " + dest);
+    }
+    if (hashDirectory(snapshot, true) != sha) fail("依赖包内容在复制时发生了变化: " + source);
+}
+
+// ---------- JSON 辅助 ----------
+
+JsonValue stringValue(const std::string& text) {
+    JsonValue v;
+    v.kind = JsonValue::Kind::String;
+    v.text = text;
+    return v;
+}
+
+std::string requireString(const JsonValue& v, const std::string& where) {
+    if (v.kind != JsonValue::Kind::String) fail(where + " 必须是字符串");
+    return v.text;
+}
+
+// ---------- 名称校验 ----------
+
+bool validComponent(const std::string& s) {
+    if (s.empty() || s == "." || s == "..") return false;
+    return s.find_first_of("/\\\n\r") == std::string::npos;
+}
+
+// 精确版本只允许字母、数字以及 . _ + -，不能是 "." 或 ".."；范围写法（^ ~ < > = * 空格 , | 等）一律拒绝。
+bool validExactVersion(const std::string& s) {
+    if (!validComponent(s)) return false;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool validPackageName(const std::string& s) {
+    if (s.empty() || s == "." || s == "..") return false;
+    for (char c : s) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// 入口路径必须是相对路径，且不能指向项目根之外。
+void checkEntryPath(const std::string& entry, const std::string& target) {
+    if (entry.empty()) fail("目标 " + target + " 缺少 entry" + note("每个目标都必须指定入口源文件", "在该目标中加入 \"entry\": \"app.c--\" 这样的字段"));
+    if (entry[0] == '/') fail("目标 " + target + " 的 entry 必须是相对路径: " + entry + note("绝对路径无法随项目移动", "改为相对项目根的路径"));
+    size_t start = 0;
+    while (start <= entry.size()) {
+        size_t end = entry.find('/', start);
+        if (end == std::string::npos) end = entry.size();
+        std::string part = entry.substr(start, end - start);
+        if (part == "..") fail("目标 " + target + " 的 entry 指向项目根之外: " + entry + note("入口必须位于项目根之内，源码快照和依赖才能完整", "把入口移到项目根下，并使用相对路径"));
+        start = end + 1;
+    }
+}
+
+// ---------- config.json ----------
+
+void parseDependencies(const JsonValue& value, const std::string& root, const std::string& target,
+                       std::vector<DependencySpec>& out) {
+    if (value.kind != JsonValue::Kind::Object) fail("目标 " + target + " 的 dependencies 必须是对象");
+    for (const auto& member : value.members) {
+        const std::string& name = member.first;
+        if (!validPackageName(name)) fail("目标 " + target + " 的依赖名不合法: " + name + note("依赖名只允许字母、数字、_ 和 .", "改用合法的包名，与其 config.json 保持一致"));
+        if (name == "std") fail("std 是保留包名，不能作为依赖" + note("标准库由编译器自带，通过 import @std.xxx 使用", "删除该依赖声明"));
+        const JsonValue& spec = member.second;
+        if (spec.kind != JsonValue::Kind::Object) fail("依赖 " + name + " 必须是对象");
+        for (const auto& field : spec.members) {
+            if (field.first != "path" && field.first != "version") {
+                fail("依赖 " + name + " 有未知字段: " + field.first);
+            }
+        }
+        const JsonValue* path = spec.find("path");
+        const JsonValue* version = spec.find("version");
+        if ((path == nullptr) == (version == nullptr)) fail("依赖 " + name + " 必须且只能指定 path 或 version" + note("每个依赖只能有一个来源", "只保留 path（本地源码目录）或 version（Hub 中的精确版本）其中之一"));
+
+        DependencySpec dep;
+        dep.name = name;
+        dep.declaredDir = root;
+        if (path) {
+            dep.fromPath = true;
+            dep.value = requireString(*path, "依赖 " + name + " 的 path");
+            if (dep.value.empty()) fail("依赖 " + name + " 的 path 不能为空");
+        } else {
+            dep.value = requireString(*version, "依赖 " + name + " 的 version");
+            if (!validExactVersion(dep.value)) fail("依赖 " + name + " 的版本必须是精确版本（不支持范围）: " + dep.value + note("Hub 只按精确目录名查找，不解析版本范围", "写出确切版本，例如 \"1.2.0\""));
+        }
+        out.push_back(dep);
+    }
+}
+
+std::string hubRoot() {
+    if (const char* env = std::getenv("CMINUS_HUB_ROOT")) {
+        if (*env) return absolutePath(currentDirectory(), env);
+    }
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) fail("无法确定 Hub 位置：请设置 CMINUS_HUB_ROOT 或 HOME" + note("环境中既没有 CMINUS_HUB_ROOT，也没有 HOME", "设置 CMINUS_HUB_ROOT 指向本地 Hub 目录"));
+    return std::string(home) + "/.cminus/hub";
+}
+
+// ---------- cminus.lock ----------
+
+struct LockEntry {
+    std::string source;
+    std::string version;
+    std::string sha256;
+};
+
+using LockMap = std::map<std::string, LockEntry>;
+
+std::string requireField(const JsonValue& object, const std::string& key, const std::string& where) {
+    const JsonValue* v = object.find(key);
+    if (!v || v->kind != JsonValue::Kind::String) fail(where + " 缺少字符串字段 " + key);
+    return v->text;
+}
+
+LockMap readLock(const std::string& root) {
+    LockMap lock;
+    std::string text;
+    if (!readFile(root + "/cminus.lock", text)) return lock;
+    JsonValue doc;
+    try {
+        doc = parseJson(text);
+    } catch (const std::runtime_error& e) {
+        fail("cminus.lock 解析失败: " + std::string(e.what()) + note("锁文件可能被手工修改或损坏", "从版本控制中还原 cminus.lock"));
+    }
+    if (doc.kind != JsonValue::Kind::Object) fail("cminus.lock 顶层必须是对象" + note("锁文件格式不正确", "从版本控制中还原 cminus.lock"));
+    const JsonValue* format = doc.find("format");
+    if (!format || format->kind != JsonValue::Kind::String || format->text != "1") {
+        fail("cminus.lock 的格式版本不受支持" + note("锁文件由更新的 c-- 写入，或者被改写", "使用生成该锁文件的 c-- 版本，或从版本控制中还原"));
+    }
+    const JsonValue* packages = doc.find("packages");
+    if (!packages || packages->kind != JsonValue::Kind::Object) fail("cminus.lock 缺少 packages 对象");
+    for (const auto& member : packages->members) {
+        if (member.second.kind != JsonValue::Kind::Object) fail("cminus.lock 中的包 " + member.first + " 格式错误");
+        LockEntry e;
+        e.source = requireField(member.second, "source", "cminus.lock 中的包 " + member.first);
+        e.version = requireField(member.second, "version", "cminus.lock 中的包 " + member.first);
+        e.sha256 = requireField(member.second, "sha256", "cminus.lock 中的包 " + member.first);
+        lock[member.first] = e;
+    }
+    return lock;
+}
+
+void writeLock(const std::string& root, const std::map<std::string, PackageInfo>& all) {
+    JsonValue doc;
+    doc.kind = JsonValue::Kind::Object;
+    doc.members.emplace_back("format", stringValue("1"));
+    JsonValue packages;
+    packages.kind = JsonValue::Kind::Object;
+    for (const auto& entry : all) {
+        JsonValue item;
+        item.kind = JsonValue::Kind::Object;
+        item.members.emplace_back("source", stringValue(entry.second.source));
+        item.members.emplace_back("version", stringValue(entry.second.version));
+        item.members.emplace_back("sha256", stringValue(entry.second.sha256));
+        packages.members.emplace_back(entry.first, item);
+    }
+    doc.members.emplace_back("packages", packages);
+
+    std::string text = writeJson(doc);
+    std::string existing;
+    if (readFile(root + "/cminus.lock", existing) && existing == text) return;
+    writeFileAtomic(root + "/cminus.lock", text);
+}
+
+// ---------- 依赖解析 ----------
+
+struct Resolver {
+    std::string hub;
+    std::string projectRoot;
+    bool forBuild = true;      // false: 直接编译，不写快照，也不写锁
+    LockMap lock;
+    std::map<std::string, PackageInfo> all;   // 项目范围内的全部包：用于冲突检查与写锁
+};
+
+void resolveDependencies(Resolver& r, const std::vector<DependencySpec>& deps, std::vector<std::string>& stack,
+                         Closure& out);
+
+// 解析一个依赖及其递归依赖，结果写入 out。
+void resolveOne(Resolver& r, const DependencySpec& dep, std::vector<std::string>& stack, Closure& out) {
+    const std::string& name = dep.name;
+    std::string source = dep.fromPath ? absolutePath(dep.declaredDir, dep.value)
+                                      : absolutePath(r.hub, name + "/" + dep.value);
+    bool available = isDirectory(source);
+    std::string sourceKey = available ? canonicalPath(source) : source;
+
+    if (std::find(stack.begin(), stack.end(), sourceKey) != stack.end()) {
+        fail("循环依赖: 包 " + name + " (" + sourceKey + ")" + note("该包直接或间接地依赖它自己", "移除循环中的一条依赖声明"));
+    }
+
+    std::string sha;
+    if (available) {
+        sha = hashDirectory(sourceKey, true);
+    } else if (!dep.fromPath) {
+        // 仓库不可用：只有锁中记录了同一版本，并且快照摘要校验通过，才继续使用快照。
+        auto locked = r.lock.find(name);
+        if (locked == r.lock.end() || locked->second.version != dep.value) {
+            fail("找不到依赖包 " + name + "@" + dep.value + "：" + source + note("Hub 中没有该精确版本的目录，且锁文件中也没有可用快照", "设置 CMINUS_HUB_ROOT 指向包含 <包名>/<版本>/ 的 Hub，或确认版本号"));
+        }
+        sha = locked->second.sha256;
+        std::string snapshot = r.projectRoot + "/.cminus/packages/" + name + "/" + sha;
+        if (!isDirectory(snapshot) || hashDirectory(snapshot, true) != sha) {
+            fail("依赖包 " + name + "@" + dep.value + " 不可用，且没有经过摘要校验的快照" + note("仓库无法访问，锁文件记录的快照缺失或摘要不符", "恢复对 Hub 的访问，或从其他机器复制 .cminus/packages 中的快照"));
+        }
+    } else {
+        fail("找不到依赖包 " + name + "：" + source + note("path 依赖的目录不存在；路径相对声明它的 config.json 解析", "检查 path 的写法和目录是否存在"));
+    }
+
+    if (!dep.fromPath) {
+        auto locked = r.lock.find(name);
+        if (locked != r.lock.end() && locked->second.version == dep.value && locked->second.sha256 != sha) {
+            fail("锁定的依赖包 " + name + "@" + dep.value + " 内容已改变，拒绝构建" + note("Hub 中该版本的内容与 cminus.lock 记录的摘要不一致；已锁定的版本不能悄悄改动", "如需使用新内容，请发布新版本并修改 config.json 中的 version，再重新 c-- build"));
+        }
+    }
+
+    PackageInfo info;
+    info.name = name;
+    info.version = dep.fromPath ? "" : dep.value;
+    info.source = sourceKey;
+    info.sha256 = sha;
+    std::string snapshot = r.projectRoot + "/.cminus/packages/" + name + "/" + sha;
+    if (!available) {
+        info.snapshotDir = snapshot;             // 仓库不可用时已校验过快照
+    } else if (r.forBuild) {
+        ensureSnapshot(sourceKey, snapshot, sha);
+        info.snapshotDir = snapshot;
+    } else {
+        info.snapshotDir = sourceKey;            // 直接编译：直接读取源码，不写入项目
+    }
+
+    auto existing = r.all.find(name);
+    if (existing != r.all.end()) {
+        if (existing->second.source != info.source || existing->second.version != info.version) {
+            fail("依赖包 " + name + " 在同一构建中来源或版本不一致" + note("同一个包名在一次构建中只能对应一个来源和版本", "统一各目标中该依赖的 path 或 version"));
+        }
+        if (existing->second.sha256 != info.sha256) fail("依赖包 " + name + " 的内容在构建过程中发生了变化" + note("构建期间依赖源码被修改", "停止编辑依赖包后重新构建"));
+    }
+    r.all[name] = info;
+    out[name] = info;
+
+    // 递归解析包自己的依赖；路径依赖相对包的源目录解析。
+    ProjectConfig pkg = loadProjectConfig(info.snapshotDir, true);
+    std::vector<DependencySpec> children;
+    for (const TargetSpec& t : pkg.targets) {
+        for (DependencySpec child : t.dependencies) {
+            child.declaredDir = sourceKey;
+            children.push_back(child);
+        }
+    }
+    stack.push_back(sourceKey);
+    resolveDependencies(r, children, stack, out);
+    stack.pop_back();
+}
+
+void resolveDependencies(Resolver& r, const std::vector<DependencySpec>& deps, std::vector<std::string>& stack,
+                         Closure& out) {
+    for (const DependencySpec& dep : deps) resolveOne(r, dep, stack, out);
+}
+
+// ---------- 目标 ----------
+
+std::string hostOs() {
+#if defined(__APPLE__)
+    return "macos";
+#elif defined(_WIN32)
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+
+// 编译选项集合：args 与直接编译的选项相同。路径选项保留原文，由调用方按规则解析。
+struct OptionSet {
+    bool check = false;
+    std::string type;                 // 空表示未指定，默认 cli
+    std::string platform;             // 空表示宿主
+    std::string arch;                 // 空表示宿主
+    bool hasOutput = false;
+    std::string output;
+    std::vector<std::string> links;
+};
+
+// 按空白切分 args；每个词必须是以 - 开头的选项，源文件由 entry 指定。
+std::vector<std::string> splitArgs(const std::string& text, const std::string& where) {
+    std::vector<std::string> tokens;
+    std::istringstream in(text);
+    std::string token;
+    bool valueNext = false;   // 上一个词是 -o，本词是它的路径值
+    while (in >> token) {
+        if (valueNext) {
+            valueNext = false;
+            tokens.push_back(token);
+            continue;
+        }
+        if (token == "-o") valueNext = true;
+        if (token[0] != '-') {
+            fail(where + " 中有非选项的词: " + token + note("args 只能包含编译选项，与直接编译的选项相同；源文件由 entry 指定", "删除该词，或把它写成选项"));
+        }
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+// 解析 args 中的选项。已预留或不支持的选项在这里报错。
+OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::string& where) {
+    OptionSet o;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const std::string& a = tokens[i];
+        auto valueOf = [&](const char* prefix) { return a.substr(std::string(prefix).size()); };
+        if (a == "--check") {
+            o.check = true;
+        } else if (a == "-o") {
+            if (i + 1 >= tokens.size()) fail(where + " 的 -o 需要一个路径" + note("-o 后面必须跟输出路径", "在 args 中写出路径"));
+            o.hasOutput = true;
+            o.output = tokens[++i];
+        } else if (a.rfind("--type=", 0) == 0) {
+            o.type = valueOf("--type=");
+        } else if (a.rfind("--platform=", 0) == 0) {
+            o.platform = valueOf("--platform=");
+        } else if (a.rfind("--arch=", 0) == 0) {
+            o.arch = valueOf("--arch=");
+        } else if (a.rfind("--link=", 0) == 0) {
+            o.links.push_back(valueOf("--link="));
+        } else if (backend::isReservedOption(a)) {
+            fail(where + " 中的 " + a.substr(0, a.find('=')) + " 尚未实现" + note("该选项已预留，当前版本不能使用", "从 args 中去掉该选项"));
+        } else {
+            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link", "检查拼写，或删除该选项"));
+        }
+    }
+    return o;
+}
+
+// 目标经过字段与 args 解析后的结果，构建时直接使用。
+struct ResolvedTarget {
+    std::string target;               // 内部目标名，如 linux-x64；空表示宿主
+    std::string type;                 // cli 或 obj
+    bool check = false;               // 只做前端检查，不写产物
+    std::string output;               // 绝对路径；check 时为空
+    std::vector<std::string> links;   // 绝对路径
+};
+
+ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) {
+    const std::string where = "目标 " + t.name + " 的 args";
+    OptionSet o = parseOptionTokens(splitArgs(t.args, where), where);
+
+    ResolvedTarget r;
+    std::string error;
+    if (!backend::composeTarget(o.platform, o.arch, r.target, error)) {
+        fail("目标 " + t.name + ": " + error + note("目标平台使用 windows、linux、macos，架构使用 x86_64、arm64", "修改 args 中的 --platform 或 --arch"));
+    }
+
+    std::string type = o.type.empty() ? "cli" : o.type;
+    if (type == "desktop" || type == "app" || type == "web") {
+        fail("目标 " + t.name + " 的 --type=" + type + " 尚未实现" + note("该类型已预留，当前版本只支持 cli 与 obj", "把 args 中的 --type 改为 cli 或 obj"));
+    }
+    if (type != "cli" && type != "obj") {
+        fail("目标 " + t.name + " 的 --type 未知: " + type + note("--type 可取 cli 或 obj", "修改 args 中的 --type"));
+    }
+    if (o.check && o.type == "obj") {
+        fail("目标 " + t.name + " 的 args 中 --check 与 --type=obj 不能同时使用" + note("--check 只做检查，不生成产物", "去掉其中一个选项"));
+    }
+    if (type == "obj" && !o.links.empty()) {
+        fail("目标 " + t.name + " 的 args 中 --link 与 --type=obj 不能同时使用" + note("--link 只用于链接可执行文件，--type=obj 不链接", "去掉 --link，或去掉 --type=obj"));
+    }
+    r.type = type;
+    r.check = o.check;
+    if (r.check) return r;
+
+    for (const std::string& l : o.links) r.links.push_back(absolutePath(project.root, l));
+    if (o.hasOutput) {
+        r.output = absolutePath(project.root, o.output);
+    } else {
+        std::string os = r.target.empty() ? hostOs() : r.target.substr(0, r.target.find('-'));
+        std::string suffix = type == "obj" ? ".o" : (os == "windows" ? ".exe" : "");
+        r.output = project.root + "/build/bin/" + t.name + suffix;
+    }
+    return r;
+}
+
+void checkOutput(const ProjectConfig& project, const std::string& entryAbs, const std::string& output,
+                 const std::vector<std::string>& links) {
+    const std::string& root = project.root;
+    bool protectedFile = output == entryAbs || output == root + "/config.json" || output == root + "/cminus.lock" ||
+                         (output.size() > 4 && output.compare(output.size() - 4, 4, ".c--") == 0) ||
+                         std::find(links.begin(), links.end(), output) != links.end();
+    if (protectedFile) fail("输出路径 " + output + " 会覆盖源文件或构建输入" + note("输出会覆盖源文件、config.json、cminus.lock 或链接输入", "把 output 改为 build/bin/<目标名> 之类的路径"));
+    if (isDirectory(output)) fail("输出路径是一个目录: " + output + note("输出必须是文件名，不能是已存在的目录", "在 output 中写出完整的文件名"));
+}
+
+// ---------- 构建缓存 ----------
+
+struct BuildRecord {
+    std::string key;
+    std::string objectSha256;
+    bool hit = false;
+};
+
+std::map<std::string, BuildRecord> loadBuildRecords(const std::string& root) {
+    std::map<std::string, BuildRecord> records;
+    std::string text;
+    if (!readFile(root + "/.cminus/native/build.json", text)) return records;
+    try {
+        JsonValue doc = parseJson(text);
+        const JsonValue* targets = doc.find("targets");
+        if (!targets || targets->kind != JsonValue::Kind::Object) return records;
+        for (const auto& member : targets->members) {
+            const JsonValue& item = member.second;
+            if (item.kind != JsonValue::Kind::Object) continue;
+            BuildRecord r;
+            r.key = requireField(item, "key", "build.json");
+            r.objectSha256 = requireField(item, "objectSha256", "build.json");
+            const JsonValue* hit = item.find("hit");
+            r.hit = hit && hit->kind == JsonValue::Kind::Bool && hit->boolValue;
+            records[member.first] = r;
+        }
+    } catch (const std::runtime_error&) {
+        // 缓存损坏：忽略旧记录，重新生成。
+        records.clear();
+    }
+    return records;
+}
+
+void saveBuildRecords(const std::string& root, const std::map<std::string, BuildRecord>& records) {
+    makeDirs(root + "/.cminus/native");
+    JsonValue doc;
+    doc.kind = JsonValue::Kind::Object;
+    doc.members.emplace_back("format", stringValue("1"));
+    JsonValue targets;
+    targets.kind = JsonValue::Kind::Object;
+    for (const auto& entry : records) {
+        JsonValue item;
+        item.kind = JsonValue::Kind::Object;
+        item.members.emplace_back("key", stringValue(entry.second.key));
+        item.members.emplace_back("objectSha256", stringValue(entry.second.objectSha256));
+        JsonValue hit;
+        hit.kind = JsonValue::Kind::Bool;
+        hit.boolValue = entry.second.hit;
+        item.members.emplace_back("hit", hit);
+        targets.members.emplace_back(entry.first, item);
+    }
+    doc.members.emplace_back("targets", targets);
+    writeFileAtomic(root + "/.cminus/native/build.json", writeJson(doc));
+}
+
+// 编译器内容的摘要。argv0 不含路径分隔符时按 PATH 查找。找不到则返回空，此时不使用缓存。
+std::string compilerHash(const std::string& argv0) {
+    std::string path = argv0;
+    if (path.find('/') == std::string::npos) {
+        const char* pathEnv = std::getenv("PATH");
+        if (!pathEnv) return "";
+        std::string dirs = pathEnv;
+        size_t start = 0;
+        bool found = false;
+        while (start <= dirs.size() && !found) {
+            size_t end = dirs.find(':', start);
+            if (end == std::string::npos) end = dirs.size();
+            std::string dir = dirs.substr(start, end - start);
+            std::string candidate = (dir.empty() ? "." : dir) + "/" + argv0;
+            if (access(candidate.c_str(), X_OK) == 0 && isRegularFile(candidate)) {
+                path = candidate;
+                found = true;
+            }
+            start = end + 1;
+        }
+        if (!found) return "";
+    }
+    std::string bytes;
+    if (!readFile(path, bytes)) return "";
+    return sha256Hex(bytes);
+}
+
+// ---------- 目标构建 ----------
+
+// c-- build 的命令行参数：只接受 --all、目标名与 --config=路径。
+struct BuildArgs {
+    bool all = false;
+    std::vector<std::string> names;
+    std::string configPath;           // 空表示使用项目根下的 config.json
+};
+
+std::vector<const TargetSpec*> selectTargets(const ProjectConfig& project, const BuildArgs& cli) {
+    if (project.targets.empty()) fail("config.json 中没有目标" + note("targets 为空或缺失，没有任何可构建的内容", "至少定义一个目标，例如 \"targets\": {\"app\": {\"entry\": \"app.c--\"}}"));
+    if (cli.all && !cli.names.empty()) fail("--all 不能与目标名同时使用" + note("--all 表示全部目标，不能再指定目标名", "去掉目标名，或去掉 --all"));
+    std::vector<const TargetSpec*> result;
+    if (cli.all) {
+        for (const TargetSpec& t : project.targets) result.push_back(&t);
+    } else if (!cli.names.empty()) {
+        std::set<std::string> seen;
+        for (const std::string& name : cli.names) {
+            const TargetSpec* t = project.find(name);
+            if (!t) fail("没有名为 " + name + " 的目标" + note("config.json 的 targets 中没有这个名字", "检查拼写，或运行 c-- build --all 查看已定义的目标"));
+            if (!seen.insert(name).second) fail("目标重复: " + name + note("同一个目标在命令行中只能出现一次", "删除重复的目标名"));
+            result.push_back(t);
+        }
+    } else if (!project.defaultTarget.empty()) {
+        result.push_back(project.find(project.defaultTarget));
+    } else if (project.targets.size() == 1) {
+        result.push_back(&project.targets[0]);
+    } else {
+        fail("没有 defaultTarget，请指定要构建的目标" + note("项目有多个目标，却没有设置默认目标", "在 config.json 中设置 defaultTarget，或在命令行写出目标名或 --all"));
+    }
+    return result;
+}
+
+BuildArgs parseBuildArgs(const std::vector<std::string>& args) {
+    BuildArgs cli;
+    for (const std::string& a : args) {
+        if (a.empty() || a[0] != '-') {
+            cli.names.push_back(a);
+        } else if (a == "--all") {
+            cli.all = true;
+        } else if (a.rfind("--config=", 0) == 0) {
+            cli.configPath = a.substr(sizeof("--config=") - 1);
+            if (cli.configPath.empty()) fail("--config 需要一个路径" + note("--config= 后面必须跟配置文件路径", "写成 --config=路径"));
+        } else if (a == "--config") {
+            fail("--config 需写成 --config=路径" + note("路径必须写在等号后面", "改写为 --config=路径"));
+        } else if (a == "-o" || a == "--check" || a.rfind("--type", 0) == 0 || a.rfind("--platform", 0) == 0 ||
+                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0) {
+            fail("c-- build 不接受 " + a + note("build 只接受 --all、目标名与 --config=路径；编译选项写在目标的 args 中", "把该选项写到 config.json 中对应目标的 args 里"));
+        } else {
+            fail("build 不认识的选项: " + a + note("build 只接受 --all、目标名与 --config=路径", "检查拼写"));
+        }
+    }
+    return cli;
+}
+
+// 构建单个目标：准备选项与缓存，调用编译器入口，并记录缓存。
+int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure& closure, const ResolvedTarget& r,
+                const backend::Options& base, const std::string& argv0, const std::string& cwd,
+                const CompileFn& compileOne) {
+    const std::string& root = project.root;
+    const bool checkOnly = r.check;
+
+    std::string entryAbs = absolutePath(root, t.entry);
+    if (!isInside(root, entryAbs)) fail("目标 " + t.name + " 的入口不在项目根之内: " + t.entry + note("入口必须位于项目根之内", "把入口移到项目根下"));
+    if (!isRegularFile(entryAbs)) fail("入口文件不存在: " + t.entry + note("config.json 中 entry 指向的文件不存在", "检查 entry 的路径和文件名"));
+
+    const std::string output = r.output;
+    if (!checkOnly) checkOutput(project, entryAbs, output, r.links);
+
+    backend::Options opts = base;
+    opts.emit = checkOnly ? backend::Emit::None
+                          : (r.type == "obj" ? backend::Emit::Object : backend::Emit::Executable);
+    opts.output = output;
+    opts.target = r.target;
+    opts.links = r.links;
+
+    CompileRequest request;
+    request.entry = entryAbs;
+    request.projectRoot = root;
+    request.options = opts;
+    for (const auto& entry : closure) request.packageRoots[entry.first] = entry.second.snapshotDir;
+
+    if (checkOnly) return compileOne(request);
+
+    makeDirs(parentPath(output));
+
+    // 缓存键：编译器、目标平台、入口、项目全部源码、标准库源码和依赖包摘要。
+    std::string key;
+    std::string compiler = compilerHash(argv0);
+    if (!compiler.empty()) {
+        Sha256 h;
+        h.update("cminus-object-cache-v1\n");
+        h.update(compiler);
+        h.update("\n");
+        h.update(opts.target);
+        h.update("\n");
+        h.update(t.entry);
+        h.update("\n");
+        h.update(hashDirectory(root, false));
+        h.update("\n");
+        h.update(Helper::stdRoot.empty() ? std::string("-") : hashDirectory(Helper::stdRoot, false));
+        h.update("\n");
+        for (const auto& entry : closure) {
+            h.update(entry.first + "=" + entry.second.sha256 + "\n");
+        }
+        key = h.finish();
+    }
+
+    int rc = 0;
+    if (key.empty()) {
+        rc = compileOne(request);
+        return rc;
+    }
+
+    std::string cacheDir = root + "/.cminus/native";
+    if (const char* shared = std::getenv("CMINUS_CACHE_DIR")) {
+        if (*shared) cacheDir = absolutePath(cwd, shared);
+    }
+    std::string objectPath = cacheDir + "/modules/" + key + ".o";
+    makeDirs(cacheDir + "/modules");
+
+    std::map<std::string, BuildRecord> records = loadBuildRecords(root);
+    bool hit = false;
+    auto recorded = records.find(t.name);
+    std::string cached;
+    if (recorded != records.end() && recorded->second.key == key && readFile(objectPath, cached) &&
+        sha256Hex(cached) == recorded->second.objectSha256) {
+        hit = true;
+    }
+    request.options.objectCache = objectPath;
+    request.options.objectCacheHit = hit;
+
+    rc = compileOne(request);
+    if (rc != 0) return rc;
+
+    std::string produced;
+    if (readFile(objectPath, produced)) {
+        BuildRecord r;
+        r.key = key;
+        r.objectSha256 = sha256Hex(produced);
+        r.hit = hit;
+        records[t.name] = r;
+        saveBuildRecords(root, records);
+    }
+    return 0;
+}
+
+} // namespace
+
+ProjectConfig loadProjectConfig(const std::string& root, bool isPackage, const std::string& configFile) {
+    ProjectConfig cfg;
+    cfg.root = root;
+    std::string path = configFile.empty() ? root + "/config.json" : configFile;
+    if (!isRegularFile(path)) {
+        if (isPackage) return cfg;
+        fail("找不到配置文件: " + path + note("该文件不存在", "检查 --config 的路径，或先创建 config.json"));
+    }
+    std::string text;
+    if (!readFile(path, text)) fail("无法读取 " + path);
+    JsonValue doc;
+    try {
+        doc = parseJson(text);
+    } catch (const std::runtime_error& e) {
+        fail(path + ": " + e.what());
+    }
+    if (doc.kind != JsonValue::Kind::Object) fail("config.json 顶层必须是对象" + note("config.json 的最外层必须是 JSON 对象 { ... }", "按 design/project-build.md 的格式重写"));
+    for (const auto& member : doc.members) {
+        if (member.first != "defaultTarget" && member.first != "targets") {
+            fail("config.json 中有未知字段: " + member.first + note("顶层只允许 defaultTarget 和 targets", "删除多余字段或修正拼写"));
+        }
+    }
+    if (const JsonValue* d = doc.find("defaultTarget")) {
+        cfg.defaultTarget = requireString(*d, "defaultTarget");
+        if (cfg.defaultTarget.empty()) fail("defaultTarget 不能为空" + note("defaultTarget 必须是 targets 中已定义的目标名", "填写目标名，或删除该字段"));
+    }
+    if (const JsonValue* targets = doc.find("targets")) {
+        if (targets->kind != JsonValue::Kind::Object) fail("targets 必须是对象");
+        for (const auto& member : targets->members) {
+            const std::string& name = member.first;
+            if (!validComponent(name)) fail("目标名不合法: " + name + note("目标名不能为空、\".\"、\"..\"，也不能包含 / \\ 或换行", "改用普通的名字"));
+            const JsonValue& body = member.second;
+            if (body.kind != JsonValue::Kind::Object) fail("目标 " + name + " 必须是对象");
+
+            TargetSpec spec;
+            spec.name = name;
+            for (const auto& field : body.members) {
+                const std::string& key = field.first;
+                const JsonValue& value = field.second;
+                if (key == "entry") {
+                    spec.entry = requireString(value, "目标 " + name + " 的 entry");
+                } else if (key == "args") {
+                    spec.args = requireString(value, "目标 " + name + " 的 args");
+                    // 加载时就检查语法与已知选项，错误不会等到构建时才出现。
+                    parseOptionTokens(splitArgs(spec.args, "目标 " + name + " 的 args"), "目标 " + name + " 的 args");
+                } else if (key == "dependencies") {
+                    parseDependencies(value, root, name, spec.dependencies);
+                } else {
+                    fail("目标 " + name + " 有未知字段: " + key + note("目标只允许 entry、args、dependencies；编译与打包选项写在 args 中", "删除该字段，或把选项移到 args"));
+                }
+            }
+            if (!isPackage || !spec.entry.empty()) checkEntryPath(spec.entry, name);
+            cfg.targets.push_back(spec);
+        }
+    }
+    if (!cfg.defaultTarget.empty() && !cfg.find(cfg.defaultTarget)) {
+        fail("defaultTarget 指向不存在的目标: " + cfg.defaultTarget + note("defaultTarget 必须是 targets 中已定义的目标名", "修正 defaultTarget，或添加该目标"));
+    }
+    return cfg;
+}
+
+bool findProjectRoot(const std::string& startDir, std::string& root) {
+    std::string dir = canonicalPath(startDir);
+    for (;;) {
+        if (isRegularFile(dir + "/config.json")) {
+            root = dir;
+            return true;
+        }
+        if (dir == "/" || dir.empty()) return false;
+        dir = parentPath(dir);
+    }
+}
+
+std::map<std::string, Closure> resolveClosures(const ProjectConfig& project,
+                                               const std::vector<const TargetSpec*>& targets, bool forBuild) {
+    Resolver r;
+    r.hub = hubRoot();
+    r.projectRoot = project.root;
+    r.forBuild = forBuild;
+    r.lock = readLock(project.root);
+    std::map<std::string, Closure> result;
+    for (const TargetSpec* t : targets) {
+        Closure closure;
+        std::vector<std::string> stack{project.root};
+        std::vector<DependencySpec> deps = t->dependencies;
+        for (DependencySpec& d : deps) d.declaredDir = project.root;
+        resolveDependencies(r, deps, stack, closure);
+        result[t->name] = closure;
+    }
+    if (forBuild) writeLock(project.root, r.all);
+    return result;
+}
+
+int runBuild(const std::vector<std::string>& args, const std::string& argv0, const backend::Options& base,
+             const CompileFn& compileOne) {
+    try {
+        BuildArgs cli = parseBuildArgs(args);
+        std::string cwd = currentDirectory();
+        std::string root;
+        if (!findProjectRoot(cwd, root)) fail("找不到 config.json：请在项目目录中运行 c-- build" + note("c-- build 从当前目录向上查找 config.json，直到根目录都没有找到", "进入项目目录后再运行，或先创建 config.json"));
+        // 项目根仍由当前目录向上查找决定；--config 只选择读取的配置文件。
+        const std::string configFile = cli.configPath.empty() ? "" : absolutePath(cwd, cli.configPath);
+        ProjectConfig project = loadProjectConfig(root, false, configFile);
+
+        std::vector<const TargetSpec*> selected = selectTargets(project, cli);
+
+        // 先校验所有目标的 args，错误不产生任何写入（包括锁文件）。
+        std::map<std::string, ResolvedTarget> resolved;
+        for (const TargetSpec& t : project.targets) resolved[t.name] = resolveTarget(project, t);
+
+        // 锁文件记录整个项目的全部目标，因此解析所有目标的依赖。
+        std::vector<const TargetSpec*> every;
+        for (const TargetSpec& t : project.targets) every.push_back(&t);
+        std::map<std::string, Closure> closures = resolveClosures(project, every, true);
+
+        // 同一次构建中目标输出不能冲突。
+        std::set<std::string> outputs;
+        for (const TargetSpec* t : selected) {
+            const ResolvedTarget& r = resolved[t->name];
+            if (!r.check && !outputs.insert(r.output).second) fail("目标 " + t->name + " 的输出与其他目标相同: " + r.output + note("两个目标会写入同一个文件，后一个会覆盖前一个", "为其中一个目标在 args 中设置不同的 -o"));
+        }
+
+        if (selected.size() > 1) {
+            // 多目标：每个目标在独立进程中构建，互不共享编译器状态。
+            for (const TargetSpec* t : selected) {
+                std::vector<std::string> childArgs{argv0, "build", t->name};
+                if (!configFile.empty()) childArgs.push_back("--config=" + configFile);
+                int rc = runProcess(childArgs);
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+
+        const TargetSpec* t = selected[0];
+        return buildTarget(project, *t, closures[t->name], resolved[t->name], base, argv0, cwd, compileOne);
+    } catch (const std::runtime_error& e) {
+        std::cerr << "错误: " << e.what() << "\n";
+        return 1;
+    }
+}
+
+void prepareDirectCompile(const std::string& entryFile, std::map<std::string, std::string>& packageRoots,
+                          std::string& projectRoot) {
+    std::string entryAbs = absolutePath(currentDirectory(), entryFile);
+    std::string dir = parentPath(entryAbs);
+    std::string root;
+    if (!findProjectRoot(dir, root)) {
+        projectRoot = "";   // 保持旧行为：项目根由 Helper 取入口所在目录
+        return;
+    }
+    ProjectConfig project = loadProjectConfig(root);
+    projectRoot = root;
+    for (const TargetSpec& t : project.targets) {
+        if (absolutePath(root, t.entry) != entryAbs) continue;
+        std::vector<const TargetSpec*> one{&t};
+        Closure closure = resolveClosures(project, one, false)[t.name];   // 直接编译：不写锁、不写快照
+        for (const auto& entry : closure) packageRoots[entry.first] = entry.second.snapshotDir;
+        break;
+    }
+}
+
+#endif // _WIN32
+
+} // namespace build

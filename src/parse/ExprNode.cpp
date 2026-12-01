@@ -165,6 +165,45 @@ std::string ArrayAccessExpr::toJsonString(int indent) const {
     return s;
 }
 
+BinaryExpr::BinaryExpr(Token* op, ExprNode* l, ExprNode* r) : opToken(op), left(l), right(r) {
+    if (auto* ap = dynamic_cast<ArrayAppendExpr*>(l)) {
+        if (op && op->tokenType == TokEnum::ASSIGN) ap->assignTarget = true;
+    }
+}
+
+ArrayAppendExpr::~ArrayAppendExpr() { delete array; }
+std::string ArrayAppendExpr::toString() const {
+    return "ArrayAppend(" + array->toString() + "[])";
+}
+std::string ArrayAppendExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s;
+    s += pad + "{\n";
+    s += padPlus + "\"type\": \"ArrayAppend\",\n";
+    s += padPlus + "\"array\": \n" + array->toJsonString(indent + JsonIdent) + "\n";
+    s += pad + "}";
+    return s;
+}
+
+ArraySliceExpr::~ArraySliceExpr() { delete array; delete lo; delete hi; }
+std::string ArraySliceExpr::toString() const {
+    return "ArraySlice(" + array->toString() + "[" + (lo ? lo->toString() : "") + ":" +
+           (hi ? hi->toString() : "") + "])";
+}
+std::string ArraySliceExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s;
+    s += pad + "{\n";
+    s += padPlus + "\"type\": \"ArraySlice\",\n";
+    s += padPlus + "\"array\": \n" + array->toJsonString(indent + JsonIdent) + ",\n";
+    s += padPlus + "\"lo\": \n" + (lo ? lo->toJsonString(indent + JsonIdent) : padPlus + "null") + ",\n";
+    s += padPlus + "\"hi\": \n" + (hi ? hi->toJsonString(indent + JsonIdent) : padPlus + "null") + "\n";
+    s += pad + "}";
+    return s;
+}
+
 // 成员访问表达式（如 obj.member 或 ptr->member）
 std::string MemberAccessExpr::toString() const {
     return "MemberAccess(" + object->toString() + opToken->value + memberName->value + ")";
@@ -261,7 +300,7 @@ std::string ArrayLiteralExpr::toJsonString(int indent) const {
     return s;
 }
 
-// new Object
+// new 对象表达式
 std::string NewExpr::toString() const {
     std::string elemStr;
     for (const auto& elem : arguments) {
@@ -337,7 +376,7 @@ std::string ExpressionStatement::toJsonString(int indent) const {
 std::string VarDeclarator::toString() const {
     std::string dimStr;
     for (const auto& dim : dimensions) {
-        dimStr += "[" + dim->toString() + "]";
+        dimStr += dim ? "[" + dim->toString() + "]" : "[]";
     }
     std::string initStr = initExpr ? " = " + initExpr->toString() : "";
     return "(" + type->value + ")" + name->value + dimStr + initStr;
@@ -357,7 +396,7 @@ std::string VarDeclarator::toJsonString(int indent) const {
     s += padPlus + "\"name\": \"" + name->value + "\",\n";
     s += padPlus + "\"dimensions\": [\n";
     for (size_t i = 0; i < dimensions.size(); ++i) {
-        s += dimensions[i]->toJsonString(indent + JsonIdent);
+        s += dimensions[i] ? dimensions[i]->toJsonString(indent + JsonIdent) : padPlus + "null";
         if (i + 1 < dimensions.size()) s += ",";
         s += "\n";
     }
@@ -429,6 +468,16 @@ std::string FunctionDeclaration::toString() const {
 }
 FunctionDeclaration::~FunctionDeclaration() {
     for (const auto& b : body) delete b;
+    for (ExprNode* a : baseInitArgs) delete a;
+}
+
+Type FunctionDeclaration::paramType(size_t index) const {
+    int dims = index < paramDims.size() ? paramDims[index] : 0;
+    return Type::fromToken(paramOrder[index].second, dims);
+}
+
+Type FunctionDeclaration::resultType() const {
+    return Type::fromToken(returnType, returnDims);
 }
 
 std::string FunctionDeclaration::toJsonString(int indent) const {
@@ -578,4 +627,208 @@ std::string DoWhileStatement::toJsonString(int indent) const {
     s += padPlus + "\"body\": \n" + body->toJsonString(indent + JsonIdent) + "\n";
     s += pad + "}";
     return s;
+}
+
+
+// for语句
+std::string ForStatement::toString() const {
+    std::string s = "for (";
+    if (isRange) {
+        s += rangeType->value + " " + rangeName->value + " : " + rangeExpr->toString();
+    } else {
+        for (size_t i = 0; i < init.size(); ++i) {
+            if (i) s += ", ";
+            s += init[i]->toString();
+        }
+        s += "; ";
+        if (condition) s += condition->toString();
+        s += "; ";
+        for (size_t i = 0; i < update.size(); ++i) {
+            if (i) s += ", ";
+            s += update[i]->toString();
+        }
+    }
+    return s + ") " + body->toString();
+}
+ForStatement::~ForStatement() {
+    for (auto e : init) delete e;
+    delete condition;
+    for (auto e : update) delete e;
+    delete rangeExpr;
+    delete body;
+}
+
+static std::string jsonList(const std::vector<ExprNode*>& list, int indent) {
+    std::string s = "[";
+    for (size_t i = 0; i < list.size(); ++i) {
+        s += "\n" + list[i]->toJsonString(indent);
+        if (i + 1 < list.size()) s += ",";
+    }
+    if (!list.empty()) s += "\n" + std::string(indent - JsonIdent, ' ');
+    return s + "]";
+}
+
+std::string ForStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s;
+    s += pad + "{\n";
+    s += padPlus + "\"type\": \"For\",\n";
+    if (isRange) {
+        s += padPlus + "\"range\": {\"varType\": \"" + rangeType->value + "\", \"var\": \"" + rangeName->value + "\"},\n";
+        s += padPlus + "\"iterable\": \n" + rangeExpr->toJsonString(indent + JsonIdent) + ",\n";
+    } else {
+        s += padPlus + "\"init\": " + jsonList(init, indent + 2 * JsonIdent) + ",\n";
+        s += padPlus + "\"condition\": ";
+        if (condition) s += "\n" + condition->toJsonString(indent + JsonIdent);
+        else s += "null";
+        s += ",\n";
+        s += padPlus + "\"update\": " + jsonList(update, indent + 2 * JsonIdent) + ",\n";
+    }
+    s += padPlus + "\"body\": \n" + body->toJsonString(indent + JsonIdent) + "\n";
+    s += pad + "}";
+    return s;
+}
+
+// break / continue 跳转语句
+bool JumpStatement::isBreak() const {
+    return token->tokenType == TokEnum::BREAK;
+}
+std::string JumpStatement::toString() const {
+    return isBreak() ? "break" : "continue";
+}
+std::string JumpStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    return pad + "{\"type\": \"" + (isBreak() ? "Break" : "Continue") + "\"}";
+}
+
+// ---------------------------------------------------------------------------
+// 异常、清理与协程
+// ---------------------------------------------------------------------------
+std::string ThrowStatement::toString() const {
+    return value ? "throw " + value->toString() + ";" : "throw;";
+}
+std::string ThrowStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s = pad + "{\n" + padPlus + "\"type\": \"Throw\"";
+    if (value) s += ",\n" + padPlus + "\"value\": \n" + value->toJsonString(indent + JsonIdent);
+    return s + "\n" + pad + "}";
+}
+ThrowStatement::~ThrowStatement() { delete value; }
+
+std::string DeferStatement::toString() const { return "defer " + body->toString(); }
+std::string DeferStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    return pad + "{\n" + padPlus + "\"type\": \"Defer\",\n" + padPlus + "\"body\": \n" +
+           body->toJsonString(indent + JsonIdent) + "\n" + pad + "}";
+}
+DeferStatement::~DeferStatement() { delete body; }
+
+std::string TryStatement::toString() const {
+    std::string s = "try " + body->toString();
+    for (const auto& c : catches) {
+        s += " catch (" + c.type->value + " " + c.name->value + ") " + c.body->toString();
+    }
+    return s;
+}
+std::string TryStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s = pad + "{\n" + padPlus + "\"type\": \"Try\",\n";
+    s += padPlus + "\"body\": \n" + body->toJsonString(indent + JsonIdent) + ",\n";
+    s += padPlus + "\"catches\": [";
+    for (size_t i = 0; i < catches.size(); ++i) {
+        const CatchClause& c = catches[i];
+        s += "\n" + padPlus + "{\"exception\": \"" + c.type->value + "\", \"var\": \"" + c.name->value +
+             "\", \"body\": \n" + c.body->toJsonString(indent + 2 * JsonIdent) + "}";
+        if (i + 1 < catches.size()) s += ",";
+    }
+    if (!catches.empty()) s += "\n" + padPlus;
+    return s + "]\n" + pad + "}";
+}
+TryStatement::~TryStatement() {
+    delete body;
+    for (auto& c : catches) { delete c.body; delete c.scope; delete c.var; }
+}
+
+std::string GoStatement::toString() const { return "go " + call->toString() + ";"; }
+std::string GoStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    return pad + "{\n" + padPlus + "\"type\": \"Go\",\n" + padPlus + "\"call\": \n" +
+           call->toJsonString(indent + JsonIdent) + "\n" + pad + "}";
+}
+GoStatement::~GoStatement() { delete call; }
+
+std::string AwaitExpr::toString() const { return "await " + call->toString(); }
+std::string AwaitExpr::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    return pad + "{\n" + padPlus + "\"type\": \"Await\",\n" + padPlus + "\"call\": \n" +
+           call->toJsonString(indent + JsonIdent) + "\n" + pad + "}";
+}
+AwaitExpr::~AwaitExpr() { delete call; }
+
+std::string AwaitGroupStatement::toString() const {
+    std::string s = "await";
+    if (canceller) s += " (" + canceller->toString() + ")";
+    s += " {";
+    for (const auto& e : entries) {
+        s += " ";
+        if (e.targetToken) s += e.targetToken->value + " = ";
+        s += "go " + e.call->toString() + ";";
+    }
+    return s + " }";
+}
+std::string AwaitGroupStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s = pad + "{\n" + padPlus + "\"type\": \"AwaitGroup\"";
+    if (canceller) {
+        s += ",\n" + padPlus + "\"canceller\": \n" + canceller->toJsonString(indent + JsonIdent);
+    }
+    s += ",\n" + padPlus + "\"entries\": [";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const AwaitEntry& e = entries[i];
+        s += "\n" + padPlus + "{";
+        if (e.targetToken) s += "\"target\": \"" + e.targetToken->value + "\", ";
+        s += "\"call\": \n" + e.call->toJsonString(indent + 2 * JsonIdent) + "}";
+        if (i + 1 < entries.size()) s += ",";
+    }
+    if (!entries.empty()) s += "\n" + padPlus;
+    return s + "]\n" + pad + "}";
+}
+AwaitGroupStatement::~AwaitGroupStatement() {
+    delete canceller;
+    for (auto& e : entries) {
+        delete e.target;
+        delete e.call;
+    }
+}
+
+std::string AtomicStatement::toString() const {
+    std::string s = "atomic (";
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (i) s += ", ";
+        s += targets[i]->toString();
+    }
+    return s + ") " + body->toString();
+}
+std::string AtomicStatement::toJsonString(int indent) const {
+    std::string pad(indent, ' ');
+    std::string padPlus(indent + JsonIdent, ' ');
+    std::string s = pad + "{\n" + padPlus + "\"type\": \"Atomic\",\n" + padPlus + "\"targets\": [";
+    for (size_t i = 0; i < targets.size(); ++i) {
+        s += "\n" + targets[i]->toJsonString(indent + 2 * JsonIdent);
+        if (i + 1 < targets.size()) s += ",";
+    }
+    if (!targets.empty()) s += "\n" + padPlus;
+    s += "],\n" + padPlus + "\"body\": \n" + body->toJsonString(indent + JsonIdent) + "\n" + pad + "}";
+    return s;
+}
+AtomicStatement::~AtomicStatement() {
+    for (auto* t : targets) delete t;
+    delete body;
 }

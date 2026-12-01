@@ -1,0 +1,2 @@
+class P { public P(int a) { } public P(int b) { } }
+int main() { return 0; }

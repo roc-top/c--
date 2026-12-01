@@ -1,0 +1,63 @@
+import @std.io;
+import @std.file;
+int main() {
+    // 大文件 + 长行 + 很多小分配
+    string chunk = "0123456789abcdefghij";
+    Stream w = open("big.txt", "w");
+    for (int i = 0; i < 20000; i++) {
+        w.write(chunk);
+        if (i % 1000 == 999) { w.write("\n"); }
+    }
+    w.close();
+    w.close();
+    Stream r = open("big.txt", "r");
+    int lines = 0;
+    int total = 0;
+    while (!r.eof()) {
+        string l = r.readLine();
+        lines++;
+        total += l.length;
+    }
+    r.close();
+    println("lines " ~ lines ~ " total " ~ total);
+    string all = readFile("big.txt");
+    println("all " ~ all.length);
+    // 分块读取，块边界落在多字节字符中间
+    writeFile("u.txt", "αβγδε你好世界");
+    Stream u = open("u.txt", "r");
+    string acc = "";
+    int chunks = 0;
+    while (!u.eof()) {
+        acc ~= u.read(3);
+        chunks++;
+    }
+    u.close();
+    println("chunks " ~ chunks ~ " " ~ (acc == "αβγδε你好世界"));
+    // 关闭后使用
+    try {
+        u.readLine();
+    } catch (IOError e) {
+        println("closed: " ~ e.message);
+    }
+    // 追加与读写模式
+    appendFile("u.txt", "!");
+    Stream rw = open("u.txt", "r+");
+    println("first " ~ rw.read(2));
+    rw.write("XY");
+    rw.seek(0);
+    println("now " ~ rw.readAll());
+    rw.close();
+    remove("u.txt");
+    remove("big.txt");
+    try {
+        remove("big.txt");
+    } catch (IOError e) {
+        println("remove: " ~ e.message ~ " " ~ e.code);
+    }
+    try {
+        Stream bad = open("x.txt", "zz");
+    } catch (RuntimeError e) {
+        println("mode: " ~ e.message);
+    }
+    return 0;
+}

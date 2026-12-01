@@ -1,0 +1,16 @@
+Dispatch bottleneck diagnostic, 300000 empty tasks, O2, runtime source unchanged.
+Separate temporary header variants only; native handoff support is intentionally
+broken by bounded-M variant, so it is not a proposed production patch.
+Current 8P runs: 1022842/s (16 M,14073 steals),1215210/s (10 M,16146 steals).
+Round-robin host-placement variant:989987/s (11 M,1564 steals),1092343/s (9 M,796 steals).
+M<=P diagnostic:1200004/s,1222641/s (8 M,16096/16417 steals).
+Raw allocate_shared<Task> using BlockPool:362.3 ns/task.
+Submission with single consumer deliberately blocked:501.8 ns/task.
+Timings include memory setup/cache effects and are not disjoint components.
+Conclusions: allocation/initialization is substantial; producer submission is
+limited even without execution. More even placement reduces stealing but does
+not improve throughput here. Unnecessary extra Ms are a measurable candidate;
+blindly disabling extra Ms would break native blocking handoff. Need distinguish
+reserved searching workers from active workers, rather than use a hard M=P cap.
+Global per-task busy/search/retired/stat RMWs remain candidates without sampled
+attribution. No lock-profiler percentages or CPU-isolated claims are made.

@@ -1,0 +1,14 @@
+import @std.io;
+import @std.file;
+int main() {
+    string path="report.txt";
+    string original="你好，C--！";
+    Stream file=open(path,"w+");
+    defer file.close();
+    file.write(original);
+    file.seek(0);
+    string back=file.readAll();
+    file.close();
+    remove(path);
+    return back==original ? 0 : 1;
+}

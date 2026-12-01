@@ -1,0 +1,11 @@
+Throughput optimization, one million tasks, -O2 C++14.
+Immediate old-header control (saved before edits): P1 60775 tasks/s, 16.4542s.
+Optimized P1 repeated: 863700,874992,892197 tasks/s (1.1578,1.1429,1.1208s).
+Optimized initial P1 1193975/s; initial P8 1087966/s.
+Later P4 1008488/s; P8 989763/s. Compilations/tests overlapped some timings;
+these are diagnostic observations, not isolated benchmark claims.
+Changes: avoid scheduler mutex on empty pinned queue using atomic count; avoid
+scheduler mutex on unbound task execution using atomic owner; publication checks
+atomic idle-P count before taking scheduler mutex. Publish/park fence remains.
+All 23 runtime cases passed 30 repeats. Tests and timing logs are not a full
+lock profile; no exclusive causal percentage is assigned to individual locks.

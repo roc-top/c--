@@ -1,0 +1,73 @@
+class Box {
+    public int value;
+}
+class Counter {
+    public int base;
+    public int add(int x) {
+        return this.base + x;
+    }
+}
+int sum(int a, int b) {
+    return a + b;
+}
+string greet(string who) {
+    return "hi " ~ who;
+}
+double half(double x) {
+    return x / 2;
+}
+int fail(int n) {
+    if (n > 0) {
+        throw new RuntimeError("task failed " ~ n);
+    }
+    return n;
+}
+void fill(Box b, int v) {
+    int acc = 0;
+    for (int i = 0; i < 100000; i++) {
+        acc += i % 3;
+    }
+    b.value = v + acc - acc;
+}
+void late() {
+    int acc = 0;
+    for (int i = 0; i < 200000; i++) {
+        acc += i % 7;
+    }
+    println("bg done");
+}
+int main() {
+    println("sum " ~ await sum(1, 2));
+    println(await greet("bob"));
+    println("half " ~ await half(5));
+    Counter c = new Counter();
+    c.base = 100;
+    println("method " ~ await c.add(5));
+    try {
+        int r = await fail(3);
+        println("unreached " ~ r);
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+    println("ok " ~ await fail(0));
+    Box b = new Box();
+    await fill(b, 33);
+    println("fill " ~ b.value);
+    int total = 0;
+    for (int i = 0; i < 300; i++) {
+        total += await sum(i, 1);
+    }
+    println("total " ~ total);
+    int len = 0;
+    for (int i = 0; i < 2000; i++) {
+        string s = await greet("x" ~ i);
+        len += s.length;
+    }
+    println("len " ~ len);
+    Box g1 = new Box();
+    Box g2 = new Box();
+    go fill(g1, 1);
+    go fill(g2, 2);
+    await late();
+    return 0;
+}

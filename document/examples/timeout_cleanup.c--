@@ -1,0 +1,10 @@
+import @std.io;
+import @std.task;
+import @std.exception;
+void work() {defer println("cleanup");sleep(5000);}
+int main() {
+    Canceller canceller=Canceller::withTimeout(100);
+    try {await(canceller) {go work();}return 1;}
+    catch(TimeoutError error) {println("timeout");}
+    return 0;
+}

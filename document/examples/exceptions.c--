@@ -1,0 +1,10 @@
+import @std.io;
+import @std.exception;
+int main() {
+    try {
+        defer println("first");
+        defer println("second");
+        throw new Exception("failure");
+    } catch(Exception error) {println(error.message);}
+    return 0;
+}

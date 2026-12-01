@@ -1,0 +1,2 @@
+import modules.imp_math as m;
+int main() { m.Singleton s = new m.Singleton(); return 0; }

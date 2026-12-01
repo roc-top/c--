@@ -1,0 +1,43 @@
+import @std.text;
+
+string tryDecode(char b[]) {
+    try {
+        return "ok:" ~ b.decodeUTF8();
+    } catch (RuntimeError e) {
+        return "err";
+    }
+}
+
+int main() {
+    string s = "a你😀é";
+    char bytes[] = s.encodeUTF8();
+    println("encode " ~ bytes.length ~ " " ~ (bytes.decodeUTF8() == s));
+    bytes[0] = (char)0x41;
+    println("copy " ~ bytes.decodeUTF8() ~ " " ~ s);
+
+    char nul[] = {0x61, 0x00, 0x62};
+    string withNul = nul.decodeUTF8();
+    println("nul " ~ withNul.length ~ " " ~ withNul.encodeUTF8().length);
+
+    char cont[] = {0x61, 0x80, 0x62};
+    println(tryDecode(cont) ~ " " ~ cont.decodeUTF8Ignore());
+    char over[] = {0xC0, 0x80, 0x63};
+    println(tryDecode(over) ~ " " ~ over.decodeUTF8Ignore());
+    char surr[] = {0xED, 0xA0, 0x80, 0x64};
+    println(tryDecode(surr) ~ " " ~ surr.decodeUTF8Ignore());
+    char big[] = {0xF4, 0x90, 0x80, 0x80, 0x65};
+    println(tryDecode(big) ~ " " ~ big.decodeUTF8Ignore());
+    char cut[] = {0x66, 0xE4, 0xBD};
+    println(tryDecode(cut) ~ " " ~ cut.decodeUTF8Ignore());
+    char good[] = {0xE4, 0xBD, 0xA0, 0x67};
+    println(tryDecode(good));
+
+    char empty[] = {};
+    println("empty [" ~ empty.decodeUTF8() ~ "] " ~ "".encodeUTF8().length);
+
+    string composed = "caf\u00E9 \uAC01";
+    string decomposed = "cafe\u0301 \u1100\u1161\u11A8";
+    println("nfc " ~ (composed == decomposed) ~ " " ~ (composed == decomposed.normalizeNFC()) ~ " " ~ decomposed.length ~ " " ~ decomposed.normalizeNFC().length);
+    println("same " ~ ("plain".normalizeNFC() == "plain") ~ " " ~ "".normalizeNFC().length);
+    return 0;
+}

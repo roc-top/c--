@@ -1,0 +1,2 @@
+import @std.nothing;
+int main() { return 0; }

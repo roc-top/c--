@@ -1,0 +1,9 @@
+class Base {
+    protected int secret;
+}
+class Other {
+    public int read(Base b) { return b.secret; }
+}
+int main() {
+    return 0;
+}

@@ -1,0 +1,7 @@
+class Base {
+    public Base(int n) {}
+}
+class Child : Base {
+    public Child() {}
+}
+int main() { return 0; }

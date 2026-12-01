@@ -1,0 +1,22 @@
+0
+add 22
+sub 12
+mul 85
+div 3
+mod 2
+neg -3
+negmod -2
+div0 0
+mod0 0
+minneg -2147483648
+big -9223372036854775808
+bigdiv -9223372036854775808
+shl 1024
+shr -128
+u 205032704
+udiv 1333333333
+wrap 4
+swrap -128
+bits 21
+not -18
+bool true

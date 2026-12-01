@@ -1,0 +1,10 @@
+0
+name?
+hello world
+1: [first]
+2: []
+3: [third 你好]
+4: [last without newline]
+lines 4 bytes 37
+again [] true
+via stream

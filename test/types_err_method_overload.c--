@@ -1,0 +1,2 @@
+class C { public int f(int a) { return a; } public int f(string s) { return 1; } }
+int main() { return 0; }

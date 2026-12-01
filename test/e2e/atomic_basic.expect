@@ -1,0 +1,9 @@
+0
+scalars 7 17
+counter 12 107
+arrays 13 33
+caught abort-atomic val=88
+after-throw 89
+loop-exit 30
+null-target
+aliased-path-blocked

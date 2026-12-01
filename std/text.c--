@@ -1,0 +1,40 @@
+// @std.text：字符串与字节数组之间的转换，以及 Unicode 规范化。
+//
+// 每个函数也可以写成方法形式：
+//   char bytes[] = text.encodeUTF8();
+//   string decoded = bytes.decodeUTF8();
+//   string ignored = bytes.decodeUTF8Ignore();
+//   string normalized = text.normalizeNFC();
+//
+// 解码和规范化得到的内部零字节会保留。
+
+// 把文本编码为 UTF-8 字节数组。结果是新的可修改数组，改它不影响原字符串。
+public char[] encodeUTF8(string text) {
+    int64 count = __text_byte_length(text);
+    char bytes[] = {};
+    int64 i = 0;
+    while (i < count) {
+        bytes[] = (char)__text_byte_at(text, i);
+        i = i + 1;
+    }
+    return bytes;
+}
+
+// 严格解码：遇到非法 UTF-8(含过长编码、代理项、超出 U+10FFFF、被截断的序列)抛 RuntimeError。
+public string decodeUTF8(char bytes[]) {
+    int64 bad = __text_check(bytes);
+    if (bad >= 0) {
+        throw new RuntimeError("decodeUTF8: 第 " ~ bad ~ " 个字节开始不是合法的 UTF-8");
+    }
+    return __text_decode(bytes, 0);
+}
+
+// 宽松解码：跳过非法字节，保留其余有效文本。
+public string decodeUTF8Ignore(char bytes[]) {
+    return __text_decode(bytes, 1);
+}
+
+// 返回规范组合形式(NFC)的新字符串，不改变输入。
+public string normalizeNFC(string text) {
+    return __text_nfc(text);
+}

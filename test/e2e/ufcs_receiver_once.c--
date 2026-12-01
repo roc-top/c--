@@ -1,0 +1,9 @@
+int sq(int x) { return x * x; }
+int add(int x, int y) { return x + y; }
+int calls = 0;
+int recv() { calls++; return 3; }
+int main() {
+    println("r " ~ recv().sq() ~ " calls " ~ calls);
+    println("chain " ~ (2).sq().add(3).sq() ~ " calls " ~ calls);
+    return 0;
+}

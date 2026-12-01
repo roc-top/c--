@@ -1,0 +1,10 @@
+class Box {
+    public int n;
+}
+int main() {
+    Box b = new Box();
+    atomic (b) {
+        b.n = 1;
+    }
+    return 0;
+}

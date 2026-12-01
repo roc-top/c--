@@ -1,0 +1,14 @@
+0
+d 10
+f 2.5
+sum 12.5
+half 5
+trunc 25
+nan eq false
+nan ne true
+nan lt false
+lt true
+ge true
+neg -2.5
+u64 1.8446744073709552e+19
+widen 0.10000000149011612

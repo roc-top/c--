@@ -1,0 +1,2 @@
+class P { public P(int a, int64 b) { } public P(int64 a, int b) { } }
+int main() { int x = 1; int y = 2; P p = new P(x, y); return 0; }

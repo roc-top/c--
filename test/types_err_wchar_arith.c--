@@ -1,0 +1,4 @@
+int main() {
+    wchar w = '中';
+    return w + 1;
+}

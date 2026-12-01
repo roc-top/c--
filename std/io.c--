@@ -1,0 +1,195 @@
+// @std.io：字节流与标准输入输出。
+//
+// 句柄由运行时管理；文件和标准流共用同一个 Stream 类型。读文本时按严格的 UTF-8 解码，
+// 读到非法字节抛出 IOError。等待输入时只挂起当前任务，其他任务继续运行，任务被取消时
+// 在等待处展开，不会变成 IOError。
+//
+// 用法：
+//   import @std.io;
+//   Stream f = open("report.txt", "w");
+//   defer f.close();
+//   f.writeLine("你好");
+//
+// print / println 是编译器内建函数，不需要导入。
+
+// 所有 IO 失败都抛这个异常。code 是系统错误码(errno)，message 里有文字说明。
+public class IOError : RuntimeError {
+    public int64 code;
+}
+
+// 抛出带原因的 IOError。result 是运行时返回的负数错误码。
+void fail(string what, int64 result) {
+    IOError error = new IOError(what ~ ": " ~ __io_strerror(result));
+    error.code = 0 - result;
+    throw error;
+}
+
+public class Stream {
+    public int64 handle;
+    public bool closed;
+
+    // 读一行，去掉行尾的换行(\n 或 \r\n)。到达末尾时返回空字符串；
+    // 要区分空行和结尾，用 eof()。
+    public string readLine() {
+        int64 result = __io_read_line(this.handle);
+        if (result < 0) {
+            fail("读取失败", result);
+        }
+        if (result == 0) {
+            return "";
+        }
+        return __io_take(this.handle);
+    }
+
+    // 读到末尾，返回全部内容。
+    public string readAll() {
+        int64 result = __io_read_all(this.handle);
+        if (result < 0) {
+            fail("读取失败", result);
+        }
+        return __io_take(this.handle);
+    }
+
+    // 最多读 count 个字节，为了不切断字符，可能多读几个字节补全最后一个字符。
+    // 到达末尾时返回空字符串。
+    public string read(int64 count) {
+        if (count <= 0) {
+            throw new RuntimeError("read: count 必须大于 0");
+        }
+        int64 result = __io_read(this.handle, count);
+        if (result < 0) {
+            fail("读取失败", result);
+        }
+        if (result == 0) {
+            return "";
+        }
+        return __io_take(this.handle);
+    }
+
+    // 是否已经没有更多数据。缓冲为空时会等待下一次读取的结果。
+    public bool eof() {
+        int64 result = __io_eof(this.handle);
+        if (result < 0) {
+            fail("读取失败", result);
+        }
+        return result == 1;
+    }
+
+    // 完整写入文本，返回写入的字节数。
+    public int64 write(string text) {
+        int64 result = __io_write(this.handle, text);
+        if (result < 0) {
+            fail("写入失败", result);
+        }
+        return result;
+    }
+
+    // 写入文本和一个换行。
+    public int64 writeLine(string text) {
+        int64 first = this.write(text);
+        int64 second = this.write("\n");
+        return first + second;
+    }
+
+    public void flush() {
+        int64 result = __io_flush(this.handle);
+        if (result < 0) {
+            fail("刷新失败", result);
+        }
+    }
+
+    // 定位到绝对字节位置并清除 eof；返回新位置。
+    public int64 seek(int64 position) {
+        int64 result = __io_seek(this.handle, position, 0);
+        if (result < 0) {
+            fail("定位失败", result);
+        }
+        return result;
+    }
+
+    // 当前字节位置。
+    public int64 position() {
+        int64 result = __io_seek(this.handle, 0, 1);
+        if (result < 0) {
+            fail("定位失败", result);
+        }
+        return result;
+    }
+
+    // 总字节数，不改变当前位置。只对普通文件有效。
+    public int64 size() {
+        int64 here = this.position();
+        int64 end = __io_seek(this.handle, 0, 2);
+        if (end < 0) {
+            fail("定位失败", end);
+        }
+        this.seek(here);
+        return end;
+    }
+
+    // 可以重复调用。标准输入输出不会真的被关闭。
+    public void close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        int64 result = __io_close(this.handle);
+        if (result < 0) {
+            fail("关闭失败", result);
+        }
+    }
+}
+
+Stream standard(int64 handle) {
+    Stream stream = new Stream();
+    stream.handle = handle;
+    return stream;
+}
+
+public Stream stdin() {
+    return standard(0);
+}
+
+public Stream stdout() {
+    return standard(1);
+}
+
+public Stream stderr() {
+    return standard(2);
+}
+
+// mode：r 只读，w 覆盖写，a 追加，带 + 表示同时可读写。打开失败抛 IOError。
+public Stream open(string path, string mode) {
+    int64 result = __io_open(path, mode);
+    if (result < 0) {
+        fail("无法打开 " ~ path, result);
+    }
+    return standard(result);
+}
+
+// ---- 标准输入输出的快捷函数 ----
+
+// 从标准输入读一行；到达末尾返回空字符串，用 inputEnded() 区分。
+public string readLine() {
+    return stdin().readLine();
+}
+
+public string readAll() {
+    return stdin().readAll();
+}
+
+public bool inputEnded() {
+    return stdin().eof();
+}
+
+public void eprint(string text) {
+    stderr().write(text);
+}
+
+public void eprintln(string text) {
+    stderr().writeLine(text);
+}
+
+public void flush() {
+    stdout().flush();
+}

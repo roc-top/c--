@@ -1,0 +1,20 @@
+// @std.task：协作任务控制、休眠与取消器。
+//
+// 取消器最多绑定一次 `await (c) { ... }`；超时从绑定进入该块时按单调时钟起算。
+
+import @std.time;
+
+public class Canceller {
+    int64 _state;
+    uint64 _timeout;
+
+    public static Canceller withTimeout(uint milliseconds) {
+        Canceller c = new Canceller();
+        c._timeout = (uint64)milliseconds + 1;
+        return c;
+    }
+
+    public void cancel() {
+        __task_cancel(this);
+    }
+}

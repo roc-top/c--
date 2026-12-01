@@ -1,0 +1,7 @@
+class Thing {
+    public static int Thing() { return 1; }
+}
+int main() {
+    Thing t = new Thing();
+    return 0;
+}

@@ -1,0 +1,10 @@
+int main() {
+    try {
+        throw new RuntimeError("x");
+    } catch (Exception e) {
+        println(e.message);
+    } catch (RuntimeError e) {
+        println(e.message);
+    }
+    return 0;
+}

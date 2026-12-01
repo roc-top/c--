@@ -1,0 +1,17 @@
+import modules.imp_math {calc, PI as π, hour, Counter, idOf};
+import modules.imp_strings;
+import modules.imp_derived;
+import modules.imp_base {baseValue as bv};
+import modules.imp_base {base as b0};
+import @std.io;
+
+int mine = top + 1;
+
+int main() {
+    Counter c = new Counter(4);
+    Counter d = new Counter();
+    println("r " ~ calc(1) ~ " " ~ π ~ " " ~ hour ~ " " ~ c.next() ~ " " ~ d.next() ~ " " ~ idOf());
+    println(describe(1) ~ " " ~ sh(5));
+    println("" ~ derived ~ " " ~ top ~ " " ~ mine ~ " " ~ bv() ~ " " ~ b0);
+    return 0;
+}

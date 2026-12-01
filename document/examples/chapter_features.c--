@@ -1,0 +1,20 @@
+import @std.exception;
+int total;
+void increment() {atomic(total) {total++;}}
+class Point {
+    public int x;
+    public Point() {}
+    public Point(int n) {x=n;}
+}
+int main() {
+    Point p=new Point(7);
+    string original="甲😀乙";
+    string changed=original;
+    // 字符串下标只读：用切片和拼接构造新值。
+    changed=original[0:1] ~ "中" ~ original[2:];
+    await {go increment();go increment();go increment();}
+    int cleaned;
+    try {defer {cleaned=1;}throw new Exception("test");}
+    catch(Exception e) {}
+    return p.x==7 && original=="甲😀乙" && changed=="甲中乙" && total==3 && cleaned==1 ? 0 : 1;
+}

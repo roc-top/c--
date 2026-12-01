@@ -1,0 +1,19 @@
+// Elf.h：ELF 目标文件写入器的声明
+// ELF64 可重定位目标文件写入器，支持 x86-64 与 AArch64。
+#ifndef backend_obj_Elf_h
+#define backend_obj_Elf_h
+
+#include <cstdint>
+#include <vector>
+
+#include "Object.h"
+
+namespace backend {
+namespace obj {
+
+std::vector<uint8_t> writeElf(const Object& object, Arch arch);
+
+} // 结束 obj 命名空间
+} // 结束 backend 命名空间
+
+#endif // backend_obj_Elf_h

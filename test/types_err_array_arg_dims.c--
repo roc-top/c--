@@ -1,0 +1,5 @@
+int total(int xs[]) { return 0; }
+int main() {
+    int m[][];
+    return total(m);
+}

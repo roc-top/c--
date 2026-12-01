@@ -1,0 +1,52 @@
+Current runtime stress evaluation, 2026-11-30
+Release build: /tmp/cminus-perf-current; stress binaries compiled -O2 C++14.
+Environment x86_64, CPU topology/quota not established. No runtime source changed.
+
+Million host-submitted tasks (shared counter):
+P=1 1436367/s; P=2 705036/s; P=4 529822/s; P=8 403980/s.
+Independent idle reference stores:
+threads=1 56185536/s; 2 107818322/s; 4 208203694/s; 8 284022667/s.
+Control without shared task-body counter:
+P=1 1269997 tasks/s; P=8 324226 tasks/s.
+Million live objects: collect 22.234, 23.756, 20.932 ms.
+Million dead objects: collect 48.147 ms, zero objects remaining.
+
+Previous recorded results: tasks P1 879709/s, P8 502608/s;
+stores 1 thread 101378412/s, 8 threads 13208709/s;
+live collection 18.100-18.772 ms; dead collection 76.070 ms.
+Comparisons are indicative: different runs, not controlled hardware isolation.
+
+CTest: 24/24 passed in initial run. Repeat-until-fail:100 on await_race,
+cross_scheduler, shutdown: await_race and shutdown completed 100 passes each;
+cross_scheduler timed out on first repeat at 5.01 seconds. Do not describe as
+fully stable. CTest also printed /bin/ps permission denied during timeout
+handling; the timeout is observed but no debugger trace establishes its cause.
+
+Code findings:
+- Idle store now uses per-thread padded active counts plus atomic reference
+  exchange, removing heap-lock contention in idle phase. Parallel stores scale;
+  single-thread cost increases because every store has two counter RMWs plus
+  atomic slot exchange and gate checks.
+- Scheduler P queues now have independent locks. Remaining shared paths include
+  liveMutex on submit/unlink, busy counter twice per task, shared statistics and
+  host round-robin submitCursor. Stealing locks two queues and scans P list;
+  spinLocal spends up to 50us watching only its own inbox before stealing.
+  These are code-derived bottleneck candidates, not sampled attribution.
+  Removing the task-body shared counter does not restore scaling.
+- collect still holds heap SpinLock across tracing and sweeping, except begin's
+  mutator handshake. Active-mark stores, allocation, scanners serialize.
+  Full collection duration is not a measured maximum mutator pause percentile.
+- sweep budget now counts inspected slots (fixed). Fully empty spans are now
+  returned via releaseEmptySpans (fixed); RSS was not measured.
+- Atomic release now uses owner and target indexes (fixed full-table normal
+  release). Acquire with pending requests still scans waiting vector under one
+  spin lock; vectors shift on removal. Small-case microbench cannot establish
+  large waiter-set scalability.
+- runtime_bench has stale annotations: idle reference store is no longer on the
+  heap lock. Ranking unlike-sized operations is not bottleneck attribution.
+
+Recommended order: reproduce cross-scheduler timeout with instrumentation;
+measure submit/unlink and shared-counter contention, then batch/shard live-task
+registration and reduce global RMWs; benchmark concurrent allocation/active GC
+before designing P-local caches and parallel marking. Add timer/atomic waiter
+scaling, RSS and latency percentiles for a broader capacity claim.

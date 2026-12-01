@@ -1,0 +1,4 @@
+int main() {
+    int n = 1 << 32;
+    return n;
+}

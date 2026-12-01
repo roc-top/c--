@@ -1,0 +1,16 @@
+public const Singleton singleton = new Singleton();
+public const int min = 60;
+public const int hour = 60 * min;
+public const int day = 24 * hour;
+public int PI = 3;
+int hidden = 7;
+private class Singleton { public int id = 42; }
+public int calc(int x) { return helper(x) * 2; }
+int helper(int x) { return x + hidden; }
+public int idOf() { return singleton.id; }
+public class Counter {
+    public int n;
+    public Counter(int s) { this.n = s; }
+    public Counter() { this.n = 100; }
+    public int next() { this.n++; return this.n; }
+}

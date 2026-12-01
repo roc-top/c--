@@ -1,0 +1,13 @@
+Run with: python3 test/runtime_suite.py --build /tmp/cminus-complete-suite --repeat 30
+Runtime sources were not modified in this test pass.
+Initial CTest: 27/28 passed; await_cancel_boundary timed out after 5 seconds.
+Repeated runtime tests: all cases except await_cancel_boundary completed 30
+passes. The boundary case timed out again. This is an unexpected failure, not
+an expected-failure test. See ctest.log, repeat.log and summary.json.
+The test leaves a dependency sleeping for an hour, repeatedly submits a waiter
+and immediately cancels and joins it. Cancelling a waiter must not wait for its
+dependency. The timeout is consistent with the missing cancelled recheck in
+suspendAwait; no debugger trace was captured to prove unique attribution.
+Million tasks and million-object GC completed; GC growth/budget boundary probes
+passed. Tests cover implemented APIs, not all design requirements. No claim of
+exhaustive concurrency interleaving, RSS ceiling or race-sanitizer cleanliness.

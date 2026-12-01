@@ -1,0 +1,2 @@
+int total(int[] xs[]) { return 0; }
+int main() { return 0; }

@@ -1,0 +1,22 @@
+double zero() { return 0.0; }
+int main() {
+    double z = zero();
+    double r = 1.0 / z;
+    double n = 0.0 / z;
+    println("r " ~ r ~ " " ~ n ~ " " ~ (r == n));
+    double c = 1.0 / 0.0;
+    println("c " ~ c ~ " " ~ (-5.5 / z));
+    float f = 1.0;
+    float fz = 0.0;
+    println("f " ~ (f / fz));
+    int i = 3;
+    double d2 = i / z;
+    println("i " ~ d2);
+    double acc = 8.0;
+    acc /= z;
+    println("acc " ~ acc);
+    double ok = 9.0;
+    ok /= 2.0;
+    println("ok " ~ ok ~ " " ~ (7.5 / 2.5));
+    return 0;
+}

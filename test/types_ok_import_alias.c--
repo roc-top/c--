@@ -1,0 +1,4 @@
+import modules.imp_math as m;
+import modules.imp_other as o;
+import modules.imp_other {Pair as P, make as mk};
+int main() { int a = m.calc(1) + o.calc(2) + m.PI; m.Counter c = new m.Counter(1); o.Pair p = mk(1, 2); P q = p; return a - a + q.sum() - 3; }

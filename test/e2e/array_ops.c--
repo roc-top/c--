@@ -1,0 +1,55 @@
+class Box { public int v; }
+int main() {
+    int a[3] = {1, 2, 3};
+    int b[2] = {4, 5};
+    int c[5] = a ~ b;
+    println("concat " ~ c.length ~ " " ~ c[0] ~ c[2] ~ c[3] ~ c[4]);
+    int d[3] = a.dup();
+    d[0] = 99;
+    println("dup " ~ a[0] ~ " " ~ d[0] ~ " " ~ d.length);
+    int e[8] = a ~ b ~ a;
+    println("chain " ~ e.length ~ " " ~ e[7]);
+    int f[3] = a;
+    f[1] = 20;
+    println("alias " ~ a[1]);
+    f ~= b;
+    println("append " ~ f.length ~ " " ~ f[4] ~ " alias unchanged " ~ a.length ~ " " ~ a[1]);
+    string s[2] = {"left", "right"};
+    string t[1] = {"mid"};
+    string u[3] = s ~ t;
+    println(u[0] ~ " " ~ u[1] ~ " " ~ u[2]);
+    string v[2] = s.dup();
+    println(v[1] ~ " " ~ v.length);
+    double x[2] = {1.5, 2.5};
+    double y[4] = x ~ x.dup();
+    println("double " ~ y[3] ~ " " ~ y.length);
+    Box boxes[2] = {new Box(), new Box()};
+    boxes[0].v = 1;
+    Box more[2] = boxes.dup();
+    more[0].v = 7;
+    println("shared box " ~ boxes[0].v);
+    Box joined[4] = boxes ~ more;
+    joined[3].v = 8;
+    println("joined " ~ boxes[1].v ~ " " ~ joined.length);
+    int m[2][2] = {{1, 2}, {3, 4}};
+    int n[2][2] = m.dup();
+    n[0][0] = 10;
+    println("rows shared " ~ m[0][0]);
+    string text = "hello";
+    string copy = text.dup();
+    println(copy ~ " " ~ (copy == text) ~ " " ~ copy.length);
+    string blank;
+    string blank2 = blank.dup();
+    println("blank " ~ blank2.length);
+    for (int i = 0; i < 2000; i++) {
+        int big[50] = {1};
+        int other[50] = big ~ big;
+        string pieces[2] = {"p" ~ i, "q" ~ i};
+        string again[4] = pieces ~ pieces.dup();
+        if (i == 1999) { println("stress " ~ other.length ~ " " ~ again[3]); }
+    }
+    int missing[2];
+    int g[2] = missing.dup();
+    println("ok");
+    return 0;
+}

@@ -1,0 +1,342 @@
+// @std.net：TCP 与 UDP 字节接口。
+//
+// 数据以 char[] 传递；文本请用 @std.text 的 encodeUTF8 / decodeUTF8 转换。
+// TCP 没有消息边界，read 允许短读，空数组表示对端已关闭写入。UDP 保留报文边界，没有 EOF。
+//
+// 期限参数是 @std.time 的 monotonicMilliseconds() 返回的绝对时间点；传入负数清除期限。
+// 等待期间只挂起当前任务。失败抛出 RuntimeError，期限到达抛出 TimeoutError，
+// 任务被取消时在等待处展开。
+//
+// 用法：
+//   import @std.net;
+//   TcpListener server = TcpListener::listen("127.0.0.1", 0);
+//   defer server.close();
+//   int64 port = server.localPort();
+
+// ---- 公共辅助 ----
+
+void checkDeadline(int64 milliseconds) {
+    if (milliseconds < 0) {
+        throw new RuntimeError("期限不能为负数；清除期限请使用 clearReadDeadline 或 clearWriteDeadline");
+    }
+}
+
+void checkPort(int64 port) {
+    if (port < 0 || port > 65535) {
+        throw new RuntimeError("端口超出范围: " ~ port);
+    }
+}
+
+// ---- TCP 网络接口 ----
+
+// 已连接的 TCP 流。
+public class TcpStream {
+    public int64 handle;
+    public bool closed;
+
+    // 主动连接。主机可以是数字 IP 或域名，依次尝试解析结果。连接过程不带期限，可被取消。
+    public static TcpStream connect(string host, int64 port) {
+        checkPort(port);
+        TcpStream stream = new TcpStream();
+        stream.handle = __net_tcp_connect(host, port);
+        return stream;
+    }
+
+    // 最多读取 count 字节，允许短读。返回空数组表示对端已关闭写入。count 为 0 时立即返回空数组。
+    public char[] read(int64 count) {
+        if (count < 0) {
+            throw new RuntimeError("read: count 不能为负数");
+        }
+        return __net_tcp_read(this.handle, count);
+    }
+
+    // 读满 count 字节。对端在此之前关闭，抛出 RuntimeError；已读内容不回滚，连接不再可用于同步读取。
+    public char[] readExactly(int64 count) {
+        if (count < 0) {
+            throw new RuntimeError("readExactly: count 不能为负数");
+        }
+        char out[] = {};
+        while (out.length < count) {
+            char chunk[] = __net_tcp_read(this.handle, count - out.length);
+            if (chunk.length == 0) {
+                throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端只发送了 " ~ out.length ~ " 字节后关闭");
+            }
+            out = out ~ chunk;
+        }
+        return out;
+    }
+
+    // 写满为止，返回写入的字节数。返回不代表对端应用已收到数据。
+    public int64 writeAll(char bytes[]) {
+        return __net_tcp_write(this.handle, bytes);
+    }
+
+    // 关闭发送方向（对端读到 EOF），仍可继续读取。
+    public void closeWrite() {
+        __net_tcp_close_write(this.handle);
+    }
+
+    // 关闭连接。可以重复调用。
+    public void close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        __net_close(this.handle);
+    }
+
+    // 读取的绝对期限。到达后挂起的读抛出 TimeoutError，连接仍可使用。
+    public void setReadDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 0, milliseconds);
+    }
+
+    // 写入的绝对期限。
+    public void setWriteDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 1, milliseconds);
+    }
+
+    // 同时设置读与写的绝对期限。
+    public void setDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 0, milliseconds);
+        __net_set_deadline(this.handle, 1, milliseconds);
+    }
+
+    public void clearReadDeadline() {
+        __net_set_deadline(this.handle, 0, -1);
+    }
+
+    public void clearWriteDeadline() {
+        __net_set_deadline(this.handle, 1, -1);
+    }
+
+    // 本端端口。
+    public int64 localPort() {
+        return __net_local_port(this.handle);
+    }
+
+    // 对端地址，格式为 "IP:端口"，IPv6 为 "[IP]:端口"。
+    public string remoteAddress() {
+        return __net_remote_address(this.handle);
+    }
+}
+
+// 监听中的 TCP 套接字。
+public class TcpListener {
+    public int64 handle;
+    public bool closed;
+
+    // 绑定并监听。address 为空时绑定通配地址；端口 0 由系统分配，用 localPort() 查询。
+    public static TcpListener listen(string address, int64 port) {
+        checkPort(port);
+        TcpListener listener = new TcpListener();
+        listener.handle = __net_tcp_listen(address, port);
+        return listener;
+    }
+
+    // 接受一个新连接。挂起等待期间可被取消。
+    public TcpStream accept() {
+        TcpStream stream = new TcpStream();
+        stream.handle = __net_tcp_accept(this.handle);
+        return stream;
+    }
+
+    public int64 localPort() {
+        return __net_local_port(this.handle);
+    }
+
+    public void close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        __net_close(this.handle);
+    }
+}
+
+// 在 TcpStream 之上的缓冲读取。保留多读出的字节，供 readUntil 与按长度读取使用。
+public class BufferedReader {
+    public TcpStream stream;
+    public char buffer[];
+    public int64 start;
+
+    public BufferedReader(TcpStream source) {
+        char empty[] = {};
+        this.stream = source;
+        this.buffer = empty;
+        this.start = 0;
+    }
+
+    // 从流读入一块数据并接到缓冲末尾。返回 false 表示对端已关闭。
+    bool fill() {
+        char more[] = this.stream.read(65536);
+        if (more.length == 0) {
+            return false;
+        }
+        if (this.start >= this.buffer.length) {
+            this.buffer = more;
+        } else {
+            char kept[] = this.buffer[this.start:];
+            this.buffer = kept ~ more;
+        }
+        this.start = 0;
+        return true;
+    }
+
+    // 读到分隔符为止，返回不含分隔符的内容，并消费分隔符。
+    // 分隔符前的内容超过 maxLength 个字节，或分隔符出现前对端关闭，抛出 RuntimeError。
+    public char[] readUntil(char delimiter, int64 maxLength) {
+        int64 scanned = this.start;
+        while (true) {
+            int64 index = __bytes_index_of(this.buffer, scanned, (int64)delimiter);
+            if (index >= 0) {
+                if (index - this.start > maxLength) {
+                    throw new RuntimeError("readUntil: 超过 " ~ maxLength ~ " 字节仍未遇到分隔符");
+                }
+                char line[] = this.buffer[this.start:index];
+                this.start = index + 1;
+                return line;
+            }
+            int64 seen = this.buffer.length - this.start;
+            if (seen > maxLength) {
+                throw new RuntimeError("readUntil: 超过 " ~ maxLength ~ " 字节仍未遇到分隔符");
+            }
+            if (!this.fill()) {
+                throw new RuntimeError("readUntil: 分隔符出现前对端已关闭");
+            }
+            scanned = this.start + seen;
+        }
+    }
+
+    // 最多读取 count 字节。缓冲为空时直接读流。
+    public char[] read(int64 count) {
+        if (count < 0) {
+            throw new RuntimeError("read: count 不能为负数");
+        }
+        int64 available = this.buffer.length - this.start;
+        if (available == 0) {
+            return this.stream.read(count);
+        }
+        int64 take = count;
+        if (take > available) {
+            take = available;
+        }
+        char out[] = this.buffer[this.start:this.start + take];
+        this.start = this.start + take;
+        return out;
+    }
+
+    // 读满 count 字节，先消费缓冲。
+    public char[] readExactly(int64 count) {
+        if (count < 0) {
+            throw new RuntimeError("readExactly: count 不能为负数");
+        }
+        while (this.buffer.length - this.start < count) {
+            if (!this.fill()) {
+                throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端已关闭");
+            }
+        }
+        char out[] = this.buffer[this.start:this.start + count];
+        this.start = this.start + count;
+        return out;
+    }
+}
+
+// ---- UDP 网络接口 ----
+
+// 一个 UDP 报文：数据、来源数值 IP 与来源端口。
+public class UdpPacket {
+    public char data[];
+    public string host;
+    public int64 port;
+}
+
+// UDP 套接字。报文保留边界，不保证送达、顺序，也不重传。
+public class UdpSocket {
+    public int64 handle;
+    public bool closed;
+
+    // 绑定本地地址；端口 0 由系统分配。
+    public static UdpSocket listen(string address, int64 port) {
+        checkPort(port);
+        UdpSocket socket = new UdpSocket();
+        socket.handle = __net_udp_listen(address, port);
+        return socket;
+    }
+
+    // 绑定临时本地端口并关联对端。关联后用 send 与 receive，内核只交付来自该对端的报文。
+    public static UdpSocket connect(string host, int64 port) {
+        checkPort(port);
+        UdpSocket socket = new UdpSocket();
+        socket.handle = __net_udp_connect(host, port);
+        return socket;
+    }
+
+    // 发送一个报文到指定地址，返回字节数。关联套接字请用 send。
+    public int64 sendTo(string host, int64 port, char bytes[]) {
+        checkPort(port);
+        return __net_udp_send_to(this.handle, host, port, bytes);
+    }
+
+    // 发送到关联的对端，返回字节数。
+    public int64 send(char bytes[]) {
+        return __net_udp_send(this.handle, bytes);
+    }
+
+    // 接收一个报文。报文长于 maxBytes 时丢弃该报文并抛出 RuntimeError。
+    public UdpPacket receiveFrom(int64 maxBytes) {
+        int64 token = __net_udp_receive(this.handle, maxBytes);
+        UdpPacket packet = new UdpPacket();
+        packet.data = __net_packet_data(token);
+        packet.host = __net_packet_host(token);
+        packet.port = __net_packet_port(token);
+        __net_packet_free(token);
+        return packet;
+    }
+
+    // 接收一个报文，只返回数据。
+    public char[] receive(int64 maxBytes) {
+        int64 token = __net_udp_receive(this.handle, maxBytes);
+        char data[] = __net_packet_data(token);
+        __net_packet_free(token);
+        return data;
+    }
+
+    public void setReadDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 0, milliseconds);
+    }
+
+    public void setWriteDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 1, milliseconds);
+    }
+
+    public void setDeadline(int64 milliseconds) {
+        checkDeadline(milliseconds);
+        __net_set_deadline(this.handle, 0, milliseconds);
+        __net_set_deadline(this.handle, 1, milliseconds);
+    }
+
+    public void clearReadDeadline() {
+        __net_set_deadline(this.handle, 0, -1);
+    }
+
+    public void clearWriteDeadline() {
+        __net_set_deadline(this.handle, 1, -1);
+    }
+
+    public int64 localPort() {
+        return __net_local_port(this.handle);
+    }
+
+    public void close() {
+        if (this.closed) {
+            return;
+        }
+        this.closed = true;
+        __net_close(this.handle);
+    }
+}

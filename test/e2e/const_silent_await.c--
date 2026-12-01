@@ -1,0 +1,9 @@
+int one() { return 1; }
+
+int main() {
+    // await 接收 const 变量时结果被丢弃，变量保持初值。
+    const int r = 0;
+    await { r = go one(); }
+    println("await " ~ r);
+    return r;
+}

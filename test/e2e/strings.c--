@@ -1,0 +1,28 @@
+string repeat(string s, int n) {
+    string out = "";
+    for (int i = 0; i < n; i++) {
+        out ~= s;
+    }
+    return out;
+}
+int main() {
+    string a = "foo";
+    string b = "bar";
+    string c = a ~ b;
+    println(c);
+    println("len " ~ c.length);
+    println("eq " ~ (c == "foobar"));
+    println("ne " ~ (a != b));
+    println("lt " ~ (b < a));
+    string big = repeat("ab", 1000);
+    println("big " ~ big.length);
+    int total = 0;
+    for (int i = 0; i < 3000; i++) {
+        string t = "x" ~ i ~ "y";
+        total += t.length;
+    }
+    println("total " ~ total);
+    println("keep " ~ c ~ " " ~ big.length);
+    println("idx " ~ c[1]);
+    return 0;
+}

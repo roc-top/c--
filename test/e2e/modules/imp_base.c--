@@ -1,0 +1,2 @@
+public int base = 5;
+public int baseValue() { return base; }

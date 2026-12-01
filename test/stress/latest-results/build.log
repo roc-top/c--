@@ -1,0 +1,27 @@
+[  6%] Building CXX object CMakeFiles/runtime_bench.dir/runtime_bench.cpp.o
+[ 12%] Building CXX object CMakeFiles/runtime_test.dir/runtime_test.cpp.o
+[ 18%] Building CXX object CMakeFiles/runtime_cases.dir/runtime_cases.cpp.o
+[ 25%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/main.cpp.o
+[ 31%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/lexer/Lexer.cpp.o
+[ 37%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/lexer/Token.cpp.o
+[ 43%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/parse/ExprNode.cpp.o
+[ 50%] Linking CXX executable runtime_bench
+[ 50%] Built target runtime_bench
+[ 56%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/parse/Helper.cpp.o
+[ 62%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/parse/Parser.cpp.o
+/Users/jan/Project/roc.top/c--/src/parse/Parser.cpp:141:13: warning: 101 enumeration values not handled in switch: 'RESERVED', 'R_PAREN', 'L_BRACKET'... [-Wswitch]
+  141 |     switch (t->tokenType) {
+      |             ^~~~~~~~~~~~
+/Users/jan/Project/roc.top/c--/src/parse/Parser.cpp:141:13: note: add missing switch cases
+  141 |     switch (t->tokenType) {
+      |             ^
+[ 68%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/parse/SemanticAnalysis.cpp.o
+[ 75%] Linking CXX executable runtime_cases
+[ 75%] Built target runtime_cases
+[ 81%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/parse/Type.cpp.o
+1 warning generated.
+[ 87%] Building CXX object CMakeFiles/c--.dir/Users/jan/Project/roc.top/c--/src/exception/Tips.cpp.o
+[ 93%] Linking CXX executable runtime_test
+[ 93%] Built target runtime_test
+[100%] Linking CXX executable c--
+[100%] Built target c--

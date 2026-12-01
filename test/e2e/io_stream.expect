@@ -1,0 +1,9 @@
+0
+lines 20 total 400000
+all 400020
+chunks 6 true
+closed: 读取失败: Bad file descriptor
+first α
+now αXYγδε你好世界!
+remove: 无法删除 big.txt: No such file or directory 2
+mode: 无法打开 x.txt: Invalid argument

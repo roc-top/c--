@@ -1,0 +1,4 @@
+import modules.imp_math;
+public string describe(int x) { return "v" ~ calc(x) ~ " " ~ hour; }
+int helper(int x) { return x; }
+public int sh(int x) { return helper(x); }

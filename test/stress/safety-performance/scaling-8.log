@@ -1,0 +1,2 @@
+tasks P=8 N=1000000 sec=1.1241 throughput=889609/s count=1000000
+stores threads=8 N=8000000 sec=0.0230 throughput=347429353/s

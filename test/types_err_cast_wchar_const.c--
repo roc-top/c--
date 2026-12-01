@@ -1,0 +1,1 @@
+int main() { wchar c = (wchar)0xD800; return 0; }

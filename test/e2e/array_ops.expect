@@ -1,0 +1,16 @@
+0
+concat 5 1345
+dup 1 99 3
+chain 8 3
+alias 20
+append 5 5 alias unchanged 3 20
+left right mid
+right 2
+double 2.5 4
+shared box 7
+joined 8 4
+rows shared 10
+hello true 5
+blank 0
+stress 2 q1999
+ok

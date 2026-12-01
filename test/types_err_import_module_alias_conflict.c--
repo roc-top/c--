@@ -1,0 +1,3 @@
+int m = 1;
+import modules.imp_math as m;
+int main() { return 0; }

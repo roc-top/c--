@@ -1,0 +1,5 @@
+import @std.io;
+class Stream {
+    public int x;
+}
+int main() { return 0; }

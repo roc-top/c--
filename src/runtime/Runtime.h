@@ -1,0 +1,4484 @@
+#pragma once
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <csignal>
+#include <ctime>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
+
+#include "EventPoller.h"
+
+// 线程局部状态通过不透明的访问器读取。任务可能在任一挂起点之后
+// 在另一个 OS 线程上恢复，因此编译器不得复用调用前算出的线程局部地址。
+// noinline 加上汇编屏障，使每次调用都重新读取。
+#define CM_OPAQUE_TLS __attribute__((noinline))
+#define CM_TLS_FENCE() asm volatile("" ::: "memory")
+
+namespace runtime {
+
+inline int64_t fastSteadyNs() {
+#if defined(__APPLE__)
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t info{};
+        mach_timebase_info(&info);
+        return info;
+    }();
+    uint64_t t = mach_absolute_time();
+    if (tb.numer == tb.denom) return static_cast<int64_t>(t);
+    return static_cast<int64_t>((__uint128_t(t) * tb.numer) / tb.denom);
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+
+// 可重入的读者门闩。语言帧持有一个共享租约；分配不获取该门闩。
+// 栈扫描以独占方式获取它，并等待每个租约都在安全点挂起。
+// 每个 OS 线程拥有独占缓存行的原子读者槽位，因此常规 lock_shared / unlock_shared /
+// dropShared / restoreShared 全部无互斥锁、无跨核缓存行写争用；仅在 STW 写者等待期间走 mutex_。
+class ExecutionGate {
+    struct alignas(64) ReaderSlot {
+        std::atomic<uint32_t> active{0};
+    };
+    struct SlotChunk {
+        static constexpr size_t N = 32;
+        ReaderSlot slots[N];
+        std::atomic<SlotChunk*> next{nullptr};
+    };
+    struct Local {
+        uint64_t id = 0;
+        ReaderSlot* slot = nullptr;
+        size_t reads = 0;
+        size_t writes = 0;
+    };
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    size_t pending_ = 0;
+    bool writer_ = false;
+    std::atomic<int> stop_{0};
+    uint64_t gateId_ = 0;
+    std::atomic<SlotChunk*> head_{nullptr};
+    std::atomic<size_t> slotCount_{0};
+    std::mutex slotAllocMu_;
+
+    static uint64_t nextGateId() {
+        static std::atomic<uint64_t> seq{1};
+        return seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReaderSlot* allocateSlot() {
+        size_t idx = slotCount_.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> guard(slotAllocMu_);
+        if (!head_.load(std::memory_order_relaxed)) {
+            head_.store(new SlotChunk(), std::memory_order_release);
+        }
+        SlotChunk* chunk = head_.load(std::memory_order_relaxed);
+        while (idx >= SlotChunk::N) {
+            idx -= SlotChunk::N;
+            SlotChunk* nxt = chunk->next.load(std::memory_order_relaxed);
+            if (!nxt) {
+                nxt = new SlotChunk();
+                chunk->next.store(nxt, std::memory_order_release);
+            }
+            chunk = nxt;
+        }
+        return &chunk->slots[idx];
+    }
+    CM_OPAQUE_TLS static Local& localFor(ExecutionGate* gate) {
+        CM_TLS_FENCE();
+        static thread_local ExecutionGate* cachedGate = nullptr;
+        static thread_local uint64_t cachedId = 0;
+        static thread_local Local* cachedLocal = nullptr;
+        if (cachedGate == gate && cachedId == gate->gateId_) return *cachedLocal;
+        static thread_local std::map<ExecutionGate*, Local> state;
+        Local& found = state[gate];
+        if (found.id != gate->gateId_) {
+            found.id = gate->gateId_;
+            found.slot = gate->allocateSlot();
+            found.reads = 0;
+            found.writes = 0;
+        }
+        cachedGate = gate;
+        cachedId = gate->gateId_;
+        cachedLocal = &found;
+        return found;
+    }
+    bool otherReadersActive(const ReaderSlot* ignore, std::memory_order order) const {
+        size_t total = slotCount_.load(std::memory_order_acquire);
+        size_t seen = 0;
+        for (SlotChunk* c = head_.load(std::memory_order_acquire); c && seen < total;
+             c = c->next.load(std::memory_order_acquire)) {
+            for (size_t i = 0; i < SlotChunk::N && seen < total; ++i, ++seen) {
+                const ReaderSlot* s = &c->slots[i];
+                if (s != ignore && s->active.load(order) != 0) return true;
+            }
+        }
+        return false;
+    }
+    void publishStop(bool on) { stop_.store(on ? 1 : 0, std::memory_order_seq_cst); }
+    __attribute__((noinline)) void enterSharedSlow(Local& local, size_t addReads) {
+        local.slot->active.store(0, std::memory_order_seq_cst);
+        std::unique_lock<std::mutex> lock(mutex_);
+        // 仅当写者排队时唤醒，避免每个进入慢路径的线程都打扰其他等待者。
+        if (pending_ != 0) changed_.notify_all();
+        for (;;) {
+            changed_.wait(lock, [&] { return !writer_ && pending_ == 0; });
+            local.slot->active.store(1, std::memory_order_seq_cst);
+            if (!writer_ && pending_ == 0 && stop_.load(std::memory_order_seq_cst) == 0) {
+                local.reads = addReads;
+                return;
+            }
+            local.slot->active.store(0, std::memory_order_seq_cst);
+        }
+    }
+    __attribute__((noinline)) void notifyStopWaiters() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        changed_.notify_all();
+    }
+public:
+    ExecutionGate() : gateId_(nextGateId()) {}
+    ~ExecutionGate() {
+        SlotChunk* cur = head_.load(std::memory_order_relaxed);
+        while (cur) {
+            SlotChunk* nxt = cur->next.load(std::memory_order_relaxed);
+            delete cur;
+            cur = nxt;
+        }
+    }
+    ExecutionGate(const ExecutionGate&) = delete;
+    ExecutionGate& operator=(const ExecutionGate&) = delete;
+
+    bool exclusivePending() const { return stop_.load(std::memory_order_acquire) != 0; }
+    void lock_shared() {
+        auto& local = localFor(this);
+        if (local.reads || local.writes) { ++local.reads; return; }
+        local.slot->active.store(1, std::memory_order_seq_cst);
+        if (__builtin_expect(stop_.load(std::memory_order_seq_cst) == 0, 1)) {
+            local.reads = 1;
+            return;
+        }
+        enterSharedSlow(local, 1);
+    }
+    void unlock_shared() {
+        auto& local = localFor(this);
+        if (local.reads > 1 || local.writes) { --local.reads; return; }
+        local.reads = 0;
+        local.slot->active.store(0, std::memory_order_seq_cst);
+        if (__builtin_expect(stop_.load(std::memory_order_seq_cst) != 0, 0))
+            notifyStopWaiters();
+    }
+    void lock() {
+        auto& local = localFor(this);
+        if (local.writes) { ++local.writes; return; }
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (local.reads) local.slot->active.store(0, std::memory_order_seq_cst);
+        ++pending_;
+        publishStop(true);
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return !writer_ && !otherReadersActive(local.slot, std::memory_order_seq_cst); });
+        --pending_;
+        writer_ = true;
+        local.writes = 1;
+    }
+    void unlock() {
+        auto& local = localFor(this);
+        if (--local.writes) return;
+        std::unique_lock<std::mutex> lock(mutex_);
+        writer_ = false;
+        if (local.reads) {
+            if (pending_ != 0) {
+                changed_.notify_all();
+                changed_.wait(lock, [&] { return !writer_ && pending_ == 0; });
+            }
+            local.slot->active.store(1, std::memory_order_seq_cst);
+        }
+        if (pending_ == 0) publishStop(false);
+        changed_.notify_all();
+    }
+    // 不等待即成为写者；若仍有其他帧在运行则失败。
+    bool try_lock() {
+        auto& local = localFor(this);
+        if (local.writes) { ++local.writes; return true; }
+        if (stop_.load(std::memory_order_relaxed) != 0) return false;
+        if (otherReadersActive(local.slot, std::memory_order_relaxed)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (writer_ || pending_) return false;
+        publishStop(true);
+        if (otherReadersActive(local.slot, std::memory_order_seq_cst)) {
+            publishStop(false);
+            changed_.notify_all();
+            return false;
+        }
+        if (local.reads) local.slot->active.store(0, std::memory_order_seq_cst);
+        writer_ = true;
+        local.writes = 1;
+        return true;
+    }
+    void checkpoint() {
+        if (!exclusivePending()) return;
+        auto& local = localFor(this);
+        if (!local.reads || local.writes) return;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!pending_ && !writer_) return;
+        local.slot->active.store(0, std::memory_order_seq_cst);
+        // 只有写者排队等待本线程离开时才需要唤醒；否则避免全员 notify 的惊群。
+        if (pending_ != 0) changed_.notify_all();
+        changed_.wait(lock, [&] { return !writer_ && pending_ == 0; });
+        local.slot->active.store(1, std::memory_order_seq_cst);
+    }
+    // 分离本线程的共享租约，使协程挂起或阻塞于原生调用期间，
+    // 栈扫描可以继续。restoreShared 会等待进行中的扫描结束，
+    // 再按精确的租约数重新附加。
+    size_t dropShared() {
+        auto& local = localFor(this);
+        if (local.writes || !local.reads) return 0;
+        size_t dropped = local.reads;
+        local.reads = 0;
+        local.slot->active.store(0, std::memory_order_seq_cst);
+        if (__builtin_expect(stop_.load(std::memory_order_seq_cst) != 0, 0))
+            notifyStopWaiters();
+        return dropped;
+    }
+    void restoreShared(size_t dropped) {
+        if (!dropped) return;
+        auto& local = localFor(this);
+        if (local.reads || local.writes) {
+            local.reads += dropped;
+            return;
+        }
+        local.slot->active.store(1, std::memory_order_seq_cst);
+        if (__builtin_expect(stop_.load(std::memory_order_seq_cst) == 0, 1)) {
+            local.reads = dropped;
+            return;
+        }
+        enterSharedSlow(local, dropped);
+    }
+    struct Read {
+        ExecutionGate& gate;
+        explicit Read(ExecutionGate& g):gate(g){gate.lock_shared();}
+        ~Read(){gate.unlock_shared();}
+    };
+};
+
+inline void preemptPoint();
+
+inline bool movableStackAddress(const void* address);
+
+// 由调度器发布，使回收可以读取协程栈映射。
+struct StackScanner {
+    void (*fn)(void* ctx, void (*visit)(void* visitCtx, void* ptr), void* visitCtx) = nullptr;
+    void* ctx = nullptr;
+    StackScanner* next = nullptr;
+};
+namespace sync {
+inline void relax() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__i386__) || defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+inline void prefetch(const void* ptr) {
+#if defined(__aarch64__)
+    asm volatile("prfm pldl1keep, [%0]" :: "r"(ptr));
+#elif defined(__i386__) || defined(__x86_64__)
+    asm volatile("prefetcht0 (%0)" :: "r"(ptr));
+#endif
+}
+// 用于堆与原子短临界区的无竞争锁。
+class SpinLock {
+    std::atomic<bool> held{false};
+public:
+    void lock() {
+        while (held.exchange(true, std::memory_order_acquire))
+            while (held.load(std::memory_order_relaxed)) relax();
+    }
+    void unlock() { held.store(false, std::memory_order_release); }
+};
+}
+
+// 不移动的精确堆。标记与清扫分阶段推进；标记期间出生的新对象
+// 视为存活。混合写屏障同时对被覆盖的旧槽和新存入的值进行着色。
+// 内部指针会保留其所在的整个块。
+// P 本地屏障缓冲区在回收结束前的安全点刷新。
+// 小对象从按尺寸分类的 span 中回收；页表用于找到
+// 包含内部指针的块。
+class Heap {
+public:
+    using Scanner = std::function<void(void*, const std::function<void(void*)>&)>;
+    enum class Phase { Idle, Mark, Sweep };
+    struct Stats {
+        size_t liveBytes = 0, targetBytes = 0, allocatedBytes = 0, scannedBytes = 0;
+        size_t barrierWrites = 0, bufferedBarriers = 0, assistSteps = 0, sweepBacklog = 0;
+        unsigned growthPercent = 100;
+        bool overBudget = false;
+        Phase phase = Phase::Idle;
+    };
+    static constexpr int kSmallClasses = 10;
+    struct alignas(64) AllocCache {
+        static constexpr size_t kRefillBatch = 32;
+        static constexpr size_t kFlushBytes = 16 * 1024;
+        struct Bin {
+            void* head = nullptr;
+            size_t count = 0;
+        };
+        mutable sync::SpinLock lock;
+        const Heap* owner = nullptr;
+        uint8_t markColor = 0;
+        Bin bins[kSmallClasses];
+        size_t liveAdded = 0;
+        size_t markedAdded = 0;
+        size_t markedBytesAdded = 0;
+        size_t accountedAdded = 0;
+        size_t allocatedAdded = 0;
+    };
+private:
+    struct Span;
+    // 扫描器定义在头文件中，使标记只触及一条缓存行，
+    // 清扫一百万个死对象时不必单独释放一百万次分配。
+    struct alignas(16) Hdr {
+        uint8_t color = 0, live = 0;
+        uint16_t pad = 0;
+        uint32_t size = 0;
+        Scanner scan;
+        unsigned char* payload() { return reinterpret_cast<unsigned char*>(this + 1); }
+    };
+    static void construct(Hdr* h) { new (&h->scan) Scanner(); }
+    struct Span {
+        void* block = nullptr;
+        Span* nextAll = nullptr;
+        Span* nextClass = nullptr;
+        Hdr* freelist = nullptr;
+        uintptr_t slotBase = 0, limit = 0;
+        size_t stride = 0, capacity = 0, blockBytes = 0, elem = 0;
+        size_t lives = 0, sweepAt = 0;
+        int cls = -1;
+        bool large = false, onList = false;
+    };
+    struct PageMap {
+        struct Ent { uintptr_t page = 0; Span* span = nullptr; bool tomb = false; };
+        std::vector<Ent> tab;
+        size_t used = 0;
+        static size_t hash(uintptr_t page) {
+            page ^= page >> 33;
+            page *= static_cast<uintptr_t>(0xff51afd7ed558ccdULL);
+            page ^= page >> 33;
+            return static_cast<size_t>(page);
+        }
+        void place(uintptr_t page, Span* span) {
+            size_t mask = tab.size() - 1;
+            size_t i = hash(page) & mask;
+            while ((tab[i].span || tab[i].tomb) && tab[i].page != page) i = (i + 1) & mask;
+            if (!tab[i].span && !tab[i].tomb) ++used;
+            tab[i].tomb = false;
+            tab[i].page = page;
+            tab[i].span = span;
+        }
+        void rehash() {
+            std::vector<Ent> old(std::move(tab));
+            tab.assign(old.empty() ? 1024 : old.size() * 2, Ent{});
+            used = 0;
+            for (auto& entry : old) if (entry.span) place(entry.page, entry.span);
+        }
+        void insert(uintptr_t page, Span* span) {
+            if (tab.empty() || (used + 1) * 2 > tab.size()) rehash();
+            place(page, span);
+        }
+        Span* find(uintptr_t page) const {
+            if (tab.empty()) return nullptr;
+            size_t mask = tab.size() - 1;
+            size_t i = hash(page) & mask;
+            while (tab[i].span || tab[i].tomb) {
+                if (tab[i].span && tab[i].page == page) return tab[i].span;
+                i = (i + 1) & mask;
+            }
+            return nullptr;
+        }
+        void erase(uintptr_t page) {
+            if (tab.empty()) return;
+            size_t mask = tab.size() - 1;
+            size_t i = hash(page) & mask;
+            while (tab[i].span || tab[i].tomb) {
+                if (tab[i].span && tab[i].page == page) {
+                    tab[i].span = nullptr;
+                    tab[i].tomb = true;
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+    };
+    static constexpr int kClasses = 10;
+    static constexpr size_t kPage = 4096;
+    static constexpr size_t kSpanBytes = 64 * 1024;
+    static size_t classBytes(int cls) {
+        static const size_t table[] = {8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096};
+        return table[cls];
+    }
+    static int classOf(size_t size) {
+        for (int cls = 0; cls < kClasses; ++cls) if (size <= classBytes(cls)) return cls;
+        return -1;
+    }
+
+    mutable ExecutionGate executionGate_;
+    mutable sync::SpinLock mutex_;
+    // 仅涉及堆元数据。栈扫描使用执行门闩，因此分配
+    // 不必等待语言帧到达安全点。
+    struct Hold {
+        const Heap& heap;
+        explicit Hold(const Heap& h) : heap(h) { heap.lockHeap(); }
+        ~Hold() { heap.mutex_.unlock(); }
+    };
+    PageMap pages_;
+    std::map<void**, size_t> roots_;
+    StackScanner* stackScanners_ = nullptr;
+    std::vector<Hdr*> work_;
+    // 每个 P 拥有一个屏障缓冲区，由其自身的互斥锁保护。回收时加锁
+    // 排空缓冲区；修改者记录时从不获取堆锁。
+    struct BarrierBuffer { std::vector<void*>* buffer; std::mutex* lock; };
+    std::vector<BarrierBuffer> barriers_;
+    mutable std::vector<AllocCache*> caches_;
+    // 仅在 beginLocked 与 enterSweep 之间为真。此时存储会记录到
+    // 调用者的 P 缓冲区中（仅当该标志为真时）。
+    std::atomic<bool> markOn_{false};
+    std::atomic<size_t> bufferedBarriers_{0};
+    // 调用线程与其 P 缓冲区的绑定。所有者检查确保
+    // 为一个堆建立的绑定不会记录到另一个堆中。
+    struct Sink { const Heap* owner; std::vector<void*>* buffer; std::mutex* lock; AllocCache* cache; };
+    CM_OPAQUE_TLS static Sink& sink() { CM_TLS_FENCE(); static thread_local Sink state{nullptr, nullptr, nullptr, nullptr}; return state; }
+    std::function<void(void*)> visitor_;
+    Span* all_ = nullptr;
+    Span* sweepSpan_ = nullptr;
+    Span* largeFree_ = nullptr;
+    Span* classes_[kClasses] = {};
+    Phase phase_ = Phase::Idle;
+    uint8_t markColor_ = 0;
+    // 堆目标的下限（对应 Go 的 4MB 最小堆）。过小会让每几十个请求就触发一轮完整 GC，固定开销占满。
+    enum : size_t { kMinHeapTarget = 4u * 1024u * 1024u };
+    size_t accounted_ = 0, liveBytes_ = 0, allocatedSince_ = 0, targetBytes_ = size_t(kMinHeapTarget);
+    size_t liveCount_ = 0, markedCount_ = 0;
+    // 标记阶段的存活字节数（与 markedCount_ 同步维护），决定下一轮目标。
+    size_t markedBytes_ = 0, markedBytesAtEnter_ = 0;
+    size_t scanned_ = 0, barrierWrites_ = 0, assistSteps_ = 0, sweepBacklog_ = 0;
+    unsigned growth_ = 100;
+    size_t budget_ = 0;
+    bool overBudget_ = false;
+    uint64_t epoch_ = 0;
+    mutable Span* hotSpan_ = nullptr;
+    // 堆空闲时 gate_ 为 0。修改者用一次 seq_cst 交换发布一个字节的标志，
+    // 然后用普通的原子存储写入指针。
+    // 回收会设置门闩，并等待所有标志清零后再扫描。
+    std::atomic<int> gate_{0};
+    std::atomic<bool> markingParallel_{false};
+    std::atomic<bool> terminateWanted_{false};
+    std::atomic<bool> terminating_{false};
+    // 每个线程占一条缓存行，并以链表串联，使存储不会超出固定的表。
+    struct MutatorChunk {
+        static constexpr int N = 32;
+        struct alignas(64) Slot { std::atomic<int> n{0}; };
+        Slot slots[N];
+        std::atomic<MutatorChunk*> next{nullptr};
+    };
+    std::atomic<MutatorChunk*> mutatorHead_{nullptr};
+    std::mutex mutatorMu_;
+    // 否则地址复用会让新堆拿到旧堆的标志。
+    uint64_t mutatorIdentity_ = 0;
+    static uint64_t nextMutatorIdentity() {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }
+    CM_OPAQUE_TLS MutatorChunk::Slot* currentMutatorFlag() {
+        CM_TLS_FENCE();
+        static std::atomic<unsigned> nextId{0};
+        struct Cache { uint64_t identity; MutatorChunk::Slot* slot; int id; };
+        static thread_local Cache cache{0, nullptr, -2};
+        if (cache.id == -2) cache.id = static_cast<int>(nextId.fetch_add(1, std::memory_order_relaxed));
+        if (cache.identity == mutatorIdentity_ && cache.slot) return cache.slot;
+        int id = cache.id;
+        MutatorChunk* chunk = mutatorHead_.load(std::memory_order_acquire);
+        int index = id;
+        while (chunk && index >= MutatorChunk::N) {
+            index -= MutatorChunk::N;
+            chunk = chunk->next.load(std::memory_order_acquire);
+        }
+        if (!chunk) {
+            std::lock_guard<std::mutex> lock(mutatorMu_);
+            if (!mutatorHead_.load(std::memory_order_relaxed)) {
+                mutatorHead_.store(new MutatorChunk, std::memory_order_release);
+            }
+            chunk = mutatorHead_.load(std::memory_order_relaxed);
+            index = id;
+            while (index >= MutatorChunk::N) {
+                index -= MutatorChunk::N;
+                MutatorChunk* nxt = chunk->next.load(std::memory_order_relaxed);
+                if (!nxt) {
+                    nxt = new MutatorChunk;
+                    chunk->next.store(nxt, std::memory_order_release);
+                }
+                chunk = nxt;
+            }
+        }
+        cache.identity = mutatorIdentity_;
+        cache.slot = &chunk->slots[index];
+        return cache.slot;
+    }
+    int mutatorsActive() const {
+        int sum = 0;
+        for (MutatorChunk* chunk = mutatorHead_.load(std::memory_order_acquire); chunk;
+             chunk = chunk->next.load(std::memory_order_acquire)) {
+            for (auto& slot : chunk->slots) sum += slot.n.load(std::memory_order_acquire);
+        }
+        return sum;
+    }
+
+    static Hdr* slot(Span* span, size_t index) {
+        return reinterpret_cast<Hdr*>(span->slotBase + index * span->stride);
+    }
+    Hdr* headerOf(void* p, Span** cache) const {
+        if (!p) return nullptr;
+        auto addr = reinterpret_cast<uintptr_t>(p);
+        Span* span = cache ? *cache : hotSpan_;
+        if (!span || addr < span->slotBase || addr >= span->limit) {
+            span = pages_.find(addr >> 12);
+            if (!span || addr < span->slotBase || addr >= span->limit) return nullptr;
+            if (cache) *cache = span;
+            else hotSpan_ = span;
+        }
+        size_t off = addr - span->slotBase;
+        Hdr* h = reinterpret_cast<Hdr*>(span->slotBase + (off / span->stride) * span->stride);
+        auto pay = reinterpret_cast<uintptr_t>(h->payload());
+        if (!__atomic_load_n(&h->live, __ATOMIC_ACQUIRE) || addr < pay || addr >= pay + h->size) return nullptr;
+        return h;
+    }
+    Hdr* headerOf(void* p) const { return headerOf(p, nullptr); }
+    void mapPages(void* mem, size_t bytes, Span* span) {
+        auto base = reinterpret_cast<uintptr_t>(mem);
+        for (auto addr = base; addr < base + bytes; addr += kPage) pages_.insert(addr >> 12, span);
+    }
+    void unmapPages(void* mem, size_t bytes) {
+        auto base = reinterpret_cast<uintptr_t>(mem);
+        for (auto addr = base; addr < base + bytes; addr += kPage) pages_.erase(addr >> 12);
+    }
+    void pushClass(Span* span) {
+        if (span->onList) return;
+        span->onList = true;
+        span->nextClass = classes_[span->cls];
+        classes_[span->cls] = span;
+    }
+    void shade(void* p) {
+        if (!p || phase_ != Phase::Mark) return;
+        Hdr* h = headerOf(p);
+        if (!h || h->color == markColor_) return;
+        h->color = markColor_;
+        ++markedCount_;
+        markedBytes_ += h->size;
+        work_.push_back(h);
+    }
+    void flushBufferLocked(std::vector<void*>& local) {
+        if (phase_ == Phase::Mark) for (void* p : local) shade(p);
+        barrierWrites_ += local.size();
+        local.clear();
+    }
+    void flushLocked() {
+        for (auto& barrier : barriers_) {
+            std::lock_guard<std::mutex> guard(*barrier.lock);
+            flushBufferLocked(*barrier.buffer);
+        }
+    }
+    void whiten() {
+        for (Span* span = all_; span; span = span->nextAll)
+            for (size_t i = 0; i < span->capacity; ++i) {
+                Hdr* h = slot(span, i);
+                if (h->live) h->color = 0;
+            }
+    }
+    void mergeCacheCountsLocked(AllocCache& c) {
+        liveCount_ += c.liveAdded; c.liveAdded = 0;
+        markedCount_ += c.markedAdded; c.markedAdded = 0;
+        markedBytes_ += c.markedBytesAdded; c.markedBytesAdded = 0;
+        accounted_ += c.accountedAdded; c.accountedAdded = 0;
+        allocatedSince_ += c.allocatedAdded; c.allocatedAdded = 0;
+    }
+    void syncCachesLocked(bool updateColor) {
+        uint8_t col = (phase_ != Phase::Idle) ? markColor_ : 0;
+        for (AllocCache* c : caches_) {
+            std::lock_guard<sync::SpinLock> guard(c->lock);
+            mergeCacheCountsLocked(*c);
+            if (updateColor) c->markColor = col;
+        }
+    }
+    void drainCacheBinsLocked(AllocCache& c) {
+        std::lock_guard<sync::SpinLock> guard(c.lock);
+        mergeCacheCountsLocked(c);
+        c.markColor = (phase_ != Phase::Idle) ? markColor_ : 0;
+        for (int cls = 0; cls < kClasses; ++cls) {
+            void* cur = c.bins[cls].head;
+            c.bins[cls].head = nullptr;
+            c.bins[cls].count = 0;
+            while (cur) {
+                Hdr* h = static_cast<Hdr*>(cur);
+                cur = *reinterpret_cast<void**>(h->payload());
+                Span* span = pages_.find(reinterpret_cast<uintptr_t>(h) >> 12);
+                if (!span) continue;
+                --span->lives;
+                *reinterpret_cast<Hdr**>(h->payload()) = span->freelist;
+                span->freelist = h;
+                pushClass(span);
+            }
+        }
+    }
+    void drainAllCachesLocked() {
+        for (AllocCache* c : caches_) drainCacheBinsLocked(*c);
+    }
+    void enterSweep() {
+        // 所有存活对象都已被访问或出生即标记，没有可回收的内容。
+        // 调用者独占持有执行门闩，因此标记停止时
+        // 不会仍有存储写入 P 缓冲区。进入清扫后存活集合已固定，立即关闭门闩使读写回到快路径。
+        markOn_.store(false, std::memory_order_seq_cst);
+        gate_.store(0, std::memory_order_release);
+        terminateWanted_.store(false, std::memory_order_relaxed);
+        syncCachesLocked(false);
+        // 目标值只依据标记阶段结束时的存活量（对应 Go 的 heapMarked）。
+        // 清扫期间新分配的对象不计入，否则它们会放大下一轮的目标，形成正反馈。
+        markedBytesAtEnter_ = markedBytes_;
+        if (markedCount_ == liveCount_) { finishSweep(); return; }
+        phase_ = Phase::Sweep;
+        for (Span* span = all_; span; span = span->nextAll) span->sweepAt = 0;
+        sweepSpan_ = all_;
+        sweepBacklog_ = liveCount_ - markedCount_;
+    }
+    void unlinkClass(Span* span) {
+        if (span->large || span->cls < 0 || !span->onList) return;
+        Span** link = &classes_[span->cls];
+        while (*link) {
+            if (*link == span) { *link = span->nextClass; break; }
+            link = &(*link)->nextClass;
+        }
+        span->onList = false;
+        span->nextClass = nullptr;
+    }
+    void unlinkLarge(Span* span) {
+        for (Span** link = &largeFree_; *link; link = &(*link)->nextClass) {
+            if (*link == span) { *link = span->nextClass; break; }
+        }
+        span->nextClass = nullptr;
+    }
+    void destroySpan(Span* span) {
+        if (hotSpan_ == span) hotSpan_ = nullptr;
+        if (span->large) unlinkLarge(span);
+        else unlinkClass(span);
+        unmapPages(span->block, span->blockBytes);
+        for (size_t i = 0; i < span->capacity; ++i) slot(span, i)->scan.~Scanner();
+        std::free(span->block);
+        delete span;
+    }
+    // 完全空闲的 span 归还操作系统。仍有存活对象的 span 上的
+    // 槽位通过空闲链表继续可复用。
+    void releaseEmptySpans() {
+        Span** link = &all_;
+        while (*link) {
+            Span* span = *link;
+            if (span->lives != 0) { link = &span->nextAll; continue; }
+            *link = span->nextAll;
+            destroySpan(span);
+        }
+    }
+    void finishSweep() {
+        phase_ = Phase::Idle;
+        syncCachesLocked(true);
+        liveBytes_ = markedBytesAtEnter_;
+        allocatedSince_ = 0;
+        sweepBacklog_ = 0;
+        sweepSpan_ = nullptr;
+        size_t base = std::max(liveBytes_, size_t(kMinHeapTarget));
+        targetBytes_ = base + base * growth_ / 100;
+        releaseEmptySpans();
+        terminateWanted_.store(false, std::memory_order_relaxed);
+        gate_.store(0, std::memory_order_release);
+    }
+    void freeSlot(Hdr* h, Span* span) {
+        accounted_ -= h->size;
+        --liveCount_;
+        --span->lives;
+        h->scan = Scanner{};
+        h->live = 0;
+        h->color = 0;
+        h->size = 0;
+        if (span->large) {
+            span->nextClass = largeFree_;
+            largeFree_ = span;
+            return;
+        }
+        *reinterpret_cast<Hdr**>(h->payload()) = span->freelist;
+        span->freelist = h;
+        pushClass(span);
+    }
+    void* finishAlloc(Hdr* h, Span* span, size_t size) {
+        h->live = 1;
+        h->size = static_cast<uint32_t>(size);
+        h->color = phase_ != Phase::Idle ? markColor_ : 0;
+        if (phase_ != Phase::Idle) { ++markedCount_; if (phase_ == Phase::Mark) markedBytes_ += size; }
+        std::memset(h->payload(), 0, size);
+        ++liveCount_;
+        ++span->lives;
+        accounted_ += size;
+        allocatedSince_ += size;
+        if (budget_ && accounted_ >= budget_) overBudget_ = true;
+        return h->payload();
+    }
+    Span* makeSmall(int cls) {
+        size_t payload = classBytes(cls);
+        size_t stride = (sizeof(Hdr) + payload + 15) & ~size_t(15);
+        void* mem = nullptr;
+        if (posix_memalign(&mem, kPage, kSpanBytes) != 0) throw std::bad_alloc();
+        std::memset(mem, 0, kSpanBytes);
+        Span* span = new Span;
+        span->block = mem;
+        span->blockBytes = kSpanBytes;
+        span->slotBase = reinterpret_cast<uintptr_t>(mem);
+        span->stride = stride;
+        span->capacity = kSpanBytes / stride;
+        span->limit = span->slotBase + span->capacity * span->stride;
+        span->elem = payload;
+        span->cls = cls;
+        Hdr* head = nullptr;
+        for (size_t i = span->capacity; i-- > 0;) {
+            Hdr* h = slot(span, i);
+            construct(h);
+            *reinterpret_cast<Hdr**>(h->payload()) = head;
+            head = h;
+        }
+        span->freelist = head;
+        mapPages(mem, kSpanBytes, span);
+        span->nextAll = all_;
+        all_ = span;
+        pushClass(span);
+        return span;
+    }
+    Hdr* takeSmall(int cls, Span*& span) {
+        span = classes_[cls];
+        if (!span) span = makeSmall(cls);
+        Hdr* h = span->freelist;
+        span->freelist = *reinterpret_cast<Hdr**>(h->payload());
+        if (!span->freelist) {
+            classes_[cls] = span->nextClass;
+            span->nextClass = nullptr;
+            span->onList = false;
+        }
+        return h;
+    }
+    Hdr* takeLarge(size_t size, Span*& span) {
+        size_t bytes = (sizeof(Hdr) + size + kPage - 1) & ~(kPage - 1);
+        for (Span** link = &largeFree_; *link; link = &(*link)->nextClass) {
+            if ((*link)->blockBytes == bytes) {
+                span = *link;
+                *link = span->nextClass;
+                span->nextClass = nullptr;
+                return slot(span, 0);
+            }
+        }
+        void* mem = nullptr;
+        if (posix_memalign(&mem, kPage, bytes) != 0) throw std::bad_alloc();
+        std::memset(mem, 0, bytes);
+        span = new Span;
+        span->block = mem;
+        span->blockBytes = bytes;
+        span->large = true;
+        span->slotBase = reinterpret_cast<uintptr_t>(mem);
+        span->stride = bytes;
+        span->capacity = 1;
+        span->limit = span->slotBase + bytes;
+        span->elem = size;
+        construct(slot(span, 0));
+        mapPages(mem, bytes, span);
+        span->nextAll = all_;
+        all_ = span;
+        return slot(span, 0);
+    }
+    bool tryAllocCached(AllocCache* c, int cls, size_t size, Scanner& scan, void*& out) {
+        if (!c || budget_ != 0) return false;
+        std::lock_guard<sync::SpinLock> guard(c->lock);
+        if (c->owner != this || !c->bins[cls].head || c->allocatedAdded + size >= AllocCache::kFlushBytes)
+            return false;
+        Hdr* h = static_cast<Hdr*>(c->bins[cls].head);
+        c->bins[cls].head = *reinterpret_cast<void**>(h->payload());
+        --c->bins[cls].count;
+        h->size = static_cast<uint32_t>(size);
+        h->scan = std::move(scan);
+        std::memset(h->payload(), 0, size);
+        uint8_t col = c->markColor;
+        __atomic_store_n(&h->color, col, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->live, uint8_t(1), __ATOMIC_RELEASE);
+        ++c->liveAdded;
+        if (col != 0) { ++c->markedAdded; c->markedBytesAdded += size; }
+        c->accountedAdded += size;
+        c->allocatedAdded += size;
+        out = h->payload();
+        return true;
+    }
+    void refillCacheBinLocked(AllocCache& c, int cls) {
+        {
+            std::lock_guard<sync::SpinLock> guard(c.lock);
+            mergeCacheCountsLocked(c);
+        }
+        maybeStartLocked();
+        if (phase_ == Phase::Mark) { markSomeLocked(64); ++assistSteps_; }
+        if (phase_ == Phase::Sweep) sweepSomeLocked(64);
+        std::lock_guard<sync::SpinLock> guard(c.lock);
+        c.markColor = (phase_ != Phase::Idle) ? markColor_ : 0;
+        while (c.bins[cls].count < AllocCache::kRefillBatch) {
+            Span* span = nullptr;
+            Hdr* h = takeSmall(cls, span);
+            ++span->lives;
+            *reinterpret_cast<void**>(h->payload()) = c.bins[cls].head;
+            c.bins[cls].head = h;
+            ++c.bins[cls].count;
+        }
+    }
+    void* allocateUnlocked(size_t size, Scanner scan) {
+        maybeStartLocked();
+        if (phase_ == Phase::Mark) { markSomeLocked(32); ++assistSteps_; }
+        if (phase_ == Phase::Sweep) sweepSomeLocked(32);
+        size = std::max(size, size_t(1));
+        if (size > static_cast<size_t>(UINT32_MAX)) throw std::bad_alloc();
+        Span* span = nullptr;
+        Hdr* h = nullptr;
+        int cls = classOf(size);
+        if (cls >= 0) h = takeSmall(cls, span);
+        else h = takeLarge(size, span);
+        h->scan = std::move(scan);
+        return finishAlloc(h, span, size);
+    }
+    void writeUnlocked(std::vector<void*>* local, void*& slot, void* value) {
+        void* old = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (phase_ == Phase::Mark) {
+            if (local) {
+                local->push_back(old);
+                local->push_back(value);
+                if (local->size() >= 64) {
+                    for (void* p : *local) shade(p);
+                    barrierWrites_ += local->size();
+                    local->clear();
+                }
+            } else {
+                shade(old); shade(value); barrierWrites_ += 2;
+            }
+        }
+        __atomic_store_n(&slot, value, __ATOMIC_RELEASE);
+    }
+    // 只有当本线程已持有执行门闩时，栈的状态才可信，
+    // 因此已发布的帧是稳定的。分配在不做该扫描的情况下开始一轮回收，
+    // 并在下一个安全点结束它。
+    void whitenWithCachesLocked(size_t idx) {
+        if (idx < caches_.size()) {
+            std::lock_guard<sync::SpinLock> guard(caches_[idx]->lock);
+            mergeCacheCountsLocked(*caches_[idx]);
+            whitenWithCachesLocked(idx + 1);
+            caches_[idx]->markColor = 1;
+            return;
+        }
+        whiten();
+        markColor_ = 1;
+    }
+    void beginLocked(bool stacks) {
+        if (phase_ != Phase::Idle) return;
+        flushLocked();
+        ++epoch_;
+        work_.clear();
+        markedCount_ = 0;
+        markedBytes_ = 0;
+        phase_ = Phase::Mark;
+        if (markColor_ == 255) {
+            whitenWithCachesLocked(0);
+            markedCount_ = 0;
+            markedBytes_ = 0;
+        } else {
+            ++markColor_;
+            syncCachesLocked(true);
+            markedCount_ = 0;
+            markedBytes_ = 0;
+        }
+        // markOn_ 先于门闩递增，因此任何看到门闩的存储
+        // 也都能看到它应当记录到 P 缓冲区。
+        markOn_.store(true, std::memory_order_seq_cst);
+        // 在释放锁之前发布门闩，使已观察到空闲状态的存储
+        // 要么完成，要么在扫描开始前完成着色。
+        gate_.store(1, std::memory_order_seq_cst);
+        mutex_.unlock();
+        while (mutatorsActive() != 0) sync::relax();
+        mutex_.lock();
+        flushLocked();
+        for (auto& root : roots_) shade(*root.first);
+        if (!stacks) return;
+        scanStacksLocked();
+        if (work_.empty()) enterSweep();
+    }
+    static void consumeStack(void* ctx, void* ptr) { static_cast<Heap*>(ctx)->shade(ptr); }
+    void scanStacksLocked() {
+        for (StackScanner* scanner = stackScanners_; scanner; scanner = scanner->next)
+            if (scanner->fn) scanner->fn(scanner->ctx, &Heap::consumeStack, this);
+    }
+    void markSomeLocked(size_t budget) {
+        if (phase_ != Phase::Mark) return;
+        while (budget && !work_.empty()) {
+            Hdr* h = work_.back(); work_.pop_back();
+            scanned_ += h->size;
+            if (h->scan) {
+                void* payload = h->payload();
+                sync::prefetch(payload);
+                h->scan(payload, visitor_);
+            }
+            --budget;
+        }
+    }
+    // 宽图会分散到各核心上并行处理；单条链仍留在同一个工作线程上。
+    // 分配在堆锁之外等待，使读取页表的线程不会与写入者竞争。
+    void parallelMark() {
+        unsigned n = std::thread::hardware_concurrency();
+        if (n < 2) n = 2;
+        if (n > 8) n = 8;
+        if (work_.size() < static_cast<size_t>(n) * 32) return;
+        struct Env {
+            Heap* heap;
+            Span* cache;
+            std::vector<Hdr*>* local;
+            std::atomic<size_t>* extra;
+            std::atomic<size_t>* extraBytes;
+            uint8_t color;
+            void claim(void* p) {
+                if (!p) return;
+                sync::prefetch(p);
+                Hdr* h = heap->headerOf(p, &cache);
+                if (!h) return;
+                uint8_t cur = __atomic_load_n(&h->color, __ATOMIC_RELAXED);
+                if (cur == color) return;
+                if (!__atomic_compare_exchange_n(&h->color, &cur, color, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+                local->push_back(h);
+                extra->fetch_add(1, std::memory_order_relaxed);
+                extraBytes->fetch_add(h->size, std::memory_order_relaxed);
+            }
+        };
+        std::vector<std::vector<Hdr*>> bags(n);
+        for (size_t i = 0; i < work_.size(); ++i) bags[i % n].push_back(work_[i]);
+        work_.clear();
+        std::atomic<size_t> extra{0}, extraBytes{0};
+        markingParallel_.store(true, std::memory_order_release);
+        mutex_.unlock();
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < n; ++t) {
+            threads.emplace_back([this, bag = std::move(bags[t]), &extra, &extraBytes]() mutable {
+                Env env{this, nullptr, &bag, &extra, &extraBytes, markColor_};
+                std::function<void(void*)> visit = [&env](void* p) { env.claim(p); };
+                while (!bag.empty()) {
+                    Hdr* h = bag.back(); bag.pop_back();
+                    if (!h->scan) continue;
+                    h->scan(h->payload(), visit);
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        mutex_.lock();
+        markingParallel_.store(false, std::memory_order_release);
+        markedCount_ += extra.load(std::memory_order_relaxed);
+        markedBytes_ += extraBytes.load(std::memory_order_relaxed);
+    }
+    void sweepSomeLocked(size_t budget) {
+        if (phase_ != Phase::Sweep) return;
+        size_t seen = 0;
+        while (sweepSpan_ && seen < budget) {
+            Span* span = sweepSpan_;
+            if (span->lives == 0) { sweepSpan_ = span->nextAll; continue; }
+            while (seen < budget && span->sweepAt < span->capacity) {
+                Hdr* h = slot(span, span->sweepAt++);
+                ++seen;
+                if (!__atomic_load_n(&h->live, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&h->color, __ATOMIC_RELAXED) == markColor_) continue;
+                freeSlot(h, span);
+                if (sweepBacklog_) --sweepBacklog_;
+            }
+            if (span->sweepAt >= span->capacity) sweepSpan_ = span->nextAll;
+        }
+        if (!sweepSpan_) finishSweep();
+    }
+    void maybeStartLocked() {
+        if (phase_ != Phase::Idle) return;
+        if (budget_ && accounted_ >= budget_) overBudget_ = true;
+        size_t trigger = std::max(size_t(kMinHeapTarget), targetBytes_ / 2);
+        if (allocatedSince_ >= trigger) beginLocked(false);
+    }
+public:
+    Heap() {
+        mutatorIdentity_ = nextMutatorIdentity();
+        if (const char* setting = std::getenv("CMINUS_GC_GROWTH")) {
+            int value = std::atoi(setting);
+            if (value >= 0 && value <= 100000) growth_ = static_cast<unsigned>(value);
+        }
+        if (const char* setting = std::getenv("CMINUS_GC_BUDGET")) {
+            budget_ = static_cast<size_t>(std::strtoull(setting, nullptr, 10));
+        }
+        targetBytes_ = kMinHeapTarget + kMinHeapTarget * growth_ / 100;
+        visitor_ = [this](void* p) { if (p) sync::prefetch(p); shade(p); };
+    }
+    ~Heap() {
+        for (Span* span = all_; span; ) {
+            Span* next = span->nextAll;
+            for (size_t i = 0; i < span->capacity; ++i) slot(span, i)->scan.~Scanner();
+            std::free(span->block);
+            delete span;
+            span = next;
+        }
+        MutatorChunk* chunk = mutatorHead_.load(std::memory_order_relaxed);
+        while (chunk) {
+            MutatorChunk* next = chunk->next.load(std::memory_order_relaxed);
+            delete chunk;
+            chunk = next;
+        }
+    }
+    Heap(const Heap&) = delete;
+    Heap& operator=(const Heap&) = delete;
+    class Root {
+        Heap& heap_; void** slot_;
+    public:
+        Root(Heap& h, void*& slot) : heap_(h), slot_(&slot) {
+            if (movableStackAddress(slot_) || movableStackAddress(this))
+                throw std::logic_error("Heap::Root requires stable native storage; use StackMap on language stacks");
+            Hold hold(h);
+            ++h.roots_[slot_]; if (h.phase_ == Phase::Mark) h.shade(slot);
+        }
+        ~Root() {
+            Hold hold(heap_);
+            if (heap_.phase_ == Phase::Mark) heap_.shade(*slot_);
+            if (--heap_.roots_.at(slot_) == 0) heap_.roots_.erase(slot_);
+        }
+        Root(const Root&) = delete;
+        Root& operator=(const Root&) = delete;
+    };
+    // 调度器登记每个 P 缓冲区；回收在追踪前刷新它们。
+    void addBarrierBuffer(std::vector<void*>* buffer, std::mutex* lock) {
+        Hold hold(*this);
+        if (!buffer || !lock) throw std::invalid_argument("null barrier buffer");
+        auto same = [buffer](const BarrierBuffer& b) { return b.buffer == buffer; };
+        if (std::find_if(barriers_.begin(), barriers_.end(), same) == barriers_.end())
+            barriers_.push_back(BarrierBuffer{buffer, lock});
+    }
+    void removeBarrierBuffer(std::vector<void*>* buffer) {
+        Hold hold(*this);
+        auto found = std::find_if(barriers_.begin(), barriers_.end(),
+                                  [buffer](const BarrierBuffer& b) { return b.buffer == buffer; });
+        if (found == barriers_.end()) return;
+        {
+            std::lock_guard<std::mutex> guard(*found->lock);
+            flushBufferLocked(*found->buffer);
+        }
+        barriers_.erase(found);
+    }
+    void addAllocCache(AllocCache* cache) {
+        if (!cache) return;
+        Hold hold(*this);
+        if (std::find(caches_.begin(), caches_.end(), cache) == caches_.end()) {
+            std::lock_guard<sync::SpinLock> guard(cache->lock);
+            cache->owner = this;
+            cache->markColor = (phase_ != Phase::Idle) ? markColor_ : 0;
+            caches_.push_back(cache);
+        }
+    }
+    void removeAllocCache(AllocCache* cache) {
+        if (!cache) return;
+        Hold hold(*this);
+        auto found = std::find(caches_.begin(), caches_.end(), cache);
+        if (found == caches_.end()) return;
+        drainCacheBinsLocked(*cache);
+        {
+            std::lock_guard<sync::SpinLock> guard(cache->lock);
+            cache->owner = nullptr;
+            cache->markColor = 0;
+        }
+        caches_.erase(found);
+    }
+    // 调度器把调用线程绑定到它正在运行的 P 上。
+    // 未绑定的线程，或绑定到其他堆的线程，走堆锁路径。
+    void bindBarrier(std::vector<void*>* buffer, std::mutex* lock, AllocCache* cache = nullptr) {
+        sink() = buffer && lock ? Sink{this, buffer, lock, cache} : Sink{nullptr, nullptr, nullptr, nullptr};
+    }
+    void unbindBarrier() { sink() = Sink{nullptr, nullptr, nullptr, nullptr}; }
+    void* allocate(size_t size, Scanner scan = {}) {
+        preemptPoint();
+        size_t effSize = std::max(size, size_t(1));
+        if (effSize > static_cast<size_t>(UINT32_MAX)) throw std::bad_alloc();
+        int cls = classOf(effSize);
+        if (cls >= 0 && budget_ == 0) {
+            if (AllocCache* c = sink().cache) {
+                void* fast = nullptr;
+                if (tryAllocCached(c, cls, effSize, scan, fast)) return fast;
+            }
+        }
+        void* result = nullptr;
+        bool terminate = false;
+        {
+            Hold hold(*this);
+            if (cls >= 0 && budget_ == 0) {
+                if (AllocCache* c = sink().cache) {
+                    if (c->owner == this) {
+                        refillCacheBinLocked(*c, cls);
+                        tryAllocCached(c, cls, effSize, scan, result);
+                    }
+                }
+            }
+            if (!result) result = allocateUnlocked(effSize, std::move(scan));
+            terminate = phase_ == Phase::Mark && work_.empty();
+            if (terminate) terminateWanted_.store(true, std::memory_order_release);
+        }
+        if (terminate) tryTerminate();
+        return result;
+    }
+    void allocateInto(void*& slot, size_t size, Scanner scan = {}) {
+        preemptPoint();
+        bool terminate = false;
+        {
+            Hold hold(*this);
+            writeUnlocked(nullptr, slot, allocateUnlocked(size, std::move(scan)));
+            terminate = phase_ == Phase::Mark && work_.empty();
+            if (terminate) terminateWanted_.store(true, std::memory_order_release);
+        }
+        if (terminate) tryTerminate();
+    }
+    // 空闲时的发布跳过堆锁。在该存储期间开始的回收，
+    // 必须先给两个被引用对象着色，然后才允许扫描。
+    // 标记期间，持有共享租约的存储会把被覆盖的
+    // 以及新存入的被引用对象记录到调用者的 P 缓冲区中，不获取堆锁。该
+    // 缓冲区由下一次刷新排空，刷新发生在标记结束之前。
+    // 若没有绑定的 P 缓冲区，存储回退到堆锁。
+    bool bufferedBarrierReady() const {
+        const Sink& s = sink();
+        return s.owner == this && s.buffer && markOn_.load(std::memory_order_seq_cst);
+    }
+    void recordBarrier(void* old, void* value) {
+        Sink s = sink();
+        bool full = false;
+        {
+            std::lock_guard<std::mutex> guard(*s.lock);
+            s.buffer->push_back(old);
+            s.buffer->push_back(value);
+            bufferedBarriers_.fetch_add(2, std::memory_order_relaxed);
+            full = s.buffer->size() >= 256;
+        }
+        if (!full) return;
+        // 在 P 锁之外排空。租约持有者先锁门闩再锁堆，
+        // 因此这里获取堆锁的顺序与回收一致。
+        std::vector<void*> batch;
+        {
+            std::lock_guard<std::mutex> guard(*s.lock);
+            batch.swap(*s.buffer);
+        }
+        Hold hold(*this);
+        flushBufferLocked(batch);
+    }
+    void store(void*& slot, void* value) {
+        auto& flag = currentMutatorFlag()->n;
+        flag.exchange(1, std::memory_order_seq_cst);
+        try {
+            if (gate_.load(std::memory_order_seq_cst) != 0 && bufferedBarrierReady()) {
+                void* old = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&slot, value, __ATOMIC_RELEASE);
+                recordBarrier(old, value);
+                flag.store(0, std::memory_order_release);
+                return;
+            }
+            if (gate_.load(std::memory_order_seq_cst) != 0) {
+                flag.store(0, std::memory_order_release);
+                Hold hold(*this);
+                writeUnlocked(nullptr, slot, value);
+                return;
+            }
+            void* old = __atomic_load_n(&slot, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot, value, __ATOMIC_RELEASE);
+            if (gate_.load(std::memory_order_seq_cst) != 0) {
+                if (bufferedBarrierReady()) {
+                    recordBarrier(old, value);
+                } else {
+                    Hold hold(*this);
+                    if (phase_ == Phase::Mark) {
+                        shade(old); shade(value); barrierWrites_ += 2;
+                    }
+                }
+            }
+        } catch (...) {
+            flag.store(0, std::memory_order_release);
+            throw;
+        }
+        flag.store(0, std::memory_order_release);
+    }
+    void writeRef(std::vector<void*>* local, void*& slot, void* value) {
+        Hold hold(*this);
+        writeUnlocked(local, slot, value);
+    }
+    void flushBuffer(std::vector<void*>& local) {
+        Hold hold(*this);
+        flushBufferLocked(local);
+    }
+    // 本堆不移动对象且采用双色写屏障，读取引用无需获取堆锁。
+    bool tryLoadUnlocked(void* const& slot, void*& out) const {
+        out = __atomic_load_n(const_cast<void**>(&slot), __ATOMIC_ACQUIRE);
+        return true;
+    }
+    void* load(void* const& slot) const {
+        return __atomic_load_n(const_cast<void**>(&slot), __ATOMIC_ACQUIRE);
+    }
+    void begin() { Hold hold(*this); beginLocked(false); }
+    // 发布栈时获取执行门闩，使扫描不会跟随
+    // 正在重新链接的帧列表。复制期间门闩为独占。
+    void enterStackOp() { executionGate_.lock(); }
+    void leaveStackOp() { executionGate_.unlock(); }
+    bool stackScanRequested() const { return markOn_.load(std::memory_order_acquire); }
+    void shadeStack(void* p) { Hold hold(*this); shade(p); }
+    void shadeStackBatch(void* const* ptrs, size_t count) {
+        if (!count || !markOn_.load(std::memory_order_acquire)) return;
+        if (bufferedBarrierReady()) {
+            Sink s = sink();
+            bool full = false;
+            {
+                std::lock_guard<std::mutex> guard(*s.lock);
+                s.buffer->insert(s.buffer->end(), ptrs, ptrs + count);
+                bufferedBarriers_.fetch_add(count, std::memory_order_relaxed);
+                full = s.buffer->size() >= 256;
+            }
+            if (!full) return;
+            std::vector<void*> batch;
+            {
+                std::lock_guard<std::mutex> guard(*s.lock);
+                batch.swap(*s.buffer);
+            }
+            Hold hold(*this);
+            flushBufferLocked(batch);
+            return;
+        }
+        Hold hold(*this);
+        if (phase_ == Phase::Mark) {
+            for (size_t i = 0; i < count; ++i) shade(ptrs[i]);
+        }
+    }
+    void addStackScanner(StackScanner* scanner) {
+        Hold hold(*this);
+        scanner->next = stackScanners_;
+        stackScanners_ = scanner;
+    }
+    void removeStackScanner(StackScanner* scanner) {
+        Hold hold(*this);
+        StackScanner** link = &stackScanners_;
+        while (*link && *link != scanner) link = &(*link)->next;
+        if (*link) *link = scanner->next;
+        scanner->next = nullptr;
+    }
+    bool step(size_t budget = 64) {
+        {
+            Hold hold(*this);
+            if (phase_ == Phase::Idle) return true;
+            if (phase_ == Phase::Mark) markSomeLocked(budget);
+            if (phase_ == Phase::Sweep) sweepSomeLocked(budget);
+        }
+        tryTerminate();
+        Hold hold(*this);
+        return phase_ == Phase::Idle;
+    }
+    void lockHeap() const {
+        for (;;) {
+            mutex_.lock();
+            if (!markingParallel_.load(std::memory_order_acquire)) return;
+            mutex_.unlock();
+            while (markingParallel_.load(std::memory_order_acquire)) sync::relax();
+        }
+    }
+    ExecutionGate& executionGate() const { return executionGate_; }
+    // 为栈扫描做一次短暂停顿，然后在修改者继续分配的同时进行标记与清扫。
+    // 第二次停顿用于发布标记期间写入栈中的指针。
+    void collect() {
+        preemptPoint();
+        {
+            std::lock_guard<ExecutionGate> world(executionGate_);
+            lockHeap();
+            drainAllCachesLocked();
+            if (phase_ == Phase::Idle) beginLocked(true);
+            else if (phase_ == Phase::Mark) {
+                flushLocked();
+                scanStacksLocked();
+                if (work_.empty()) enterSweep();
+            }
+            mutex_.unlock();
+        }
+        for (;;) {
+            bool idle = false;
+            bool pause = false;
+            lockHeap();
+            if (phase_ == Phase::Mark) {
+                if (work_.size() >= 256) parallelMark();
+                if (phase_ == Phase::Mark) markSomeLocked(4096);
+            } else if (phase_ == Phase::Sweep) sweepSomeLocked(4096);
+            idle = phase_ == Phase::Idle;
+            pause = phase_ == Phase::Mark && work_.empty();
+            mutex_.unlock();
+            if (idle) return;
+            if (!pause) continue;
+            std::lock_guard<ExecutionGate> world(executionGate_);
+            lockHeap();
+            if (phase_ == Phase::Mark && work_.empty()) {
+                flushLocked();
+                scanStacksLocked();
+                if (work_.empty()) enterSweep();
+            }
+            idle = phase_ == Phase::Idle;
+            bool more = phase_ == Phase::Mark && !work_.empty();
+            bool sweeping = phase_ == Phase::Sweep;
+            mutex_.unlock();
+            if (idle) return;
+            if (!more && !sweeping) return;
+        }
+    }
+    void tryTerminate() {
+        if (!executionGate_.try_lock()) return;
+        lockHeap();
+        terminateWanted_.store(false, std::memory_order_relaxed);
+        if (phase_ == Phase::Mark && work_.empty()) {
+            flushLocked();
+            scanStacksLocked();
+            if (work_.empty()) enterSweep();
+        }
+        if (phase_ == Phase::Sweep) sweepSomeLocked(128);
+        mutex_.unlock();
+        executionGate_.unlock();
+    }
+    bool shouldFinishMark() const {
+        return terminateWanted_.load(std::memory_order_acquire) &&
+               !terminating_.load(std::memory_order_relaxed);
+    }
+    void finishMark() {
+        bool expected = false;
+        if (!terminating_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+        struct FlagGuard {
+            std::atomic<bool>& flag;
+            ~FlagGuard() { flag.store(false, std::memory_order_release); }
+        } guard{terminating_};
+        if (!terminateWanted_.load(std::memory_order_acquire)) return;
+        std::lock_guard<ExecutionGate> world(executionGate_);
+        lockHeap();
+        terminateWanted_.store(false, std::memory_order_relaxed);
+        if (phase_ == Phase::Mark && work_.empty()) {
+            flushLocked();
+            scanStacksLocked();
+            if (work_.empty()) enterSweep();
+        }
+        mutex_.unlock();
+    }
+    size_t objects() const {
+        Hold hold(*this);
+        const_cast<Heap*>(this)->syncCachesLocked(false);
+        return liveCount_;
+    }
+    Stats stats() const {
+        Hold hold(*this);
+        const_cast<Heap*>(this)->syncCachesLocked(false);
+        Stats s;
+        s.liveBytes = phase_ == Phase::Idle ? accounted_ : liveBytes_;
+        s.targetBytes = targetBytes_; s.allocatedBytes = allocatedSince_;
+        s.scannedBytes = scanned_; s.barrierWrites = barrierWrites_; s.bufferedBarriers = bufferedBarriers_.load(std::memory_order_relaxed);
+        s.assistSteps = assistSteps_; s.sweepBacklog = sweepBacklog_;
+        s.growthPercent = growth_; s.overBudget = overBudget_; s.phase = phase_;
+        return s;
+    }
+    uint64_t epoch() const { Hold hold(*this); return epoch_; }
+};
+
+// 任务控制块使用 slab 加按尺寸分桶的空闲链表。池的生命周期
+// 长于调度器，以便调用者仍持有 Handle 时可用。
+struct BlockPool {
+    std::mutex mu;
+    std::map<size_t, std::vector<void*>> bins;
+    std::vector<void*> chunks;
+    char* bump = nullptr;
+    size_t left = 0;
+    void* alloc(size_t bytes) {
+        bytes = (bytes + 15) & ~size_t(15);
+        std::lock_guard<std::mutex> lock(mu);
+        auto& bin = bins[bytes];
+        if (!bin.empty()) { void* p = bin.back(); bin.pop_back(); return p; }
+        if (left < bytes) {
+            size_t chunk = std::max(bytes, size_t(1 << 16));
+            void* mem = nullptr;
+            if (posix_memalign(&mem, 16, chunk) != 0) throw std::bad_alloc();
+            chunks.push_back(mem);
+            bump = static_cast<char*>(mem);
+            left = chunk;
+        }
+        void* p = bump;
+        bump += bytes;
+        left -= bytes;
+        return p;
+    }
+    void release(void* p, size_t bytes) {
+        bytes = (bytes + 15) & ~size_t(15);
+        std::lock_guard<std::mutex> lock(mu);
+        bins[bytes].push_back(p);
+    }
+    ~BlockPool() { for (void* chunk : chunks) std::free(chunk); }
+};
+template<class T>
+struct PoolAlloc {
+    using value_type = T;
+    std::shared_ptr<BlockPool> pool;
+    PoolAlloc() = default;
+    explicit PoolAlloc(std::shared_ptr<BlockPool> p) : pool(std::move(p)) {}
+    template<class U> PoolAlloc(const PoolAlloc<U>& other) : pool(other.pool) {}
+    template<class U> struct rebind { using other = PoolAlloc<U>; };
+    T* allocate(size_t n) { return static_cast<T*>(pool->alloc(sizeof(T) * n)); }
+    void deallocate(T* p, size_t n) { pool->release(p, sizeof(T) * n); }
+};
+template<class T, class U>
+bool operator==(const PoolAlloc<T>& a, const PoolAlloc<U>& b) { return a.pool == b.pool; }
+template<class T, class U>
+bool operator!=(const PoolAlloc<T>& a, const PoolAlloc<U>& b) { return !(a == b); }
+
+// 连续的协程栈，遵循 Go 的 runtime/stack.go：
+// 初始 2KB，低端 928 字节保护区，其下是一个受保护页，
+// 扩容时复制已用后缀并加倍，硬上限 2MiB。宿主续体和
+// 系统调用留在系统栈上，因此语言栈在语言帧请求空间之前
+// 一直保持 2KB。
+constexpr size_t kStackMin = 2048;
+constexpr size_t kStackGuard = 928;
+constexpr size_t kStackMax = size_t(1) << 21;
+constexpr int kStackOrders = 11;
+
+inline size_t stackPage() {
+    static size_t page = 0;
+    if (!page) {
+        long value = sysconf(_SC_PAGESIZE);
+        page = value > 0 ? static_cast<size_t>(value) : 4096;
+    }
+    return page;
+}
+
+struct StackBlock {
+    uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
+    StackBlock* next = nullptr;
+    uint32_t order = 0;
+};
+
+struct StackPool {
+    std::mutex mu;
+    StackBlock* bins[kStackOrders] = {};
+    std::vector<StackBlock*> all;
+    static int orderFor(size_t bytes) {
+        size_t size = kStackMin;
+        int order = 0;
+        while (size < bytes) {
+            if (order + 1 >= kStackOrders || size > kStackMax / 2) throw std::bad_alloc();
+            size *= 2;
+            ++order;
+        }
+        return order;
+    }
+    static StackBlock* create(int order) {
+        if (order < 0 || order >= kStackOrders) throw std::bad_alloc();
+        size_t size = kStackMin << order;
+        size_t page = stackPage();
+        size_t bytes = page + size;
+        bytes = (bytes + page - 1) & ~(page - 1);
+        void* mem = nullptr;
+        if (posix_memalign(&mem, page, bytes) != 0) throw std::bad_alloc();
+        if (mprotect(mem, page, PROT_NONE) != 0) {
+            std::free(mem);
+            throw std::bad_alloc();
+        }
+        StackBlock* block = nullptr;
+        try {
+            block = new StackBlock;
+        } catch (...) {
+            mprotect(mem, page, PROT_READ | PROT_WRITE);
+            std::free(mem);
+            throw;
+        }
+        block->mem = reinterpret_cast<uintptr_t>(mem);
+        block->lo = block->mem + page;
+        block->hi = block->lo + size;
+        block->guard = block->lo + kStackGuard;
+        block->initial = size;
+        block->order = static_cast<uint32_t>(order);
+        return block;
+    }
+    StackBlock* alloc(size_t bytes) {
+        int order = orderFor(bytes);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (StackBlock* block = bins[order]) {
+                bins[order] = block->next;
+                block->next = nullptr;
+                block->initial = block->hi - block->lo;
+                return block;
+            }
+        }
+        StackBlock* block = create(order);
+        std::lock_guard<std::mutex> lock(mu);
+        all.push_back(block);
+        return block;
+    }
+    void release(StackBlock* block) {
+        if (!block) return;
+        std::lock_guard<std::mutex> lock(mu);
+        block->next = bins[block->order];
+        bins[block->order] = block;
+    }
+    ~StackPool() {
+        size_t page = stackPage();
+        for (StackBlock* block : all) {
+            void* mem = reinterpret_cast<void*>(block->mem);
+            mprotect(mem, page, PROT_READ | PROT_WRITE);
+            std::free(mem);
+            delete block;
+        }
+    }
+};
+
+// 一个存活的语言帧。位图会被复制，以便在其所依托的栈迁移后仍然有效。
+// 其中 base 是字地址；第 i 位标记的是
+// 地址 base+i*sizeof(uintptr_t) 处的字。
+// 内联帧可容纳的最大字数（位图 32 字节）。超过则退回 malloc + systemCall 慢路径。
+constexpr uint32_t kInlineFrameBits = 256;
+struct StackFrame {
+    StackFrame* parent = nullptr;
+    uintptr_t base = 0;
+    uint32_t nbits = 0;
+    uint32_t fromInline = 0;
+    uint8_t* bits = nullptr;
+    uint8_t inlineBits[32] = {};
+    bool ptrbit(uint32_t i) const {
+        return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
+    }
+};
+
+// Go 风格的栈映射：第 i 位置 1 表示 base+i*PtrSize 处的字保存指针。
+// 每个字节内的位按小端顺序排列，与 runtime/stack.go 一致。
+struct StackMap {
+    uintptr_t base = 0;
+    uint32_t nbits = 0;
+    const uint8_t* bits = nullptr;
+    bool ptrbit(uint32_t i) const {
+        return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
+    }
+};
+
+// 栈切换按固定偏移读取的字段。sp/fp/newSp/delta/bounds/systemSp
+// 放在最前面，使汇编不依赖该类型的其余部分。
+struct StackThread {
+    uintptr_t sp = 0, fp = 0, newSp = 0;
+    std::intptr_t delta = 0;
+    uintptr_t oldLo = 0, oldHi = 0;
+    void* systemSp = nullptr;
+    uintptr_t heldSp = 0;
+    StackBlock* stack = nullptr;
+    StackPool* pool = nullptr;
+    void* scheduler = nullptr;
+    void* machine = nullptr;
+    void* task = nullptr;
+    void (*grow)(StackThread*) = nullptr;
+    StackFrame* frames = nullptr;
+    size_t need = 0;
+    size_t shrinkTo = 0;
+    StackMap map;
+    std::exception_ptr failed;
+    unsigned char onLanguage = 0;
+    unsigned char hostActive = 0;
+    unsigned char yieldKind = 0;
+};
+static_assert(offsetof(StackThread, sp) == 0, "stack switch sp");
+static_assert(offsetof(StackThread, fp) == 8, "stack switch fp");
+static_assert(offsetof(StackThread, newSp) == 16, "stack switch newSp");
+static_assert(offsetof(StackThread, delta) == 24, "stack switch delta");
+static_assert(offsetof(StackThread, oldLo) == 32, "stack switch oldLo");
+static_assert(offsetof(StackThread, oldHi) == 40, "stack switch oldHi");
+static_assert(offsetof(StackThread, systemSp) == 48, "stack switch systemSp");
+static_assert(offsetof(StackThread, heldSp) == 56, "stack switch heldSp");
+
+CM_OPAQUE_TLS inline StackThread& stackThread() {
+    CM_TLS_FENCE();
+    static thread_local StackThread tls;
+    return tls;
+}
+inline bool movableStackAddress(const void* address) {
+    auto* block = stackThread().stack;
+    auto value = reinterpret_cast<uintptr_t>(address);
+    return block && value >= block->lo && value < block->hi;
+}
+extern "C" void runtime_stack_grow(StackThread* thread) { thread->grow(thread); }
+// 由汇编在系统调用后调用；该系统调用可能已在另一个 OS 线程上恢复。
+extern "C" StackThread* runtime_current_stack_thread() { return &stackThread(); }
+
+inline void stackSwitchGrow() {
+    StackThread* thread = &stackThread();
+    void (*fn)(StackThread*) = runtime_stack_grow;
+#if defined(__x86_64__)
+    asm volatile(
+        "movq %[thread], %%rdi\n"
+        "movq %[fn], %%rax\n"
+        "movq %%rsp, (%%rdi)\n"
+        "movq %%rbp, 8(%%rdi)\n"
+        "movq 48(%%rdi), %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "pushq %%rdi\n"
+        "pushq %%rdi\n"
+        "callq *%%rax\n"
+        "popq %%rdi\n"
+        "popq %%rdi\n"
+        "movq 16(%%rdi), %%rax\n"
+        "movq %%rax, %%rsp\n"
+        "movq 32(%%rdi), %%rcx\n"
+        "cmpq %%rcx, %%rbp\n"
+        "jb 1f\n"
+        "movq 40(%%rdi), %%rcx\n"
+        "cmpq %%rcx, %%rbp\n"
+        "jae 1f\n"
+        "addq 24(%%rdi), %%rbp\n"
+        "1:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn)
+        : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
+#elif defined(__aarch64__)
+    asm volatile(
+        "ldr x0, %[thread]\n"
+        "ldr x1, %[fn]\n"
+        "mov x2, sp\n"
+        "str x2, [x0]\n"
+        "str x29, [x0, #8]\n"
+        "ldr x2, [x0, #48]\n"
+        "bic x2, x2, #15\n"
+        "mov sp, x2\n"
+        "stp x0, x30, [sp, #-16]!\n"
+        "blr x1\n"
+        "ldp x0, x30, [sp], #16\n"
+        "ldr x2, [x0, #16]\n"
+        "mov sp, x2\n"
+        "ldr x2, [x0, #32]\n"
+        "cmp x29, x2\n"
+        "b.lo 1f\n"
+        "ldr x2, [x0, #40]\n"
+        "cmp x29, x2\n"
+        "b.hs 1f\n"
+        "ldr x2, [x0, #24]\n"
+        "add x29, x29, x2\n"
+        "1:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
+          "x24", "x25", "x26", "x27", "x28", "memory", "cc");
+#else
+    throw std::runtime_error("language stack switch is not implemented on this architecture");
+#endif
+    if (thread->failed) {
+        std::exception_ptr error = thread->failed;
+        thread->failed = nullptr;
+        std::rethrow_exception(error);
+    }
+}
+
+inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
+    StackThread* thread = &stackThread();
+#if defined(__x86_64__)
+    asm volatile(
+        "movq %[sp], %%r11\n"
+        "movq %[fn], %%r10\n"
+        "movq %[arg], %%rdi\n"
+        "movq %[thread], %%r8\n"
+        "pushq %%rbp\n"
+        "pushq %%rbx\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %%rsp, %%rbx\n"
+        "movq %%rbx, 48(%%r8)\n"
+        "movq %%r11, %%rsp\n"
+        "callq *%%r10\n"
+        "movq %%rbx, %%rsp\n"
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rbx\n"
+        "popq %%rbp\n"
+        :
+        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
+        : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory", "cc");
+#elif defined(__aarch64__)
+    asm volatile(
+        "ldr x9, %[sp]\n"
+        "ldr x10, %[fn]\n"
+        "ldr x11, %[arg]\n"
+        "ldr x12, %[thread]\n"
+        "stp x29, x30, [sp, #-16]!\n"
+        "stp x19, x20, [sp, #-16]!\n"
+        "stp x21, x22, [sp, #-16]!\n"
+        "stp x23, x24, [sp, #-16]!\n"
+        "stp x25, x26, [sp, #-16]!\n"
+        "stp x27, x28, [sp, #-16]!\n"
+        "mov x19, sp\n"
+        "str x19, [x12, #48]\n"
+        "mov sp, x9\n"
+        "mov x0, x11\n"
+        "blr x10\n"
+        "mov sp, x19\n"
+        "ldp x27, x28, [sp], #16\n"
+        "ldp x25, x26, [sp], #16\n"
+        "ldp x23, x24, [sp], #16\n"
+        "ldp x21, x22, [sp], #16\n"
+        "ldp x19, x20, [sp], #16\n"
+        "ldp x29, x30, [sp], #16\n"
+        :
+        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+#else
+    (void)sp; (void)fn; (void)arg;
+    throw std::runtime_error("language stack switch is not implemented on this architecture");
+#endif
+}
+
+// 在系统栈上运行 fn。语言帧保持已发布状态，因此回收
+// 在 fn 内部仍能看到其指针字。保存的语言 SP 位于 heldSp 中，
+// 即使嵌套复制覆盖了普通的 sp 槽，扩容时也会调整它。
+inline void callOnSystem(void (*fn)(void*), void* arg) {
+    StackThread* thread = &stackThread();
+    StackThread* (*getter)() = &runtime_current_stack_thread;
+    if (!thread->onLanguage) {
+        fn(arg);
+        return;
+    }
+    thread->onLanguage = 0;
+    thread->oldLo = 0;
+    thread->oldHi = 0;
+    thread->delta = 0;
+#if defined(__x86_64__)
+    asm volatile(
+        "movq %[thread], %%rbx\n"
+        "movq %[fn], %%r10\n"
+        "movq %[arg], %%rdi\n"
+        "movq %%rsp, 56(%%rbx)\n"
+        "movq %%rbp, 8(%%rbx)\n"
+        "movq 48(%%rbx), %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "pushq %%rbx\n"
+        "pushq %%rbx\n"
+        "callq *%%r10\n"
+        "popq %%rbx\n"
+        "popq %%rbx\n"
+        "movq %[getter], %%rax\n"
+        "callq *%%rax\n"
+        "movq %%rax, %%rbx\n"
+        "movq 56(%%rbx), %%rsp\n"
+        "movq 32(%%rbx), %%rcx\n"
+        "cmpq %%rcx, %%rbp\n"
+        "jb 1f\n"
+        "movq 40(%%rbx), %%rcx\n"
+        "cmpq %%rcx, %%rbp\n"
+        "jae 1f\n"
+        "addq 24(%%rbx), %%rbp\n"
+        "1:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
+        : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
+          "r12", "r13", "r14", "r15", "memory", "cc");
+#elif defined(__aarch64__)
+    asm volatile(
+        "ldr x19, %[thread]\n"
+        "ldr x20, %[fn]\n"
+        "ldr x0, %[arg]\n"
+        "mov x2, sp\n"
+        "str x2, [x19, #56]\n"
+        "str x29, [x19, #8]\n"
+        "ldr x2, [x19, #48]\n"
+        "bic x2, x2, #15\n"
+        "mov sp, x2\n"
+        "blr x20\n"
+        "ldr x2, %[getter]\n"
+        "blr x2\n"
+        "mov x19, x0\n"
+        "ldr x2, [x19, #56]\n"
+        "mov sp, x2\n"
+        "ldr x2, [x19, #32]\n"
+        "cmp x29, x2\n"
+        "b.lo 1f\n"
+        "ldr x2, [x19, #40]\n"
+        "cmp x29, x2\n"
+        "b.hs 1f\n"
+        "ldr x2, [x19, #24]\n"
+        "add x29, x29, x2\n"
+        "1:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "memory", "cc");
+#else
+    thread->onLanguage = 1;
+    throw std::runtime_error("language stack switch is not implemented on this architecture");
+#endif
+    runtime_current_stack_thread()->onLanguage = 1;
+}
+
+constexpr size_t kHostStack = 128 * 1024;
+
+struct HostBlock {
+    uintptr_t mem = 0, lo = 0, hi = 0;
+    HostBlock* next = nullptr;
+};
+
+// 整个函数就是切换本身：编译器生成的序言会使帧跨越 ret 而泄漏。
+#if defined(__x86_64__)
+__attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
+    __asm__ __volatile__(
+        "pushq %rbp\n\t"
+        "pushq %rbx\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "pushq %r14\n\t"
+        "pushq %r15\n\t"
+        "movq %rsp, (%rdi)\n\t"
+        "movq %rsi, %rsp\n\t"
+        "popq %r15\n\t"
+        "popq %r14\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %rbx\n\t"
+        "popq %rbp\n\t"
+        "ret\n\t");
+}
+#elif defined(__aarch64__)
+__attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "ret\n\t");
+}
+#endif
+
+CM_OPAQUE_TLS inline std::atomic<bool>*& preemptFlag() {
+    CM_TLS_FENCE();
+    static thread_local std::atomic<bool>* flag = nullptr;
+    return flag;
+}
+inline void preemptSignal(int) {
+    if (std::atomic<bool>* flag = preemptFlag()) flag->store(true, std::memory_order_relaxed);
+}
+
+// G/M/P 调度器。语言续体只在其 M 持有 P 时运行。
+// 本地运行队列、全局队列与半队列窃取共同分担工作。
+// 原生调用会释放 P，使其他 M 能继续运行；调用者
+// 在续体返回调度循环之前重新获取一个 P。
+class Scheduler {
+public:
+    struct Task;
+    struct PollDesc;
+    using Handle = std::shared_ptr<Task>;
+    struct Action {
+        enum Kind { Done, Ready, Sleep, Await, Poll, Park } kind;
+        std::chrono::milliseconds delay{0};
+        Handle dependency;
+        int fd = -1;
+        short events = 0;
+        PollDesc* pollDesc = nullptr;
+        int64_t deadlineNs = 0;
+        std::function<void(std::function<void()>)> registerWake;
+    };
+    using Continuation = std::function<Action()>;
+    // 原生栈回退方案。每个挂起的主体都保留其原始线程；
+    // 不会有 C++ 栈帧或异常状态跨越线程边界。
+    class StackfulBody {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::thread thread;
+        bool released = false, yielded = false, finished = false, cancelling = false;
+        Action next{Action::Done};
+        std::exception_ptr error;
+        std::chrono::steady_clock::time_point deadline;
+        static StackfulBody*& current() { static thread_local StackfulBody* p = nullptr; return p; }
+        struct Cancel {};
+    public:
+        explicit StackfulBody(std::function<void()> body) {
+            thread = std::thread([this, body]() {
+                current() = this;
+                try {
+                    { std::unique_lock<std::mutex> lock(mutex);
+                      changed.wait(lock, [this] { return released || cancelling; });
+                      if (cancelling) throw Cancel{}; }
+                    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+                    body();
+                } catch (const Cancel&) {} catch (...) { error = std::current_exception(); }
+                { std::lock_guard<std::mutex> lock(mutex); finished = true; yielded = true; next = {Action::Done}; }
+                changed.notify_all(); current() = nullptr;
+            });
+        }
+        ~StackfulBody() { cancel(); }
+        void cancel() {
+            { std::lock_guard<std::mutex> lock(mutex); cancelling = true; }
+            changed.notify_all();
+            if (thread.joinable()) thread.join();
+        }
+        Action resume() {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!finished) {
+                yielded = false; released = true; changed.notify_all();
+                changed.wait(lock, [this] { return yielded; });
+            }
+            if (error) std::rethrow_exception(error);
+            return next;
+        }
+        static bool active() { return current() != nullptr; }
+        static void checkpoint() {
+            auto* self = current();
+            if (!self) throw std::logic_error("checkpoint requires stackful execution");
+            { std::lock_guard<std::mutex> lock(self->mutex);
+              if (self->cancelling) throw Cancel{}; }
+            if (std::chrono::steady_clock::now() >= self->deadline)
+                suspend({Action::Ready});
+        }
+        static void suspend(Action action) {
+            auto* self = current();
+            if (!self) throw std::logic_error("suspend outside stackful body");
+            std::unique_lock<std::mutex> lock(self->mutex);
+            self->next = std::move(action); self->yielded = true; self->released = false;
+            self->changed.notify_all();
+            self->changed.wait(lock, [self] { return self->released || self->cancelling; });
+            if (self->cancelling) throw Cancel{};
+            self->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+        }
+    };
+    Handle submitStackful(std::function<void()> body) {
+        struct Request { std::function<void()> body; std::shared_ptr<StackfulBody> context; std::shared_ptr<int> ticket; };
+        auto request = std::make_shared<Request>(); request->body = std::move(body);request->ticket=std::make_shared<int>(0);
+        { std::lock_guard<std::mutex> lock(stackfulMutex_); stackfulQueue_.push_back(request->ticket); }
+        return submit([this, request] {
+            auto* task=static_cast<Task*>(stackThread().task);
+            if (!request->context) {
+                std::lock_guard<std::mutex> admission(stackfulMutex_);
+                task->capacityPending.store(true);
+                stackfulActive_.erase(std::remove_if(stackfulActive_.begin(),stackfulActive_.end(),
+                    [](const std::weak_ptr<Task>& weak){auto task=weak.lock();return !task || task->done.load();}),stackfulActive_.end());
+                while(!stackfulQueue_.empty() && stackfulQueue_.front().expired()) stackfulQueue_.pop_front();
+                if (stackfulQueue_.front().lock()!=request->ticket || stackfulCount_->load()>=maxStackful_) {
+                    for(auto& weak:stackfulActive_) if(auto active=weak.lock())
+                        if(!active->done.load()) return Action{Action::Await,{},active};
+                    return Action{Action::Ready};
+                }
+                stackfulQueue_.pop_front(); task->capacityPending.store(false);
+                auto count=stackfulCount_;count->fetch_add(1);StackfulBody* raw=nullptr;
+                try{raw=new StackfulBody(std::move(request->body));}catch(...){count->fetch_sub(1);throw;}
+                request->context=std::shared_ptr<StackfulBody>(raw,[count](StackfulBody* p){delete p;count->fetch_sub(1);});
+                stackfulActive_.push_back(task->shared_from_this());
+            }
+            Action result{Action::Done};blockingCall([&]{result=request->context->resume();});
+            if(result.kind==Action::Await && result.dependency && result.dependency->capacityPending.load() && stackfulCount_->load()>=maxStackful_)
+                throw std::runtime_error("stackful capacity dependency would deadlock");
+            return result;
+        },[request]{if(request->context)request->context->cancel();request->context.reset();request->ticket.reset();}, {}, true);
+    }
+    static void suspend(Action action);
+    static void checkpoint() { safepoint(); }
+    static void safepoint();
+    // 不抛异常的挂起/安全点，供 C ABI 在很小的语言栈上使用：取消展开在系统栈上被吞掉，
+    // 以返回值报告，避免在只剩几百字节的语言栈上启动 C++ 异常。
+    // 返回 true 表示正常恢复，false 表示任务已被取消(或等待本身失败)。
+    static bool suspendQuiet(Action action);
+    static bool waitPollQuiet(PollDesc* pd, short events, int64_t deadlineNs);
+    static bool waitPollQuietFallback(PollDesc* pd, short events, int64_t deadlineNs);
+    static bool safepointQuiet();
+    static void finishMarkOnSystem(Heap* heap);
+    template <class RegisterFn>
+    static bool parkQuiet(RegisterFn&& reg);
+    static void stackCheckLanguage(size_t frameBytes, StackMap map = {});
+    static uint64_t currentTaskKey() {
+        return reinterpret_cast<uint64_t>(stackThread().task);
+    }
+    static void setCurrentTaskContext(void* ctx) {
+        if (auto* task = static_cast<Task*>(stackThread().task)) task->userContext = ctx;
+    }
+    static void* currentTaskContext() {
+        auto* task = static_cast<Task*>(stackThread().task);
+        return task ? task->userContext : nullptr;
+    }
+    static void pushCancelShield() {
+        if (auto* task = static_cast<Task*>(stackThread().task))
+            task->cancelShield.fetch_add(1, std::memory_order_acq_rel);
+    }
+    static void popCancelShield() {
+        if (auto* task = static_cast<Task*>(stackThread().task))
+            task->cancelShield.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    static bool currentTaskCancelledNow() {
+        auto* task = static_cast<Task*>(stackThread().task);
+        return task && task->cancelledNow();
+    }
+    // 为编译后的语言代码发布帧：帧的指针字
+    // 在 unpublishFrame 之前都是精确的 GC 根。映射为空或
+    // 本线程未绑定调度器时返回 null。
+    static StackFrame* publishFrame(StackMap map) {
+        StackThread& thread = stackThread();
+        if (!thread.scheduler) return nullptr;
+        return static_cast<Scheduler*>(thread.scheduler)->pushFrame(map);
+    }
+    static void unpublishFrame(StackFrame* frame) {
+        if (!frame) return;
+        StackThread& thread = stackThread();
+        if (!thread.scheduler) return;
+        static_cast<Scheduler*>(thread.scheduler)->popFrame(frame);
+    }
+    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits);
+    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits);
+    static void unpublishFrameFast(StackFrame* frame);
+    static void unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame);
+    static void sleep(std::chrono::milliseconds delay) {
+        if (delay.count() < 0) throw std::invalid_argument("negative sleep duration");
+        if (delay.count() == 0) { safepoint(); return; }
+        suspend({Action::Sleep, delay});
+    }
+    // 挂起，直到 fd 就绪、超时或任务被取消。
+    // 超时为负数时无期限等待。events 使用 poll() 的位。
+    static void waitFd(int fd, short events, std::chrono::milliseconds timeout = std::chrono::milliseconds(-1)) {
+        if (fd < 0) throw std::invalid_argument("negative file descriptor");
+        Action action;
+        action.kind = Action::Poll;
+        action.fd = fd;
+        action.events = events ? events : static_cast<short>(POLLIN);
+        action.delay = timeout;
+        suspend(action);
+    }
+
+    struct PollDesc {
+        static constexpr uintptr_t kEmpty = 0;
+        static constexpr uintptr_t kReady = 1;
+        Scheduler* owner = nullptr;
+        int fd = -1;
+        short events = 0;
+        bool oneshot = false;
+        std::atomic<bool> closing{false};
+        std::atomic<uintptr_t> rg{kEmpty};
+        std::atomic<uintptr_t> wg{kEmpty};
+        std::atomic<uint64_t> rGen{1};
+        std::atomic<uint64_t> wGen{1};
+        PollDesc* nextFree = nullptr;
+
+        void reset(Scheduler* sched, int f, short ev, bool once) {
+            owner = sched;
+            fd = f;
+            events = ev;
+            oneshot = once;
+            closing.store(false, std::memory_order_relaxed);
+            rg.store(kEmpty, std::memory_order_relaxed);
+            wg.store(kEmpty, std::memory_order_relaxed);
+            rGen.fetch_add(1, std::memory_order_acq_rel);
+            wGen.fetch_add(1, std::memory_order_acq_rel);
+            nextFree = nullptr;
+        }
+        void clearReady(short ev) {
+            if ((ev & POLLIN) && rg.load(std::memory_order_relaxed) == kReady) {
+                uintptr_t r = kReady;
+                rg.compare_exchange_strong(r, kEmpty, std::memory_order_acq_rel, std::memory_order_relaxed);
+            }
+            if ((ev & POLLOUT) && wg.load(std::memory_order_relaxed) == kReady) {
+                uintptr_t w = kReady;
+                wg.compare_exchange_strong(w, kEmpty, std::memory_order_acq_rel, std::memory_order_relaxed);
+            }
+        }
+        bool consumeReady(short ev) {
+            bool got = false;
+            if (ev & POLLIN) {
+                uintptr_t r = kReady;
+                if (rg.compare_exchange_strong(r, kEmpty, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    got = true;
+            }
+            if (ev & POLLOUT) {
+                uintptr_t w = kReady;
+                if (wg.compare_exchange_strong(w, kEmpty, std::memory_order_acq_rel, std::memory_order_relaxed))
+                    got = true;
+            }
+            return got;
+        }
+    };
+
+    struct Task : std::enable_shared_from_this<Task> {
+        enum State { Queued, Running, Waiting, Completed };
+        std::atomic<bool> capacityPending{false};
+        std::atomic<void*> boundMachine{nullptr};
+        Task* inboxNext = nullptr;
+        Scheduler* owner = nullptr;
+        struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
+        std::vector<Waiter> waiters;
+        uint64_t waitGeneration = 0; // 由调度器的 mutex_ 保护
+        std::function<void()> cleanup;
+        std::function<void(std::exception_ptr, bool)> completed;
+        Continuation resume;
+        std::atomic<unsigned> state{Queued};
+        std::atomic<bool> cancelled{false};
+        std::atomic<unsigned> cancelShield{0};
+        void* userContext = nullptr;
+        bool cancelledNow() const {
+            return cancelled.load(std::memory_order_acquire) &&
+                   cancelShield.load(std::memory_order_acquire) == 0;
+        }
+        std::atomic<bool> hasWaiters{false};
+        std::exception_ptr error;
+        std::atomic<bool> done{false};
+        size_t liveIndex = 0;
+        Task* retiredNext = nullptr;
+        StackBlock* stack = nullptr;
+        std::atomic<StackFrame*> stackFrames{nullptr};
+        HostBlock* host = nullptr;
+        uintptr_t hostSp = 0;
+        bool parked = false;
+        bool searching = false;
+        Action parkedAction{Action::Done};
+        void* savedSystemSp = nullptr;
+        uintptr_t savedHeldSp = 0;
+        uintptr_t savedFp = 0;
+        unsigned char savedHost = 0;
+        unsigned char savedOnLanguage = 0;
+        ExecutionGate* savedGate = nullptr;
+        size_t savedGateReads = 0;
+        std::atomic<PollDesc*> pollDesc{nullptr};
+        PollDesc* oneshotPoll = nullptr;
+        bool pollFailed = false;
+        static constexpr size_t kInlineFrameCap = 32;
+        size_t inlineFrameTop = 0;
+        StackFrame inlineFrames[kInlineFrameCap];
+    };
+    // 对应 Go 的 _StackMin、stackGuard 与 2MiB 上限。initial 是该
+    // 协程出生时的大小；bytes() 是扩容之后它所占的块。
+    enum : size_t { stackMin = kStackMin, stackGuard = kStackGuard, stackMax = kStackMax };
+    struct StackSpan {
+        uintptr_t lo, hi, guard, initial;
+        size_t bytes() const { return static_cast<size_t>(hi - lo); }
+    };
+    static StackSpan currentStack() {
+        StackBlock* block = stackThread().stack;
+        if (!block) throw std::logic_error("no language stack");
+        return StackSpan{block->lo, block->hi, block->guard, block->initial};
+    }
+    // 当 frameBytes 会越过保护区时，复制到加倍的栈上。
+    // 每个已发布的帧映射以及 map 本身都会被改写。只有被标记为指针、
+    // 且其值位于旧栈范围内的字才会移动。
+    // 保存的帧指针是已知的槽位。
+    static void growStack(size_t frameBytes, StackMap map = {}) {
+        StackThread& thread = stackThread();
+        if (!thread.stack || !thread.systemSp || !thread.grow || !thread.onLanguage)
+            throw std::logic_error("stack growth off the language stack");
+        thread.need = frameBytes;
+        thread.map = map;
+        thread.failed = nullptr;
+        stackSwitchGrow();
+        asm volatile("" ::: "memory");
+    }
+    static uintptr_t currentSp() {
+        uintptr_t sp = 0;
+#if defined(__x86_64__)
+        asm volatile("movq %%rsp, %0" : "=r"(sp));
+#elif defined(__aarch64__)
+        asm volatile("mov %0, sp" : "=r"(sp));
+#else
+        throw std::runtime_error("language stack switch is not implemented on this architecture");
+#endif
+        return sp;
+    }
+    static void stackCheck(size_t frameBytes, StackMap map = {}) {
+        safepoint();
+        StackThread& thread = stackThread();
+        if (!thread.stack || !thread.onLanguage)
+            throw std::logic_error("stack check off the language stack");
+        // 只在需要时扩栈。不在这里缩栈：递归深度上下波动时，每次缩栈后又扩栈
+        // 都要做一次全局停顿（ExecutionGate 独占），会严重拖慢多工作线程。
+        // 缩栈只在任务结束时进行（shrinkIdle）。
+        uintptr_t sp = currentSp();
+        if (sp < thread.stack->guard || frameBytes > sp - thread.stack->guard)
+            growStack(frameBytes, map);
+    }
+    // 为一次调用进入语言栈。frameBytes 在函数体运行前预留，
+    // 因此函数体的序言时已有空间。map 是调用者的
+    // 指针字映射；扩容会改写它们以及所有已发布的帧。
+    template<class F>
+    static void callOnLanguage(size_t frameBytes, StackMap map, F&& fn) {
+        // 该入口会调用原生 C++ 回调，包括异常清理。
+        // 这些回调间接调用的库帧不在所提供的映射之内。
+        // 除调用者要求的帧大小之外，还需预留原生栈余量。
+        frameBytes = std::max(frameBytes, size_t(96 * 1024));
+        StackThread& thread = stackThread();
+        if (!thread.stack || !thread.scheduler)
+            throw std::logic_error("no language stack");
+        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+        bool fresh = !thread.onLanguage && thread.systemSp == nullptr;
+        if (fresh) scheduler->reserveLanguage(frameBytes);
+        ExecutionGate::Read world(scheduler->executionGate());
+        safepoint();
+        using Fn = typename std::remove_reference<F>::type;
+        struct Passed { Fn* fn; std::exception_ptr error; };
+        Passed passed{&fn, nullptr};
+        auto run = [](void* p) {
+            Passed* box = static_cast<Passed*>(p);
+            (*box->fn)();
+        };
+        Thunk thunk{run, &passed, nullptr};
+        {
+            FrameGuard guard(scheduler, map);
+            if (fresh) {
+                scheduler->reserveLanguage(frameBytes);
+                callOnStack(reinterpret_cast<void*>(stackThread().stack->hi), &Scheduler::runThunk, &thunk);
+                stackThread().systemSp = nullptr;
+            } else if (!stackThread().onLanguage) {
+                scheduler->reserveLanguage(frameBytes);
+                callOnStack(reinterpret_cast<void*>(resumeLanguageSp(stackThread())), &Scheduler::runThunk, &thunk);
+            } else {
+                scheduler->reserveLanguage(frameBytes);
+                try { fn(); }
+                catch (const Unwind&) { thunk.unwind = true; }
+                catch (...) { thunk.error = std::current_exception(); }
+            }
+        }
+        if (fresh && !stackThread().frames) scheduler->shrinkIdle();
+        if (thunk.unwind) throw Unwind{};
+        if (thunk.error) std::rethrow_exception(thunk.error);
+    }
+    // 在系统栈上运行 fn。语言指针映射保持已发布状态。
+    template<class F>
+    static void systemCall(F&& fn) {
+        using Fn = typename std::remove_reference<F>::type;
+        struct Passed { Fn* fn; std::exception_ptr error; };
+        Passed passed{&fn, nullptr};
+        auto run = [](void* p) {
+            Passed* box = static_cast<Passed*>(p);
+            try { (*box->fn)(); }
+            catch (...) { box->error = std::current_exception(); }
+        };
+        callOnSystem(run, &passed);
+        if (passed.error) {
+            // 异常将在语言栈上展开，libunwind 需要数 KiB 的原生栈余量。
+            // 语言栈初始只有 kStackMin 字节，必须先确保展开所需空间。
+            reserveUnwindRoom();
+            std::rethrow_exception(passed.error);
+        }
+    }
+    // 保证语言栈上还有 kUnwindRoom 字节的余量供异常展开使用。
+    static void reserveUnwindRoom() {
+        StackThread& thread = stackThread();
+        if (!thread.stack || !thread.onLanguage || !thread.systemSp || !thread.grow) return;
+        uintptr_t sp = currentSp();
+        if (sp >= thread.stack->guard && static_cast<size_t>(sp - thread.stack->guard) >= kUnwindRoom) return;
+        growStack(kUnwindRoom);
+    }
+    static constexpr size_t kUnwindRoom = 16 * 1024;
+    struct Stats {
+        size_t localSubmits = 0, globalSubmits = 0, steals = 0, globalPulls = 0;
+        size_t nativeHandoffs = 0, yields = 0, machines = 0;
+    };
+private:
+    static const size_t localCap = 256;
+    struct PollTimer {
+        int64_t deadlineNs;
+        PollDesc* pd;
+        uint64_t gen;
+        short dir;
+    };
+    struct Processor {
+        std::mutex mu;
+        std::deque<Task*> runq;
+        Task* runnext = nullptr;
+        std::vector<void*> barrier;
+        Heap::AllocCache allocCache;
+        std::atomic<Task*> inbox{nullptr};
+        size_t ticks = 0;
+        std::atomic<bool> idle{false};
+        std::vector<PollTimer> timers;
+        size_t timerCompactCap = 512;
+        std::atomic<int64_t> nextTimerNs{INT64_MAX};
+    };
+    struct Machine {
+        std::thread thread;
+        Scheduler* owner = nullptr;
+        Processor* p = nullptr;
+        bool parked = false;
+        bool notified = false;
+        std::condition_variable note;
+        bool searching = false;
+        std::deque<Task*> pinned;
+        std::atomic<size_t> pinnedCount{0};
+        StackBlock* cached = nullptr;
+        HostBlock* hostCache = nullptr;
+        uintptr_t g0Sp = 0;
+        std::atomic<bool> preempt{false};
+        std::atomic<bool> inLanguage{false};
+        std::atomic<uint64_t> sliceEndTick{0};
+    };
+    mutable std::mutex mutex_;
+    std::mutex liveMutex_;
+    std::condition_variable changed_;
+    std::atomic<int> sleepers_{0};
+    std::atomic<int> searchers_{0};
+    std::deque<Task*> global_;
+    std::atomic<size_t> globalSize_{0};
+    std::deque<Processor> processors_;
+    std::deque<Processor*> idlePs_;
+    std::atomic<size_t> idlePCount_{0};
+    std::deque<Machine> machines_;
+    std::multimap<int64_t, Task*> timers_;
+    std::atomic<uint64_t> monitorTick_{1};
+    mutable std::atomic<int64_t> approxNowNs_{fastSteadyNs()};
+    std::vector<Handle> live_;
+    std::shared_ptr<std::atomic<size_t>> stackfulCount_{std::make_shared<std::atomic<size_t>>(0)};
+    size_t maxStackful_ = 64;
+    std::mutex stackfulMutex_;
+    std::deque<std::weak_ptr<Task>> stackfulActive_;
+    std::deque<std::weak_ptr<int>> stackfulQueue_;
+    std::shared_ptr<BlockPool> blocks_{std::make_shared<BlockPool>()};
+    ExecutionGate unattachedGate_;
+    ExecutionGate& executionGate() { return heap_ ? heap_->executionGate() : unattachedGate_; }
+    StackPool stacks_;
+    struct Poller {
+        std::unique_ptr<EventPoller> events;
+    } poller_;
+    std::mutex pollAllocMu_;
+    std::vector<PollDesc*> pollChunks_;
+    PollDesc* pollFree_ = nullptr;
+    PollDesc* pollQuarantine_ = nullptr;
+    std::atomic<PollDesc*> pollRetire_{nullptr};
+    std::mutex pollHarvestMu_;
+    Machine* netpollWaiter_ = nullptr;         // 由 mutex_ 保护：当前唯一阻塞在内核轮询上的工作线程
+    std::atomic<int64_t> netpollDeadlineNs_{0}; // 0 表示无阻塞等待者；INT64_MAX 表示无限等待
+    std::thread monitor_;
+    std::atomic<bool> monitorStop_{false};
+    std::mutex hostMu_;
+    HostBlock* hostFree_ = nullptr;
+    std::vector<HostBlock*> hostAll_;
+    std::atomic<Task*> retired_{nullptr};
+    Heap* heap_ = nullptr;
+    StackScanner stackScanner_{};
+    size_t maxM_ = 1;
+    size_t nativeWaiters_ = 0;
+    std::atomic<bool> stopping_{false};
+    std::atomic<bool> sealed_{false};
+    std::atomic<bool> release_{false};
+    std::atomic<int> busy_{0};
+    std::atomic<size_t> joiners_{0};
+    std::mutex stopMutex_;
+    std::atomic<size_t> submitCursor_{0};
+    // 宿主提交的任务交给已在轮询的工作线程，使其他
+    // 机器可以保持休眠，而不是为一个生产者全部唤醒。
+    std::atomic<Processor*> awake_{nullptr};
+    std::atomic<size_t> localSubmits_{0}, steals_{0}, globalPulls_{0};
+    std::atomic<size_t> globalSubmits_{0};
+    std::atomic<size_t> nativeHandoffs_{0}, yields_{0};
+    CM_OPAQUE_TLS static Machine*& tls() { CM_TLS_FENCE(); static thread_local Machine* current = nullptr; return current; }
+    // 另一个调度器的工作线程与本线程共享线程，但不共享此运行队列。
+    Machine* here() const {
+        Machine* machine = tls();
+        return machine && machine->owner == this ? machine : nullptr;
+    }
+
+    void validate(const Handle& task) {
+        if (!task || task->owner != this) throw std::invalid_argument("foreign task");
+    }
+    bool queuedNow() {
+        if (!global_.empty()) return true;
+        bool anyTimer = !timers_.empty();
+        for (auto& p : processors_) {
+            {
+                std::lock_guard<std::mutex> lock(p.mu);
+                if (p.runnext || !p.runq.empty()) return true;
+            }
+            if (p.nextTimerNs.load(std::memory_order_acquire) != INT64_MAX) anyTimer = true;
+        }
+        if (!anyTimer) return false;
+        int64_t nowNs = nowSteadyNs();
+        if (!timers_.empty() && timers_.begin()->first <= nowNs) return true;
+        for (auto& p : processors_) {
+            if (p.nextTimerNs.load(std::memory_order_acquire) <= nowNs) return true;
+        }
+        return false;
+    }
+    bool readyWorkLocked() {
+        if (queuedNow()) return true;
+        for (auto& p : processors_) if (p.inbox.load(std::memory_order_acquire)) return true;
+        return false;
+    }
+    bool hasWork() {
+        return readyWorkLocked() || !timers_.empty();
+    }
+    bool shouldExit() { return release_.load(std::memory_order_acquire) && !hasWork(); }
+    int64_t earliestDeadlineLocked() const {
+        int64_t earliest = INT64_MAX;
+        if (!timers_.empty()) {
+            int64_t ns = timers_.begin()->first;
+            if (ns < earliest) earliest = ns;
+        }
+        for (const auto& p : processors_) {
+            int64_t ns = p.nextTimerNs.load(std::memory_order_acquire);
+            if (ns < earliest) earliest = ns;
+        }
+        return earliest;
+    }
+    void pumpTimers() {
+        if (timers_.empty()) return;
+        int64_t approx = approxNowNs_.load(std::memory_order_relaxed);
+        if (timers_.begin()->first > approx + 4000000LL) return;
+        int64_t now = nowSteadyNs();
+        while (!timers_.empty() && timers_.begin()->first <= now) {
+            Task* task = timers_.begin()->second;
+            timers_.erase(timers_.begin());
+            task->state.store(Task::Queued, std::memory_order_release);
+            global_.push_back(task);
+            globalSize_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    Processor* acquireP() {
+        if (idlePs_.empty()) return nullptr;
+        auto* p = idlePs_.back(); idlePs_.pop_back(); idlePCount_.fetch_sub(1,std::memory_order_release);
+        p->idle = false; return p;
+    }
+    bool queuedWork() { return hasWork(); }
+    void releaseP(Machine* self) {
+        if (!self->p) return;
+        Processor* mine = self->p;
+        awake_.compare_exchange_strong(mine, nullptr, std::memory_order_release, std::memory_order_relaxed);
+        self->p->idle = true;
+        idlePs_.push_back(self->p);
+        idlePCount_.fetch_add(1,std::memory_order_release);
+        self->p = nullptr;
+        if (nativeWaiters_ > 0) changed_.notify_all();
+    }
+    void startMachine() {
+        if (machines_.size() >= maxM_ || stopping_) return;
+        machines_.emplace_back();
+        auto& created = machines_.back();
+        created.owner = this;
+        created.thread = std::thread([this, &created] { run(&created); });
+    }
+    bool notifyParked() {
+        for (auto& machine : machines_) {
+            if (!machine.parked || machine.notified) continue;
+            machine.notified = true;
+            machine.note.notify_one();
+            return true;
+        }
+        return false;
+    }
+    // mutex_ 保护每个 M 的通知令牌，包括令牌的消费。
+    void notifyWaiters() {
+        changed_.notify_all(); // 宿主 join、原生 P 等待者与关闭协调者
+        if (stopping_.load(std::memory_order_acquire)) {
+            for (auto& machine : machines_) if (machine.parked) {
+                machine.notified = true; machine.note.notify_one();
+            }
+            if (netpollWaiter_ && poller_.events) poller_.events->breakWait();
+        } else {
+            if (!notifyParked() && netpollWaiter_ && poller_.events) poller_.events->breakWait();
+        }
+    }
+    void wakeSomeone() {
+        for (auto& machine : machines_) if (machine.parked && machine.notified) return;
+        if (notifyParked()) return;
+        if (netpollWaiter_ && poller_.events) {
+            poller_.events->breakWait();
+            return;
+        }
+        startMachine();
+    }
+    // 必须存在一个备用 M，使原生调用期间提交的工作能够运行。
+    // 队列为空时唤醒它，只会让 P 来回弹跳，没有实际收益。
+    void ensureSpareExists() {
+        Machine* self = here();
+        for (auto& machine : machines_) {
+            if (&machine == self) continue;
+            if (machine.parked || machine.p) return;
+        }
+        startMachine();
+    }
+    void beginSearch(Machine* machine) {
+        if (!machine->searching) {
+            machine->searching=true;
+            searchers_.fetch_add(1,std::memory_order_seq_cst);
+        }
+    }
+    void endSearch(Machine* machine) {
+        if (machine->searching) {
+            machine->searching=false;
+            searchers_.fetch_sub(1,std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+    }
+    // 工作发布先于搜索状态检查。最后一个搜索者
+    // 在 park() 中于 mutex_ 下重新检查队列之前先移除自身的搜索状态。
+    void publishWork() {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!idlePCount_.load(std::memory_order_acquire)) return;
+        if (searchers_.load(std::memory_order_seq_cst)) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!idlePs_.empty() && !searchers_.load(std::memory_order_seq_cst)) {
+            wakeSomeone();
+        }
+    }
+    void pushInbox(Processor* p, Task* task) {
+        Task* head = p->inbox.load(std::memory_order_relaxed);
+        do task->inboxNext = head;
+        while (!p->inbox.compare_exchange_weak(head, task, std::memory_order_release, std::memory_order_relaxed));
+    }
+    // 被唤醒后返回；若工作在休眠前已到达，则立即返回。
+    // 当没有工作线程阻塞在内核轮询上时，首个进入空闲且已释放 P 的工作线程担任
+    // 唯一的内核事件等待者，兼顾套接字事件与最早到期定时器，完全取代独立轮询线程。
+    bool park(std::unique_lock<std::mutex>& lock, Machine* self) {
+        endSearch(self);
+        Processor* mine = self->p;
+        if (mine) awake_.compare_exchange_strong(mine, nullptr, std::memory_order_release, std::memory_order_relaxed);
+        pumpTimers();
+        pumpAllPollTimersLocked();
+        if (!self->p && poller_.events && !netpollWaiter_ && !stopping_.load(std::memory_order_acquire)) {
+            poller_.events->clearWake();
+            netpollDeadlineNs_.store(INT64_MAX, std::memory_order_seq_cst);
+            pumpTimers();
+            pumpAllPollTimersLocked();
+            if (!self->pinned.empty() || readyWorkLocked() || shouldExit()) {
+                netpollDeadlineNs_.store(0, std::memory_order_relaxed);
+                return false;
+            }
+            int64_t earliestNs = earliestDeadlineLocked();
+            int timeoutMs = -1;
+            if (earliestNs != INT64_MAX) {
+                int64_t nowNs = nowSteadyNs();
+                if (earliestNs <= nowNs) {
+                    timeoutMs = 0;
+                } else {
+                    int64_t ms = (earliestNs - nowNs + 999999) / 1000000;
+                    timeoutMs = ms > 2147483647LL ? 2147483647 : static_cast<int>(ms);
+                }
+            }
+            netpollWaiter_ = self;
+            netpollDeadlineNs_.store(earliestNs, std::memory_order_seq_cst);
+            sleepers_.fetch_add(1, std::memory_order_acq_rel);
+            lock.unlock();
+            Task* batch[256];
+            size_t count = 0;
+            try {
+                count = harvestPollBatch(timeoutMs, batch, 256);
+            } catch (...) {}
+            lock.lock();
+            sleepers_.fetch_sub(1, std::memory_order_acq_rel);
+            netpollWaiter_ = nullptr;
+            netpollDeadlineNs_.store(0, std::memory_order_relaxed);
+            pumpTimers();
+            pumpAllPollTimersLocked();
+            for (size_t i = 0; i < count; ++i) {
+                global_.push_back(batch[i]);
+                globalSize_.fetch_add(1, std::memory_order_release);
+            }
+            if (globalSize_.load(std::memory_order_relaxed) > 1) notifyParked();
+            return true;
+        }
+        self->notified = false;
+        self->parked = true;
+        sleepers_.fetch_add(1, std::memory_order_acq_rel);
+        // releaseP 可能已经把 self->p 置空。任何收件箱（包括该 P 的）
+        // 仍须让该机器保持清醒。
+        if (!self->pinned.empty() || readyWorkLocked() || shouldExit()) {
+            if (self->p) awake_.store(self->p, std::memory_order_release);
+            sleepers_.fetch_sub(1, std::memory_order_acq_rel);
+            self->parked = false;
+            return false;
+        }
+        if (netpollWaiter_ && poller_.events) {
+            int64_t earliestNs = earliestDeadlineLocked();
+            if (earliestNs < netpollDeadlineNs_.load(std::memory_order_acquire))
+                poller_.events->breakWait();
+        }
+        if (!timers_.empty()) {
+            int64_t waitNs = timers_.begin()->first - nowSteadyNs();
+            if (waitNs <= 0) self->notified = true;
+            else self->note.wait_for(lock, std::chrono::nanoseconds(waitNs), [&]{ return self->notified; });
+        } else {
+            self->note.wait(lock, [&]{ return self->notified; });
+        }
+        self->notified = false;
+        sleepers_.fetch_sub(1, std::memory_order_acq_rel);
+        self->parked = false;
+        return true;
+    }
+    void unlinkLive(Task* task) {
+        size_t index = task->liveIndex;
+        size_t last = live_.size() - 1;
+        if (index != last) {
+            live_[last]->liveIndex = index;
+            live_[index] = std::move(live_[last]);
+        }
+        live_.pop_back();
+    }
+    void drainRetired() {
+        Task* head = retired_.exchange(nullptr, std::memory_order_acquire);
+        while (head) {
+            Task* next = head->retiredNext;
+            unlinkLive(head);
+            head = next;
+        }
+    }
+    void enqueueGlobal(Task* task) {
+        task->state.store(Task::Queued, std::memory_order_release);
+        global_.push_back(task);
+        globalSize_.fetch_add(1, std::memory_order_release);
+        globalSubmits_.fetch_add(1, std::memory_order_relaxed);
+        notifyWaiters();
+    }
+    void wakeLocal(Machine* self, Task* task) {
+        task->state.store(Task::Queued, std::memory_order_release);
+        if (self && self->p) {
+            std::lock_guard<std::mutex> lock(self->p->mu);
+            if (!self->p->runnext) self->p->runnext = task;
+            else self->p->runq.push_back(task);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        global_.push_back(task);
+        globalSize_.fetch_add(1, std::memory_order_release);
+        notifyWaiters();
+    }
+    Task* pullGlobal(Processor* p, size_t n) {
+        if (global_.empty() || !p || n == 0) return nullptr;
+        auto first = global_.front(); global_.pop_front();
+        globalSize_.fetch_sub(1, std::memory_order_relaxed);
+        globalPulls_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> local(p->mu);
+        while (n-- > 1 && !global_.empty() && p->runq.size() < localCap) {
+            p->runq.push_back(global_.front());
+            global_.pop_front();
+            globalSize_.fetch_sub(1, std::memory_order_relaxed);
+        }
+        return first;
+    }
+    // 必须持有 p->mu。宿主工作留在收件箱中，直到某个工作线程将其取走；
+    // 空闲的 P 不会被其休眠中的所有者取走。
+    void drainInbox(Processor* p) {
+        Task* head = p->inbox.exchange(nullptr, std::memory_order_acquire);
+        Task* reversed = nullptr;
+        while (head) {
+            Task* next = head->inboxNext;
+            head->inboxNext = reversed;
+            reversed = head;
+            head = next;
+        }
+        size_t drained = 0;
+        while (reversed) {
+            Task* next = reversed->inboxNext;
+            p->runq.push_back(reversed);
+            reversed = next;
+            ++drained;
+        }
+        if (drained) globalPulls_.fetch_add(1, std::memory_order_relaxed);
+    }
+    Task* pollLocal(Processor* p) {
+        std::lock_guard<std::mutex> lock(p->mu);
+        drainInbox(p);
+        if (p->runnext) { Task* task = p->runnext; p->runnext = nullptr; return task; }
+        if (!p->runq.empty()) { auto task = p->runq.front(); p->runq.pop_front(); return task; }
+        return nullptr;
+    }
+    Task* steal(Processor* self) {
+        for (auto& other : processors_) {
+            if (&other == self) continue;
+            std::unique_lock<std::mutex> mine(self->mu);
+            std::unique_lock<std::mutex> theirs(other.mu, std::try_to_lock);
+            if (!theirs) continue;
+            bool ownerIdle = other.idle.load(std::memory_order_relaxed);
+            drainInbox(&other);
+            size_t n = other.runq.size() + (other.runnext ? 1 : 0);
+            // 繁忙的所有者保留一个短队列。窃取它只会为单个生产者的零星任务
+            // 唤醒另一台机器。
+            if (!n) continue;
+            size_t take = std::max(size_t(1), n / 2);
+            Task* first = nullptr;
+            if (other.runnext) { first = other.runnext; other.runnext = nullptr; --take; }
+            while (take && !other.runq.empty()) {
+                auto task = other.runq.back(); other.runq.pop_back();
+                if (!first) first = task; else self->runq.push_back(task);
+                --take;
+            }
+            if (first) { steals_.fetch_add(1, std::memory_order_relaxed); return first; }
+        }
+        return nullptr;
+    }
+    Task* spinLocal(Machine* self) {
+        if (!self->p) return nullptr;
+        // 短暂自旋等待宿主收件箱或刚抵达的网络就绪事件；不调用系统时钟。
+        for (int spins = 0; spins < 48; ++spins) {
+            if (self->p->inbox.load(std::memory_order_acquire)) return pollLocal(self->p);
+            if (globalSize_.load(std::memory_order_acquire) > 0) return nullptr;
+            if ((spins & 15) == 15) {
+                if (Task* net = tryPollNetwork(self)) return net;
+            }
+            sync::relax();
+        }
+        return nullptr;
+    }
+    void finishTask(Machine* self, Task* task, std::exception_ptr error) {
+        if (task->oneshotPoll) {
+            PollDesc* pd = task->oneshotPoll;
+            task->oneshotPoll = nullptr;
+            closePoll(pd);
+        }
+        task->pollDesc.store(nullptr, std::memory_order_relaxed);
+        releaseStack(self, task->stack);
+        task->stack = nullptr;
+        bool cancelled = task->cancelled.load(std::memory_order_acquire);
+        try { if (task->cleanup) task->cleanup(); }
+        catch (...) { if (!error) error = std::current_exception(); }
+        try { if (task->completed) task->completed(error, cancelled); }
+        catch (...) { if (!error) error = std::current_exception(); }
+        task->resume = {}; task->cleanup = {}; task->completed = {};
+        task->error = error;
+        // 顺序一致性与等待者在重新读取状态前发布 hasWaiters 配对。
+        task->state.store(Task::Completed, std::memory_order_seq_cst);
+        task->done.store(true, std::memory_order_seq_cst);
+        if (task->hasWaiters.load(std::memory_order_seq_cst)) {
+            std::vector<Handle> ready;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& registration : task->waiters) if (auto waiter = registration.task.lock()) {
+                    if (waiter->waitGeneration != registration.generation) continue;
+                    unsigned waiting = Task::Waiting;
+                    if (waiter->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel))
+                        ready.push_back(waiter);
+                }
+                task->waiters.clear();
+            }
+            for (auto& waiter : ready) wakeLocal(self, waiter.get());
+        }
+        Task* published = task;
+        published->retiredNext = retired_.load(std::memory_order_relaxed);
+        while (!retired_.compare_exchange_weak(published->retiredNext, published,
+                                                std::memory_order_release, std::memory_order_relaxed)) {}
+        if (joiners_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            notifyWaiters();
+        }
+    }
+    void suspendAwait(Machine* self, Task* task, const Handle& dependency) {
+        bool wakeNow = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // cancel() 使用同一把互斥锁：要么它看到 Waiting 并
+            // 唤醒我们，要么我们在发布 Waiting 之前就观察到取消。
+            if (stopping_.load(std::memory_order_acquire) ||
+                task->cancelledNow()) {
+                task->cancelled.store(true, std::memory_order_release);
+                enqueueGlobal(task);
+                return;
+            }
+            // 在重新读取完成状态之前先发布等待者。否则
+            // 依赖项可能在未看到等待者的情况下完成，而本任务
+            // 可能读到完成前的状态并永远休眠。
+            dependency->waiters.push_back({task->shared_from_this(), ++task->waitGeneration});
+            dependency->hasWaiters.store(true, std::memory_order_seq_cst);
+            if (dependency->state.load(std::memory_order_seq_cst) == Task::Completed ||
+                dependency->done.load(std::memory_order_seq_cst)) wakeNow = true;
+            else task->state.store(Task::Waiting, std::memory_order_seq_cst);
+        }
+        if (wakeNow) wakeLocal(self, task);
+    }
+    void suspendSleep(Task* task, std::chrono::milliseconds delay) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++task->waitGeneration;
+        if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
+            task->cancelled.store(true, std::memory_order_release);
+            enqueueGlobal(task);
+            return;
+        }
+        int64_t wakeAt = nowSteadyNs() + delay.count() * 1000000LL;
+        task->state.store(Task::Waiting, std::memory_order_release);
+        timers_.emplace(wakeAt, task);
+        if (netpollWaiter_ && poller_.events) {
+            if (wakeAt < netpollDeadlineNs_.load(std::memory_order_acquire)) poller_.events->breakWait();
+        }
+    }
+    void suspendPark(Task* task, std::function<void(std::function<void()>)> registerWake) {
+        uint64_t gen = 0;
+        Handle handle;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
+                task->cancelled.store(true, std::memory_order_release);
+                enqueueGlobal(task);
+                return;
+            }
+            gen = ++task->waitGeneration;
+            task->state.store(Task::Waiting, std::memory_order_seq_cst);
+            handle = task->shared_from_this();
+        }
+        auto wake = [this, handle, gen]() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (handle->waitGeneration != gen) return;
+            unsigned waiting = Task::Waiting;
+            if (handle->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                enqueueGlobal(handle.get());
+                if (!idlePs_.empty() && !searchers_.load(std::memory_order_seq_cst)) wakeSomeone();
+            }
+        };
+        if (registerWake) registerWake(std::move(wake));
+        else wake();
+    }
+    void requeueReady(Machine* self, Task* task) {
+        task->state.store(Task::Queued, std::memory_order_release);
+        if (self->p) {
+            bool queued = false, kick = false;
+            {
+                std::lock_guard<std::mutex> lock(self->p->mu);
+                if (!self->p->runq.empty()) yields_.fetch_add(1, std::memory_order_relaxed);
+                if (self->p->runq.size() < localCap) {
+                    self->p->runq.push_back(task);
+                    queued = true;
+                    kick = self->p->runq.size() >= 2;
+                }
+            }
+            if (queued) {
+                if (kick && sleepers_.load(std::memory_order_acquire) > 0) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    notifyWaiters();
+                }
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        global_.push_back(task);
+        globalSize_.fetch_add(1, std::memory_order_release);
+        notifyWaiters();
+    }
+    struct Unwind {};
+    struct Thunk {
+        void (*run)(void*);
+        void* arg;
+        std::exception_ptr error;
+        bool unwind = false;
+    };
+    static void runThunk(void* p) {
+        {
+            StackThread& thread = stackThread();
+            thread.onLanguage = 1;
+            if (auto* machine = static_cast<Machine*>(thread.machine))
+                machine->inLanguage.store(true, std::memory_order_release);
+        }
+        Thunk* thunk = static_cast<Thunk*>(p);
+        try { thunk->run(thunk->arg); }
+        catch (const Unwind&) { thunk->unwind = true; }
+        catch (...) { thunk->error = std::current_exception(); }
+        // thunk 可能已挂起，并在另一个 OS 线程上恢复。
+        StackThread& thread = stackThread();
+        if (auto* machine = static_cast<Machine*>(thread.machine))
+            machine->inLanguage.store(false, std::memory_order_release);
+        thread.onLanguage = 0;
+    }
+    struct FrameGuard {
+        Scheduler* scheduler;
+        StackFrame* frame;
+        FrameGuard(Scheduler* s, StackMap map) : scheduler(s), frame(nullptr) { frame = s->pushFrame(map); }
+        ~FrameGuard() { if (frame) scheduler->popFrame(frame); }
+    };
+    StackBlock* takeStack(Machine* machine) {
+        if (machine && machine->cached && machine->cached->hi - machine->cached->lo == kStackMin) {
+            StackBlock* block = machine->cached;
+            machine->cached = nullptr;
+            block->initial = kStackMin;
+            return block;
+        }
+        if (machine && machine->cached) {
+            stacks_.release(machine->cached);
+            machine->cached = nullptr;
+        }
+        StackBlock* block = stacks_.alloc(kStackMin);
+        block->initial = kStackMin;
+        return block;
+    }
+    void releaseStack(Machine* machine, StackBlock* block) {
+        if (!block) return;
+        if (machine && !machine->cached && block->hi - block->lo == kStackMin) {
+            machine->cached = block;
+            return;
+        }
+        stacks_.release(block);
+    }
+    void bindStack(Machine* machine, Task* task) {
+        StackThread& thread = stackThread();
+        thread.stack = task->stack;
+        thread.pool = &stacks_;
+        thread.scheduler = this;
+        thread.machine = machine;
+        thread.task = task;
+        thread.frames = task->stackFrames.load(std::memory_order_acquire);
+        thread.grow = &Scheduler::growCallback;
+        thread.failed = nullptr;
+        thread.onLanguage = 0;
+        thread.systemSp = nullptr;
+        thread.heldSp = 0;
+        thread.shrinkTo = 0;
+        thread.map = {};
+        thread.need = 0;
+    }
+    void unbindStack() {
+        StackThread& thread = stackThread();
+        thread.stack = nullptr;
+        thread.task = nullptr;
+        thread.frames = nullptr;
+        thread.systemSp = nullptr;
+        thread.onLanguage = 0;
+        thread.scheduler = nullptr;
+        thread.grow = nullptr;
+    }
+    // 只有位于复制后缀 [sp, hi) 中的槽及其所持有的指针值才会被调整。
+    // 低于 sp 的字没有被复制。
+    static void relocateWords(StackMap map, uintptr_t sp, uintptr_t oldHi, std::intptr_t delta) {
+        auto live = [&](uintptr_t addr) { return addr >= sp && addr < oldHi; };
+        for (uint32_t i = 0; i < map.nbits; ++i) {
+            if (!map.ptrbit(i)) continue;
+            uintptr_t addr = map.base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+            if (!live(addr) || addr + sizeof(uintptr_t) > oldHi) continue;
+            uintptr_t value = 0;
+            std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+            if (!live(value)) continue;
+            uintptr_t moved = static_cast<uintptr_t>(static_cast<std::intptr_t>(value) + delta);
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<std::intptr_t>(addr) + delta)),
+                        &moved, sizeof(moved));
+        }
+    }
+    void performGrow(StackThread* thread) {
+        struct Flag {
+            Heap* heap;
+            explicit Flag(Heap* h) : heap(h) { if (heap) heap->enterStackOp(); }
+            ~Flag() { if (heap) heap->leaveStackOp(); }
+        } flag(thread->frames ? heap_ : nullptr);
+        thread->failed = nullptr;
+        thread->delta = 0;
+        thread->oldLo = 0;
+        thread->oldHi = 0;
+        thread->newSp = thread->sp;
+        size_t shrinkTo = thread->shrinkTo;
+        thread->shrinkTo = 0;
+        try {
+            StackBlock* old = thread->stack;
+            uintptr_t sp = thread->sp;
+            if (!old || sp < old->lo || sp > old->hi) throw std::runtime_error("stack overflow");
+            size_t used = static_cast<size_t>(old->hi - sp);
+            size_t oldSize = static_cast<size_t>(old->hi - old->lo);
+            size_t newSize = oldSize;
+            if (shrinkTo) {
+                newSize = shrinkTo;
+                if (newSize >= oldSize || newSize <= used + kStackGuard || newSize - used - kStackGuard < thread->need)
+                    return;
+            } else {
+                while (newSize <= used + kStackGuard || newSize - used - kStackGuard < thread->need) {
+                    if (newSize > kStackMax / 2) throw std::runtime_error("stack overflow");
+                    newSize *= 2;
+                }
+                if (newSize == oldSize) return;
+            }
+            StackBlock* grown = thread->pool->alloc(newSize);
+            grown->initial = old->initial;
+            std::intptr_t delta = static_cast<std::intptr_t>(grown->hi) - static_cast<std::intptr_t>(old->hi);
+            if (used) std::memcpy(reinterpret_cast<void*>(grown->hi - used), reinterpret_cast<void*>(sp), used);
+            auto inOld = [&](uintptr_t addr) { return addr >= old->lo && addr < old->hi; };
+            auto moved = [&](uintptr_t addr) {
+                return static_cast<uintptr_t>(static_cast<std::intptr_t>(addr) + delta);
+            };
+            for (uintptr_t fp = thread->fp; inOld(fp); ) {
+                uintptr_t next = 0;
+                std::memcpy(&next, reinterpret_cast<void*>(fp), sizeof(next));
+                if (!inOld(next)) break;
+                uintptr_t adjusted = moved(next);
+                std::memcpy(reinterpret_cast<void*>(moved(fp)), &adjusted, sizeof(adjusted));
+                fp = next;
+            }
+            relocateWords(thread->map, sp, old->hi, delta);
+            for (StackFrame* frame = thread->frames; frame; frame = frame->parent) {
+                StackMap map{frame->base, frame->nbits, frame->bits};
+                relocateWords(map, sp, old->hi, delta);
+                if (frame->base >= sp && frame->base < old->hi) frame->base = moved(frame->base);
+            }
+            if (thread->heldSp >= old->lo && thread->heldSp <= old->hi) thread->heldSp = moved(thread->heldSp);
+            thread->oldLo = old->lo;
+            thread->oldHi = old->hi;
+            thread->delta = delta;
+            thread->newSp = moved(sp);
+            thread->sp = thread->newSp;
+            thread->stack = grown;
+            if (auto* task = static_cast<Task*>(thread->task)) task->stack = grown;
+            thread->pool->release(old);
+        } catch (...) {
+            thread->failed = std::current_exception();
+            thread->newSp = thread->sp;
+            thread->delta = 0;
+            thread->oldLo = 0;
+            thread->oldHi = 0;
+        }
+    }
+    static uintptr_t resumeLanguageSp(StackThread& thread) {
+        auto inside = [&](uintptr_t sp) {
+            return thread.stack && sp >= thread.stack->lo && sp <= thread.stack->hi;
+        };
+        if (inside(thread.heldSp)) return thread.heldSp;
+        if (inside(thread.sp)) return thread.sp;
+        return thread.stack->hi;
+    }
+    void reserveLanguage(size_t frameBytes) {
+        StackThread& thread = stackThread();
+        if (!thread.stack) throw std::logic_error("no language stack");
+        if (thread.onLanguage) {
+            stackCheck(frameBytes);
+            return;
+        }
+        uintptr_t sp = thread.systemSp ? resumeLanguageSp(thread) : thread.stack->hi;
+        size_t room = sp > thread.stack->guard ? static_cast<size_t>(sp - thread.stack->guard) : 0;
+        if (sp < thread.stack->guard || frameBytes > room) {
+            if (!thread.frames) thread.fp = 0;
+            thread.sp = sp;
+            thread.need = frameBytes;
+            thread.shrinkTo = 0;
+            thread.map = {};
+            thread.failed = nullptr;
+            performGrow(&thread);
+            if (thread.failed) {
+                std::exception_ptr error = thread.failed;
+                thread.failed = nullptr;
+                std::rethrow_exception(error);
+            }
+        }
+    }
+    void shrinkIdle() {
+        StackThread& thread = stackThread();
+        // 没有已发布的帧指向这个私有的非活动块。扫描器
+        // 枚举的是帧而不是 Task::stack，因此无关的读者无法阻止其被回收，
+        // 也不得让超大的栈被无限期保留。
+        if (thread.onLanguage || thread.frames || !thread.stack || !thread.pool) return;
+        size_t size = static_cast<size_t>(thread.stack->hi - thread.stack->lo);
+        if (size <= kStackMin) return;
+        uintptr_t birth = thread.stack->initial;
+        StackBlock* small = thread.pool->alloc(kStackMin);
+        small->initial = birth;
+        thread.pool->release(thread.stack);
+        thread.stack = small;
+        if (auto* task = static_cast<Task*>(thread.task)) task->stack = small;
+    }
+    void shadeFrame(StackFrame* frame) {
+        if (!heap_ || !frame) return;
+        void* batch[32];
+        size_t count = 0;
+        for (uint32_t i = 0; i < frame->nbits; ++i) {
+            if (!frame->ptrbit(i)) continue;
+            uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+            if (addr % sizeof(uintptr_t)) continue;
+            uintptr_t value = 0;
+            std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+            if (!value) continue;
+            batch[count++] = reinterpret_cast<void*>(value);
+            if (count == 32) {
+                heap_->shadeStackBatch(batch, count);
+                count = 0;
+            }
+        }
+        if (count) heap_->shadeStackBatch(batch, count);
+    }
+    StackFrame* pushFrame(StackMap map) {
+        ExecutionGate::Read world(executionGate());
+        if (!map.nbits || !map.bits) return nullptr;
+        if (map.nbits > (1u << 20)) throw std::bad_alloc();
+        size_t nbytes = (static_cast<size_t>(map.nbits) + 7) / 8;
+        StackThread& thread = stackThread();
+        auto* task = static_cast<Task*>(thread.task);
+        StackFrame* frame = nullptr;
+        if (task && map.nbits <= kInlineFrameBits && task->inlineFrameTop < Task::kInlineFrameCap) {
+            frame = &task->inlineFrames[task->inlineFrameTop++];
+            frame->fromInline = 1;
+            frame->bits = frame->inlineBits;
+        } else {
+            void* mem = std::malloc(sizeof(StackFrame) + nbytes);
+            if (!mem) throw std::bad_alloc();
+            frame = static_cast<StackFrame*>(mem);
+            frame->fromInline = 0;
+            frame->bits = reinterpret_cast<uint8_t*>(frame + 1);
+        }
+        frame->base = map.base;
+        frame->nbits = map.nbits;
+        frame->parent = nullptr;
+        std::memcpy(frame->bits, map.bits, nbytes);
+        frame->parent = thread.frames;
+        thread.frames = frame;
+        if (task) task->stackFrames.store(frame, std::memory_order_release);
+        if (heap_ && heap_->stackScanRequested()) shadeFrame(frame);
+        return frame;
+    }
+    void popFrame(StackFrame* frame) {
+        ExecutionGate::Read world(executionGate());
+        if (!frame) return;
+        StackThread& thread = stackThread();
+        StackFrame** link = &thread.frames;
+        while (*link && *link != frame) link = &(*link)->parent;
+        if (*link) *link = frame->parent;
+        auto* task = static_cast<Task*>(thread.task);
+        if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
+        if (heap_ && heap_->stackScanRequested()) shadeFrame(frame);
+        if (frame->fromInline) {
+            if (task) {
+                if (!thread.frames) task->inlineFrameTop = 0;
+                else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
+                    --task->inlineFrameTop;
+            }
+        } else {
+            std::free(frame);
+        }
+    }
+    void clearFrames() {
+        StackThread& thread = stackThread();
+        while (thread.frames) popFrame(thread.frames);
+    }
+    static void scanStackFrames(void* ctx, void (*visit)(void*, void*), void* visitCtx) {
+        Scheduler* self = static_cast<Scheduler*>(ctx);
+        std::lock_guard<std::mutex> live(self->liveMutex_);
+        for (auto& task : self->live_) {
+            if (!task) continue;
+            for (StackFrame* frame = task->stackFrames.load(std::memory_order_acquire); frame; frame = frame->parent) {
+                for (uint32_t i = 0; i < frame->nbits; ++i) {
+                    if (!frame->ptrbit(i)) continue;
+                    uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+                    if (addr % sizeof(uintptr_t)) continue;
+                    uintptr_t value = 0;
+                    std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+                    if (value) visit(visitCtx, reinterpret_cast<void*>(value));
+                }
+            }
+        }
+    }
+    static void growCallback(StackThread* thread) {
+        static_cast<Scheduler*>(thread->scheduler)->performGrow(thread);
+    }
+    static int64_t steadyNs() {
+        return fastSteadyNs();
+    }
+    int64_t nowSteadyNs() const {
+        int64_t ns = fastSteadyNs();
+        approxNowNs_.store(ns, std::memory_order_relaxed);
+        return ns;
+    }
+    static void armSlice(Machine* machine) {
+        if (!machine || !machine->owner) return;
+        uint64_t cur = machine->owner->monitorTick_.load(std::memory_order_relaxed);
+        machine->sliceEndTick.store(cur + 5, std::memory_order_release);
+        machine->preempt.store(false, std::memory_order_release);
+    }
+    HostBlock* createHost() {
+        size_t page = stackPage();
+        size_t bytes = page + kHostStack;
+        bytes = (bytes + page - 1) & ~(page - 1);
+        void* mem = nullptr;
+        if (posix_memalign(&mem, page, bytes) != 0) throw std::bad_alloc();
+        if (mprotect(mem, page, PROT_NONE) != 0) { std::free(mem); throw std::bad_alloc(); }
+        HostBlock* block = new HostBlock;
+        block->mem = reinterpret_cast<uintptr_t>(mem);
+        block->lo = block->mem + page;
+        block->hi = block->lo + kHostStack;
+        return block;
+    }
+    static void destroyHost(HostBlock* block) {
+        if (!block) return;
+        size_t page = stackPage();
+        mprotect(reinterpret_cast<void*>(block->mem), page, PROT_READ | PROT_WRITE);
+        std::free(reinterpret_cast<void*>(block->mem));
+        delete block;
+    }
+    HostBlock* takeHost() {
+        std::lock_guard<std::mutex> lock(hostMu_);
+        if (HostBlock* block = hostFree_) { hostFree_ = block->next; block->next = nullptr; return block; }
+        HostBlock* block = createHost();
+        hostAll_.push_back(block);
+        return block;
+    }
+    void releaseHost(HostBlock* block) {
+        if (!block) return;
+        std::lock_guard<std::mutex> lock(hostMu_);
+        block->next = hostFree_;
+        hostFree_ = block;
+    }
+    static uintptr_t fabricateHost(HostBlock* host) {
+        uintptr_t hi = host->hi & ~uintptr_t(15);
+#if defined(__x86_64__)
+        hi -= 64;
+        auto* slot = reinterpret_cast<uintptr_t*>(hi);
+        for (int i = 0; i < 6; ++i) slot[i] = 0;
+        slot[6] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        return hi;
+#elif defined(__aarch64__)
+        hi -= 160;
+        std::memset(reinterpret_cast<void*>(hi), 0, 160);
+        reinterpret_cast<uintptr_t*>(hi)[19] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        return hi;
+#else
+        (void)host;
+        return 0;
+#endif
+    }
+    static void hostTrampoline() {
+        stackThread().hostActive = 1;
+        auto* task = static_cast<Task*>(stackThread().task);
+        Action action{Action::Done};
+        try { action = task->resume(); }
+        catch (const Unwind&) { action = Action{Action::Done}; }
+        catch (...) { stackThread().failed = std::current_exception(); action = Action{Action::Done}; }
+        // resume() 可能已在另一个 OS 线程上挂起并结束。该线程
+        // 及其机器必须重新读取；g0 上下文属于那台机器。
+        StackThread& thread = stackThread();
+        thread.hostActive = 0;
+        task->parkedAction = action;
+        thread.yieldKind = 2;
+        auto* machine = static_cast<Machine*>(thread.machine);
+#if defined(__x86_64__) || defined(__aarch64__)
+        stackSwap(&task->hostSp, machine->g0Sp);
+#else
+        (void)machine;
+#endif
+    }
+    static void parkHere(Action action) {
+        StackThread& thread = stackThread();
+        auto* task = static_cast<Task*>(thread.task);
+        auto* machine = static_cast<Machine*>(thread.machine);
+        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+        if (!task || !machine || !scheduler) throw std::logic_error("suspend outside running task");
+        task->savedSystemSp = thread.systemSp;
+        task->savedHeldSp = thread.heldSp;
+        task->savedFp = thread.fp;
+        task->savedHost = thread.hostActive;
+        task->savedOnLanguage = thread.onLanguage;
+        task->parkedAction = std::move(action);
+        thread.yieldKind = 1;
+        thread.failed = nullptr;
+        task->savedGate = &scheduler->executionGate();
+        task->savedGateReads = task->savedGate->dropShared();
+        if (machine) machine->inLanguage.store(false, std::memory_order_release);
+#if defined(__x86_64__) || defined(__aarch64__)
+        stackSwap(&task->hostSp, machine->g0Sp);
+#else
+        throw std::runtime_error("language stack switch is not implemented on this architecture");
+#endif
+        // 任务可能已在另一个 OS 线程上恢复。须重新读取线程与
+        // 机器：上面的引用属于挂起时所在的那个线程。
+        StackThread& resumed = stackThread();
+        auto* resumedMachine = static_cast<Machine*>(resumed.machine);
+        resumed.systemSp = task->savedSystemSp;
+        resumed.heldSp = task->savedHeldSp;
+        resumed.fp = task->savedFp;
+        resumed.hostActive = task->savedHost;
+        resumed.onLanguage = task->savedOnLanguage;
+        if (task->savedGate) {
+            task->savedGate->restoreShared(task->savedGateReads);
+            task->savedGate = nullptr;
+            task->savedGateReads = 0;
+        }
+        if ((resumed.onLanguage || resumed.systemSp != nullptr) && resumedMachine)
+            resumedMachine->inLanguage.store(true, std::memory_order_release);
+        if (resumedMachine) armSlice(resumedMachine);
+        if (scheduler->stopping_.load(std::memory_order_acquire) || task->cancelledNow()) throw Unwind{};
+        if (task->pollFailed) {
+            task->pollFailed = false;
+            throw std::runtime_error("waitFd failed");
+        }
+    }
+public:
+    // 从分块对象池分配 PollDesc，并在内核中一次性登记边沿触发事件。
+    PollDesc* openPoll(int fd, short events, bool oneshot = false, int* errOut = nullptr) {
+        if (errOut) *errOut = 0;
+        if (fd < 0) {
+            if (errOut) *errOut = EBADF;
+            return nullptr;
+        }
+        short ev = events ? events : static_cast<short>(POLLIN);
+        PollDesc* pd = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(pollAllocMu_);
+            if (!pollFree_) {
+                constexpr size_t kChunk = 256;
+                PollDesc* chunk = new PollDesc[kChunk];
+                pollChunks_.push_back(chunk);
+                for (size_t i = 0; i < kChunk; ++i) {
+                    chunk[i].nextFree = pollFree_;
+                    pollFree_ = &chunk[i];
+                }
+            }
+            pd = pollFree_;
+            pollFree_ = pd->nextFree;
+        }
+        pd->reset(this, fd, ev, oneshot);
+        if (poller_.events) {
+            int err = poller_.events->add(fd, ev, pd);
+            if (err != 0) {
+                if (errOut) *errOut = err;
+                pd->closing.store(true, std::memory_order_release);
+                pd->fd = -1;
+                std::lock_guard<std::mutex> lock(pollAllocMu_);
+                pd->nextFree = pollFree_;
+                pollFree_ = pd;
+                return nullptr;
+            }
+        }
+        return pd;
+    }
+
+    // 注销内核登记、唤醒该 PollDesc 上挂起的读写协程，并将 PollDesc 送入双代隔离链等待回收。
+    void closePoll(PollDesc* pd) {
+        if (!pd) return;
+        if (pd->closing.exchange(true, std::memory_order_seq_cst)) return;
+        int fd = pd->fd;
+        short ev = pd->events;
+        pd->fd = -1;
+        if (poller_.events && fd >= 0) poller_.events->remove(fd, ev);
+        Task* rTask = netpollUnblock(pd, pd->rg, pd->rGen, false, true, false);
+        Task* wTask = netpollUnblock(pd, pd->wg, pd->wGen, false, true, false);
+        Machine* self = here();
+        if (rTask) dispatchReadyTask(self, rTask);
+        if (wTask && wTask != rTask) dispatchReadyTask(self, wTask);
+        PollDesc* head = pollRetire_.load(std::memory_order_relaxed);
+        do {
+            pd->nextFree = head;
+        } while (!pollRetire_.compare_exchange_weak(head, pd,
+                                                    std::memory_order_release, std::memory_order_relaxed));
+    }
+
+private:
+    static bool pollTimerGreater(const PollTimer& a, const PollTimer& b) {
+        return a.deadlineNs > b.deadlineNs;
+    }
+
+    // 将已处于 Task::Queued 状态的任务投入当前 P（或全局队列），并按需唤醒空闲工作线程。
+    void dispatchReadyTask(Machine* self, Task* task) {
+        if (!task) return;
+        if (self && self->p) {
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> local(self->p->mu);
+                if (!self->p->runnext) {
+                    self->p->runnext = task;
+                    queued = true;
+                } else if (self->p->runq.size() < localCap) {
+                    self->p->runq.push_back(task);
+                    queued = true;
+                }
+            }
+            if (queued) {
+                publishWork();
+                return;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            global_.push_back(task);
+            globalSize_.fetch_add(1, std::memory_order_release);
+            notifyWaiters();
+        }
+    }
+
+    void dispatchReadyBatch(Machine* self, Task** batch, size_t count) {
+        if (count == 0) return;
+        size_t pushedLocal = 0;
+        if (self && self->p) {
+            std::lock_guard<std::mutex> local(self->p->mu);
+            while (pushedLocal < count) {
+                if (!self->p->runnext) {
+                    self->p->runnext = batch[pushedLocal++];
+                } else if (self->p->runq.size() < localCap) {
+                    self->p->runq.push_back(batch[pushedLocal++]);
+                } else {
+                    break;
+                }
+            }
+        }
+        if (pushedLocal < count) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (size_t i = pushedLocal; i < count; ++i) {
+                global_.push_back(batch[i]);
+                globalSize_.fetch_add(1, std::memory_order_release);
+            }
+            notifyWaiters();
+        } else {
+            publishWork();
+        }
+    }
+
+    Task* netpollUnblock(PollDesc* pd, std::atomic<uintptr_t>& slot,
+                         std::atomic<uint64_t>& gen, bool markFailed,
+                         bool markReady, bool fromKernel) {
+        (void)pd;
+        uintptr_t cur = slot.load(std::memory_order_acquire);
+        if (markReady && cur == PollDesc::kReady && !markFailed) return nullptr;
+        if (!markReady && cur <= PollDesc::kReady) return nullptr;
+        for (;;) {
+            if (cur == PollDesc::kReady) {
+                if (markReady) return nullptr;
+                return nullptr;
+            }
+            if (cur == PollDesc::kEmpty) {
+                if (!markReady) return nullptr;
+                if (slot.compare_exchange_weak(cur, PollDesc::kReady,
+                                               std::memory_order_acq_rel, std::memory_order_acquire))
+                    return nullptr;
+                continue;
+            }
+            uintptr_t next = (markReady && !fromKernel) ? PollDesc::kReady : PollDesc::kEmpty;
+            if (slot.compare_exchange_weak(cur, next,
+                                           std::memory_order_seq_cst, std::memory_order_acquire)) {
+                gen.fetch_add(1, std::memory_order_acq_rel);
+                Task* task = reinterpret_cast<Task*>(cur);
+                if (markFailed) task->pollFailed = true;
+                unsigned waiting = Task::Waiting;
+                if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                    task->pollDesc.store(nullptr, std::memory_order_release);
+                    return task;
+                }
+                if (fromKernel && next == PollDesc::kEmpty) {
+                    uintptr_t empty = PollDesc::kEmpty;
+                    slot.compare_exchange_strong(empty, PollDesc::kReady,
+                                                 std::memory_order_acq_rel, std::memory_order_relaxed);
+                }
+                return nullptr;
+            }
+        }
+    }
+
+    void detachTaskPoll(Task* task) {
+        PollDesc* pd = task->pollDesc.exchange(nullptr, std::memory_order_acq_rel);
+        if (!pd) return;
+        uintptr_t rExpected = reinterpret_cast<uintptr_t>(task);
+        if (pd->rg.compare_exchange_strong(rExpected, PollDesc::kEmpty,
+                                           std::memory_order_seq_cst, std::memory_order_relaxed))
+            pd->rGen.fetch_add(1, std::memory_order_acq_rel);
+        uintptr_t wExpected = reinterpret_cast<uintptr_t>(task);
+        if (pd->wg.compare_exchange_strong(wExpected, PollDesc::kEmpty,
+                                           std::memory_order_seq_cst, std::memory_order_relaxed))
+            pd->wGen.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void pushPollTimer(Processor* p, const PollTimer& timer) {
+        std::lock_guard<std::mutex> local(p->mu);
+        while (!p->timers.empty()) {
+            const PollTimer& top = p->timers.front();
+            if (top.pd && !top.pd->closing.load(std::memory_order_relaxed)) {
+                uint64_t liveGen = (top.dir == POLLIN)
+                    ? top.pd->rGen.load(std::memory_order_relaxed)
+                    : top.pd->wGen.load(std::memory_order_relaxed);
+                if (liveGen == top.gen) break;
+            }
+            std::pop_heap(p->timers.begin(), p->timers.end(), pollTimerGreater);
+            p->timers.pop_back();
+        }
+        if (p->timers.size() >= p->timerCompactCap) {
+            size_t dst = 0;
+            for (size_t i = 0; i < p->timers.size(); ++i) {
+                const PollTimer& cur = p->timers[i];
+                if (!cur.pd || cur.pd->closing.load(std::memory_order_acquire)) continue;
+                uint64_t liveGen = (cur.dir == POLLIN)
+                    ? cur.pd->rGen.load(std::memory_order_acquire)
+                    : cur.pd->wGen.load(std::memory_order_acquire);
+                if (liveGen != cur.gen) continue;
+                if (dst != i) p->timers[dst] = cur;
+                ++dst;
+            }
+            p->timers.resize(dst);
+            std::make_heap(p->timers.begin(), p->timers.end(), pollTimerGreater);
+            p->timerCompactCap = std::max<size_t>(512, dst * 2);
+        }
+        p->timers.push_back(timer);
+        std::push_heap(p->timers.begin(), p->timers.end(), pollTimerGreater);
+        p->nextTimerNs.store(p->timers.front().deadlineNs, std::memory_order_release);
+    }
+
+    size_t pumpProcessorTimers(Processor* p, int64_t nowNs, Task** out, size_t cap) {
+        if (p->nextTimerNs.load(std::memory_order_acquire) > nowNs) return 0;
+        size_t count = 0;
+        std::lock_guard<std::mutex> local(p->mu);
+        while (!p->timers.empty() && p->timers.front().deadlineNs <= nowNs && count < cap) {
+            PollTimer top = p->timers.front();
+            std::pop_heap(p->timers.begin(), p->timers.end(), pollTimerGreater);
+            p->timers.pop_back();
+            if (!top.pd || top.pd->closing.load(std::memory_order_acquire)) continue;
+            auto& slot = (top.dir == POLLIN) ? top.pd->rg : top.pd->wg;
+            auto& gen = (top.dir == POLLIN) ? top.pd->rGen : top.pd->wGen;
+            if (gen.load(std::memory_order_acquire) != top.gen) continue;
+            if (Task* task = netpollUnblock(top.pd, slot, gen, false, false, false))
+                out[count++] = task;
+        }
+        p->nextTimerNs.store(p->timers.empty() ? INT64_MAX : p->timers.front().deadlineNs,
+                             std::memory_order_release);
+        return count;
+    }
+
+    void pumpAllPollTimersLocked() {
+        int64_t approx = approxNowNs_.load(std::memory_order_relaxed);
+        int64_t nowNs = 0;
+        for (auto& p : processors_) {
+            int64_t nextNs = p.nextTimerNs.load(std::memory_order_acquire);
+            if (nextNs == INT64_MAX || nextNs > approx + 4000000LL) continue;
+            if (nowNs == 0) nowNs = nowSteadyNs();
+            if (nextNs > nowNs) continue;
+            Task* batch[64];
+            for (;;) {
+                size_t n = pumpProcessorTimers(&p, nowNs, batch, 64);
+                for (size_t i = 0; i < n; ++i) {
+                    global_.push_back(batch[i]);
+                    globalSize_.fetch_add(1, std::memory_order_release);
+                }
+                if (n < 64) break;
+            }
+        }
+    }
+
+    size_t harvestPollBatch(int timeoutMs, Task** out, size_t outCap) {
+        if (!poller_.events || outCap == 0) return 0;
+        std::unique_lock<std::mutex> harvestLock(pollHarvestMu_, std::defer_lock);
+        if (timeoutMs == 0) {
+            if (!harvestLock.try_lock()) return 0;
+        } else {
+            harvestLock.lock();
+        }
+        PollEvent events[128];
+        size_t evCap = std::min<size_t>(128, outCap / 2 > 0 ? outCap / 2 : 1);
+        int n = poller_.events->poll(timeoutMs, events, evCap);
+        size_t woken = 0;
+        for (int i = 0; i < n; ++i) {
+            auto* pd = static_cast<PollDesc*>(events[i].token);
+            if (!pd || pd->closing.load(std::memory_order_acquire)) continue;
+            short rev = events[i].revents;
+            bool failed = (rev & POLLNVAL) != 0;
+            bool rReady = (rev & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0 && (pd->events & POLLIN);
+            bool wReady = (rev & (POLLOUT | POLLERR | POLLHUP | POLLNVAL)) != 0 && (pd->events & POLLOUT);
+            Task* rTask = nullptr;
+            Task* wTask = nullptr;
+            if (rReady) rTask = netpollUnblock(pd, pd->rg, pd->rGen, failed, true, true);
+            if (wReady) wTask = netpollUnblock(pd, pd->wg, pd->wGen, failed, true, true);
+            if (rTask && woken < outCap) out[woken++] = rTask;
+            if (wTask && wTask != rTask && woken < outCap) out[woken++] = wTask;
+        }
+        // 双代隔离回收：上一轮隔离的 PollDesc 已确认不再出现在任何进行中的内核收割批次中，归还空闲池。
+        PollDesc* freshRetired = pollRetire_.exchange(nullptr, std::memory_order_acq_rel);
+        if (pollQuarantine_ || freshRetired) {
+            if (pollQuarantine_) {
+                std::lock_guard<std::mutex> allocLock(pollAllocMu_);
+                PollDesc* cur = pollQuarantine_;
+                while (cur) {
+                    PollDesc* next = cur->nextFree;
+                    cur->nextFree = pollFree_;
+                    pollFree_ = cur;
+                    cur = next;
+                }
+            }
+            pollQuarantine_ = freshRetired;
+        }
+        return woken;
+    }
+
+    Task* tryPollNetwork(Machine* self) {
+        Task* batch[256];
+        size_t count = 0;
+        if (self && self->p) {
+            int64_t nextNs = self->p->nextTimerNs.load(std::memory_order_relaxed);
+            if (nextNs != INT64_MAX && nextNs <= approxNowNs_.load(std::memory_order_relaxed) + 4000000LL) {
+                int64_t nowNs = nowSteadyNs();
+                count += pumpProcessorTimers(self->p, nowNs, batch, 64);
+            }
+        }
+        count += harvestPollBatch(0, batch + count, 256 - count);
+        if (count == 0) return nullptr;
+        Task* first = batch[0];
+        if (count > 1) dispatchReadyBatch(self, batch + 1, count - 1);
+        return first;
+    }
+
+    void monitorLoop() {
+        while (!monitorStop_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (monitorStop_.load(std::memory_order_acquire)) break;
+            (void)nowSteadyNs();
+            uint64_t tick = monitorTick_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& machine : machines_) {
+                if (!machine.inLanguage.load(std::memory_order_acquire)) continue;
+                uint64_t endTick = machine.sliceEndTick.load(std::memory_order_acquire);
+                if (!endTick || tick < endTick) continue;
+                if (machine.preempt.exchange(true, std::memory_order_acq_rel)) continue;
+                if (machine.thread.joinable())
+                    pthread_kill(static_cast<pthread_t>(machine.thread.native_handle()), SIGURG);
+            }
+        }
+    }
+
+    void suspendNetPoll(Machine* self, Task* task, PollDesc* pd, short events, int64_t deadlineNs) {
+        if (!pd || pd->closing.load(std::memory_order_acquire) ||
+            stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
+            if (stopping_.load(std::memory_order_acquire) || task->cancelledNow())
+                task->cancelled.store(true, std::memory_order_release);
+            wakeLocal(self, task);
+            return;
+        }
+        if (deadlineNs > 0 && nowSteadyNs() >= deadlineNs) {
+            wakeLocal(self, task);
+            return;
+        }
+        Handle keepAlive = task->shared_from_this();
+        short ev = events ? events : static_cast<short>(POLLIN);
+        task->pollFailed = false;
+        task->pollDesc.store(pd, std::memory_order_relaxed);
+        task->state.store(Task::Waiting, std::memory_order_seq_cst);
+
+        auto armSlot = [&](std::atomic<uintptr_t>& slot, std::atomic<uint64_t>& gen, uint64_t& armedGen) -> bool {
+            armedGen = gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            uintptr_t cur = slot.load(std::memory_order_acquire);
+            for (;;) {
+                if (cur == PollDesc::kReady) {
+                    if (slot.compare_exchange_weak(cur, PollDesc::kEmpty,
+                                                   std::memory_order_acq_rel, std::memory_order_acquire))
+                        return false;
+                    continue;
+                }
+                if (cur != PollDesc::kEmpty) return false;
+                if (slot.compare_exchange_weak(cur, reinterpret_cast<uintptr_t>(task),
+                                               std::memory_order_seq_cst, std::memory_order_acquire))
+                    return true;
+            }
+        };
+
+        uint64_t rArmedGen = 0, wArmedGen = 0;
+        bool rArmed = false, wArmed = false;
+        bool immediate = false;
+        if (ev & POLLIN) {
+            if (armSlot(pd->rg, pd->rGen, rArmedGen)) rArmed = true;
+            else immediate = true;
+        }
+        if (!immediate && (ev & POLLOUT)) {
+            if (armSlot(pd->wg, pd->wGen, wArmedGen)) wArmed = true;
+            else immediate = true;
+        }
+
+        if (immediate || pd->closing.load(std::memory_order_seq_cst) ||
+            stopping_.load(std::memory_order_seq_cst) || keepAlive->cancelledNow()) {
+            if (rArmed) {
+                uintptr_t expected = reinterpret_cast<uintptr_t>(task);
+                if (pd->rg.compare_exchange_strong(expected, PollDesc::kEmpty,
+                                                   std::memory_order_seq_cst, std::memory_order_relaxed))
+                    pd->rGen.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (wArmed) {
+                uintptr_t expected = reinterpret_cast<uintptr_t>(task);
+                if (pd->wg.compare_exchange_strong(expected, PollDesc::kEmpty,
+                                                   std::memory_order_seq_cst, std::memory_order_relaxed))
+                    pd->wGen.fetch_add(1, std::memory_order_acq_rel);
+            }
+            unsigned waiting = Task::Waiting;
+            if (keepAlive->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                keepAlive->pollDesc.store(nullptr, std::memory_order_release);
+                if (stopping_.load(std::memory_order_acquire) || keepAlive->cancelledNow())
+                    keepAlive->cancelled.store(true, std::memory_order_release);
+                dispatchReadyTask(self, task);
+            }
+            return;
+        }
+
+        if (deadlineNs > 0) {
+            Processor* timerP = (self && self->p) ? self->p : &processors_[0];
+            if (rArmed) pushPollTimer(timerP, PollTimer{deadlineNs, pd, rArmedGen, POLLIN});
+            if (wArmed) pushPollTimer(timerP, PollTimer{deadlineNs, pd, wArmedGen, POLLOUT});
+            if (deadlineNs < netpollDeadlineNs_.load(std::memory_order_acquire) && poller_.events)
+                poller_.events->breakWait();
+        }
+    }
+
+    void suspendPoll(Machine* self, Task* task, const Action& action) {
+        short ev = action.events ? action.events : static_cast<short>(POLLIN);
+        if (action.pollDesc) {
+            suspendNetPoll(self, task, action.pollDesc, ev, action.deadlineNs);
+            return;
+        }
+        if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
+            task->cancelled.store(true, std::memory_order_release);
+            wakeLocal(self, task);
+            return;
+        }
+        int err = 0;
+        PollDesc* pd = openPoll(action.fd, ev, true, &err);
+        if (!pd || err != 0) {
+            if (pd) closePoll(pd);
+            task->pollFailed = true;
+            wakeLocal(self, task);
+            return;
+        }
+        if (action.delay.count() == 0) {
+            closePoll(pd);
+            wakeLocal(self, task);
+            return;
+        }
+        task->oneshotPoll = pd;
+        int64_t deadlineNs = action.delay.count() < 0
+            ? 0
+            : nowSteadyNs() + action.delay.count() * 1000000LL;
+        suspendNetPoll(self, task, pd, ev, deadlineNs);
+    }
+
+    void execute(Machine* self, Task* task) {
+        auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+        if (owner && owner != self) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            owner->pinned.push_back(task);owner->pinnedCount.fetch_add(1,std::memory_order_release);
+            owner->notified=true;owner->note.notify_one();return;
+        }
+        unsigned queued = Task::Queued;
+        if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
+        struct Running {
+            Scheduler* scheduler;
+            explicit Running(Scheduler* s) : scheduler(s) { scheduler->busy_.fetch_add(1, std::memory_order_acq_rel); }
+            ~Running() {
+                if (scheduler->busy_.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+                    scheduler->stopping_.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(scheduler->mutex_);
+                    scheduler->notifyWaiters();
+                }
+            }
+        } running(this);
+        if (task->oneshotPoll) {
+            PollDesc* pd = task->oneshotPoll;
+            task->oneshotPoll = nullptr;
+            closePoll(pd);
+        }
+        bool resumeParked = task->parked;
+        bool skip = task->cancelled.load(std::memory_order_acquire) && !resumeParked;
+        Action action{Action::Done};
+        std::exception_ptr error;
+        bool yielded = false;
+        try {
+            if (!skip) {
+                if (!task->stack) task->stack = takeStack(self);
+                bindStack(self, task);
+                armSlice(self);
+#if defined(__x86_64__) || defined(__aarch64__)
+                if (resumeParked) {
+                    stackThread().systemSp = task->savedSystemSp;
+                    stackThread().heldSp = task->savedHeldSp;
+                    stackThread().fp = task->savedFp;
+                    stackThread().hostActive = task->savedHost;
+                    stackThread().onLanguage = task->savedOnLanguage;
+                } else {
+                    if (!task->host) {
+                        if (self->hostCache) { task->host = self->hostCache; self->hostCache = nullptr; }
+                        else task->host = takeHost();
+                    }
+                    task->hostSp = fabricateHost(task->host);
+                }
+                stackThread().yieldKind = 0;
+                stackThread().failed = nullptr;
+                stackSwap(&self->g0Sp, task->hostSp);
+                action = task->parkedAction;
+                error = stackThread().failed;
+                yielded = stackThread().yieldKind == 1;
+                if (!yielded) task->boundMachine=nullptr;
+                stackThread().hostActive = 0;
+#else
+                action = task->resume();
+#endif
+            }
+        } catch (...) { error = std::current_exception(); }
+        if (yielded) {
+            task->parked = true;
+            if (stackThread().stack) task->stack = stackThread().stack;
+            unbindStack();
+        } else if (!skip) {
+            task->parked = false;
+            clearFrames();
+            shrinkIdle();
+            if (stackThread().stack) task->stack = stackThread().stack;
+            if (task->host) {
+                if (!self->hostCache) self->hostCache = task->host;
+                else releaseHost(task->host);
+                task->host = nullptr;
+                task->hostSp = 0;
+            }
+            unbindStack();
+        }
+        if (!self->p) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (!self->p) {
+                if (auto* p = acquireP()) { self->p = p; break; }
+                if (stopping_.load(std::memory_order_acquire)) break;
+                changed_.wait(lock);
+            }
+        }
+        if (!error && !task->cancelledNow() && action.kind == Action::Await &&
+            (!action.dependency || action.dependency->owner != this || action.dependency.get() == task))
+            error = std::make_exception_ptr(std::invalid_argument("invalid await dependency"));
+        if (!yielded && (error || task->cancelled.load(std::memory_order_acquire) || action.kind == Action::Done))
+            finishTask(self, task, error);
+        else if (action.kind == Action::Await) suspendAwait(self, task, action.dependency);
+        else if (action.kind == Action::Sleep) suspendSleep(task, action.delay);
+        else if (action.kind == Action::Poll) suspendPoll(self, task, action);
+        else if (action.kind == Action::Park) suspendPark(task, std::move(action.registerWake));
+        else requeueReady(self, task);
+    }
+    // 每个 M 线程的备用信号栈。抢占信号(SIGURG)可能在语言栈快用完时到达；
+    // 内核若把信号帧压在语言栈上，会写入保护页而导致进程被杀（SIGILL）。
+    struct AltSignalStack {
+        static constexpr size_t kSize = 64 * 1024;
+        void* mem = nullptr;
+        AltSignalStack() {
+            mem = std::malloc(kSize);
+            if (!mem) return;
+            stack_t ss{};
+            ss.ss_sp = mem;
+            ss.ss_size = kSize;
+            ss.ss_flags = 0;
+            if (sigaltstack(&ss, nullptr) != 0) {
+                std::free(mem);
+                mem = nullptr;
+            }
+        }
+        ~AltSignalStack() {
+            if (!mem) return;
+            stack_t ss{};
+            ss.ss_flags = SS_DISABLE;
+            sigaltstack(&ss, nullptr);
+            std::free(mem);
+        }
+        AltSignalStack(const AltSignalStack&) = delete;
+        AltSignalStack& operator=(const AltSignalStack&) = delete;
+    };
+    void run(Machine* self) {
+        AltSignalStack altSignalStack;
+        tls() = self;
+        preemptFlag() = &self->preempt;
+        // 离开循环时解除本线程的 P 绑定，使之后的存储无法记录到 P 缓冲区。
+        struct Unbind { Scheduler* owner; ~Unbind() { if (owner->heap_) owner->heap_->unbindBarrier(); } } unbind{this};
+        for (;;) {
+            if (!self->p) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                self->p = acquireP();
+                if (!self->p) {
+                    if (shouldExit()) break;
+                    park(lock, self);
+                    if (shouldExit()) break;
+                    continue;
+                }
+            }
+            beginSearch(self);
+            if (self->p) awake_.store(self->p, std::memory_order_release);
+            if (heap_ && self->p && !self->p->barrier.empty()) {
+                std::vector<void*> buffered;
+                {
+                    std::lock_guard<std::mutex> local(self->p->mu);
+                    buffered.swap(self->p->barrier);
+                }
+                if (!buffered.empty()) heap_->flushBuffer(buffered);
+            }
+            Task* task = nullptr;
+            if(self->pinnedCount.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                task=self->pinned.front();self->pinned.pop_front();self->pinnedCount.fetch_sub(1,std::memory_order_release);
+            }
+            if (!task && self->p) {
+                size_t tick = ++self->p->ticks;
+                if (tick % 61 == 0) {
+                    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+                    if (lock) {
+                        pumpTimers();
+                        task = pullGlobal(self->p, 1);
+                    }
+                }
+                if (!task && (tick & 31) == 0) task = tryPollNetwork(self);
+            }
+            if (!task && self->p) task = pollLocal(self->p);
+            if (!task && self->p) task = tryPollNetwork(self);
+            if (!task && self->p) task = steal(self->p);
+            if (!task && self->p) task = spinLocal(self);
+            if (!task) {
+                std::unique_lock<std::mutex> lock(mutex_);
+                bool drained = false;
+                for (auto& processor : processors_) {
+                    if (!processor.inbox.load(std::memory_order_acquire)) continue;
+                    std::lock_guard<std::mutex> local(processor.mu);
+                    drainInbox(&processor);
+                    drained = true;
+                }
+                if (drained) notifyWaiters();
+                if (self->p) {
+                    pumpTimers();
+                    pumpAllPollTimersLocked();
+                    size_t batch = std::max(size_t(1), global_.size() / std::max(processors_.size(), size_t(1)));
+                    task = pullGlobal(self->p, batch);
+                    if (!task) task = steal(self->p);
+                }
+                if (!task) {
+                    if (shouldExit()) break;
+                    releaseP(self);
+                    park(lock, self);
+                    continue;
+                }
+            }
+            endSearch(self);
+            // 本 M 即将运行用户代码，不再搜索队列。
+            // 进入该代码之前，先移交发现工作的职责。
+            publishWork();
+            // 搜索之后再绑定：本轮搜索期间可能已发生 attach。
+            if (heap_) {
+                if (self->p) heap_->bindBarrier(&self->p->barrier, &self->p->mu, &self->p->allocCache);
+                else heap_->unbindBarrier();
+            }
+            execute(self, task);
+            if (heap_ && heap_->shouldFinishMark()) heap_->finishMark();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        endSearch(self);
+        releaseP(self);
+        tls() = nullptr;
+        preemptFlag() = nullptr;
+    }
+public:
+    explicit Scheduler(size_t parallelism = std::thread::hardware_concurrency()) {
+        size_t n = std::max(size_t(1), parallelism);
+        processors_.resize(n);
+        maxM_ = std::max(n * 2, n + 4);
+        try {
+            poller_.events.reset(new EventPoller());
+            static std::once_flag preemptOnce;
+            std::call_once(preemptOnce, [] {
+                struct sigaction action;
+                std::memset(&action, 0, sizeof(action));
+                action.sa_handler = preemptSignal;
+                sigemptyset(&action.sa_mask);
+                // SA_ONSTACK：处理器在每个 M 线程的备用栈上运行，不占用语言栈余量。
+                action.sa_flags = SA_RESTART | SA_ONSTACK;
+                sigaction(SIGURG, &action, nullptr);
+            });
+            for (size_t i = 0; i < n; ++i) {
+                machines_.emplace_back();
+                auto& m = machines_.back();
+                m.owner = this;
+                m.p = &processors_[i];
+                m.thread = std::thread([this, &m] { run(&m); });
+            }
+            monitor_ = std::thread([this] { monitorLoop(); });
+        } catch (...) { stop(); throw; }
+    }
+    ~Scheduler() {
+        stop();
+        if (heap_) {
+            for (auto& p : processors_) {
+                heap_->removeAllocCache(&p.allocCache);
+                heap_->removeBarrierBuffer(&p.barrier);
+            }
+            heap_->removeStackScanner(&stackScanner_);
+        }
+        for (auto& machine : machines_) {
+            if (machine.cached) stacks_.release(machine.cached);
+            machine.cached = nullptr;
+        }
+        for (auto& machine : machines_) machine.hostCache = nullptr;
+        for (HostBlock* block : hostAll_) destroyHost(block);
+        hostAll_.clear();
+        hostFree_ = nullptr;
+        for (PollDesc* chunk : pollChunks_) delete[] chunk;
+        pollChunks_.clear();
+        pollFree_ = nullptr;
+        pollQuarantine_ = nullptr;
+        pollRetire_.store(nullptr, std::memory_order_relaxed);
+    }
+    void attach(Heap& heap) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (heap_ != &heap) {
+            if (heap_) {
+                for (auto& p : processors_) {
+                    heap_->removeAllocCache(&p.allocCache);
+                    heap_->removeBarrierBuffer(&p.barrier);
+                }
+                heap_->removeStackScanner(&stackScanner_);
+            }
+            heap_ = &heap;
+            stackScanner_.fn = &Scheduler::scanStackFrames;
+            stackScanner_.ctx = this;
+            stackScanner_.next = nullptr;
+            heap.addStackScanner(&stackScanner_);
+        }
+        for (auto& p : processors_) {
+            heap.addBarrierBuffer(&p.barrier, &p.mu);
+            heap.addAllocCache(&p.allocCache);
+        }
+    }
+    // 在阻塞的原生调用周围释放 P；其他 M 可以一直运行到 leaveNative。
+    void enterNative() {
+        Machine* self = here();
+        if (!self || !self->p) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!self->p) return;
+        nativeHandoffs_.fetch_add(1, std::memory_order_relaxed);
+        bool work = queuedWork();
+        releaseP(self);
+        if (work) wakeSomeone();
+        else ensureSpareExists();
+    }
+    void leaveNative() {
+        Machine* self = here();
+        if (!self) return;
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++nativeWaiters_;
+        while (!self->p) {
+            if (auto* p = acquireP()) { self->p = p; break; }
+            if (stopping_.load(std::memory_order_acquire)) {
+                --nativeWaiters_;
+                throw std::runtime_error("scheduler stopped");
+            }
+            changed_.wait(lock);
+        }
+        --nativeWaiters_;
+    }
+    // 宿主续体的受控阻塞入口。语言代码必须
+    // 先跨越其系统栈边界；任意原生调用都是不透明的。
+    template<class F>
+    void blockingCall(F&& fn) {
+        auto invoke = [&] {
+            auto* worker = here();
+            if (!worker || !worker->p) { fn(); return; }
+            enterNative();
+            std::exception_ptr error;
+            try { fn(); } catch (...) { error = std::current_exception(); }
+            leaveNative();
+            if (error) std::rethrow_exception(error);
+        };
+        StackThread& thread = stackThread();
+        if (thread.onLanguage || thread.frames) {
+            auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+            auto run = [&] {
+                ExecutionGate* gate = scheduler ? &scheduler->executionGate() : nullptr;
+                size_t dropped = gate ? gate->dropShared() : 0;
+                try { invoke(); }
+                catch (...) {
+                    if (gate) gate->restoreShared(dropped);
+                    throw;
+                }
+                if (gate) gate->restoreShared(dropped);
+            };
+            if (thread.onLanguage) systemCall(run);
+            else run();
+            safepoint();
+            return;
+        }
+        invoke();
+    }
+    Handle submit(Continuation resume, std::function<void()> cleanup = {},
+                  std::function<void(std::exception_ptr, bool)> completed = {}, bool capacityPending = false) {
+        auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_));
+        task->capacityPending.store(capacityPending);
+        task->resume = std::move(resume);
+        task->cleanup = std::move(cleanup); task->completed = std::move(completed);
+        task->owner = this;
+        task->state.store(Task::Queued, std::memory_order_relaxed);
+        Machine* worker = here();
+        {
+            std::lock_guard<std::mutex> live(liveMutex_);
+            if (stopping_.load(std::memory_order_acquire)) throw std::runtime_error("scheduler stopped");
+            drainRetired();
+            task->liveIndex = live_.size();
+            live_.push_back(task);
+        }
+        if (worker && worker->p) {
+            bool queued = false, kick = false;
+            {
+                std::lock_guard<std::mutex> local(worker->p->mu);
+                if (worker->p->runq.size() < localCap) {
+                    worker->p->runq.push_back(task.get());
+                    localSubmits_.fetch_add(1, std::memory_order_relaxed);
+                    queued = true;
+                    kick = worker->p->runq.size() >= 2;
+                }
+            }
+            if (queued) {
+                publishWork();
+                return task;
+            }
+        }
+        Processor* home = awake_.load(std::memory_order_acquire);
+        if (!home) home = &processors_[submitCursor_.fetch_add(1, std::memory_order_relaxed) % processors_.size()];
+        pushInbox(home, task.get());
+        globalSubmits_.fetch_add(1, std::memory_order_relaxed);
+        publishWork();
+        return task;
+    }
+    bool taskCancelled(const Handle& task) {
+        validate(task); return task->cancelled.load(std::memory_order_acquire);
+    }
+    bool done(const Handle& task) {
+        validate(task); return task->state.load(std::memory_order_acquire) == Task::Completed;
+    }
+    void cancel(const Handle& task) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate(task);
+        task->cancelled.store(true, std::memory_order_seq_cst);
+        if (task->cancelShield.load(std::memory_order_seq_cst) == 0 &&
+            task->state.load(std::memory_order_seq_cst) == Task::Waiting) {
+            for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
+                timers_.erase(it); break;
+            }
+            detachTaskPoll(task.get());
+            unsigned waiting = Task::Waiting;
+            if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                global_.push_back(task.get());
+                globalSize_.fetch_add(1, std::memory_order_release);
+                globalSubmits_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        notifyWaiters();
+    }
+    void join(const Handle& task) {
+        if (!task || task->owner != this) throw std::invalid_argument("foreign task");
+        for (int i = 0; i < 4000; ++i) {
+            if (task->done.load(std::memory_order_acquire)) {
+                if (task->error) std::rethrow_exception(task->error);
+                return;
+            }
+            if (i > 64) sync::relax();
+        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        validate(task);
+        joiners_.fetch_add(1, std::memory_order_seq_cst);
+        try {
+            while (!task->done.load(std::memory_order_seq_cst)) changed_.wait(lock);
+        } catch (...) {
+            joiners_.fetch_sub(1, std::memory_order_seq_cst);
+            throw;
+        }
+        joiners_.fetch_sub(1, std::memory_order_seq_cst);
+        if (task->error) std::rethrow_exception(task->error);
+    }
+    Stats stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Stats s;
+        s.localSubmits = localSubmits_.load(std::memory_order_relaxed);
+        s.globalSubmits = globalSubmits_.load(std::memory_order_relaxed);
+        s.steals = steals_.load(std::memory_order_relaxed);
+        s.globalPulls = globalPulls_.load(std::memory_order_relaxed);
+        s.nativeHandoffs = nativeHandoffs_.load(std::memory_order_relaxed);
+        s.yields = yields_.load(std::memory_order_relaxed);
+        s.machines = machines_.size();
+        return s;
+    }
+    void stop() {
+        std::lock_guard<std::mutex> stopLock(stopMutex_);
+        std::vector<Handle> alive;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_.store(true, std::memory_order_seq_cst);
+            while (!timers_.empty()) {
+                Task* task = timers_.begin()->second;
+                timers_.erase(timers_.begin());
+                task->cancelled.store(true, std::memory_order_release);
+                unsigned waiting = Task::Waiting;
+                if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                    global_.push_back(task);
+                    globalSize_.fetch_add(1, std::memory_order_release);
+                }
+            }
+            notifyWaiters();
+        }
+        { std::lock_guard<std::mutex> live(liveMutex_); alive = live_; }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& task : alive) {
+                task->cancelled.store(true, std::memory_order_seq_cst);
+                if (task->state.load(std::memory_order_seq_cst) != Task::Waiting) continue;
+                for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
+                    timers_.erase(it); break;
+                }
+                detachTaskPoll(task.get());
+                unsigned waiting = Task::Waiting;
+                if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                    global_.push_back(task.get());
+                    globalSize_.fetch_add(1, std::memory_order_release);
+                }
+            }
+            sealed_.store(true, std::memory_order_release);
+            notifyWaiters();
+        }
+        // 工作线程会一直运行，直到所有存活任务完成。取消期间离开队列的任务
+        // 会被重新发布；第二个副本会在运行状态竞争中失败，
+        // 因此不会重复清理。
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                while (busy_.load(std::memory_order_acquire) != 0) changed_.wait(lock);
+            }
+            alive.clear();
+            { std::lock_guard<std::mutex> live(liveMutex_); drainRetired(); alive = live_; }
+            std::vector<Handle> pending;
+            for (auto& task : alive) {
+                if (!task) continue;
+                task->cancelled.store(true, std::memory_order_seq_cst);
+                if (task->state.load(std::memory_order_acquire) != Task::Completed) pending.push_back(task);
+            }
+            if (pending.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (busy_.load(std::memory_order_acquire) != 0) continue;
+                release_.store(true, std::memory_order_release);
+                notifyWaiters();
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& task : pending) {
+                    unsigned state = task->state.load(std::memory_order_seq_cst);
+                    if (state == Task::Completed || state == Task::Running) continue;
+                    if (state == Task::Waiting) {
+                        for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
+                            timers_.erase(it); break;
+                        }
+                        detachTaskPoll(task.get());
+                        unsigned waiting = Task::Waiting;
+                        if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                            global_.push_back(task.get());
+                            globalSize_.fetch_add(1, std::memory_order_release);
+                        }
+                    } else if (state == Task::Queued) {
+                        global_.push_back(task.get());
+                        globalSize_.fetch_add(1, std::memory_order_release);
+                    }
+                }
+                notifyWaiters();
+            }
+        }
+        monitorStop_.store(true, std::memory_order_release);
+        if (monitor_.joinable()) monitor_.join();
+        for (auto& worker : machines_) if (worker.thread.joinable()) worker.thread.join();
+    }
+};
+
+inline void Scheduler::safepoint() {
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+        if (scheduler->executionGate().exclusivePending())
+            scheduler->executionGate().checkpoint();
+        auto* machine = static_cast<Machine*>(thread.machine);
+        if (!machine) return;
+        // 时间片到期由 monitorLoop 置 preempt，这里不读时钟。
+        if (!machine->preempt.load(std::memory_order_acquire)) return;
+        suspend(Action{Action::Ready});
+        return;
+    }
+    if (StackfulBody::active()) StackfulBody::checkpoint();
+}
+inline void Scheduler::suspend(Action action) {
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        systemCall([&] { parkHere(std::move(action)); });
+        return;
+    }
+    if (thread.hostActive && thread.scheduler) {
+        parkHere(std::move(action));
+        return;
+    }
+    StackfulBody::suspend(std::move(action));
+}
+inline bool Scheduler::suspendQuiet(Action action) {
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        bool resumed = true;
+        systemCall([&] {
+            try { parkHere(std::move(action)); }
+            catch (...) { resumed = false; }
+        });
+        return resumed;
+    }
+    try { suspend(std::move(action)); }
+    catch (...) { return false; }
+    return true;
+}
+__attribute__((noinline)) inline bool Scheduler::waitPollQuietFallback(PollDesc* pd, short events, int64_t deadlineNs) {
+    Action action{Action::Poll};
+    action.pollDesc = pd;
+    action.events = events;
+    action.deadlineNs = deadlineNs;
+    try { suspend(std::move(action)); }
+    catch (...) { return false; }
+    return true;
+}
+inline bool Scheduler::waitPollQuiet(PollDesc* pd, short events, int64_t deadlineNs) {
+    if (currentTaskCancelledNow()) return false;
+    if (!pd || pd->closing.load(std::memory_order_acquire)) return true;
+    if (pd->consumeReady(events)) return true;
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        bool resumed = true;
+        systemCall([&] {
+            Action action{Action::Poll};
+            action.pollDesc = pd;
+            action.events = events;
+            action.deadlineNs = deadlineNs;
+            try { parkHere(std::move(action)); }
+            catch (...) { resumed = false; }
+        });
+        return resumed;
+    }
+    return waitPollQuietFallback(pd, events, deadlineNs);
+}
+template <class RegisterFn>
+inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        bool resumed = true;
+        systemCall([&] {
+            Action action{Action::Park};
+            action.registerWake = std::forward<RegisterFn>(reg);
+            try { parkHere(std::move(action)); }
+            catch (...) { resumed = false; }
+        });
+        return resumed;
+    }
+    Action action{Action::Park};
+    action.registerWake = std::forward<RegisterFn>(reg);
+    try { suspend(std::move(action)); }
+    catch (...) { return false; }
+    return true;
+}
+__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+    StackFrame* frame = nullptr;
+    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits}); });
+    return frame;
+}
+inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+    if (!nbits || !bits) return nullptr;
+    StackThread& thread = stackThread();
+    auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+    if (!scheduler) return nullptr;
+    auto* task = static_cast<Task*>(thread.task);
+    if (thread.onLanguage && task && nbits <= kInlineFrameBits &&
+        task->inlineFrameTop < Task::kInlineFrameCap &&
+        (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
+        StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
+        frame->base = base;
+        frame->nbits = nbits;
+        frame->fromInline = 1;
+        frame->bits = frame->inlineBits;
+        size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
+        std::memcpy(frame->inlineBits, bits, nbytes);
+        frame->parent = thread.frames;
+        thread.frames = frame;
+        task->stackFrames.store(frame, std::memory_order_release);
+        return frame;
+    }
+    return publishFrameSlow(scheduler, base, nbits, bits);
+}
+__attribute__((noinline)) inline void Scheduler::unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame) {
+    systemCall([&] { scheduler->popFrame(frame); });
+}
+inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
+    if (!frame) return;
+    StackThread& thread = stackThread();
+    auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+    if (!scheduler) return;
+    auto* task = static_cast<Task*>(thread.task);
+    if (thread.onLanguage && task && frame->fromInline &&
+        thread.frames == frame &&
+        (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
+        thread.frames = frame->parent;
+        task->stackFrames.store(thread.frames, std::memory_order_release);
+        if (!thread.frames) task->inlineFrameTop = 0;
+        else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
+            --task->inlineFrameTop;
+        return;
+    }
+    unpublishFrameSlow(scheduler, frame);
+}
+__attribute__((noinline)) inline void Scheduler::finishMarkOnSystem(Heap* heap) {
+    systemCall([heap] { heap->finishMark(); });
+}
+inline bool Scheduler::safepointQuiet() {
+    StackThread& thread = stackThread();
+    if (thread.onLanguage && thread.scheduler) {
+        auto* task = static_cast<Task*>(thread.task);
+        if (task && task->cancelledNow()) return false;
+        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+        if (scheduler->executionGate().exclusivePending())
+            scheduler->executionGate().checkpoint();
+        else if (scheduler->heap_ && scheduler->heap_->shouldFinishMark())
+            finishMarkOnSystem(scheduler->heap_);
+        if (task && task->cancelledNow()) return false;
+        auto* machine = static_cast<Machine*>(thread.machine);
+        if (!machine) return true;
+        // 时间片到期由 monitorLoop 置 preempt（每 2ms 检查一次），这里不读时钟。
+        if (!machine->preempt.load(std::memory_order_acquire)) return true;
+        return suspendQuiet(Action{Action::Ready});
+    }
+    try { if (StackfulBody::active()) StackfulBody::checkpoint(); }
+    catch (...) { return false; }
+    return true;
+}
+inline void Scheduler::stackCheckLanguage(size_t frameBytes, StackMap map) {
+    StackThread& thread = stackThread();
+    if (!thread.stack || !thread.onLanguage)
+        throw std::logic_error("stack check off the language stack");
+    if (thread.scheduler) {
+        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
+        if (scheduler->executionGate().exclusivePending())
+            scheduler->executionGate().checkpoint();
+        auto* task = static_cast<Task*>(thread.task);
+        auto* machine = static_cast<Machine*>(thread.machine);
+        if (machine && (!task || !task->cancelledNow())) {
+            if (machine->preempt.load(std::memory_order_acquire)) suspendQuiet(Action{Action::Ready});
+        }
+    }
+    // 上面的挂起可能已在另一个 OS 线程上恢复。只按需扩栈，不在运行中缩栈（见 stackCheck）。
+    StackThread& now = stackThread();
+    uintptr_t sp = currentSp();
+    if (sp < now.stack->guard || frameBytes > sp - now.stack->guard)
+        growStack(frameBytes, map);
+}
+inline void preemptPoint() { Scheduler::safepoint(); }
+}

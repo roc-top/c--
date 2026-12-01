@@ -1,0 +1,44 @@
+class Cell {
+    public int value;
+    public Cell next;
+    public string label;
+}
+Cell build(int n, string tag) {
+    if (n == 0) {
+        Cell leaf = new Cell();
+        leaf.label = tag ~ "!";
+        return leaf;
+    }
+    Cell c = new Cell();
+    c.value = n;
+    c.label = tag ~ n;
+    Cell junk = new Cell();
+    junk.value = n * 2;
+    c.next = build(n - 1, tag);
+    return c;
+}
+int walk(Cell c) {
+    int total = 0;
+    while (c) {
+        total += c.value + c.label.length;
+        c = c.next;
+    }
+    return total;
+}
+int combine(Cell a, int p1, Cell b, int p2, string s, int p3, Cell c, int p4) {
+    return walk(a) + walk(b) + walk(c) + p1 + p2 + p3 + p4 + s.length;
+}
+int main() {
+    Cell first = build(2500, "a");
+    Cell second = build(1500, "bb");
+    for (int round = 0; round < 20; round++) {
+        Cell t = build(300, "garbage");
+        if (walk(t) == 0) {
+            return 1;
+        }
+    }
+    println("first " ~ walk(first));
+    println("second " ~ walk(second));
+    println("combine " ~ combine(first, 1, second, 2, "xyz", 3, first, 4));
+    return 0;
+}

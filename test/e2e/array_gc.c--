@@ -1,0 +1,50 @@
+class Node { public int v; public string tag; }
+
+Node[] fill(int count) {
+    Node out[];
+    for (int i = 0; i < count; i++) {
+        Node n = new Node();
+        n.v = i;
+        n.tag = "t" ~ i;
+        out[] = n;
+    }
+    return out;
+}
+
+void worker(int seed) {
+    Node mine[] = fill(3000);
+    string names[];
+    int rows[][];
+    for (int i = 0; i < 3000; i++) {
+        names[] = "n" ~ (seed * 100000 + i);
+        if (i % 500 == 0) {
+            int row[] = {i};
+            rows[] = row;
+        }
+    }
+    if (mine.length != 3000 || names.length != 3000 || rows.length != 6) {
+        throw new RuntimeError("bad lengths");
+    }
+    if (mine[2999].tag != "t2999" || names[1234] != "n" ~ (seed * 100000 + 1234) || rows[5][0] != 2500) {
+        throw new RuntimeError("bad contents");
+    }
+}
+
+int main() {
+    Node keep[] = fill(5000);
+    // 在持续分配的压力下反复追加、切片和整体替换，数组内的引用不能丢
+    Node window[];
+    for (int round = 0; round < 40; round++) {
+        Node tmp[] = fill(500);
+        window[] = tmp[round];
+        keep[0:100] = keep[100:200];
+    }
+    await {
+        go worker(1);
+        go worker(2);
+        go worker(3);
+    }
+    println("keep " ~ keep.length ~ " " ~ keep[4999].tag ~ " " ~ keep[0].tag);
+    println("window " ~ window.length ~ " " ~ window[39].tag);
+    return 0;
+}

@@ -1,0 +1,8 @@
+class Point {
+    int x;
+    Point(int v) { this.x = v; }
+}
+int main() {
+    Point p = new Point(3);
+    return 0;
+}

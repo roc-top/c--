@@ -1,0 +1,23 @@
+import @std.io;
+import @std.file;
+int main() {
+    Stream s = open("io_bad_utf8.data", "r");
+    defer s.close();
+    println("first " ~ s.readLine());
+    try {
+        println("second " ~ s.readLine());
+    } catch (IOError e) {
+        println("caught code " ~ e.code);
+    }
+    // 整个文件按文本读取同样失败
+    try {
+        readFile("io_bad_utf8.data");
+    } catch (IOError e) {
+        println("caught again " ~ e.code);
+    }
+    // 截断在字符中间的文件
+    writeFile("io_cut.txt", "ab");
+    println("ok " ~ readFile("io_cut.txt"));
+    remove("io_cut.txt");
+    return 0;
+}

@@ -1,0 +1,44 @@
+int add(int a, int b) {
+    return a + b;
+}
+int8 small() {
+    int8 x = 1;
+    return x + 2;
+}
+double mix(int a, double b) {
+    return a + b;
+}
+int main() {
+    int n = 1_000;
+    int64 big = 2147483648;
+    uint64 huge = 9223372036854775808;
+    int min = -2147483648;
+    bool ok = true;
+    char a = 'A';
+    wchar w = '中';
+    string s = "甲" ~ 1 ~ true ~ w;
+    int arr[3] = {1, 2, 3};
+    int x = arr[0];
+    int len = arr.length;
+    string t = s;
+    t ~= "乙";
+    int y = add(n, 2);
+    int z = n.square();
+    if (ok && n) {
+        n++;
+    }
+    while (n > 0) {
+        n--;
+    }
+    do {
+        n++;
+    } while (n < 2);
+    double d = mix(1, 2.5);
+    int c = ok ? 1 : 2;
+    w = a;
+    n = (int)d;
+    return n + x + y + z + len + (int)c;
+}
+int square(int v) {
+    return v * v;
+}

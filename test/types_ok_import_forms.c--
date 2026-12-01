@@ -1,0 +1,4 @@
+import modules.imp_math {calc, PI as π, hour, Counter as Counter};
+import modules.imp_cy_c;
+import @std.io;
+int main() { int a = calc(1) + π + hour; Counter c = new Counter(1); int αβ = 1; return a - a + αβ - 1; }

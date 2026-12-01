@@ -1,0 +1,6 @@
+int main() {
+    string s = "hi";
+    atomic (s) {
+    }
+    return 0;
+}

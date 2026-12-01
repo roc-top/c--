@@ -1,0 +1,8 @@
+int count;
+void increment() {
+    for(int i=0;i<1000;i++) {atomic(count) {count++;}}
+}
+int main() {
+    await {go increment();go increment();go increment();}
+    return count==3000 ? 0 : 1;
+}

@@ -1,0 +1,10 @@
+0
+init 10 11 log: 0.5 6
+x 4 4
+total 16
+log:ab
+table 50 3
+mine 19
+shared 3
+replaced 0
+child 77 16 17

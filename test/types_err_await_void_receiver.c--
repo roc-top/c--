@@ -1,0 +1,8 @@
+void noop() {}
+int main() {
+    int a = 0;
+    await {
+        a = go noop();
+    }
+    return 0;
+}

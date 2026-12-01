@@ -1,0 +1,164 @@
+[
+  {
+    "name": "configure",
+    "status": 0,
+    "seconds": 1.106,
+    "command": [
+      "cmake",
+      "-S",
+      "/Users/jan/Project/roc.top/c--/test",
+      "-B",
+      "/private/tmp/cminus-complete-suite",
+      "-DCMAKE_BUILD_TYPE=Release"
+    ]
+  },
+  {
+    "name": "build",
+    "status": 0,
+    "seconds": 11.453,
+    "command": [
+      "cmake",
+      "--build",
+      "/private/tmp/cminus-complete-suite",
+      "-j",
+      "4"
+    ]
+  },
+  {
+    "name": "ctest",
+    "status": 8,
+    "seconds": 6.856,
+    "command": [
+      "ctest",
+      "--test-dir",
+      "/private/tmp/cminus-complete-suite",
+      "--output-on-failure"
+    ]
+  },
+  {
+    "name": "repeat",
+    "status": 8,
+    "seconds": 8.437,
+    "command": [
+      "ctest",
+      "--test-dir",
+      "/private/tmp/cminus-complete-suite",
+      "-L",
+      "runtime",
+      "--repeat",
+      "until-fail:30",
+      "--output-on-failure"
+    ]
+  },
+  {
+    "name": "microbench",
+    "status": 0,
+    "seconds": 0.45,
+    "command": [
+      "/private/tmp/cminus-complete-suite/runtime_bench"
+    ]
+  },
+  {
+    "name": "compile-scaling",
+    "status": 0,
+    "seconds": 4.034,
+    "command": [
+      "c++",
+      "-O2",
+      "-std=c++14",
+      "-pthread",
+      "/Users/jan/Project/roc.top/c--/test/stress/scaling.cpp",
+      "-o",
+      "/private/tmp/cminus-complete-suite/scaling"
+    ]
+  },
+  {
+    "name": "scaling-1",
+    "status": 0,
+    "seconds": 1.417,
+    "command": [
+      "/private/tmp/cminus-complete-suite/scaling",
+      "1",
+      "1000000"
+    ]
+  },
+  {
+    "name": "scaling-2",
+    "status": 0,
+    "seconds": 1.068,
+    "command": [
+      "/private/tmp/cminus-complete-suite/scaling",
+      "2",
+      "1000000"
+    ]
+  },
+  {
+    "name": "scaling-4",
+    "status": 0,
+    "seconds": 0.95,
+    "command": [
+      "/private/tmp/cminus-complete-suite/scaling",
+      "4",
+      "1000000"
+    ]
+  },
+  {
+    "name": "scaling-8",
+    "status": 0,
+    "seconds": 0.906,
+    "command": [
+      "/private/tmp/cminus-complete-suite/scaling",
+      "8",
+      "1000000"
+    ]
+  },
+  {
+    "name": "compile-gc",
+    "status": 0,
+    "seconds": 2.832,
+    "command": [
+      "c++",
+      "-O2",
+      "-std=c++14",
+      "-pthread",
+      "/Users/jan/Project/roc.top/c--/test/stress/gc.cpp",
+      "-o",
+      "/private/tmp/cminus-complete-suite/gc"
+    ]
+  },
+  {
+    "name": "gc-million",
+    "status": 0,
+    "seconds": 0.829,
+    "command": [
+      "/private/tmp/cminus-complete-suite/gc"
+    ]
+  },
+  {
+    "name": "gc-config-0-65536",
+    "status": 0,
+    "seconds": 0.006,
+    "command": [
+      "/private/tmp/cminus-complete-suite/runtime_cases",
+      "gc_graph"
+    ]
+  },
+  {
+    "name": "gc-config-100-1024",
+    "status": 0,
+    "seconds": 0.005,
+    "command": [
+      "/private/tmp/cminus-complete-suite/runtime_cases",
+      "gc_graph"
+    ]
+  },
+  {
+    "name": "gc-config-100000-0",
+    "status": 0,
+    "seconds": 0.006,
+    "command": [
+      "/private/tmp/cminus-complete-suite/runtime_cases",
+      "gc_graph"
+    ]
+  }
+]

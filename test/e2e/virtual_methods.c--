@@ -1,0 +1,54 @@
+class Shape {
+    public string name;
+    public int sides() { return 0; }
+    public double area(double scale) { return 0.0; }
+    public string describe(string prefix) { return prefix ~ "shape"; }
+    public int twice() { return this.sides() * 2; }
+}
+class Square : Shape {
+    public double side;
+    public int sides() { return 4; }
+    public double area(double scale) { return this.side * this.side * scale; }
+    public string describe(string prefix) { return prefix ~ "square"; }
+}
+class Cube : Square {
+    public string describe(string prefix) { return prefix ~ "cube"; }
+}
+class Triangle : Shape {
+    public int sides() { return 3; }
+}
+class Danger : Shape {
+    public int sides() {
+        throw new RuntimeError("no sides");
+    }
+}
+int main() {
+    Shape a = new Shape();
+    Shape b = new Square();
+    Shape c = new Cube();
+    Shape d = new Triangle();
+    println("sides " ~ a.sides() ~ " " ~ b.sides() ~ " " ~ c.sides() ~ " " ~ d.sides());
+    Square sq = new Square();
+    sq.side = 3;
+    Shape s2 = sq;
+    println("area " ~ s2.area(2) ~ " " ~ a.area(2));
+    println(a.describe("a:") ~ " " ~ b.describe("b:") ~ " " ~ c.describe("c:") ~ " " ~ d.describe("d:"));
+    println("twice " ~ a.twice() ~ " " ~ c.twice() ~ " " ~ d.twice());
+    Shape list[3] = {a, b, d};
+    int n = 0;
+    for (Shape s : list) {
+        n += s.sides();
+    }
+    println("total " ~ n);
+    Square back = (Square)c;
+    println("cube as square " ~ back.sides() ~ back.describe("-"));
+    try {
+        Shape bad = new Danger();
+        println("unreachable " ~ bad.twice());
+    } catch (RuntimeError e) {
+        println("caught " ~ e.message);
+    }
+    Shape none;
+    println("null call " ~ none.sides());
+    return 0;
+}

@@ -1,0 +1,7 @@
+class Counter {
+    public static int bump() { return 1; }
+}
+int main() {
+    Counter c = new Counter();
+    return c.bump();
+}

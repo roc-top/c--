@@ -1,0 +1,19 @@
+import @std.io;
+int main() {
+    println("name?");
+    string name = readLine();
+    println("hello " ~ name);
+    int count = 0;
+    int bytes = 0;
+    while (!inputEnded()) {
+        string line = readLine();
+        count++;
+        bytes += line.byteLength;
+        println(count ~ ": [" ~ line ~ "]");
+    }
+    println("lines " ~ count ~ " bytes " ~ bytes);
+    println("again [" ~ readLine() ~ "] " ~ inputEnded());
+    stdout().writeLine("via stream");
+    eprintln("to stderr");
+    return 0;
+}

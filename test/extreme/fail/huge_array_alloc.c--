@@ -1,0 +1,5 @@
+int main() {
+    int a[1000000000000];
+    println("huge " ~ a.length);
+    return 0;
+}

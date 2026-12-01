@@ -1,0 +1,2 @@
+const class C { public int x; }
+int main() { return 0; }

@@ -1,0 +1,7 @@
+import @mathx.ops {twice};
+import @std.io;
+
+int main() {
+    println("v " ~ twice(21));
+    return 0;
+}
