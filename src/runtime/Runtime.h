@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <deque>
@@ -1483,6 +1484,25 @@ inline size_t stackPage() {
     return page;
 }
 
+// 创建栈（语言栈或宿主栈）失败是不可恢复的：每个栈都带一个 PROT_NONE 保护页，
+// 单独占用内核的内存映射项。Linux 对映射数有上限（vm.max_map_count，常见 65530~262144），
+// 同时挂起的任务过多时 posix_memalign/mprotect 会因 ENOMEM 失败。
+// 这里给出明确的致命错误并以 70 退出，与“stack overflow”等致命错误一致，而不是让
+// bad_alloc 在工作线程里变成 terminate/abort。
+[[noreturn]] inline void failStackCreate(const char* what) {
+    // 多个工作线程可能同时失败：只让第一个打印并退出，其余等待进程结束。
+    static std::atomic<bool> failing{false};
+    if (failing.exchange(true)) {
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    std::fflush(stdout);
+    std::fprintf(stderr,
+                 "fatal runtime error: cannot allocate a stack for %s (too many live tasks or "
+                 "out of memory; on Linux raise vm.max_map_count)\n", what);
+    std::fflush(stderr);
+    std::_Exit(70);
+}
+
 struct StackBlock {
     uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
     StackBlock* next = nullptr;
@@ -1510,10 +1530,10 @@ struct StackPool {
         size_t bytes = page + size;
         bytes = (bytes + page - 1) & ~(page - 1);
         void* mem = nullptr;
-        if (posix_memalign(&mem, page, bytes) != 0) throw std::bad_alloc();
+        if (posix_memalign(&mem, page, bytes) != 0) failStackCreate("a language stack");
         if (mprotect(mem, page, PROT_NONE) != 0) {
             std::free(mem);
-            throw std::bad_alloc();
+            failStackCreate("a language stack");
         }
         StackBlock* block = nullptr;
         try {
@@ -1783,10 +1803,14 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     thread->oldHi = 0;
     thread->delta = 0;
 #if defined(__x86_64__)
+    // 所有内存操作数都必须在切换到系统栈之前读出：切换后 rsp 指向系统栈，
+    // 而编译器给 "m" 操作数选的是相对 rsp 的地址，读到的会是系统栈上的垃圾。
+    // getter 放进被调用者保存的 r13，跨越 fn 调用仍然有效。
     asm volatile(
         "movq %[thread], %%rbx\n"
         "movq %[fn], %%r10\n"
         "movq %[arg], %%rdi\n"
+        "movq %[getter], %%r13\n"
         "movq %%rsp, 56(%%rbx)\n"
         "movq %%rbp, 8(%%rbx)\n"
         "movq 48(%%rbx), %%rsp\n"
@@ -1796,8 +1820,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         "callq *%%r10\n"
         "popq %%rbx\n"
         "popq %%rbx\n"
-        "movq %[getter], %%rax\n"
-        "callq *%%rax\n"
+        "callq *%%r13\n"
         "movq %%rax, %%rbx\n"
         "movq 56(%%rbx), %%rsp\n"
         "movq 32(%%rbx), %%rcx\n"
@@ -3220,8 +3243,8 @@ private:
         size_t bytes = page + kHostStack;
         bytes = (bytes + page - 1) & ~(page - 1);
         void* mem = nullptr;
-        if (posix_memalign(&mem, page, bytes) != 0) throw std::bad_alloc();
-        if (mprotect(mem, page, PROT_NONE) != 0) { std::free(mem); throw std::bad_alloc(); }
+        if (posix_memalign(&mem, page, bytes) != 0) failStackCreate("a native host stack");
+        if (mprotect(mem, page, PROT_NONE) != 0) { std::free(mem); failStackCreate("a native host stack"); }
         HostBlock* block = new HostBlock;
         block->mem = reinterpret_cast<uintptr_t>(mem);
         block->lo = block->mem + page;
@@ -3371,7 +3394,31 @@ public:
         return pd;
     }
 
-    // 注销内核登记、唤醒该 PollDesc 上挂起的读写协程，并将 PollDesc 送入双代隔离链等待回收。
+    // 从各 P 的期限堆中摘掉指向 pd 的条目，避免关闭后仍按原 deadline 占着堆与引用。
+    void purgePollTimers(PollDesc* pd) {
+        if (!pd) return;
+        for (auto& p : processors_) {
+            std::lock_guard<std::mutex> local(p.mu);
+            if (p.timers.empty()) continue;
+            size_t dst = 0;
+            for (size_t i = 0; i < p.timers.size(); ++i) {
+                if (p.timers[i].pd == pd) continue;
+                if (dst != i) p.timers[dst] = p.timers[i];
+                ++dst;
+            }
+            if (dst == p.timers.size()) continue;
+            p.timers.resize(dst);
+            if (p.timers.empty()) {
+                p.nextTimerNs.store(INT64_MAX, std::memory_order_release);
+            } else {
+                std::make_heap(p.timers.begin(), p.timers.end(), pollTimerGreater);
+                p.nextTimerNs.store(p.timers.front().deadlineNs, std::memory_order_release);
+            }
+            p.timerCompactCap = std::max<size_t>(512, p.timers.size() * 2);
+        }
+    }
+
+    // 注销内核登记、唤醒该 PollDesc 上挂起的读写协程，摘掉期限条目，并将 PollDesc 送入双代隔离链等待回收。
     void closePoll(PollDesc* pd) {
         if (!pd) return;
         if (pd->closing.exchange(true, std::memory_order_seq_cst)) return;
@@ -3384,6 +3431,7 @@ public:
         Machine* self = here();
         if (rTask) dispatchReadyTask(self, rTask);
         if (wTask && wTask != rTask) dispatchReadyTask(self, wTask);
+        purgePollTimers(pd);
         PollDesc* head = pollRetire_.load(std::memory_order_relaxed);
         do {
             pd->nextFree = head;

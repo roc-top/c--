@@ -89,16 +89,17 @@ c-- --type=obj main.c-- mathx.c--    # 生成 main.o，内含两个文件
 
 ```sh
 c-- app.c-- --platform=macos --arch=x86_64 -o app
+c-- app.c-- --platform=linux --arch=x86_64 -o app
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--platform=macos` | 目标系统，默认宿主系统 |
+| `--platform=macos\|linux` | 目标系统，默认宿主系统 |
 | `--arch=x86_64` | 目标架构，默认宿主架构 |
 
 以下选项已预留，调用时报“尚未实现”：`--platform=android`、`--platform=ios`、`--platform=ipados`、`--arch=riscv64`。
 
-以下目标尚未实现：`--platform=windows`、`--platform=linux`、`--arch=arm64`。当前版本的代码仍接受这些取值，但不保证其产物可用，文档不以它们为使用依据。
+以下目标尚未实现：`--platform=windows`、`--arch=arm64`。当前版本的代码仍接受这些取值，但不保证其产物可用，文档不以它们为使用依据。
 
 选择目标不会自动下载工具链；完整链接需要匹配目标的运行时、系统库和可在当前宿主执行的链接器。缺少目标资源时，可使用 `--type=obj` 只生成目标文件。
 

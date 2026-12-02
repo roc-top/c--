@@ -16,6 +16,30 @@ def run(cmd, timeout, cwd=None):
     err = result.stderr.decode("utf-8", "replace")
     return result.returncode, out, err
 
+def linux_max_map_count():
+    """Linux 的 vm.max_map_count；非 Linux 或读取失败返回 None（表示没有该限制）。"""
+    try:
+        return int(pathlib.Path("/proc/sys/vm/max_map_count").read_text())
+    except (OSError, ValueError):
+        return None
+
+def unmet_requirement(needs_file):
+    """<name>.needs 形如 `maps=300000`：Linux 上要求的最小 vm.max_map_count。
+    每个挂起任务的栈各占内核映射项（见 document/guides/known-issues.md 第 6 项），
+    百万级任务的用例在默认上限下无法运行。条件不满足时返回说明文本，否则返回 None。"""
+    if not needs_file.is_file():
+        return None
+    have = linux_max_map_count()
+    if have is None:
+        return None
+    for line in needs_file.read_text().splitlines():
+        line = line.strip()
+        if line.startswith("maps="):
+            need = int(line[len("maps="):])
+            if have < need:
+                return "需要 vm.max_map_count >= %d，当前 %d；可用 sysctl -w vm.max_map_count=%d 调整" % (need, have, need)
+    return None
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default=str(root / "build" / "c--"))
@@ -27,6 +51,7 @@ def main():
         print("找不到编译器:", compiler)
         return 1
     failed = []
+    skipped = []
 
     def check(name, ok, detail):
         print(("PASS" if ok else "FAIL"), name)
@@ -39,6 +64,12 @@ def main():
         work = pathlib.Path(tmp)
         for source in sorted((here / "ok").glob("*.c--")):
             exe = work / source.stem
+            reason = unmet_requirement(here / "ok" / (source.stem + ".needs"))
+            if reason:
+                print("SKIP", source.stem)
+                print(reason)
+                skipped.append(source.stem)
+                continue
             code, out, err = run([str(compiler), str(source), "-o", str(exe)], 60)
             if code != 0 or not exe.is_file():
                 check(source.stem, False, "编译失败\n" + out + err)
@@ -106,7 +137,10 @@ def main():
     if failed:
         print("Failed:", ", ".join(failed))
         return 1
-    print("extreme ok")
+    if skipped:
+        print("extreme ok（跳过 %d 项：%s）" % (len(skipped), ", ".join(skipped)))
+    else:
+        print("extreme ok")
     return 0
 
 if __name__ == "__main__":

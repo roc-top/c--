@@ -244,7 +244,13 @@ if(CMINUS_RUN_E2E)
         ${_input_args}
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err
     )
-    file(READ "${_dir}/${_name}.expect" _expect)
+    # 期望输出可按平台覆盖：<name>.expect.<系统名> 优先（如 errno 数值随系统不同）。
+    # 脚本模式(-P)下 CMAKE_SYSTEM_NAME 未定义，因此使用 CMAKE_HOST_SYSTEM_NAME。
+    set(_expect_file "${_dir}/${_name}.expect")
+    if(EXISTS "${_dir}/${_name}.expect.${CMAKE_HOST_SYSTEM_NAME}")
+        set(_expect_file "${_dir}/${_name}.expect.${CMAKE_HOST_SYSTEM_NAME}")
+    endif()
+    file(READ "${_expect_file}" _expect)
     string(REGEX MATCH "^[0-9]+" _expect_code "${_expect}")
     string(REGEX REPLACE "^[0-9]+\n?" "" _expect_out "${_expect}")
     if(NOT "${_rv}" STREQUAL "${_expect_code}")
@@ -668,6 +674,11 @@ endforeach()
 add_executable(stack_large_regression "${CMINUS_ROOT}/test/stress/stack_large_repro.cpp")
 target_link_libraries(stack_large_regression PRIVATE Threads::Threads)
 target_compile_options(stack_large_regression PRIVATE -O2 -fno-omit-frame-pointer)
+# 栈搬迁会改写保存的 rbp（帧指针链），与 cminus_rt 一致，测试目标也必须保留帧指针；
+# 否则 gcc -O2 会把 rbp 当作通用寄存器，搬迁时其中的普通栈地址被错误地再次平移。
+foreach(_target runtime_test runtime_cases runtime_bench)
+    target_compile_options(${_target} PRIVATE -fno-omit-frame-pointer)
+endforeach()
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
         target_compile_options(${_target} PRIVATE -fno-stack-check)

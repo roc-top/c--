@@ -32,3 +32,14 @@
 ## 5. 嵌套层数上限未写入语言文档
 
 解析器对表达式、一元运算符与块语句的嵌套合计限制为 1000 层，超过时报 `嵌套层数超过上限 1000，请拆分代码`。这一限制目前只在代码中，尚未写入语言规格。
+
+## 6. Linux 上同时挂起的任务数受 `vm.max_map_count` 限制
+
+每个挂起任务有两块栈（语言栈与宿主栈），各带一个 `PROT_NONE` 保护页，每块栈单独占用内核的一个或多个内存映射项。Linux 对进程映射数有上限（`vm.max_map_count`，常见默认 65530，Docker Desktop 为 262144），所以同时挂起的任务数大约只能到上限的 1/4 到 1/3。macOS 没有这个限制。
+
+- 超过上限时程序以退出码 70 结束，并输出 `fatal runtime error: cannot allocate a stack ... raise vm.max_map_count`。
+- 在 Fedora 42（x86_64 容器，262144）上，`fanout_d10`（约 100 万任务）会触发该错误；把 `vm.max_map_count` 调到 4194304 后正常完成（约 34 秒，最大 RSS 约 6.6 GB）。
+- `test/extreme/ok/stack_fanout_workers`（26 万叶子任务，峰值约 22.5 万个映射项）在 Linux 上需要 `vm.max_map_count >= 300000`，通过 `.needs` 旁路文件声明；不满足时 `extreme_lang` 输出 `SKIP` 与原因，不计失败。macOS 不受影响。
+- 调整方法：`sudo sysctl -w vm.max_map_count=4194304`（持久化写入 `/etc/sysctl.d/`）。
+
+可能的改进：把宿主栈和小语言栈放进大块 `mmap` 区域，只在必要时设置保护页，减少映射项。需要权衡保护页带来的安全性。

@@ -176,9 +176,14 @@ public:
         int count = 0;
         for (int i = 0; i < n; ++i) {
             if (events[i].data.ptr == nullptr) {
-                kernelArmed_.store(false, std::memory_order_seq_cst);
+                // 必须先排空 eventfd，再清除 kernelArmed_。反过来的话，生产者在两步之间
+                // 抢到“未武装”并写入 eventfd，这次写入会被随后的排空吞掉，而 kernelArmed_
+                // 却停在 true：之后所有 breakWait 都被合并掉，阻塞中的 epoll_wait(-1) 永不返回。
+                // 先排空再清除时，在清除前到达的生产者会因看到“已武装”而不写入，
+                // 但调用方在 poll 返回后总会重新检查队列，不会漏掉其入队的工作。
                 uint64_t sink = 0;
                 while (::read(wakeFd_, &sink, sizeof(sink)) > 0) {}
+                kernelArmed_.store(false, std::memory_order_seq_cst);
                 continue;
             }
             short rev = 0;

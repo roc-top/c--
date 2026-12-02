@@ -21,7 +21,7 @@
 - 句柄是整数：0/1/2 为 stdin/stdout/stderr，文件从 3 起。
 - 返回值非负为成功；`-errno` 为失败；`-ECANCELED` 表示任务被取消，同时留下取消状态。
 - 读操作把结果留在句柄里，用 `cm_io_take(CmStr*, h)` 取走，避免跨 ABI 分配字符串。
-- 每个流有忙标志，并发使用同一个流返回 `-EBUSY`。
+- 每个流串行占用：并发使用同一流时排队等待（等待经 `blockingCall` 交出 P），不再返回 `-EBUSY`。
 - 文本接口严格校验 UTF-8，非法返回 `-EILSEQ`；读块不会切断多字节字符。
 - 等待可读/可写的地方挂起任务（`waitFd`），阻塞的 `read`/`write`/`open` 在系统栈上经 `blockingCall` 交出执行资格。
 - 普通文件走阻塞路径，管道、FIFO、终端走挂起路径。
@@ -116,6 +116,8 @@ conn.closeWrite();
 
 - 绝对期限与 Go 的 `SetReadDeadline` 一致。期限到达后，挂起的读写抛出 `TimeoutError`，连接仍可使用。
 - 期限在操作开始前已经过去时，立即抛出 `TimeoutError`，不发起系统调用。
+- `close()` 会清掉读写期限、唤醒该 fd 上挂起的协程，并从各 P 的 poll 期限堆中摘掉对应条目，避免短连接在对端已断开后仍按原 idle deadline 占着存活内存。
+- 挂起前用一次 0 超时 `poll` 做水平确认，弥补边沿触发在“事件早于等待登记”时的丢失，使对端关闭能尽快结束读等待。
 - 挂起中的读写响应 `Canceller`，取消时抛出 `CancelledError`，与语言的 await 取消语义一致。
 - 组包（长度前缀、固定记录）不在运行时或 `TcpStream` 里实现。需要时在 `BufferedReader` 之上用 `readExactly` 写，或由后续模块提供。
 - 地址族不保证双栈：`listen` 与 `connect` 按解析结果依次尝试，不同时监听 IPv4 与 IPv6。

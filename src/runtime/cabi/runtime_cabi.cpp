@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2544,7 +2545,11 @@ struct Stream {
     bool regular = false;    // 普通文件：读写不会无限期阻塞，也不需要先 poll
     bool eof = false;
     bool closed = false;
+    // 同流串行：争用时排队等待（对齐 Go 对同一 *File 的写锁），不再返回 -EBUSY。
+    // 等待必须经 blockingCall 交出 P，避免持锁者在 leaveNative 时与持 P 的等待者死锁。
     std::atomic<bool> busy{false};
+    std::mutex waitMu;
+    std::condition_variable waitCv;
     std::string buffer;      // 已读入但尚未消费的字节
     size_t pos = 0;          // buffer 中下一个未消费字节
     size_t scanned = 0;      // 换行查找已经扫描到的位置
@@ -2581,17 +2586,45 @@ int64_t addStream(int fd) {
     return static_cast<int64_t>(g_streams.size() - 1);
 }
 
-// 独占使用一个流；析构时释放。
+// 独占使用一个流；析构时释放并唤醒一个等待者。
 struct Use {
     std::shared_ptr<Stream> stream;
     bool owned = false;
     int error = 0;
     explicit Use(int64_t handle) : stream(findStream(handle)) {
         if (!stream || stream->closed) { error = -EBADF; return; }
-        if (stream->busy.exchange(true)) { error = -EBUSY; return; }
-        owned = true;
+        for (;;) {
+            if (!stream->busy.exchange(true, std::memory_order_acq_rel)) {
+                owned = true;
+                return;
+            }
+            auto wait = [&] {
+                std::unique_lock<std::mutex> lock(stream->waitMu);
+                stream->waitCv.wait(lock, [&] {
+                    return !stream->busy.load(std::memory_order_acquire);
+                });
+            };
+            if (!g_sched) {
+                wait();
+                continue;
+            }
+            try {
+                // 等锁期间交出 P，让持锁者能 leaveNative / 跑完并释放 busy。
+                g_sched->blockingCall(wait);
+            } catch (...) {
+                error = -ECANCELED;
+                return;
+            }
+        }
     }
-    ~Use() { if (owned) stream->busy.store(false); }
+    ~Use() {
+        if (!owned) return;
+        {
+            std::lock_guard<std::mutex> lock(stream->waitMu);
+            stream->busy.store(false, std::memory_order_release);
+        }
+        stream->waitCv.notify_one();
+    }
     Use(const Use&) = delete;
     Use& operator=(const Use&) = delete;
 };
@@ -3495,6 +3528,18 @@ int64_t runNet(NetSocket& s, bool writing, short events, const char* what, Step&
             if (result < 0) return failNet(false, what, "失败", static_cast<int>(-result));
             return result;
         }
+        // 边沿触发可能在登记等待前就丢了可读/挂起事件；用一次 0 超时的 poll 做水平确认，
+        // 避免对端已关闭时仍睡到 readDeadline（短连接 churn 会把存活内存拖满整个超时窗口）。
+        bool readyNow = false;
+        onSystem([&] {
+            short want = static_cast<short>(events | POLLERR | POLLHUP | POLLNVAL);
+#if defined(__linux__)
+            want = static_cast<short>(want | POLLRDHUP);
+#endif
+            struct pollfd pfd = {s.fd, want, 0};
+            if (::poll(&pfd, 1, 0) > 0 && pfd.revents) readyNow = true;
+        });
+        if (readyNow) continue;
         Wait w = waitNet(s, events, deadline);
         if (w == Wait::Cancelled) {
             cancelPending();
@@ -3979,6 +4024,9 @@ int64_t cm_net_close(int64_t handle) {
     Lease lease = takeNet(handle);
     if (!lease) return 0;   // 重复关闭是空操作
     lease->closed.store(true, std::memory_order_seq_cst);
+    // 取消期限，避免关闭后仍按旧 deadline 空等。
+    lease->readDeadline.store(kNoDeadline, std::memory_order_release);
+    lease->writeDeadline.store(kNoDeadline, std::memory_order_release);
     wakeDirWaiters(lease->readLock);
     wakeDirWaiters(lease->writeLock);
     if (Scheduler::PollDesc* pd = lease->pd.exchange(nullptr, std::memory_order_acq_rel)) {
