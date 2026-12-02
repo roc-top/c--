@@ -243,6 +243,8 @@ void testIoCancel() {
     CHECK(cm_catch_match(cancelled, nullptr) == 0);
     cm_task_release(task);
 
+#if !defined(_WIN32)
+    // Windows 无 POSIX FIFO；睡眠取消路径已覆盖取消展开。
     const char* fifo = "cabi_io_fifo";
     ::unlink(fifo);
     CHECK(::mkfifo(fifo, 0600) == 0);
@@ -260,6 +262,11 @@ void testIoCancel() {
     CHECK(cm_io_read_line(g_fifo) == 1 && takeEquals(g_fifo, "again"));
     CHECK(cm_io_close(g_fifo) == 0);
     ::unlink(fifo);
+#else
+    (void)fifoReader;
+    (void)g_fifo;
+    (void)g_readResult;
+#endif
 }
 
 } // 结束匿名命名空间

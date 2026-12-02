@@ -65,6 +65,7 @@ static void registerBuiltins(Parser* p) {
         {"__text_nfc",     "cm_text_nfc",         "s",   's', false},
         {"__bytes_index_of", "cm_bytes_index_of", "aii", 'i', false},
         {"__time_monotonic_ms", "cm_time_monotonic_ms", "", 'i', false},
+        {"__random_bytes", "cm_random_bytes", "i", 'a', false},
         {"__net_tcp_connect", "cm_net_tcp_connect", "si", 'i', true},
         {"__net_tcp_listen", "cm_net_tcp_listen", "si", 'i', true},
         {"__net_tcp_accept", "cm_net_tcp_accept", "i", 'i', true},

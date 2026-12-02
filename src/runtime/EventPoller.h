@@ -1,27 +1,27 @@
-// 内核事件多路复用：macOS/BSD 用 kqueue，Linux 用 epoll。
+// 内核事件多路复用：macOS/BSD 用 kqueue，Linux 用 epoll，Windows 用 WSAPoll。
 // 套接字在创建时以边沿触发一次性登记读写并绑定 PollDesc* 指针；
 // 收割直接写入调用方的栈数组，无红黑树分配、无逐次增删系统调用。
-// 空闲等待由唯一竞选出的工作线程阻塞执行，通过 EVFILT_USER / eventfd 合并唤醒。
+// 空闲等待由唯一竞选出的工作线程阻塞执行，通过 EVFILT_USER / eventfd / 唤醒套接字合并唤醒。
 #ifndef runtime_EventPoller_h
 #define runtime_EventPoller_h
 
-#include <poll.h>
-#include <fcntl.h>
+#include "Platform.h"
 
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#elif defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
-#include <unistd.h>
 #else
 #include <sys/event.h>
 #include <sys/time.h>
-#include <unistd.h>
 #endif
 
 namespace runtime {
@@ -34,7 +34,15 @@ struct PollEvent {
 class EventPoller {
 public:
     EventPoller() {
-#if defined(__linux__)
+#if defined(_WIN32)
+        platform::ensureWinsock();
+        wakeSend_ = INVALID_SOCKET;
+        wakeRecv_ = INVALID_SOCKET;
+        if (!makeWakePair(wakeSend_, wakeRecv_))
+            throw std::runtime_error("event poller wake pair unavailable");
+        platform::setNonBlocking(static_cast<int>(wakeRecv_));
+        platform::setNonBlocking(static_cast<int>(wakeSend_));
+#elif defined(__linux__)
         fd_ = ::epoll_create1(EPOLL_CLOEXEC);
         if (fd_ < 0) throw std::runtime_error("event poller unavailable");
         wakeFd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -69,10 +77,15 @@ public:
     }
 
     ~EventPoller() {
-#if defined(__linux__)
+#if defined(_WIN32)
+        if (wakeSend_ != INVALID_SOCKET) ::closesocket(wakeSend_);
+        if (wakeRecv_ != INVALID_SOCKET) ::closesocket(wakeRecv_);
+#elif defined(__linux__)
         if (wakeFd_ >= 0) ::close(wakeFd_);
-#endif
         if (fd_ >= 0) ::close(fd_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
     }
 
     EventPoller(const EventPoller&) = delete;
@@ -82,7 +95,18 @@ public:
     // 成功返回 0，失败返回正的 errno（例如 EBADF）。
     int add(int fd, short events, void* token) {
         if (fd < 0) return EBADF;
-#if defined(__linux__)
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& e : entries_) {
+            if (e.fd == fd) {
+                e.events = events;
+                e.token = token;
+                return 0;
+            }
+        }
+        entries_.push_back(Entry{fd, events, token});
+        return 0;
+#elif defined(__linux__)
         struct epoll_event ev{};
         ev.events = EPOLLET;
         if (events & POLLIN) ev.events |= EPOLLIN | EPOLLRDHUP;
@@ -118,7 +142,17 @@ public:
     // 在关闭 fd 前从内核注销其登记。忽略未登记或已关闭错误。
     void remove(int fd, short events) {
         if (fd < 0) return;
-#if defined(__linux__)
+#if defined(_WIN32)
+        (void)events;
+        std::lock_guard<std::mutex> lock(mu_);
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].fd == fd) {
+                entries_[i] = entries_.back();
+                entries_.pop_back();
+                return;
+            }
+        }
+#elif defined(__linux__)
         (void)events;
         ::epoll_ctl(fd_, EPOLL_CTL_DEL, fd, nullptr);
 #else
@@ -141,12 +175,13 @@ public:
     }
 
     // 打断正在阻塞（或即将进入阻塞）的 poll()。
-    // wakeSignaled_ 防止非阻塞收割线程提前吃掉内核通知后阻塞等待者永久休眠；
-    // kernelArmed_ 将多次并发唤醒合并为单次内核调用。
     void breakWait() {
         wakeSignaled_.store(true, std::memory_order_seq_cst);
         if (kernelArmed_.exchange(true, std::memory_order_acq_rel)) return;
-#if defined(__linux__)
+#if defined(_WIN32)
+        char b = 1;
+        ::send(wakeSend_, &b, 1, 0);
+#elif defined(__linux__)
         uint64_t one = 1;
         ssize_t w = ::write(wakeFd_, &one, sizeof(one));
         (void)w;
@@ -166,7 +201,51 @@ public:
         if (cap == 0) return 0;
         if (timeoutMs != 0 && wakeSignaled_.load(std::memory_order_seq_cst))
             timeoutMs = 0;
-#if defined(__linux__)
+#if defined(_WIN32)
+        std::vector<pollfd> pfds;
+        std::vector<void*> tokens;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pfds.reserve(entries_.size() + 1);
+            tokens.reserve(entries_.size() + 1);
+            pollfd wake{};
+            wake.fd = wakeRecv_;
+            wake.events = POLLIN;
+            wake.revents = 0;
+            pfds.push_back(wake);
+            tokens.push_back(nullptr);
+            for (const auto& e : entries_) {
+                pollfd p{};
+                p.fd = static_cast<SOCKET>(e.fd);
+                p.events = 0;
+                if (e.events & POLLIN) p.events = static_cast<short>(p.events | POLLIN);
+                if (e.events & POLLOUT) p.events = static_cast<short>(p.events | POLLOUT);
+                p.revents = 0;
+                pfds.push_back(p);
+                tokens.push_back(e.token);
+            }
+        }
+        int n = platform::poll(pfds.data(), static_cast<unsigned long>(pfds.size()), timeoutMs);
+        if (n < 0) {
+            // 登记表与 closesocket 之间的竞态：WSAPoll 对已关闭套接字返回 WSAEINVAL/ENOTSOCK。
+            if (errno == EINTR || errno == EINVAL || errno == ENOTSOCK) return 0;
+            throw std::runtime_error("WSAPoll failed");
+        }
+        int count = 0;
+        for (size_t i = 0; i < pfds.size() && count < static_cast<int>(cap); ++i) {
+            if (pfds[i].revents == 0) continue;
+            if (tokens[i] == nullptr) {
+                char sink[64];
+                while (::recv(wakeRecv_, sink, sizeof(sink), 0) > 0) {}
+                kernelArmed_.store(false, std::memory_order_seq_cst);
+                continue;
+            }
+            short rev = pfds[i].revents;
+            // WSAPoll 边沿语义弱于 epoll ET；调用方仍靠 ready 标志过滤。
+            out[count++] = PollEvent{tokens[i], rev};
+        }
+        return count;
+#elif defined(__linux__)
         struct epoll_event events[kMaxBatch];
         int n = ::epoll_wait(fd_, events, static_cast<int>(cap), timeoutMs);
         if (n < 0) {
@@ -176,11 +255,6 @@ public:
         int count = 0;
         for (int i = 0; i < n; ++i) {
             if (events[i].data.ptr == nullptr) {
-                // 必须先排空 eventfd，再清除 kernelArmed_。反过来的话，生产者在两步之间
-                // 抢到“未武装”并写入 eventfd，这次写入会被随后的排空吞掉，而 kernelArmed_
-                // 却停在 true：之后所有 breakWait 都被合并掉，阻塞中的 epoll_wait(-1) 永不返回。
-                // 先排空再清除时，在清除前到达的生产者会因看到“已武装”而不写入，
-                // 但调用方在 poll 返回后总会重新检查队列，不会漏掉其入队的工作。
                 uint64_t sink = 0;
                 while (::read(wakeFd_, &sink, sizeof(sink)) > 0) {}
                 kernelArmed_.store(false, std::memory_order_seq_cst);
@@ -233,9 +307,63 @@ public:
     }
 
 private:
+#if defined(_WIN32)
+    struct Entry {
+        int fd;
+        short events;
+        void* token;
+    };
+
+    static bool makeWakePair(SOCKET& sendSock, SOCKET& recvSock) {
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::closesocket(listener);
+            return false;
+        }
+        int alen = sizeof(addr);
+        if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) {
+            ::closesocket(listener);
+            return false;
+        }
+        if (::listen(listener, 1) != 0) {
+            ::closesocket(listener);
+            return false;
+        }
+        SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (client == INVALID_SOCKET) {
+            ::closesocket(listener);
+            return false;
+        }
+        if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::closesocket(client);
+            ::closesocket(listener);
+            return false;
+        }
+        SOCKET accepted = ::accept(listener, nullptr, nullptr);
+        ::closesocket(listener);
+        if (accepted == INVALID_SOCKET) {
+            ::closesocket(client);
+            return false;
+        }
+        sendSock = client;
+        recvSock = accepted;
+        return true;
+    }
+
+    SOCKET wakeSend_ = INVALID_SOCKET;
+    SOCKET wakeRecv_ = INVALID_SOCKET;
+    std::mutex mu_;
+    std::vector<Entry> entries_;
+#elif defined(__linux__)
     int fd_ = -1;
-#if defined(__linux__)
     int wakeFd_ = -1;
+#else
+    int fd_ = -1;
 #endif
     std::atomic<bool> wakeSignaled_{false};
     std::atomic<bool> kernelArmed_{false};

@@ -28,13 +28,15 @@ run('ctest',['ctest','--test-dir',build,'--output-on-failure'],180)
 run('repeat',['ctest','--test-dir',build,'-L','runtime','--repeat',f'until-fail:{a.repeat}','--output-on-failure'],600)
 run('microbench',[build/'runtime_bench'])
 cxx=env.get('CXX','c++')
+# Windows 头里的 socket API 需显式链 ws2_32；与 test/CMakeLists.txt 中 runtime 目标一致。
+link_net=['-lws2_32'] if os.name=='nt' else []
 for source in ('scaling','gc'):
- if run('compile-'+source,[cxx,'-O2','-std=c++14','-pthread',root/f'test/stress/{source}.cpp','-o',build/source]):
+ if run('compile-'+source,[cxx,'-O2','-std=c++14','-pthread',root/f'test/stress/{source}.cpp','-o',build/source]+link_net):
   if source=='scaling':
    for workers in (1,2,4,8): run(f'scaling-{workers}',[build/source,workers,a.tasks])
   else: run('gc-million',[build/source])
 for source in ('stack_extreme','stack_large_repro','stack_recursive'):
- if run('compile-'+source,[cxx,'-O2','-std=c++14','-pthread','-fno-omit-frame-pointer','-fno-stack-check',root/f'test/stress/{source}.cpp','-o',build/source],60):
+ if run('compile-'+source,[cxx,'-O2','-std=c++14','-pthread','-fno-omit-frame-pointer','-fno-stack-check',root/f'test/stress/{source}.cpp','-o',build/source]+link_net,60):
   run(source,[build/source],120)
 for growth,budget in [('0','65536'),('100','1024'),('100000','0')]:
  run('gc-config-'+growth+'-'+budget,[build/'runtime_cases','gc_graph'],extra={'CMINUS_GC_GROWTH':growth,'CMINUS_GC_BUDGET':budget})

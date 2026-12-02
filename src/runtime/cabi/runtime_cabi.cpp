@@ -26,15 +26,21 @@
 #include <unordered_map>
 #include <vector>
 
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
+#include "../Platform.h"
+#if defined(_WIN32)
+#include <wincrypt.h>
+#else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
+#include <sys/stat.h>
+#include <sys/types.h>
 
 using runtime::AtomicDomain;
 using runtime::Heap;
@@ -1191,6 +1197,7 @@ int cm_rt_run(int (*entry)(void)) {
             long value = std::strtol(env, nullptr, 10);
             if (value >= 1 && value <= 256) procs = static_cast<size_t>(value);
         }
+        runtime::platform::setStdioBinary();
         Heap heap;
         g_heap = &heap;
         attachRootPool(heap);
@@ -2562,6 +2569,7 @@ std::vector<std::shared_ptr<Stream>> g_streams;
 std::shared_ptr<Stream> findStream(int64_t handle) {
     std::lock_guard<std::mutex> lock(g_streamMutex);
     if (g_streams.empty()) {
+        runtime::platform::setStdioBinary();
         for (int fd = 0; fd < 3; ++fd) {
             auto stream = std::make_shared<Stream>();
             stream->fd = fd;
@@ -2640,7 +2648,7 @@ void cancelPending() {
 int waitFor(int fd, short events) {
     if (!g_sched) { // 宿主线程(测试)：没有调度器可挂起
         struct pollfd pfd = {fd, events, 0};
-        ::poll(&pfd, 1, -1);
+        runtime::platform::poll(&pfd, 1, -1);
         return 0;
     }
     if (fd < 0) return -EBADF;
@@ -2731,7 +2739,7 @@ int64_t fillOnce(Stream& s, size_t want) {
     if (s.pos == s.buffer.size()) { s.buffer.clear(); s.pos = 0; s.scanned = 0; }
     if (!s.regular) {
         struct pollfd pfd = {s.fd, POLLIN, 0};
-        int ready = ::poll(&pfd, 1, 0);
+        int ready = runtime::platform::poll(&pfd, 1, 0);
         if (ready == 0) return kWouldBlock;
     }
     size_t old = s.buffer.size();
@@ -2866,7 +2874,13 @@ int64_t cm_io_open(const uint8_t* path, int64_t pathLength, const uint8_t* mode,
         int err = 0;
         bool finished = blocking([&] {
             do {
+#if defined(_WIN32)
+                // UTF-8 路径 + FILE_SHARE_DELETE：打开中的文件仍可 unlink（贴近 POSIX）。
+                // O_BINARY 在 openFileUtf8→_open_osfhandle 中设置，避免 \n↔\r\n 改写。
+                fd = runtime::platform::openFileUtf8(name.c_str(), flags, 0666);
+#else
                 fd = ::open(name.c_str(), flags | O_CLOEXEC, 0666);
+#endif
             } while (fd < 0 && errno == EINTR);
             if (fd < 0) err = errno;
         });
@@ -2950,7 +2964,7 @@ int64_t cm_io_write(int64_t handle, const uint8_t* data, int64_t length) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN) {
                         struct pollfd pfd = {s.fd, POLLOUT, 0};
-                        ::poll(&pfd, 1, -1);
+                        runtime::platform::poll(&pfd, 1, -1);
                         continue;
                     }
                     err = errno;
@@ -3170,7 +3184,7 @@ struct NetSocket {
         if (Scheduler::PollDesc* p = pd.exchange(nullptr, std::memory_order_acq_rel)) {
             if (g_sched && p->owner == g_sched) g_sched->closePoll(p);
         }
-        if (fd >= 0) ::close(fd);
+        if (fd >= 0) cm_os_close(fd);
     }
 };
 
@@ -3492,8 +3506,15 @@ Wait waitHost(NetSocket& s, short events, int64_t deadline) {
         delay = left > 0 ? left : 0;
     }
     onSystem([&] {
-        struct pollfd pfd = {s.fd, events, 0};
-        ::poll(&pfd, 1, static_cast<int>(delay));
+        struct pollfd pfd{};
+#if defined(_WIN32)
+        pfd.fd = static_cast<SOCKET>(s.fd);
+#else
+        pfd.fd = s.fd;
+#endif
+        pfd.events = events;
+        pfd.revents = 0;
+        runtime::platform::poll(&pfd, 1, static_cast<int>(delay));
     });
     return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
 }
@@ -3501,6 +3522,30 @@ Wait waitHost(NetSocket& s, short events, int64_t deadline) {
 // 挂起直到 fd 满足 events、期限到达、套接字关闭或任务取消。语言栈帧仅含标量寄存器参数，零堆分配。
 Wait waitNet(NetSocket& s, short events, int64_t deadline) {
     if (!g_sched) return waitHost(s, events, deadline);
+#if defined(_WIN32)
+    // Win64：waitPollQuiet(park Poll) 返回后再 systemCall 会 AV；Sleep park 则正常。
+    // WSAPoll 的 events 不能带 POLLERR/HUP/NVAL（否则 WSAEINVAL）；那些只出现在 revents。
+    // 用 poll(0) + Sleep(1ms) 协作等待，单 M 下也能让对端 go 前进。
+    for (;;) {
+        if (s.closed.load(std::memory_order_acquire)) return Wait::Closed;
+        if (deadline != kNoDeadline && monotonicNowMs() >= deadline) return Wait::Ready;
+        int pr = 0;
+        onSystem([&] {
+            struct pollfd pfd{};
+            pfd.fd = static_cast<SOCKET>(s.fd);
+            pfd.events = events;
+            pfd.revents = 0;
+            pr = runtime::platform::poll(&pfd, 1, 0);
+        });
+        if (pr > 0) return Wait::Ready;
+        if (deadline != kNoDeadline) {
+            int64_t left = deadline - monotonicNowMs();
+            if (left <= 0) return Wait::Ready;
+        }
+        if (!Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(1)}))
+            return Wait::Cancelled;
+    }
+#else
     Scheduler::PollDesc* pd = s.pd.load(std::memory_order_acquire);
     if (!pd) return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
     int64_t deadlineNs = (deadline == kNoDeadline) ? 0 : deadline * 1000000LL;
@@ -3508,6 +3553,7 @@ Wait waitNet(NetSocket& s, short events, int64_t deadline) {
         return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
     }
     return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Cancelled;
+#endif
 }
 
 // 反复在系统栈上执行 step，直到成功、出错、超时或取消。
@@ -3532,12 +3578,24 @@ int64_t runNet(NetSocket& s, bool writing, short events, const char* what, Step&
         // 避免对端已关闭时仍睡到 readDeadline（短连接 churn 会把存活内存拖满整个超时窗口）。
         bool readyNow = false;
         onSystem([&] {
+#if defined(_WIN32)
+            // WSAPoll：POLLERR/HUP/NVAL 只能出现在 revents，写入 events 会 WSAEINVAL。
+            short want = events;
+#else
             short want = static_cast<short>(events | POLLERR | POLLHUP | POLLNVAL);
 #if defined(__linux__)
             want = static_cast<short>(want | POLLRDHUP);
 #endif
-            struct pollfd pfd = {s.fd, want, 0};
-            if (::poll(&pfd, 1, 0) > 0 && pfd.revents) readyNow = true;
+#endif
+            struct pollfd pfd{};
+#if defined(_WIN32)
+            pfd.fd = static_cast<SOCKET>(s.fd);
+#else
+            pfd.fd = s.fd;
+#endif
+            pfd.events = want;
+            pfd.revents = 0;
+            if (runtime::platform::poll(&pfd, 1, 0) > 0 && pfd.revents) readyNow = true;
         });
         if (readyNow) continue;
         Wait w = waitNet(s, events, deadline);
@@ -3592,10 +3650,22 @@ std::string textOf(const uint8_t* data, int64_t length) {
 
 // 创建非阻塞、带 close-on-exec 的套接字。失败返回 -errno。
 int openSocket(int family, int socktype, int protocol) {
-    int fd = ::socket(family, socktype, protocol);
+    runtime::platform::ensureWinsock();
+    int fd = static_cast<int>(::socket(family, socktype, protocol));
+#if defined(_WIN32)
+    if (fd == static_cast<int>(INVALID_SOCKET)) {
+        runtime::platform::setErrnoFromWsa();
+        return -errno;
+    }
+#else
     if (fd < 0) return -errno;
     ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+#endif
+    if (runtime::platform::setNonBlocking(fd) != 0) {
+        int err = errno;
+        cm_os_close(fd);
+        return -err;
+    }
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -3626,8 +3696,8 @@ bool formatAddress(const sockaddr_storage& ss, std::string& host, int64_t& port)
 bool socketEndpoint(int fd, bool peer, std::string& text, int64_t& port, int& err) {
     sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
-    int rc = peer ? ::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len)
-                  : ::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len);
+    int rc = peer ? runtime::platform::getpeernameSocket(fd, reinterpret_cast<sockaddr*>(&ss), &len)
+                  : runtime::platform::getsocknameSocket(fd, reinterpret_cast<sockaddr*>(&ss), &len);
     if (rc != 0) { err = errno; return false; }
     std::string host;
     if (!formatAddress(ss, host, port)) { err = 0; return false; }
@@ -3646,13 +3716,13 @@ int64_t openFirst(const addrinfo* list, int socktype, NetAction action, int& las
         int rc = 0, err = 0;
         if (action == kActListen) {
             int one = 1;
-            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            rc = ::bind(fd, ai->ai_addr, ai->ai_addrlen);
-            if (rc == 0 && ::listen(fd, SOMAXCONN) != 0) rc = -1;
+            runtime::platform::setsockoptInt(fd, SOL_SOCKET, SO_REUSEADDR, one);
+            rc = runtime::platform::bindSocket(fd, ai->ai_addr, ai->ai_addrlen);
+            if (rc == 0) rc = runtime::platform::listenSocket(fd, SOMAXCONN);
         } else if (action == kActBind) {
-            rc = ::bind(fd, ai->ai_addr, ai->ai_addrlen);
+            rc = runtime::platform::bindSocket(fd, ai->ai_addr, ai->ai_addrlen);
         } else {
-            rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+            rc = runtime::platform::connectSocket(fd, ai->ai_addr, ai->ai_addrlen);
         }
         if (rc != 0) err = errno;
         if (rc == 0) {
@@ -3665,7 +3735,7 @@ int64_t openFirst(const addrinfo* list, int socktype, NetAction action, int& las
             if (handle < 0) lastError = ENOMEM;
             return handle;
         }
-        ::close(fd);
+        cm_os_close(fd);
         lastError = err;
     }
     return -1;
@@ -3770,6 +3840,72 @@ int64_t cm_time_monotonic_ms(void) {
     return monotonicNowMs();
 }
 
+// ---- 安全随机数 ----------------------------------------------------------------
+
+namespace {
+bool fillOsRandom(unsigned char* buf, size_t len) {
+#if defined(_WIN32)
+    HCRYPTPROV prov = 0;
+    if (!CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) return false;
+    BOOL ok = CryptGenRandom(prov, static_cast<DWORD>(len), buf);
+    CryptReleaseContext(prov, 0);
+    return ok == TRUE;
+#else
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+    if (::getentropy(buf, len) == 0) return true;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = ::read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            ::close(fd);
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return true;
+#endif
+}
+} // namespace
+
+void* cm_random_bytes(int64_t n) {
+    if (n < 0) {
+        onSystem([&] { raiseRuntimeError("random: 长度不能为负", nullptr); });
+        return nullptr;
+    }
+    if (n == 0) return makeByteArray(nullptr, 0);
+    if (n > 16 * 1024 * 1024) {
+        onSystem([&] { raiseRuntimeError("random: 单次最多 16 MiB", nullptr); });
+        return nullptr;
+    }
+    void* result = nullptr;
+    bool ok = false;
+    onSystem([&] {
+        std::unique_ptr<unsigned char[]> buf(new unsigned char[static_cast<size_t>(n)]);
+        size_t off = 0;
+        while (off < static_cast<size_t>(n)) {
+            size_t chunk = static_cast<size_t>(n) - off;
+            if (chunk > 256) chunk = 256; // getentropy 单次上限
+            if (!fillOsRandom(buf.get() + off, chunk)) {
+                raiseRuntimeError("random: 无法读取系统熵源", nullptr);
+                return;
+            }
+            off += chunk;
+        }
+        result = newByteArray(reinterpret_cast<const char*>(buf.get()), static_cast<size_t>(n));
+        ok = true;
+    });
+    return ok ? result : nullptr;
+}
+
 // ---- TCP 网络接口 ----------------------------------------------------------------
 
 // 主动连接：依次尝试地址。非阻塞连接的完成等待在语言栈上挂起，其余步骤都在系统栈上。
@@ -3802,9 +3938,10 @@ int64_t cm_net_tcp_connect(const uint8_t* host, int64_t hostLength, int64_t port
             raw->family = ai->ai_family;
             raw->fd = fd;
             op->sock = Lease(raw);
-            if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            if (runtime::platform::connectSocket(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
                 state = 0;
-            } else if (errno == EINPROGRESS || errno == EINTR) {
+            } else if (errno == EINPROGRESS || errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                // Windows 非阻塞 connect 返回 WSAEWOULDBLOCK（映射为 EAGAIN）。
                 attachNetPoll(raw);
                 state = 1;
             } else {
@@ -3819,18 +3956,26 @@ int64_t cm_net_tcp_connect(const uint8_t* host, int64_t hostLength, int64_t port
                     pd->clearReady(POLLOUT);
                 int err = 0;
                 socklen_t len = sizeof(err);
-                ::getsockopt(op->sock->fd, SOL_SOCKET, SO_ERROR, &err, &len);
+                runtime::platform::getsockoptInt(op->sock->fd, SOL_SOCKET, SO_ERROR, &err, &len);
                 if (err != 0) {
                     state = -err;
                     return;
                 }
                 sockaddr_storage peer{};
                 socklen_t plen = sizeof(peer);
-                if (::getpeername(op->sock->fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0) {
+                if (runtime::platform::getpeernameSocket(op->sock->fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0) {
                     state = 0;
                 } else if (errno == ENOTCONN) {
-                    struct pollfd pfd = {op->sock->fd, static_cast<short>(POLLOUT | POLLERR | POLLHUP), 0};
-                    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP)))
+                    struct pollfd pfd{};
+#if defined(_WIN32)
+                    pfd.fd = static_cast<SOCKET>(op->sock->fd);
+                    pfd.events = POLLOUT; // POLLERR/HUP 仅作 revents
+#else
+                    pfd.fd = op->sock->fd;
+                    pfd.events = static_cast<short>(POLLOUT | POLLERR | POLLHUP);
+#endif
+                    pfd.revents = 0;
+                    if (runtime::platform::poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP)))
                         state = -ECONNREFUSED;
                     else
                         state = 1;
@@ -3867,10 +4012,12 @@ int64_t cm_net_tcp_accept(int64_t listener) {
     if (!hold.acquire()) return -1;
     int64_t fd = runNet(*lease, false, POLLIN, "接受连接", [&](bool& wouldBlock) -> int64_t {
         for (;;) {
-            int child = ::accept(lease->fd, nullptr, nullptr);
+            int child = runtime::platform::acceptSocket(lease->fd, nullptr, nullptr);
             if (child >= 0) {
+#if !defined(_WIN32)
                 ::fcntl(child, F_SETFD, FD_CLOEXEC);
-                ::fcntl(child, F_SETFL, ::fcntl(child, F_GETFL) | O_NONBLOCK);
+#endif
+                runtime::platform::setNonBlocking(child);
 #ifdef SO_NOSIGPIPE
                 int one = 1;
                 ::setsockopt(child, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -3916,7 +4063,7 @@ void* cm_net_tcp_read(int64_t handle, int64_t count) {
             buf = large.get();
         }
         for (;;) {
-            ssize_t n = ::recv(lease->fd, buf, want, 0);
+            ssize_t n = runtime::platform::recvSocket(lease->fd, buf, want, 0);
             if (n >= 0) {
                 result = newByteArray(buf, static_cast<size_t>(n));
                 return static_cast<int64_t>(n);
@@ -3958,7 +4105,7 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
         const char* ptr = static_cast<const char*>(a->data);
         size_t len = static_cast<size_t>(totalLen);
         for (;;) {
-            ssize_t r = ::send(lease->fd, ptr, len, kSendFlags);
+            ssize_t r = runtime::platform::sendSocket(lease->fd, ptr, len, kSendFlags);
             if (r >= 0) {
                 fastSent = static_cast<int64_t>(r);
                 if (static_cast<size_t>(r) < len)
@@ -3993,7 +4140,8 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
     while (remSent < remTotal) {
         int64_t n = runNet(*lease, true, POLLOUT, "写入", [&](bool& wouldBlock) -> int64_t {
             for (;;) {
-                ssize_t r = ::send(lease->fd, out->data() + remSent, static_cast<size_t>(remTotal - remSent), kSendFlags);
+                ssize_t r = runtime::platform::sendSocket(lease->fd, out->data() + remSent,
+                                                         static_cast<size_t>(remTotal - remSent), kSendFlags);
                 if (r >= 0) return static_cast<int64_t>(r);
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }
@@ -4011,7 +4159,7 @@ int64_t cm_net_tcp_close_write(int64_t handle) {
     if (!lease || lease->kind != NetSocket::Stream) return failNet(false, "套接字已关闭或不是 TCP 流");
     int rc = 0, err = 0;
     onSystem([&] {
-        rc = ::shutdown(lease->fd, SHUT_WR);
+        rc = runtime::platform::shutdownSocket(lease->fd, SHUT_WR);
         if (rc != 0) err = errno;
     });
     if (rc != 0) return failNet(false, "关闭写方向失败", nullptr, err);
@@ -4104,7 +4252,8 @@ int64_t cm_net_udp_send_to(int64_t handle, const uint8_t* host, int64_t hostLeng
     int64_t total = static_cast<int64_t>(o->data.size());
     int64_t n = runNet(*lease, true, POLLOUT, "发送", [&](bool& wouldBlock) -> int64_t {
         for (;;) {
-            ssize_t r = ::sendto(lease->fd, o->data.data(), o->data.size(), kSendFlags, o->target->ai_addr, o->target->ai_addrlen);
+            ssize_t r = runtime::platform::sendtoSocket(lease->fd, o->data.data(), o->data.size(), kSendFlags,
+                                                       o->target->ai_addr, o->target->ai_addrlen);
             if (r >= 0) return static_cast<int64_t>(r);
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }
@@ -4130,7 +4279,7 @@ int64_t cm_net_udp_send(int64_t handle, void* bytes) {
     int64_t total = static_cast<int64_t>(out->size());
     int64_t n = runNet(*lease, true, POLLOUT, "发送", [&](bool& wouldBlock) -> int64_t {
         for (;;) {
-            ssize_t r = ::send(lease->fd, out->data(), out->size(), kSendFlags);
+            ssize_t r = runtime::platform::sendSocket(lease->fd, out->data(), out->size(), kSendFlags);
             if (r >= 0) return static_cast<int64_t>(r);
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }
@@ -4156,7 +4305,8 @@ int64_t cm_net_udp_receive(int64_t handle, int64_t maxBytes) {
         for (;;) {
             socklen_t len = sizeof(rx->from);
             std::memset(&rx->from, 0, sizeof(rx->from));
-            ssize_t n = ::recvfrom(lease->fd, rx->buffer.data(), rx->buffer.size(), 0, reinterpret_cast<sockaddr*>(&rx->from), &len);
+            ssize_t n = runtime::platform::recvfromSocket(lease->fd, rx->buffer.data(), rx->buffer.size(), 0,
+                                                         reinterpret_cast<sockaddr*>(&rx->from), &len);
             if (n >= 0) return static_cast<int64_t>(n);
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }

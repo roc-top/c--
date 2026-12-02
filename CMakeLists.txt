@@ -120,6 +120,9 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE cminus_runtime)
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(cminus_runtime INTERFACE -fno-stack-check)
 endif()
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(cminus_runtime INTERFACE -fno-stack-check -fno-stack-protector)
+endif()
 
 # ---------------------------------------------------------------------------
 # 发行安装布局：编译器、运行时库和标准库。链接器不随发行包提供，编译时使用系统自带的

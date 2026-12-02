@@ -15,6 +15,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
 #endif
 
 #include "Lower.h"
@@ -130,7 +138,53 @@ bool writeFile(const std::string& path, const std::vector<uint8_t>& bytes) {
     return static_cast<bool>(f);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+int runCommand(const std::vector<std::string>& argv) {
+    std::vector<char*> args;
+    for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
+    args.push_back(nullptr);
+    intptr_t rc = ::_spawnvp(_P_WAIT, args[0], args.data());
+    if (rc < 0) {
+        std::cerr << "无法启动链接器: " << argv[0] << "\n"
+                  << "  原因: 该文件不存在或无法执行。\n"
+                  << "  处理: 确认 MSYS2 UCRT64 的 g++ 已在 PATH 中。\n";
+        return 127;
+    }
+    return static_cast<int>(rc);
+}
+
+std::string findInPath(const std::string& name) {
+    const char* pathEnv = std::getenv("PATH");
+    if (!pathEnv) return "";
+    std::string dirs = pathEnv;
+    std::vector<std::string> names = {name};
+    if (name.size() < 4 || name.compare(name.size() - 4, 4, ".exe") != 0)
+        names.push_back(name + ".exe");
+    size_t start = 0;
+    while (start <= dirs.size()) {
+        size_t end = dirs.find(';', start);
+        if (end == std::string::npos) end = dirs.size();
+        std::string dir = dirs.substr(start, end - start);
+        if (dir.empty()) dir = ".";
+        for (const std::string& n : names) {
+            std::string candidate = dir + "\\" + n;
+            struct stat st;
+            if (stat(candidate.c_str(), &st) == 0 && (st.st_mode & S_IFREG))
+                return candidate;
+            candidate = dir + "/" + n;
+            if (stat(candidate.c_str(), &st) == 0 && (st.st_mode & S_IFREG))
+                return candidate;
+        }
+        start = end + 1;
+    }
+    return "";
+}
+
+std::string pathSearched() {
+    const char* pathEnv = std::getenv("PATH");
+    return pathEnv && *pathEnv ? pathEnv : "(PATH 未设置)";
+}
+#else
 // 运行一个固定的命令并取第一行输出；不经过 shell。
 std::string captureLine(const std::vector<std::string>& argv) {
     int fds[2];
@@ -213,17 +267,14 @@ std::string pathSearched() {
 // 链接器只使用系统自带的工具：Linux 为 cc（它再调用系统的 ld），macOS 为 ld（配合 xcrun 提供的 SDK）。
 // 只查找系统工具；缺失时报告具体原因和安装方法，不回退到其他路径。
 bool resolveLinker(const std::string& identity, const char* systemTool, std::string& out) {
-#ifdef _WIN32
-    (void)identity; (void)systemTool;
-    out = "";
-    return false;
-#else
     std::string found = findInPath(systemTool);
     if (!found.empty()) { out = found; return true; }
     std::cerr << "目标 " << identity << ": 找不到系统链接器 " << systemTool << "\n"
               << "  原因: 系统 PATH 中没有可执行的 " << systemTool << "，编译器需要它完成链接。\n"
               << "  搜索的 PATH: " << pathSearched() << "\n";
-#ifdef __APPLE__
+#if defined(_WIN32)
+    std::cerr << "  处理: 在 MSYS2 UCRT64 终端安装 mingw-w64-ucrt-x86_64-gcc，并确认 `which g++` 指向 /ucrt64/bin/g++。\n";
+#elif defined(__APPLE__)
     std::cerr << "  处理: 安装 Xcode 命令行工具：运行 xcode-select --install，然后确认 `xcrun --find ld` 有输出，再重试。\n";
 #else
     std::cerr << "  处理: 安装 C 工具链：Debian/Ubuntu 用 sudo apt install build-essential，"
@@ -231,29 +282,21 @@ bool resolveLinker(const std::string& identity, const char* systemTool, std::str
                  "然后确认 `command -v cc` 有输出，再重试。\n";
 #endif
     return false;
-#endif
 }
 
 // 链接到临时路径，成功后再替换目标；失败时保留旧产物并清理临时文件。
 int link(const Options& options, const obj::Target& target, const std::string& objectPath,
          const std::string& output) {
-#ifdef _WIN32
-    (void)options; (void)target; (void)objectPath; (void)output;
-    std::cerr << "Windows 主机上的链接尚未实现\n"
-              << "  原因: 当前版本只在 macOS 与 Linux 主机上调用链接器。\n"
-              << "  处理: 用 --type=obj 只生成目标文件，或在 macOS/Linux 上完成链接。\n";
-    return 1;
-#else
     std::string identity = targetIdentity(target);
     std::string runtime = findRuntime(options);
-    if (access(runtime.c_str(), R_OK) != 0) {
+    if (access(runtime.c_str(), 4 /*R_OK*/) != 0) {
         std::cerr << "目标 " << identity << ": 找不到运行时库: " << runtime << "\n"
                   << "  原因: 语言运行时 libcminus_rt.a 与编译器一起发行，这个路径下没有它。\n"
                   << "  处理: 确认 libcminus_rt.a 与 c-- 位于同一目录；开发构建可先执行 cmake --build 生成它。\n";
         return 1;
     }
     for (const std::string& input : options.links) {
-        if (access(input.c_str(), R_OK) != 0) {
+        if (access(input.c_str(), 4 /*R_OK*/) != 0) {
             std::cerr << "目标 " << identity << ": 找不到链接输入: " << input << "\n"
                       << "  原因: 配置中 args 的 --link 相对项目根解析，直接编译的 --link 相对当前目录解析；该文件不存在或不可读。\n"
                       << "  处理: 修正路径，或先生成这个目标文件或静态库。\n";
@@ -261,21 +304,29 @@ int link(const Options& options, const obj::Target& target, const std::string& o
         }
     }
     // 系统链接器只能链接宿主平台的程序：跨平台链接需要目标平台的 SDK 或 sysroot，当前不提供。
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    const obj::Os host = obj::Os::Windows;
+#elif defined(__APPLE__)
     const obj::Os host = obj::Os::MacOS;
 #else
     const obj::Os host = obj::Os::Linux;
 #endif
     if (target.os != host) {
+        const char* hostName =
+            host == obj::Os::MacOS ? "macOS" : host == obj::Os::Linux ? "Linux" : "Windows";
         std::cerr << "目标 " << identity << ": 不能在当前主机上链接该目标\n"
-                  << "  原因: 当前主机是 " << (host == obj::Os::MacOS ? "macOS" : "Linux")
+                  << "  原因: 当前主机是 " << hostName
                   << "，系统链接器只能生成当前平台的程序；目标平台的运行时、系统库和 SDK 不在本机。\n"
                   << "  处理: 在目标平台上链接，或用 --type=obj 只生成目标文件。\n";
         return 1;
     }
     std::string temp = output + ".tmp";
+#ifdef _WIN32
+    temp += ".exe";
+#endif
     std::vector<std::string> argv;
     if (target.os == obj::Os::MacOS) {
+#ifndef _WIN32
         std::string sdk = captureLine({"xcrun", "--sdk", "macosx", "--show-sdk-path"});
         std::string sdkVersion = captureLine({"xcrun", "--sdk", "macosx", "--show-sdk-version"});
         if (sdk.empty() || sdkVersion.empty()) {
@@ -291,15 +342,26 @@ int link(const Options& options, const obj::Target& target, const std::string& o
                 "-syslibroot", sdk, "-o", temp, objectPath};
         argv.insert(argv.end(), options.links.begin(), options.links.end());
         argv.insert(argv.end(), {runtime, "-lc++", "-lSystem"});
+#else
+        std::cerr << "目标 " << identity << ": 不能在 Windows 主机上链接 macOS 目标\n";
+        return 1;
+#endif
     } else if (target.os == obj::Os::Linux) {
         std::string cc;
         if (!resolveLinker(identity, "cc", cc)) return 1;
         argv = {cc, "-o", temp, objectPath};
         argv.insert(argv.end(), options.links.begin(), options.links.end());
         argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lm"});
+    } else if (target.os == obj::Os::Windows) {
+        std::string cxx;
+        if (!resolveLinker(identity, "g++", cxx) && !resolveLinker(identity, "c++", cxx))
+            return 1;
+        argv = {cxx, "-o", temp, objectPath};
+        argv.insert(argv.end(), options.links.begin(), options.links.end());
+        argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lws2_32"});
     } else {
         std::cerr << "目标 " << identity << ": 当前版本尚未实现该平台的链接\n"
-                  << "  原因: 只支持 macOS 与 Linux 目标的链接。\n"
+                  << "  原因: 只支持 macOS、Linux 与 Windows 目标的链接。\n"
                   << "  处理: 使用 --type=obj 只生成目标文件。\n";
         return 1;
     }
@@ -311,6 +373,9 @@ int link(const Options& options, const obj::Target& target, const std::string& o
         std::remove(temp.c_str());
         return rc;
     }
+#ifdef _WIN32
+    std::remove(output.c_str());
+#endif
     if (std::rename(temp.c_str(), output.c_str()) != 0) {
         std::cerr << "无法写入输出: " << output << "\n"
                   << "  原因: 输出目录不存在，或没有写入权限。\n"
@@ -319,7 +384,6 @@ int link(const Options& options, const obj::Target& target, const std::string& o
         return 1;
     }
     return 0;
-#endif
 }
 
 } // 结束匿名命名空间

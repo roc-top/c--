@@ -6,9 +6,11 @@
 #include <cstdio>
 #include <atomic>
 #include <csignal>
+#if !defined(_WIN32)
 #include <csetjmp>
 static sigjmp_buf stackGuardJump;
 static void stackGuardFault(int) { siglongjmp(stackGuardJump, 1); }
+#endif
 int main() {
  runtime::Heap h;
  void* root = h.allocate(32); runtime::Heap::Root guard(h, root);
@@ -145,6 +147,12 @@ int main() {
    assert(first.guard == first.lo + runtime::Scheduler::stackGuard);
    assert(first.hi == first.lo + first.bytes());
    assert(first.bytes() == runtime::Scheduler::stackMin);
+#if defined(_WIN32)
+   MEMORY_BASIC_INFORMATION guardInfo{};
+   void* belowPage = reinterpret_cast<char*>(first.lo) - 1;
+   assert(::VirtualQuery(belowPage, &guardInfo, sizeof(guardInfo)) == sizeof(guardInfo));
+   assert(guardInfo.Protect == PAGE_NOACCESS);
+#else
    struct sigaction previousSegv{}, previousBus{}, fault{};
    fault.sa_handler = stackGuardFault;
    sigemptyset(&fault.sa_mask);
@@ -158,6 +166,7 @@ int main() {
    sigaction(SIGSEGV, &previousSegv, nullptr);
    sigaction(SIGBUS, &previousBus, nullptr);
    assert(faulted == 1);
+#endif
    volatile char* guardByte = reinterpret_cast<char*>(first.lo);
    *guardByte = 0;
    struct Locals {
@@ -168,40 +177,54 @@ int main() {
    static_assert(offsetof(Locals, slot) == sizeof(uintptr_t), "pointer word");
    static_assert(offsetof(Locals, token) == 2 * sizeof(uintptr_t), "integer word");
    runtime::Scheduler::callOnLanguage(96 * 1024, {}, [&] {
-     Locals locals{};
+     // volatile: prevent the compiler from spilling a pre-grow pointer value
+     // back onto the relocated slot after rbp is adjusted.
+     volatile Locals locals{};
      locals.marker = 0x51;
-     locals.slot = &locals.marker;
-     uintptr_t oldMarker = reinterpret_cast<uintptr_t>(&locals.marker);
-     locals.token = oldMarker;
      uint8_t bits = 0x2;
-     runtime::StackMap map{reinterpret_cast<uintptr_t>(&locals), 3, &bits};
+     uintptr_t oldBase, oldMarker, oldSlot, oldToken;
+     const uint8_t* bitp;
+     asm volatile("" : "=r"(oldBase) : "0"(reinterpret_cast<uintptr_t>(const_cast<Locals*>(&locals))) : "memory");
+     asm volatile("" : "=r"(oldMarker) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&locals.marker))) : "memory");
+     asm volatile("" : "=r"(oldSlot) : "0"(reinterpret_cast<uintptr_t>(const_cast<int**>(&locals.slot))) : "memory");
+     asm volatile("" : "=r"(oldToken) : "0"(reinterpret_cast<uintptr_t>(const_cast<uint64_t*>(&locals.token))) : "memory");
+     asm volatile("" : "=r"(bitp) : "0"(&bits) : "memory");
+     locals.token = oldMarker;
+     locals.slot = reinterpret_cast<int*>(oldMarker);
+     asm volatile("" :: "m"(locals), "m"(bits) : "memory");
+     runtime::StackMap map{oldBase, 3, bitp};
      auto before = runtime::Scheduler::currentStack();
-     runtime::Scheduler::growStack(before.bytes(), map);
+     size_t beforeBytes = before.bytes();
+     uintptr_t beforeHi = before.hi;
+     uintptr_t beforeLo = before.lo;
+     asm volatile("" : "+r"(beforeBytes), "+r"(beforeHi), "+r"(beforeLo) :: "memory");
+     runtime::Scheduler::growStack(beforeBytes, map);
+     asm volatile("" ::: "memory");
      auto second = runtime::Scheduler::currentStack();
-     assert(second.bytes() == before.bytes() * 2);
+     assert(second.bytes() == beforeBytes * 2);
      assert(second.initial == runtime::Scheduler::stackMin);
-     assert(second.lo != before.lo);
-     auto* slotWord = reinterpret_cast<uintptr_t volatile*>(&locals.slot);
-     auto* tokenWord = reinterpret_cast<uint64_t volatile*>(&locals.token);
-     auto* markerWord = reinterpret_cast<int volatile*>(&locals.marker);
-     uintptr_t delta = second.hi - before.hi;
-     assert(*slotWord == oldMarker + delta && *markerWord == 0x51);
-     assert(*tokenWord == oldMarker);
+     assert(second.lo != beforeLo);
+     uintptr_t delta = second.hi - beforeHi;
+     uintptr_t gotSlot = *reinterpret_cast<uintptr_t volatile*>(oldSlot + delta);
+     uint64_t gotToken = *reinterpret_cast<uint64_t volatile*>(oldToken + delta);
+     int gotMarker = *reinterpret_cast<int volatile*>(oldMarker + delta);
+     assert(gotSlot == oldMarker + delta && gotMarker == 0x51);
+     assert(gotToken == oldMarker);
    });
    assert(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
    runtime::Scheduler::callOnLanguage(96 * 1024, {}, [&] {
-     Locals locals{};
+     volatile Locals locals{};
      locals.marker = 0x51;
-     locals.slot = &locals.marker;
-     locals.token = reinterpret_cast<uintptr_t>(&locals.marker);
      uint8_t bits = 0x2;
      uintptr_t oldMarker, oldSlot, oldToken;
      const uint8_t* bitp;
-     asm volatile("" : "=r"(oldMarker) : "0"(reinterpret_cast<uintptr_t>(&locals.marker)) : "memory");
-     asm volatile("" : "=r"(oldSlot) : "0"(reinterpret_cast<uintptr_t>(&locals.slot)) : "memory");
-     asm volatile("" : "=r"(oldToken) : "0"(reinterpret_cast<uintptr_t>(&locals.token)) : "memory");
+     asm volatile("" : "=r"(oldMarker) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&locals.marker))) : "memory");
+     asm volatile("" : "=r"(oldSlot) : "0"(reinterpret_cast<uintptr_t>(const_cast<int**>(&locals.slot))) : "memory");
+     asm volatile("" : "=r"(oldToken) : "0"(reinterpret_cast<uintptr_t>(const_cast<uint64_t*>(&locals.token))) : "memory");
      asm volatile("" : "=r"(bitp) : "0"(&bits) : "memory");
      locals.token = oldMarker;
+     locals.slot = reinterpret_cast<int*>(oldMarker);
+     asm volatile("" :: "m"(locals), "m"(bits) : "memory");
      runtime::StackMap map{oldMarker, 3, bitp};
      auto outer = runtime::Scheduler::currentStack();
      assert(oldSlot >= outer.lo && oldSlot < outer.hi);
@@ -321,24 +344,24 @@ int main() {
    assert(unwound == 1);
 
    int fds[2];
-   assert(::pipe(fds) == 0);
+   assert(runtime_edges::edgeMakePipe(fds) == 0);
    auto reader = language.submit([&] {
      runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
        runtime::Scheduler::waitFd(fds[0], POLLIN, std::chrono::seconds(2));
      });
      char buf = 0;
-     assert(::read(fds[0], &buf, 1) == 1 && buf == 'x');
+     assert(runtime_edges::edgeRead(fds[0], &buf, 1) == 1 && buf == 'x');
      return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
    });
    auto writer = language.submit([&] {
      char byte = 'x';
-     assert(::write(fds[1], &byte, 1) == 1);
+     assert(runtime_edges::edgeWrite(fds[1], &byte, 1) == 1);
      return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
    });
    language.join(reader);
    language.join(writer);
-   ::close(fds[0]);
-   ::close(fds[1]);
+   runtime_edges::edgeClose(fds[0]);
+   runtime_edges::edgeClose(fds[1]);
 
    std::atomic<int> phase{0};
    auto hog = language.submit([&] {

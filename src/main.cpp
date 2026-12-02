@@ -13,6 +13,24 @@
 #ifndef _WIN32
 #include <climits>
 #include <cstdlib>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+#endif
+// 控制台与管道统一按 UTF-8 字节进出，避免中文诊断在 ACP 下乱码。
+static void initWindowsUtf8Io() {
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+}
 #endif
 
 static bool isDirectory(const std::string& path) {
@@ -131,6 +149,9 @@ static int compileEntry(const std::string& entry, const std::string& projectRoot
  */
 
 int main(int argc, char* argv[]){
+#ifdef _WIN32
+    initWindowsUtf8Io();
+#endif
     Token::setSpecialChars();
     Token::setBinOpPrecedence();
 
@@ -149,12 +170,17 @@ int main(int argc, char* argv[]){
     backend::Options options;
     {
         std::string self = argv[0];
-        size_t slash = self.find_last_of('/');
+        size_t slash = self.find_last_of("/\\");
         options.exeDir = slash == std::string::npos ? "." : self.substr(0, slash);
 #ifndef _WIN32
         // 解析为绝对路径，使发行清单展开出的运行时等路径不依赖当前目录。
         char resolved[PATH_MAX];
         if (realpath(options.exeDir.c_str(), resolved)) options.exeDir = resolved;
+#else
+        // Windows：尽量换成绝对路径，避免 cwd 变化后找不到 libcminus_rt.a。
+        char resolved[MAX_PATH];
+        DWORD n = GetFullPathNameA(options.exeDir.c_str(), MAX_PATH, resolved, nullptr);
+        if (n > 0 && n < MAX_PATH) options.exeDir = resolved;
 #endif
         Helper::stdRoot = findStdRoot(options.exeDir);
     }

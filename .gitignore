@@ -1,7 +1,6 @@
 .idea
 cmake-build-debug/
-/build/
-build-test/
+/build*
 .vscode
 .DS_Store
 # c-- 项目构建的生成缓存

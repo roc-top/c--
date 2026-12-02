@@ -21,11 +21,7 @@
 #include <vector>
 #include <csignal>
 #include <ctime>
-#include <fcntl.h>
-#include <poll.h>
-#include <pthread.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "Platform.h"
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
@@ -698,7 +694,7 @@ private:
         else unlinkClass(span);
         unmapPages(span->block, span->blockBytes);
         for (size_t i = 0; i < span->capacity; ++i) slot(span, i)->scan.~Scanner();
-        std::free(span->block);
+        runtime::platform::freeAligned(span->block);
         delete span;
     }
     // 完全空闲的 span 归还操作系统。仍有存活对象的 span 上的
@@ -1052,7 +1048,7 @@ public:
         for (Span* span = all_; span; ) {
             Span* next = span->nextAll;
             for (size_t i = 0; i < span->capacity; ++i) slot(span, i)->scan.~Scanner();
-            std::free(span->block);
+            runtime::platform::freeAligned(span->block);
             delete span;
             span = next;
         }
@@ -1447,7 +1443,7 @@ struct BlockPool {
         std::lock_guard<std::mutex> lock(mu);
         bins[bytes].push_back(p);
     }
-    ~BlockPool() { for (void* chunk : chunks) std::free(chunk); }
+    ~BlockPool() { for (void* chunk : chunks) runtime::platform::freeAligned(chunk); }
 };
 template<class T>
 struct PoolAlloc {
@@ -1532,7 +1528,7 @@ struct StackPool {
         void* mem = nullptr;
         if (posix_memalign(&mem, page, bytes) != 0) failStackCreate("a language stack");
         if (mprotect(mem, page, PROT_NONE) != 0) {
-            std::free(mem);
+            runtime::platform::freeAligned(mem);
             failStackCreate("a language stack");
         }
         StackBlock* block = nullptr;
@@ -1540,7 +1536,7 @@ struct StackPool {
             block = new StackBlock;
         } catch (...) {
             mprotect(mem, page, PROT_READ | PROT_WRITE);
-            std::free(mem);
+            runtime::platform::freeAligned(mem);
             throw;
         }
         block->mem = reinterpret_cast<uintptr_t>(mem);
@@ -1578,7 +1574,7 @@ struct StackPool {
         for (StackBlock* block : all) {
             void* mem = reinterpret_cast<void*>(block->mem);
             mprotect(mem, page, PROT_READ | PROT_WRITE);
-            std::free(mem);
+            runtime::platform::freeAligned(mem);
             delete block;
         }
     }
@@ -1634,7 +1630,49 @@ struct StackThread {
     unsigned char onLanguage = 0;
     unsigned char hostActive = 0;
     unsigned char yieldKind = 0;
+#if defined(_WIN32)
+    // g0/OS 线程栈边界（进入宿主栈之前保存）。
+    void* osStackBase = nullptr;
+    void* osStackLimit = nullptr;
+    void* osStackDealloc = nullptr;
+    // callOnStack 保存的“系统侧”栈（通常是宿主栈）边界，供 callOnSystem/grow 使用。
+    void* systemStackBase = nullptr;
+    void* systemStackLimit = nullptr;
+    void* systemStackDealloc = nullptr;
+#endif
 };
+
+struct HostBlock;
+#if defined(_WIN32)
+inline void rememberOsStackBounds(StackThread& thread) {
+    if (!thread.osStackBase)
+        runtime::platform::tibStackBounds(&thread.osStackBase, &thread.osStackLimit, &thread.osStackDealloc);
+}
+inline void useOsStackBounds(StackThread& thread) {
+    rememberOsStackBounds(thread);
+    runtime::platform::setTibStackBounds(thread.osStackBase, thread.osStackLimit, thread.osStackDealloc);
+}
+inline void useSystemStackBounds(StackThread& thread) {
+    if (thread.systemStackBase)
+        runtime::platform::setTibStackBounds(thread.systemStackBase, thread.systemStackLimit, thread.systemStackDealloc);
+    else
+        useOsStackBounds(thread);
+}
+// base=hi, limit=最低可写地址 lo，dealloc=保留区起点 mem（含 PROT_NONE 护页）。
+inline void useStackBounds(uintptr_t hi, uintptr_t lo, uintptr_t mem) {
+    runtime::platform::setTibStackBounds(reinterpret_cast<void*>(hi), reinterpret_cast<void*>(lo),
+                                         reinterpret_cast<void*>(mem));
+}
+inline void useLanguageStackBounds(StackThread& thread) {
+    if (thread.stack)
+        useStackBounds(thread.stack->hi, thread.stack->lo, thread.stack->mem);
+}
+#else
+inline void rememberOsStackBounds(StackThread&) {}
+inline void useOsStackBounds(StackThread&) {}
+inline void useSystemStackBounds(StackThread&) {}
+inline void useLanguageStackBounds(StackThread&) {}
+#endif
 static_assert(offsetof(StackThread, sp) == 0, "stack switch sp");
 static_assert(offsetof(StackThread, fp) == 8, "stack switch fp");
 static_assert(offsetof(StackThread, newSp) == 16, "stack switch newSp");
@@ -1658,10 +1696,71 @@ extern "C" void runtime_stack_grow(StackThread* thread) { thread->grow(thread); 
 // 由汇编在系统调用后调用；该系统调用可能已在另一个 OS 线程上恢复。
 extern "C" StackThread* runtime_current_stack_thread() { return &stackThread(); }
 
+#if defined(_WIN32) && defined(__x86_64__)
+// Win64：GS 基址即 TEB。切栈后写 StackBase/Limit；DeallocationStack 仍走
+// setTibDeallocationStack（C++），避免在 asm 里写错 TEB 尾部偏移。
+#define CM_WIN_TEB_APPLY_SYS(baseReg, limitReg, deallocReg) \
+    "movq " baseReg ", %%gs:0x8\n" \
+    "movq " limitReg ", %%gs:0x10\n" \
+    "movq " deallocReg ", %%gs:0x1478\n"
+#define CM_WIN_TEB_APPLY_LANG_FROM_STACK(blockReg) \
+    "movq 8(" blockReg "), %%rax\n" \
+    "movq %%rax, %%gs:0x8\n" \
+    "movq (" blockReg "), %%rax\n" \
+    "movq %%rax, %%gs:0x10\n" \
+    "movq 32(" blockReg "), %%rax\n" \
+    "movq %%rax, %%gs:0x1478\n"
+#endif
+
 inline void stackSwitchGrow() {
     StackThread* thread = &stackThread();
     void (*fn)(StackThread*) = runtime_stack_grow;
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(_WIN32)
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+    // Win64：首参 RCX；切到系统栈后写 TEB，再 grow；回到语言栈后写语言 TEB。
+    asm volatile(
+        "movq %[thread], %%rcx\n"
+        "movq %[fn], %%r8\n"
+        "movq %[sysBase], %%r9\n"
+        "movq %[sysLimit], %%r10\n"
+        "movq %[sysDealloc], %%r11\n"
+        "movq %%rsp, (%%rcx)\n"
+        "movq %%rbp, 8(%%rcx)\n"
+        "movq 48(%%rcx), %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "subq $48, %%rsp\n"
+        "movq %%rcx, 32(%%rsp)\n"
+        "movq %%r8, 40(%%rsp)\n"
+        CM_WIN_TEB_APPLY_SYS("%%r9", "%%r10", "%%r11")
+        "movq 32(%%rsp), %%rcx\n"
+        "movq 40(%%rsp), %%rax\n"
+        "callq *%%rax\n"
+        "movq 32(%%rsp), %%rcx\n"
+        "addq $48, %%rsp\n"
+        "movq 16(%%rcx), %%rax\n"
+        "movq %%rax, %%rsp\n"
+        "movq 32(%%rcx), %%rdx\n"
+        "cmpq %%rdx, %%rbp\n"
+        "jb 1f\n"
+        "movq 40(%%rcx), %%rdx\n"
+        "cmpq %%rdx, %%rbp\n"
+        "jae 1f\n"
+        "addq 24(%%rcx), %%rbp\n"
+        "1:\n"
+        "movq %[stackOff], %%rax\n"
+        "movq (%%rcx,%%rax), %%rdx\n"
+        "testq %%rdx, %%rdx\n"
+        "jz 2f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK("%%rdx")
+        "2:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn), [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit),
+          [sysDealloc] "m"(sysDealloc), [stackOff] "i"(offsetof(StackThread, stack))
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc");
+#elif defined(__x86_64__)
+    useSystemStackBounds(*thread);
     asm volatile(
         "movq %[thread], %%rdi\n"
         "movq %[fn], %%rax\n"
@@ -1687,7 +1786,9 @@ inline void stackSwitchGrow() {
         :
         : [thread] "m"(thread), [fn] "m"(fn)
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
+    useLanguageStackBounds(*thread);
 #elif defined(__aarch64__)
+    useSystemStackBounds(*thread);
     asm volatile(
         "ldr x0, %[thread]\n"
         "ldr x1, %[fn]\n"
@@ -1716,6 +1817,7 @@ inline void stackSwitchGrow() {
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
           "x24", "x25", "x26", "x27", "x28", "memory", "cc");
+    useLanguageStackBounds(*thread);
 #else
     throw std::runtime_error("language stack switch is not implemented on this architecture");
 #endif
@@ -1728,7 +1830,73 @@ inline void stackSwitchGrow() {
 
 inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
     StackThread* thread = &stackThread();
-#if defined(__x86_64__)
+#if defined(_WIN32)
+    // 宿主栈边界以 HostBlock 为准（useHostStackBounds 已写入 systemStack*）。
+    // 若此处再从 TEB 抓一次，可能把语言栈的 StackLimit 误存进去（hostActive 期间
+    // TEB 已是语言栈），随后 callOnSystem 恢复错界，UCRT _chkstk 会朝语言护页探测并 SEGV。
+    if (!thread->hostActive || !thread->systemStackBase) {
+        runtime::platform::tibStackBounds(&thread->systemStackBase, &thread->systemStackLimit,
+                                          &thread->systemStackDealloc);
+    }
+#endif
+#if defined(__x86_64__) && defined(_WIN32)
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+    // 先切到语言栈再写语言 TEB；返回宿主栈后再写系统 TEB。
+    // 所有 "m" 操作数必须在改 rsp 之前读入寄存器。
+    asm volatile(
+        "movq %[sp], %%r11\n"
+        "movq %[fn], %%r10\n"
+        "movq %[arg], %%r9\n"
+        "movq %[thread], %%r8\n"
+        "movq %[sysBase], %%rax\n"
+        "movq %[sysLimit], %%rdx\n"
+        "movq %[sysDealloc], %%rcx\n"
+        "pushq %%rbp\n"
+        "pushq %%rbx\n"
+        "pushq %%rsi\n"
+        "pushq %%rdi\n"
+        "pushq %%r12\n"
+        "pushq %%r13\n"
+        "pushq %%r14\n"
+        "pushq %%r15\n"
+        "movq %%rax, %%r12\n"
+        "movq %%rdx, %%r13\n"
+        "movq %%rcx, %%rsi\n"
+        "movq %%r8, %%rdi\n"
+        "movq %%r10, %%r14\n"
+        "movq %%r9, %%r15\n"
+        "movq %%rsp, %%rbx\n"
+        "movq %%rbx, 48(%%rdi)\n"
+        "movq %%r11, %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "subq $32, %%rsp\n"
+        "movq %[stackOff], %%rax\n"
+        "movq (%%rdi,%%rax), %%rdx\n"
+        "testq %%rdx, %%rdx\n"
+        "jz 1f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK("%%rdx")
+        "1:\n"
+        "movq %%r15, %%rcx\n"
+        "callq *%%r14\n"
+        "movq %%rbx, %%rsp\n"
+        CM_WIN_TEB_APPLY_SYS("%%r12", "%%r13", "%%rsi")
+        "popq %%r15\n"
+        "popq %%r14\n"
+        "popq %%r13\n"
+        "popq %%r12\n"
+        "popq %%rdi\n"
+        "popq %%rsi\n"
+        "popq %%rbx\n"
+        "popq %%rbp\n"
+        :
+        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread),
+          [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc),
+          [stackOff] "i"(offsetof(StackThread, stack))
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
+#elif defined(__x86_64__)
+    useLanguageStackBounds(*thread);
     asm volatile(
         "movq %[sp], %%r11\n"
         "movq %[fn], %%r10\n"
@@ -1754,7 +1922,9 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         :
         : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
         : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory", "cc");
+    useSystemStackBounds(*thread);
 #elif defined(__aarch64__)
+    useLanguageStackBounds(*thread);
     asm volatile(
         "ldr x9, %[sp]\n"
         "ldr x10, %[fn]\n"
@@ -1782,6 +1952,7 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+    useSystemStackBounds(*thread);
 #else
     (void)sp; (void)fn; (void)arg;
     throw std::runtime_error("language stack switch is not implemented on this architecture");
@@ -1802,7 +1973,58 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     thread->oldLo = 0;
     thread->oldHi = 0;
     thread->delta = 0;
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(_WIN32)
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+    // Win64：先切到系统栈再写 TEB，再调 fn；回到语言栈后再写语言 TEB。
+    asm volatile(
+        "movq %[thread], %%rbx\n"
+        "movq %[fn], %%r12\n"
+        "movq %[arg], %%r14\n"
+        "movq %[getter], %%r13\n"
+        "movq %[sysBase], %%r10\n"
+        "movq %[sysLimit], %%r11\n"
+        "movq %[sysDealloc], %%r15\n"
+        "movq %%rsp, 56(%%rbx)\n"
+        "movq %%rbp, 8(%%rbx)\n"
+        "movq 48(%%rbx), %%rsp\n"
+        "andq $-16, %%rsp\n"
+        "subq $48, %%rsp\n"
+        "movq %%rbx, 32(%%rsp)\n"
+        "movq %%r13, 40(%%rsp)\n"
+        CM_WIN_TEB_APPLY_SYS("%%r10", "%%r11", "%%r15")
+        "movq %%r14, %%rcx\n"
+        "callq *%%r12\n"
+        "movq 32(%%rsp), %%rbx\n"
+        "movq 40(%%rsp), %%r13\n"
+        "addq $48, %%rsp\n"
+        "subq $32, %%rsp\n"
+        "callq *%%r13\n"
+        "addq $32, %%rsp\n"
+        "movq %%rax, %%rbx\n"
+        "movq 56(%%rbx), %%rsp\n"
+        "movq 32(%%rbx), %%rdx\n"
+        "cmpq %%rdx, %%rbp\n"
+        "jb 1f\n"
+        "movq 40(%%rbx), %%rdx\n"
+        "cmpq %%rdx, %%rbp\n"
+        "jae 1f\n"
+        "addq 24(%%rbx), %%rbp\n"
+        "1:\n"
+        "movq %[stackOff], %%rax\n"
+        "movq (%%rbx,%%rax), %%rdx\n"
+        "testq %%rdx, %%rdx\n"
+        "jz 2f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK("%%rdx")
+        "2:\n"
+        :
+        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter),
+          [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc),
+          [stackOff] "i"(offsetof(StackThread, stack))
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15", "memory", "cc");
+#elif defined(__x86_64__)
+    useSystemStackBounds(*thread);
     // 所有内存操作数都必须在切换到系统栈之前读出：切换后 rsp 指向系统栈，
     // 而编译器给 "m" 操作数选的是相对 rsp 的地址，读到的会是系统栈上的垃圾。
     // getter 放进被调用者保存的 r13，跨越 fn 调用仍然有效。
@@ -1869,18 +2091,63 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     thread->onLanguage = 1;
     throw std::runtime_error("language stack switch is not implemented on this architecture");
 #endif
-    runtime_current_stack_thread()->onLanguage = 1;
+    StackThread* resumed = runtime_current_stack_thread();
+    resumed->onLanguage = 1;
+    useLanguageStackBounds(*resumed);
 }
 
+#if defined(_WIN32)
+// Win64 UCRT（堆/stdio）在宿主栈上比 POSIX libc 更吃栈；128KiB 在多 M
+// 并发 await/cancel 时会偶发顶穿到 lo（RtlAllocateHeap 里 push 踩 PROT_NONE）。
+constexpr size_t kHostStack = 512 * 1024;
+#else
 constexpr size_t kHostStack = 128 * 1024;
+#endif
 
 struct HostBlock {
     uintptr_t mem = 0, lo = 0, hi = 0;
     HostBlock* next = nullptr;
 };
+#if defined(_WIN32)
+inline void useHostStackBounds(HostBlock* host) {
+    if (!host) return;
+    useStackBounds(host->hi, host->lo, host->mem);
+    // 同步 systemStack*：callOnSystem / grow 必须按 HostBlock 恢复 TEB，不能依赖
+    // 可能已被语言栈污染的 TEB 快照。
+    StackThread& t = stackThread();
+    t.systemStackBase = reinterpret_cast<void*>(host->hi);
+    t.systemStackLimit = reinterpret_cast<void*>(host->lo);
+    t.systemStackDealloc = reinterpret_cast<void*>(host->mem);
+}
+#else
+inline void useHostStackBounds(HostBlock*) {}
+#endif
 
 // 整个函数就是切换本身：编译器生成的序言会使帧跨越 ret 而泄漏。
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(_WIN32)
+__attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
+    __asm__ __volatile__(
+        "pushq %rbp\n\t"
+        "pushq %rbx\n\t"
+        "pushq %rsi\n\t"
+        "pushq %rdi\n\t"
+        "pushq %r12\n\t"
+        "pushq %r13\n\t"
+        "pushq %r14\n\t"
+        "pushq %r15\n\t"
+        "movq %rsp, (%rcx)\n\t"
+        "movq %rdx, %rsp\n\t"
+        "popq %r15\n\t"
+        "popq %r14\n\t"
+        "popq %r13\n\t"
+        "popq %r12\n\t"
+        "popq %rdi\n\t"
+        "popq %rsi\n\t"
+        "popq %rbx\n\t"
+        "popq %rbp\n\t"
+        "ret\n\t");
+}
+#elif defined(__x86_64__)
 __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
     __asm__ __volatile__(
         "pushq %rbp\n\t"
@@ -2309,11 +2576,29 @@ public:
             }
         }
         if (fresh && !stackThread().frames) scheduler->shrinkIdle();
+#if defined(_WIN32)
+        // throw 前对齐 TEB 与当前 SP：嵌套 callOnLanguage 仍在语言栈上；
+        // fresh 路径从 callOnStack 返回后在宿主栈上。TEB 错位会崩在 ntdll!.chkstk。
+        if (thunk.unwind || thunk.error) {
+            StackThread& t = stackThread();
+            if (t.onLanguage) useLanguageStackBounds(t);
+            else if (t.hostActive) {
+                if (auto* task = static_cast<Task*>(t.task)) useHostStackBounds(task->host);
+            } else {
+                useSystemStackBounds(t);
+            }
+        }
+#endif
         if (thunk.unwind) throw Unwind{};
         if (thunk.error) std::rethrow_exception(thunk.error);
     }
     // 在系统栈上运行 fn。语言指针映射保持已发布状态。
     template<class F>
+#if defined(_WIN32)
+    // Win64：禁止内联进 cm_await 等大函数。GCC 会把 Passed 打成语言栈上的 movaps 槽，
+    // 多 M 下偶发读到 fn==nullptr（已用 gdb 确认）。独立帧 + 普通存储更稳。
+    __attribute__((noinline))
+#endif
     static void systemCall(F&& fn) {
         using Fn = typename std::remove_reference<F>::type;
         struct Passed { Fn* fn; std::exception_ptr error; };
@@ -2323,11 +2608,24 @@ public:
             try { (*box->fn)(); }
             catch (...) { box->error = std::current_exception(); }
         };
+#if defined(_WIN32)
+        // 切到系统栈前：先按 HostBlock 刷新 systemStack*（防止被语言 TEB 快照污染），
+        // 再把 TEB 对齐到当前语言栈，避免 UCRT 在错误 StackLimit 下探测。
+        if (stackThread().onLanguage) {
+            if (auto* task = static_cast<Task*>(stackThread().task)) {
+                if (task->host) useHostStackBounds(task->host);
+            }
+            useLanguageStackBounds(stackThread());
+        }
+#endif
         callOnSystem(run, &passed);
         if (passed.error) {
             // 异常将在语言栈上展开，libunwind 需要数 KiB 的原生栈余量。
             // 语言栈初始只有 kStackMin 字节，必须先确保展开所需空间。
             reserveUnwindRoom();
+#if defined(_WIN32)
+            useLanguageStackBounds(stackThread());
+#endif
             std::rethrow_exception(passed.error);
         }
     }
@@ -3244,7 +3542,7 @@ private:
         bytes = (bytes + page - 1) & ~(page - 1);
         void* mem = nullptr;
         if (posix_memalign(&mem, page, bytes) != 0) failStackCreate("a native host stack");
-        if (mprotect(mem, page, PROT_NONE) != 0) { std::free(mem); failStackCreate("a native host stack"); }
+        if (mprotect(mem, page, PROT_NONE) != 0) { runtime::platform::freeAligned(mem); failStackCreate("a native host stack"); }
         HostBlock* block = new HostBlock;
         block->mem = reinterpret_cast<uintptr_t>(mem);
         block->lo = block->mem + page;
@@ -3255,7 +3553,7 @@ private:
         if (!block) return;
         size_t page = stackPage();
         mprotect(reinterpret_cast<void*>(block->mem), page, PROT_READ | PROT_WRITE);
-        std::free(reinterpret_cast<void*>(block->mem));
+        runtime::platform::freeAligned(reinterpret_cast<void*>(block->mem));
         delete block;
     }
     HostBlock* takeHost() {
@@ -3273,7 +3571,17 @@ private:
     }
     static uintptr_t fabricateHost(HostBlock* host) {
         uintptr_t hi = host->hi & ~uintptr_t(15);
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(_WIN32)
+        // 与 Win64 stackSwap 一致：rbp/rbx/rsi/rdi/r12-r15 + 返回地址 = 72。
+        // dest 必须 16 字节对齐，这样 pop×8 + ret 后入口 rsp ≡ 8 (mod 16)，
+        // 满足 Win64 ABI；否则 trampoline 序言里的 movaps 会因未对齐而 SIGSEGV。
+        // 多留 8 字节使 (hi&~15)-80 仍保持对齐。
+        hi -= 80;
+        auto* slot = reinterpret_cast<uintptr_t*>(hi);
+        for (int i = 0; i < 8; ++i) slot[i] = 0;
+        slot[8] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        return hi;
+#elif defined(__x86_64__)
         hi -= 64;
         auto* slot = reinterpret_cast<uintptr_t*>(hi);
         for (int i = 0; i < 6; ++i) slot[i] = 0;
@@ -3304,6 +3612,7 @@ private:
         thread.yieldKind = 2;
         auto* machine = static_cast<Machine*>(thread.machine);
 #if defined(__x86_64__) || defined(__aarch64__)
+        useOsStackBounds(thread);
         stackSwap(&task->hostSp, machine->g0Sp);
 #else
         (void)machine;
@@ -3327,6 +3636,7 @@ private:
         task->savedGateReads = task->savedGate->dropShared();
         if (machine) machine->inLanguage.store(false, std::memory_order_release);
 #if defined(__x86_64__) || defined(__aarch64__)
+        useOsStackBounds(thread);
         stackSwap(&task->hostSp, machine->g0Sp);
 #else
         throw std::runtime_error("language stack switch is not implemented on this architecture");
@@ -3340,6 +3650,8 @@ private:
         resumed.fp = task->savedFp;
         resumed.hostActive = task->savedHost;
         resumed.onLanguage = task->savedOnLanguage;
+        if (resumed.onLanguage) useLanguageStackBounds(resumed);
+        else if (task->host) useHostStackBounds(task->host);
         if (task->savedGate) {
             task->savedGate->restoreShared(task->savedGateReads);
             task->savedGate = nullptr;
@@ -3699,8 +4011,10 @@ private:
                 uint64_t endTick = machine.sliceEndTick.load(std::memory_order_acquire);
                 if (!endTick || tick < endTick) continue;
                 if (machine.preempt.exchange(true, std::memory_order_acq_rel)) continue;
+#if !defined(_WIN32)
                 if (machine.thread.joinable())
                     pthread_kill(static_cast<pthread_t>(machine.thread.native_handle()), SIGURG);
+#endif
             }
         }
     }
@@ -3818,10 +4132,23 @@ private:
 
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+#if defined(_WIN32)
+        // Win64：钉在首次执行的 M，避免多 M 迁移弄乱宿主栈/TEB。
+        if (!owner) {
+            void* expected = nullptr;
+            if (task->boundMachine.compare_exchange_strong(expected, self, std::memory_order_acq_rel))
+                owner = self;
+            else
+                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+        }
+#endif
         if (owner && owner != self) {
             std::lock_guard<std::mutex> lock(mutex_);
             owner->pinned.push_back(task);owner->pinnedCount.fetch_add(1,std::memory_order_release);
-            owner->notified=true;owner->note.notify_one();return;
+            owner->notified=true;owner->note.notify_one();
+            // 若 owner 正阻塞在内核 netpoll（不在 note 上等待），必须打断，否则钉住的任务会饿死。
+            if (netpollWaiter_ == owner && poller_.events) poller_.events->breakWait();
+            return;
         }
         unsigned queued = Task::Queued;
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
@@ -3867,8 +4194,24 @@ private:
                 }
                 stackThread().yieldKind = 0;
                 stackThread().failed = nullptr;
+                rememberOsStackBounds(stackThread());
+                useHostStackBounds(task->host);
                 stackSwap(&self->g0Sp, task->hostSp);
-                action = task->parkedAction;
+                useOsStackBounds(stackThread());
+                // 逐字段取回挂起动作。整份 Action 拷贝会把空的 registerWake
+                // 弄成非法位型（Win64 已用 hex dump 确认），析构即 AV。
+                {
+                    Action& parked = task->parkedAction;
+                    action.kind = parked.kind;
+                    action.delay = parked.delay;
+                    action.dependency = parked.dependency;
+                    action.fd = parked.fd;
+                    action.events = parked.events;
+                    action.pollDesc = parked.pollDesc;
+                    action.deadlineNs = parked.deadlineNs;
+                    if (parked.kind == Action::Park)
+                        action.registerWake = std::move(parked.registerWake);
+                }
                 error = stackThread().failed;
                 yielded = stackThread().yieldKind == 1;
                 if (!yielded) task->boundMachine=nullptr;
@@ -3917,6 +4260,9 @@ private:
     // 每个 M 线程的备用信号栈。抢占信号(SIGURG)可能在语言栈快用完时到达；
     // 内核若把信号帧压在语言栈上，会写入保护页而导致进程被杀（SIGILL）。
     struct AltSignalStack {
+#if defined(_WIN32)
+        AltSignalStack() = default;
+#else
         static constexpr size_t kSize = 64 * 1024;
         void* mem = nullptr;
         AltSignalStack() {
@@ -3938,6 +4284,7 @@ private:
             sigaltstack(&ss, nullptr);
             std::free(mem);
         }
+#endif
         AltSignalStack(const AltSignalStack&) = delete;
         AltSignalStack& operator=(const AltSignalStack&) = delete;
     };
@@ -4037,6 +4384,7 @@ public:
         maxM_ = std::max(n * 2, n + 4);
         try {
             poller_.events.reset(new EventPoller());
+#if !defined(_WIN32)
             static std::once_flag preemptOnce;
             std::call_once(preemptOnce, [] {
                 struct sigaction action;
@@ -4047,6 +4395,7 @@ public:
                 action.sa_flags = SA_RESTART | SA_ONSTACK;
                 sigaction(SIGURG, &action, nullptr);
             });
+#endif
             for (size_t i = 0; i < n; ++i) {
                 machines_.emplace_back();
                 auto& m = machines_.back();
@@ -4135,10 +4484,20 @@ public:
         auto invoke = [&] {
             auto* worker = here();
             if (!worker || !worker->p) { fn(); return; }
+#if defined(_WIN32)
+            // 阻塞期间暂时解钉，避免被钉在本 M 的子任务无法前进而本 M 卡在 leaveNative。
+            Task* boundTask = static_cast<Task*>(stackThread().task);
+            void* savedBound = nullptr;
+            if (boundTask) savedBound = boundTask->boundMachine.exchange(nullptr, std::memory_order_acq_rel);
+#endif
             enterNative();
             std::exception_ptr error;
             try { fn(); } catch (...) { error = std::current_exception(); }
             leaveNative();
+#if defined(_WIN32)
+            if (boundTask && savedBound)
+                boundTask->boundMachine.store(savedBound, std::memory_order_release);
+#endif
             if (error) std::rethrow_exception(error);
         };
         StackThread& thread = stackThread();

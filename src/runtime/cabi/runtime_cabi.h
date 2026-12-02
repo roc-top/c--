@@ -289,6 +289,9 @@ void* cm_cast_check(void* obj, const CmClassInfo* target, const CmSrcLoc* loc);
 
 int64_t cm_time_monotonic_ms(void);
 
+// 从操作系统熵源填充 n 字节，返回新的 char[]。n < 0 或读取失败时留下 RuntimeError 并返回 NULL。
+void* cm_random_bytes(int64_t n);
+
 int64_t cm_net_tcp_connect(const uint8_t* host, int64_t hostLength, int64_t port);
 int64_t cm_net_tcp_listen(const uint8_t* host, int64_t hostLength, int64_t port);
 int64_t cm_net_tcp_accept(int64_t listener);

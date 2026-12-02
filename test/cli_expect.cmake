@@ -19,9 +19,12 @@ set(_run_opts)
 if(CMINUS_CLI_DIR)
     set(_run_opts WORKING_DIRECTORY "${CMINUS_CLI_DIR}")
 endif()
+# Windows 上默认按本机 ACP 解码管道，会把编译器 UTF-8 中文报错读成乱码；
+# 显式 UTF-8，与源码字面量和 macOS/Linux 管道语义对齐。
 execute_process(COMMAND ${_cmd}
     ${_run_opts}
-    RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err
+    ENCODING UTF-8)
 set(_all "${_out}${_err}")
 if(_rv EQUAL 0)
     message(FATAL_ERROR "期望失败但成功: ${CMINUS_CLI_OPT}")

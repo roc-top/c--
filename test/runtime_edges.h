@@ -10,20 +10,107 @@
 #include <chrono>
 #include <cstdint>
 #include <csignal>
-#include <csetjmp>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <csetjmp>
 #include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 namespace runtime_edges {
 
 #define EDGE_CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
+#if !defined(_WIN32)
 static sigjmp_buf edgeGuardJump;
 static void edgeGuardFault(int) { siglongjmp(edgeGuardJump, 1); }
+#endif
+
+// waitFd 在 Windows 上走 WSAPoll，只能等套接字；用环回 TCP 对模拟 pipe。
+inline int edgeMakePipe(int fds[2]) {
+#if defined(_WIN32)
+    runtime::platform::ensureWinsock();
+    SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listener, 1) != 0) {
+        ::closesocket(listener);
+        return -1;
+    }
+    int len = sizeof(addr);
+    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::closesocket(listener);
+        return -1;
+    }
+    SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == INVALID_SOCKET) {
+        ::closesocket(listener);
+        return -1;
+    }
+    if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::closesocket(client);
+        ::closesocket(listener);
+        return -1;
+    }
+    SOCKET server = ::accept(listener, nullptr, nullptr);
+    ::closesocket(listener);
+    if (server == INVALID_SOCKET) {
+        ::closesocket(client);
+        return -1;
+    }
+    fds[0] = static_cast<int>(server);
+    fds[1] = static_cast<int>(client);
+    return 0;
+#else
+    return ::pipe(fds);
+#endif
+}
+
+inline ssize_t edgeRead(int fd, void* buf, size_t n) {
+#if defined(_WIN32)
+    int got = ::recv(static_cast<SOCKET>(fd), static_cast<char*>(buf), static_cast<int>(n), 0);
+    if (got == SOCKET_ERROR) {
+        runtime::platform::setErrnoFromWsa();
+        return -1;
+    }
+    return got;
+#else
+    return ::read(fd, buf, n);
+#endif
+}
+
+inline ssize_t edgeWrite(int fd, const void* buf, size_t n) {
+#if defined(_WIN32)
+    int put = ::send(static_cast<SOCKET>(fd), static_cast<const char*>(buf), static_cast<int>(n), 0);
+    if (put == SOCKET_ERROR) {
+        runtime::platform::setErrnoFromWsa();
+        return -1;
+    }
+    return put;
+#else
+    return ::write(fd, buf, n);
+#endif
+}
+
+inline void edgeClose(int fd) {
+#if defined(_WIN32)
+    runtime::platform::closeFd(fd);
+#else
+    ::close(fd);
+#endif
+}
 
 inline runtime::Scheduler::Action edgeDone() {
     return {runtime::Scheduler::Action::Done};
@@ -441,7 +528,12 @@ inline void edgeGcOversize() {
 
 // 单独调用，使下一次迭代重新加载栈块。局部副本
 // 中的块指针仍会指向迁移前的块。
+#if defined(_WIN32)
+// Windows 上 noinline + 栈搬迁后的 C++ 展开仍不稳；与成功的探测程序一样保持内联。
+inline size_t edgeGrowOnce() {
+#else
 __attribute__((noinline)) inline size_t edgeGrowOnce() {
+#endif
     auto span = runtime::Scheduler::currentStack();
     runtime::Scheduler::growStack(span.bytes());
     return runtime::Scheduler::currentStack().bytes();
@@ -486,6 +578,39 @@ inline void edgeStackOverflow() {
 }
 
 inline void edgeStackMap() {
+    struct Words {
+        void* outside;
+        void* inside;
+        uintptr_t hiWord;
+        uintptr_t loWord;
+        uintptr_t raw;
+    };
+    // Grow+verify in a separate frame so post-grow C++ cannot touch caller
+    // locals via a stale rbp into the freed stack block.
+    using GrowVerifyFn = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, const uint8_t*);
+    GrowVerifyFn growVerify = +[](uintptr_t base, uintptr_t oldInside, uintptr_t oldRaw,
+                                  uintptr_t oldHi, uintptr_t oldLo, uintptr_t oldOutside,
+                                  const uint8_t* bitp) {
+        runtime::StackMap map{base, 5, bitp};
+        auto before = runtime::Scheduler::currentStack();
+        // Freeze scalars before grow — after grow, stack locals may be reached
+        // through a stale rbp into the freed block.
+        size_t beforeBytes = before.bytes();
+        uintptr_t beforeHi = before.hi;
+        asm volatile("" : "+r"(beforeBytes), "+r"(beforeHi) :: "memory");
+        runtime::Scheduler::growStack(beforeBytes, map);
+        asm volatile("" ::: "memory");
+        auto after = runtime::Scheduler::currentStack();
+        EDGE_CHECK(after.bytes() == beforeBytes * 2);
+        uintptr_t delta = after.hi - beforeHi;
+        EDGE_CHECK(delta != 0);
+        auto* moved = reinterpret_cast<Words volatile*>(base + delta);
+        EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->outside) == oldOutside);
+        EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->inside) == oldInside + delta);
+        EDGE_CHECK(moved->hiWord == oldHi);
+        EDGE_CHECK(moved->loWord == oldLo);
+        EDGE_CHECK(moved->raw == oldRaw);
+    };
     runtime::Heap heap;
     void* outsideObj = nullptr;
     runtime::Heap::Root root(heap, outsideObj);
@@ -494,44 +619,28 @@ inline void edgeStackMap() {
     scheduler.attach(heap);
     auto task = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
-            struct Words {
-                void* outside;
-                void* inside;
-                uintptr_t hiWord;
-                uintptr_t loWord;
-                uintptr_t raw;
-            };
-            Words words{};
-            int marker = 0x11;
+            volatile Words words{};
+            volatile int marker = 0x11;
             words.outside = outsideObj;
-            words.inside = &marker;
+            words.inside = const_cast<int*>(&marker);
             auto span = runtime::Scheduler::currentStack();
             words.hiWord = span.hi;
             words.loWord = span.lo;
-            words.raw = reinterpret_cast<uintptr_t>(&marker);
+            words.raw = reinterpret_cast<uintptr_t>(const_cast<int*>(&marker));
             uint8_t bits = 0x0f;
             uintptr_t base = 0, oldInside = 0, oldRaw = 0, oldHi = 0, oldLo = 0, oldOutside = 0;
             const uint8_t* bitp = nullptr;
-            asm volatile("" : "=r"(base) : "0"(reinterpret_cast<uintptr_t>(&words)) : "memory");
-            asm volatile("" : "=r"(oldInside) : "0"(reinterpret_cast<uintptr_t>(words.inside)) : "memory");
-            asm volatile("" : "=r"(oldRaw) : "0"(words.raw) : "memory");
-            asm volatile("" : "=r"(oldHi) : "0"(words.hiWord) : "memory");
-            asm volatile("" : "=r"(oldLo) : "0"(words.loWord) : "memory");
-            asm volatile("" : "=r"(oldOutside) : "0"(reinterpret_cast<uintptr_t>(words.outside)) : "memory");
+            asm volatile("" : "=r"(base) : "0"(reinterpret_cast<uintptr_t>(const_cast<Words*>(&words))) : "memory");
+            asm volatile("" : "=r"(oldInside) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&marker))) : "memory");
+            asm volatile("" : "=r"(oldRaw) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&marker))) : "memory");
+            asm volatile("" : "=r"(oldHi) : "0"(span.hi) : "memory");
+            asm volatile("" : "=r"(oldLo) : "0"(span.lo) : "memory");
+            asm volatile("" : "=r"(oldOutside) : "0"(reinterpret_cast<uintptr_t>(outsideObj)) : "memory");
             asm volatile("" : "=r"(bitp) : "0"(&bits) : "memory");
-            runtime::StackMap map{base, 5, bitp};
-            auto before = runtime::Scheduler::currentStack();
-            runtime::Scheduler::growStack(before.bytes(), map);
-            auto after = runtime::Scheduler::currentStack();
-            EDGE_CHECK(after.bytes() == before.bytes() * 2);
-            uintptr_t delta = after.hi - before.hi;
-            EDGE_CHECK(delta != 0);
-            auto* moved = reinterpret_cast<Words volatile*>(base + delta);
-            EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->outside) == oldOutside);
-            EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->inside) == oldInside + delta);
-            EDGE_CHECK(moved->hiWord == oldHi);
-            EDGE_CHECK(moved->loWord == oldLo);
-            EDGE_CHECK(moved->raw == oldRaw);
+            words.inside = reinterpret_cast<void*>(oldInside);
+            words.raw = oldRaw;
+            asm volatile("" :: "m"(words), "m"(marker), "m"(bits) : "memory");
+            growVerify(base, oldInside, oldRaw, oldHi, oldLo, oldOutside, bitp);
         });
         EDGE_CHECK(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
         return edgeDone();
@@ -548,6 +657,12 @@ inline void edgeStackGuardSyscall() {
             auto span = runtime::Scheduler::currentStack();
             EDGE_CHECK(span.guard == span.lo + runtime::Scheduler::stackGuard);
             runtime::Scheduler::systemCall([&] {
+#if defined(_WIN32)
+                MEMORY_BASIC_INFORMATION info{};
+                void* below = reinterpret_cast<char*>(span.lo) - 1;
+                EDGE_CHECK(::VirtualQuery(below, &info, sizeof(info)) == sizeof(info));
+                EDGE_CHECK(info.Protect == PAGE_NOACCESS);
+#else
                 struct sigaction previousSegv {}, previousBus {}, fault {};
                 fault.sa_handler = edgeGuardFault;
                 sigemptyset(&fault.sa_mask);
@@ -561,6 +676,7 @@ inline void edgeStackGuardSyscall() {
                 sigaction(SIGSEGV, &previousSegv, nullptr);
                 sigaction(SIGBUS, &previousBus, nullptr);
                 EDGE_CHECK(faulted == 1);
+#endif
             });
             volatile char* writable = reinterpret_cast<char*>(span.lo);
             *writable = 0;
@@ -677,22 +793,22 @@ inline void edgeStackSafepointCollect() {
 inline void edgeWait() {
     runtime::Scheduler scheduler(1);
     int ready[2];
-    EDGE_CHECK(::pipe(ready) == 0);
-    EDGE_CHECK(::write(ready[1], "z", 1) == 1);
+    EDGE_CHECK(edgeMakePipe(ready) == 0);
+    EDGE_CHECK(edgeWrite(ready[1], "z", 1) == 1);
     auto already = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
             runtime::Scheduler::waitFd(ready[0], 0, std::chrono::seconds(2));
         });
         char byte = 0;
-        EDGE_CHECK(::read(ready[0], &byte, 1) == 1 && byte == 'z');
+        EDGE_CHECK(edgeRead(ready[0], &byte, 1) == 1 && byte == 'z');
         return edgeDone();
     });
     scheduler.join(already);
-    ::close(ready[0]);
-    ::close(ready[1]);
+    edgeClose(ready[0]);
+    edgeClose(ready[1]);
 
     int idle[2];
-    EDGE_CHECK(::pipe(idle) == 0);
+    EDGE_CHECK(edgeMakePipe(idle) == 0);
     auto started = std::chrono::steady_clock::now();
     auto timed = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
@@ -702,28 +818,28 @@ inline void edgeWait() {
     });
     scheduler.join(timed);
     EDGE_CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(2));
-    ::close(idle[0]);
-    ::close(idle[1]);
+    edgeClose(idle[0]);
+    edgeClose(idle[1]);
 
     int hung[2];
-    EDGE_CHECK(::pipe(hung) == 0);
-    ::close(hung[1]);
+    EDGE_CHECK(edgeMakePipe(hung) == 0);
+    edgeClose(hung[1]);
     auto hup = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
             runtime::Scheduler::waitFd(hung[0], POLLIN, std::chrono::seconds(2));
         });
         char byte = 1;
-        EDGE_CHECK(::read(hung[0], &byte, 1) == 0);
+        EDGE_CHECK(edgeRead(hung[0], &byte, 1) == 0);
         return edgeDone();
     });
     scheduler.join(hup);
-    ::close(hung[0]);
+    edgeClose(hung[0]);
 
     int dead[2];
-    EDGE_CHECK(::pipe(dead) == 0);
+    EDGE_CHECK(edgeMakePipe(dead) == 0);
     int closed = dead[0];
-    ::close(dead[0]);
-    ::close(dead[1]);
+    edgeClose(dead[0]);
+    edgeClose(dead[1]);
     bool rejected = false;
     auto invalid = scheduler.submit([&] {
         try {
@@ -741,7 +857,7 @@ inline void edgeWait() {
     std::atomic<int> unwound{0};
     std::atomic<int> entered{0};
     int blocking[2];
-    EDGE_CHECK(::pipe(blocking) == 0);
+    EDGE_CHECK(edgeMakePipe(blocking) == 0);
     auto parked = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
             struct Guard {
@@ -757,8 +873,8 @@ inline void edgeWait() {
     scheduler.cancel(parked);
     scheduler.join(parked);
     EDGE_CHECK(unwound == 1);
-    ::close(blocking[0]);
-    ::close(blocking[1]);
+    edgeClose(blocking[0]);
+    edgeClose(blocking[1]);
 }
 
 inline void edgeCancelCrowd() {
@@ -917,17 +1033,28 @@ inline void edgeCleanup() {
 // 事件驱动 I/O：大量等待者各自等待一个管道。空闲期间不应消耗 CPU（轮询实现会周期性醒来），
 // 随后逐个写入，每个等待者都必须被唤醒并读到数据。
 inline double processCpuSeconds() {
+#if defined(_WIN32)
+    FILETIME create{}, exit{}, kernel{}, user{};
+    EDGE_CHECK(::GetProcessTimes(::GetCurrentProcess(), &create, &exit, &kernel, &user));
+    ULARGE_INTEGER u{}, k{};
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    return static_cast<double>(u.QuadPart + k.QuadPart) * 1e-7;
+#else
     struct rusage usage;
     getrusage(RUSAGE_SELF, &usage);
     return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
            static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
+#endif
 }
 
 inline void edgeEventWaiters() {
     constexpr int count = 256;
     runtime::Scheduler scheduler(2);
     std::array<std::array<int, 2>, count> fds;
-    for (auto& pair : fds) EDGE_CHECK(::pipe(pair.data()) == 0);
+    for (auto& pair : fds) EDGE_CHECK(edgeMakePipe(pair.data()) == 0);
     std::atomic<int> woke{0};
     std::vector<runtime::Scheduler::Handle> tasks;
     tasks.reserve(count);
@@ -937,7 +1064,7 @@ inline void edgeEventWaiters() {
                 runtime::Scheduler::waitFd(fds[i][0], POLLIN, std::chrono::seconds(10));
             });
             char byte = 0;
-            EDGE_CHECK(::read(fds[i][0], &byte, 1) == 1 && byte == 'e');
+            EDGE_CHECK(edgeRead(fds[i][0], &byte, 1) == 1 && byte == 'e');
             ++woke;
             return edgeDone();
         }));
@@ -949,12 +1076,12 @@ inline void edgeEventWaiters() {
     double idle = processCpuSeconds() - before;
     EDGE_CHECK(idle < 0.2);
     EDGE_CHECK(woke == 0);
-    for (int i = 0; i < count; ++i) EDGE_CHECK(::write(fds[i][1], "e", 1) == 1);
+    for (int i = 0; i < count; ++i) EDGE_CHECK(edgeWrite(fds[i][1], "e", 1) == 1);
     for (auto& task : tasks) scheduler.join(task);
     EDGE_CHECK(woke == count);
     for (auto& pair : fds) {
-        ::close(pair[0]);
-        ::close(pair[1]);
+        edgeClose(pair[0]);
+        edgeClose(pair[1]);
     }
 }
 

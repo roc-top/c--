@@ -1,0 +1,8 @@
+// @std.random：操作系统安全随机数。
+
+public char[] bytes(int64 count) {
+    if (count < 0) {
+        throw new RuntimeError("random.bytes: 长度不能为负");
+    }
+    return __random_bytes(count);
+}
