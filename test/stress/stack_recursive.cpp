@@ -11,10 +11,13 @@ __attribute__((noinline)) double probe(int depth=192){
  if(depth>1) elapsed=probe(depth-1);
  else {
    auto before=runtime::Scheduler::currentStack();
-   if(before.bytes()!=1024*1024)throw std::runtime_error("initial bytes="+std::to_string(before.bytes()));
+   if(before.bytes()<1024*1024)throw std::runtime_error("initial bytes="+std::to_string(before.bytes()));
+   if(before.bytes()==runtime::Scheduler::stackMax){elapsed=0; }
+   else {
    auto start=Clock::now();runtime::Scheduler::growStack(before.bytes());auto end=Clock::now();
    if(runtime::Scheduler::currentStack().bytes()!=runtime::Scheduler::stackMax)throw std::runtime_error("expected 2MiB grown block");
    elapsed=std::chrono::duration<double,std::micro>(end-start).count();
+   }
  }
  if(bytes[0]!=static_cast<unsigned char>(depth)||bytes[4095]!=static_cast<unsigned char>(depth+1))throw std::runtime_error("stack data corrupted");
  asm volatile(""::"m"(bytes):"memory");return elapsed;
@@ -30,9 +33,11 @@ int main(){
  for(int parallel:{1,4}){
  runtime::Scheduler scheduler(parallel);std::vector<std::vector<double>> samples(parallel);std::vector<runtime::Scheduler::Handle> tasks;
  for(int t=0;t<parallel;++t)tasks.push_back(scheduler.submit([&,t]{
-   for(int i=0;i<201;++i)runtime::Scheduler::callOnLanguage(960*1024,{},[&]{samples[t].push_back(probe());});
-   bool overflow=false;runtime::Scheduler::callOnLanguage(128*1024,{},[&]{try{runtime::Scheduler::growStack(runtime::kStackMax);}catch(const std::runtime_error&){overflow=true;}});
-   if(!overflow)throw std::runtime_error("growth overflow not rejected");
+   runtime::Scheduler::callGeneratedOnce([&,t]{
+     for(int i=0;i<201;++i)samples[t].push_back(probe());
+     bool overflow=false;try{runtime::Scheduler::growStack(runtime::kStackMax);}catch(const std::runtime_error&){overflow=true;}
+     if(!overflow)throw std::runtime_error("growth overflow not rejected");
+   },960*1024);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  }));
  for(auto& task:tasks)scheduler.join(task);

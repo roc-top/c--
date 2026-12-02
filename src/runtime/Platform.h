@@ -145,6 +145,14 @@ inline void freeAligned(void* p) {
     if (p) ::VirtualFree(p, 0, MEM_RELEASE);
 }
 
+inline void* mapAnonymous(size_t bytes) {
+    return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+inline void unmapAnonymous(void* p, size_t) {
+    if (p) ::VirtualFree(p, 0, MEM_RELEASE);
+}
+
 inline int mprotect(void* addr, size_t len, int prot) {
     DWORD fl = PAGE_NOACCESS;
     if (prot == PROT_NONE) fl = PAGE_NOACCESS;
@@ -377,6 +385,15 @@ namespace platform {
 inline void ensureWinsock() {}
 inline void setErrnoFromWsa(int = 0) {}
 inline void freeAligned(void* p) { std::free(p); }
+
+inline void* mapAnonymous(size_t bytes) {
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+
+inline void unmapAnonymous(void* p, size_t bytes) {
+    if (p && bytes) ::munmap(p, bytes);
+}
 inline int setNonBlocking(int fd) {
     int flags = ::fcntl(fd, F_GETFL);
     if (flags < 0) return -1;

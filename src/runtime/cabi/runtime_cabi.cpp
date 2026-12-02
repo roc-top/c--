@@ -277,6 +277,7 @@ struct TaskCtx {
     std::weak_ptr<GroupCtx> parentGroup;
     bool atEntry = true;
     bool implicitJoined = false;
+    bool joinShield = false;
     bool done = false;
     bool observed = false;
     bool cancelledEnded = false;
@@ -467,6 +468,7 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
 }
 
 // 在语言栈上等待单个子任务完成；若调用方被取消，则先向子任务传播取消并屏蔽等待直到子任务清理完毕。
+__attribute__((noinline))
 void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
     if (!child || !g_sched) return;
     for (;;) {
@@ -504,6 +506,7 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
 }
 
 // 在语言栈上等待 group 中所有已启动子任务完成。
+__attribute__((noinline))
 void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
     if (!group || !g_sched) return;
     for (;;) {
@@ -546,6 +549,7 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
 // 收束任务的隐式组(可在语言栈上挂起等待)。
 // isRootMain 为 true 时对未被观察的子任务异常直接向 stderr 报告并返回 true；
 // 为 false 时把子任务异常并入当前任务的待处理异常，使其作为父任务异常继续上传。
+__attribute__((noinline))
 bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
     if (!task || task->implicitJoined) return false;
     task->implicitJoined = true;
@@ -612,6 +616,76 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
     return reportedAny;
 }
 
+// g0 上走一步隐式组等待。子任务还在跑就返回 Await；收尾完成返回 Done。
+Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reportedAny) {
+    if (reportedAny) *reportedAny = false;
+    if (!task) return Scheduler::Action{Scheduler::Action::Done};
+    if (task->joinShield) {
+        Scheduler::popCancelShield();
+        task->joinShield = false;
+    }
+    if (task->implicitJoined || !task->implicitGroup || !g_sched)
+        return Scheduler::Action{Scheduler::Action::Done};
+    std::shared_ptr<GroupCtx> group = task->implicitGroup;
+    std::shared_ptr<TaskCtx> nextChild;
+    bool shield = false;
+    onSystem([&] {
+        std::vector<Scheduler::Handle> toCancel;
+        {
+            std::lock_guard<std::mutex> lock(g_groupMutex);
+            if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
+                cancelGroupLocked(group, toCancel);
+            for (const auto& c : group->children) {
+                if (c && !g_sched->done(c->handle)) {
+                    nextChild = c;
+                    break;
+                }
+            }
+        }
+        applyCancels(toCancel);
+    });
+    if (nextChild) {
+        shield = group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow();
+        Scheduler::Action action{Scheduler::Action::Await};
+        action.dependency = nextChild->handle;
+        if (shield) {
+            Scheduler::pushCancelShield();
+            task->joinShield = true;
+        }
+        return action;
+    }
+    task->implicitJoined = true;
+    bool reported = false;
+    onSystem([&] {
+        std::vector<Scheduler::Handle> toCancel;
+        PendingState collected;
+        {
+            std::lock_guard<std::mutex> lock(g_groupMutex);
+            for (const auto& c : group->children) {
+                if (!c || c->observed) continue;
+                c->observed = true;
+                if (c->unhandled.hasRealError()) {
+                    if (isRootMain) {
+                        reportPendingBundle(c->unhandled);
+                        reported = true;
+                    } else {
+                        collected.mergeIncoming(c->unhandled);
+                    }
+                }
+            }
+            closeGroupLocked(group, toCancel);
+        }
+        applyCancels(toCancel);
+        if (!isRootMain && collected.hasRealError()) {
+            task->pendingState.mergeIncoming(collected);
+        } else if (!isRootMain && !task->pendingState.primary.exception && Scheduler::currentTaskCancelledNow()) {
+            task->pendingState.primary.set(g_cancelSentinel);
+        }
+    });
+    if (reportedAny) *reportedAny = reported;
+    return Scheduler::Action{Scheduler::Action::Done};
+}
+
 std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group, bool singleAwait,
                                           const CmSrcLoc* createdAt) {
     auto child = std::make_shared<TaskCtx>();
@@ -643,34 +717,37 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 std::shared_ptr<TaskCtx> self = weak.lock();
                 if (!self) return Scheduler::Action{Scheduler::Action::Done};
                 Scheduler::setCurrentTaskContext(self.get());
-                Scheduler::callOnLanguage(64 * 1024, StackMap{}, [&] {
+                if (!Scheduler::languageReturned()) {
                     self->atEntry = true;
                     if (!Scheduler::currentTaskCancelledNow()) {
-                        self->fn(self->arg);
+                        // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
+                        Scheduler::callGenerated([self] { self->fn(self->arg); });
                     } else {
                         self->pendingState.primary.set(g_cancelSentinel);
+                        Scheduler::markLanguageDone();
                     }
-                    joinTaskImplicitGroup(self.get(), false);
-                    onSystem([&] {
-                        std::vector<Scheduler::Handle> toCancel;
-                        {
-                            std::lock_guard<std::mutex> lock(g_groupMutex);
-                            if (self->pendingState.hasRealError()) {
-                                self->unhandled.moveFrom(self->pendingState);
-                                if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
-                                if (auto pg = self->parentGroup.lock()) {
-                                    pg->failure.mergeIncoming(self->unhandled);
-                                    cancelGroupLocked(pg, toCancel);
-                                }
-                            } else if (self->pendingState.primary.exception == g_cancelSentinel ||
-                                       Scheduler::currentTaskCancelledNow()) {
-                                self->cancelledEnded = true;
-                                self->pendingState.clearAll();
+                }
+                Scheduler::Action wait = pollImplicitJoin(self.get(), false, nullptr);
+                if (wait.kind != Scheduler::Action::Done) return wait;
+                onSystem([&] {
+                    std::vector<Scheduler::Handle> toCancel;
+                    {
+                        std::lock_guard<std::mutex> lock(g_groupMutex);
+                        if (self->pendingState.hasRealError()) {
+                            self->unhandled.moveFrom(self->pendingState);
+                            if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
+                            if (auto pg = self->parentGroup.lock()) {
+                                pg->failure.mergeIncoming(self->unhandled);
+                                cancelGroupLocked(pg, toCancel);
                             }
-                            self->done = true;
+                        } else if (self->pendingState.primary.exception == g_cancelSentinel ||
+                                   Scheduler::currentTaskCancelledNow()) {
+                            self->cancelledEnded = true;
+                            self->pendingState.clearAll();
                         }
-                        applyCancels(toCancel);
-                    });
+                        self->done = true;
+                    }
+                    applyCancels(toCancel);
                 });
                 Scheduler::setCurrentTaskContext(nullptr);
                 return Scheduler::Action{Scheduler::Action::Done};
@@ -1214,19 +1291,19 @@ int cm_rt_run(int (*entry)(void)) {
         auto task = scheduler.submit([&]() -> Scheduler::Action {
             mainCtx->handle = Scheduler::Handle{};
             Scheduler::setCurrentTaskContext(mainCtx.get());
-            Scheduler::callOnLanguage(64 * 1024, StackMap{}, [&] {
+            if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
-                result = entry();
-                // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
-                // 退出码是 main 的返回值；未处理异常时为 1。
-                bool uncaught = false;
-                onSystem([&] {
-                    uncaught = reportUncaught();
-                    mainCtx->unhandled.clearAll();
-                    std::fflush(stdout);
-                    std::fflush(stderr);
-                    std::_Exit(uncaught ? 1 : result);
-                });
+                Scheduler::callGenerated([entry, &result] { result = entry(); });
+            }
+            // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
+            // 退出码是 main 的返回值；未处理异常时为 1。
+            bool uncaught = false;
+            onSystem([&] {
+                uncaught = reportUncaught();
+                mainCtx->unhandled.clearAll();
+                std::fflush(stdout);
+                std::fflush(stderr);
+                std::_Exit(uncaught ? 1 : result);
             });
             Scheduler::setCurrentTaskContext(nullptr);
             return Scheduler::Action{Scheduler::Action::Done};
@@ -1581,6 +1658,7 @@ void* cm_go_awaited(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
 
 int cm_await(void* task) {
     if (!task || !g_sched) fatal("await on invalid task");
+    Scheduler::ensureLanguage(4096);
     std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
     waitChildComplete(child, true);
     int failed = 0;
@@ -3046,6 +3124,7 @@ int64_t cm_io_remove(const uint8_t* path, int64_t pathLength) {
 
 int64_t cm_io_sleep(int64_t milliseconds) {
     if (milliseconds < 0) return -EINVAL;
+    Scheduler::ensureLanguage(4096);
     if (!g_sched) {
         onSystem([&] { std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds)); });
         return 0;

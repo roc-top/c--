@@ -716,6 +716,14 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 add_test(NAME runtime_cabi COMMAND cabi_test)
 set_tests_properties(runtime_cabi PROPERTIES TIMEOUT 30 LABELS runtime)
+if(WIN32)
+    # Low worker counts reliably exercised g0 guard growth and SEH failures.
+    foreach(_workers 1 2)
+        add_test(NAME runtime_cabi_workers_${_workers} COMMAND cabi_test)
+        set_tests_properties(runtime_cabi_workers_${_workers} PROPERTIES
+            TIMEOUT 30 LABELS runtime ENVIRONMENT "CMINUS_WORKERS=${_workers}")
+    endforeach()
+endif()
 add_dependencies(check cabi_test)
 
 add_test(NAME runtime_stack_large COMMAND stack_large_regression)

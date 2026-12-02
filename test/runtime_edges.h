@@ -9,7 +9,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <csignal>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -19,7 +18,6 @@
 #endif
 #include <windows.h>
 #else
-#include <csetjmp>
 #include <poll.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -28,11 +26,6 @@
 namespace runtime_edges {
 
 #define EDGE_CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
-
-#if !defined(_WIN32)
-static sigjmp_buf edgeGuardJump;
-static void edgeGuardFault(int) { siglongjmp(edgeGuardJump, 1); }
-#endif
 
 // waitFd 在 Windows 上走 WSAPoll，只能等套接字；用环回 TCP 对模拟 pipe。
 inline int edgeMakePipe(int fds[2]) {
@@ -327,7 +320,7 @@ inline void edgeGcPerGParking() {
         return edgeDone();
     });
     auto parked = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             void* keep = heap.allocate(16);
             EDGE_CHECK(keep != nullptr);
             parkedReady.store(1);
@@ -348,7 +341,7 @@ inline void edgeGcPerGParking() {
     std::atomic<bool> stop{false};
     std::atomic<int> spinning{0};
     auto spinner = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             spinning.store(1);
             while (!stop.load()) runtime::Scheduler::safepoint();
         });
@@ -375,14 +368,17 @@ inline void edgeMigration() {
     std::vector<runtime::Scheduler::Handle> tasks;
     for (int t = 0; t < 8; ++t) {
         tasks.push_back(scheduler.submit([&] {
-            runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+            runtime::Scheduler::callGeneratedOnce([&] {
                 uint64_t key = runtime::Scheduler::currentTaskKey();
                 auto stack = runtime::Scheduler::currentStack();
                 size_t bytes = stack.bytes();
                 for (int round = 0; round < 30; ++round) {
                     runtime::Scheduler::sleep(std::chrono::milliseconds(1));
                     EDGE_CHECK(runtime::Scheduler::currentTaskKey() == key);
-                    EDGE_CHECK(runtime::Scheduler::currentStack().bytes() == bytes);
+                    // 异常展开会把语言栈撑到能放下 libunwind，之后不会缩回。
+                    auto nowBytes = runtime::Scheduler::currentStack().bytes();
+                    EDGE_CHECK(nowBytes >= bytes);
+                    bytes = nowBytes;
                     EDGE_CHECK(heap.allocate(32) != nullptr);
                     bool caught = false;
                     try {
@@ -547,9 +543,10 @@ inline void edgeStackOverflow() {
     std::atomic<int> overflowed{0};
     std::atomic<size_t> last{0};
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             try {
-                while (steps.load() < 8) {
+                // 从 2KB 翻倍，第 11 次会超过 2MiB 上限。
+                while (steps.load() < 12) {
                     steps.fetch_add(1);
                     last.store(edgeGrowOnce());
                 }
@@ -560,12 +557,15 @@ inline void edgeStackOverflow() {
             EDGE_CHECK(mid.bytes() >= runtime::Scheduler::stackMin);
             EDGE_CHECK(mid.bytes() <= runtime::Scheduler::stackMax);
         });
-        EDGE_CHECK(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
+        bool released = false;
+        try { runtime::Scheduler::currentStack(); }
+        catch (const std::logic_error&) { released = true; }
+        EDGE_CHECK(released);
         return edgeDone();
     });
     scheduler.join(task);
     EDGE_CHECK(overflowed.load() == 1);
-    EDGE_CHECK(steps.load() > 1 && steps.load() <= 8);
+    EDGE_CHECK(steps.load() > 1 && steps.load() <= 12);
     EDGE_CHECK(last.load() > runtime::Scheduler::stackMin);
     EDGE_CHECK(last.load() <= runtime::Scheduler::stackMax);
     int ran = 0;
@@ -618,7 +618,7 @@ inline void edgeStackMap() {
     runtime::Scheduler scheduler(1);
     scheduler.attach(heap);
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             volatile Words words{};
             volatile int marker = 0x11;
             words.outside = outsideObj;
@@ -642,7 +642,10 @@ inline void edgeStackMap() {
             asm volatile("" :: "m"(words), "m"(marker), "m"(bits) : "memory");
             growVerify(base, oldInside, oldRaw, oldHi, oldLo, oldOutside, bitp);
         });
-        EDGE_CHECK(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
+        bool released = false;
+        try { runtime::Scheduler::currentStack(); }
+        catch (const std::logic_error&) { released = true; }
+        EDGE_CHECK(released);
         return edgeDone();
     });
     scheduler.join(task);
@@ -653,30 +656,12 @@ inline void edgeStackMap() {
 inline void edgeStackGuardSyscall() {
     runtime::Scheduler scheduler(1);
     auto task = scheduler.submit([] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [] {
+        runtime::Scheduler::callGeneratedOnce([] {
             auto span = runtime::Scheduler::currentStack();
             EDGE_CHECK(span.guard == span.lo + runtime::Scheduler::stackGuard);
             runtime::Scheduler::systemCall([&] {
-#if defined(_WIN32)
-                MEMORY_BASIC_INFORMATION info{};
-                void* below = reinterpret_cast<char*>(span.lo) - 1;
-                EDGE_CHECK(::VirtualQuery(below, &info, sizeof(info)) == sizeof(info));
-                EDGE_CHECK(info.Protect == PAGE_NOACCESS);
-#else
-                struct sigaction previousSegv {}, previousBus {}, fault {};
-                fault.sa_handler = edgeGuardFault;
-                sigemptyset(&fault.sa_mask);
-                EDGE_CHECK(sigaction(SIGSEGV, &fault, &previousSegv) == 0);
-                EDGE_CHECK(sigaction(SIGBUS, &fault, &previousBus) == 0);
-                int faulted = 0;
-                if (sigsetjmp(edgeGuardJump, 1) == 0) {
-                    volatile char* below = reinterpret_cast<char*>(span.lo) - 1;
-                    *below = 1;
-                } else faulted = 1;
-                sigaction(SIGSEGV, &previousSegv, nullptr);
-                sigaction(SIGBUS, &previousBus, nullptr);
-                EDGE_CHECK(faulted == 1);
-#endif
+                volatile char* bottom = reinterpret_cast<char*>(span.lo);
+                *bottom = 0;
             });
             volatile char* writable = reinterpret_cast<char*>(span.lo);
             *writable = 0;
@@ -689,7 +674,7 @@ inline void edgeStackGuardSyscall() {
 inline void edgeStackOffLanguage() {
     bool outside = false;
     try {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [] {});
+        runtime::Scheduler::callGenerated([] {});
     } catch (const std::logic_error&) {
         outside = true;
     }
@@ -717,7 +702,7 @@ inline void edgeStackOffLanguage() {
         try { runtime::Scheduler::stackCheck(16); }
         catch (const std::logic_error&) { checked = true; }
         EDGE_CHECK(grew && checked);
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [] {
+        runtime::Scheduler::callGeneratedOnce([] {
             runtime::Scheduler::stackCheck(32);
             auto span = runtime::Scheduler::currentStack();
             EDGE_CHECK(span.bytes() >= runtime::Scheduler::stackMin);
@@ -734,15 +719,17 @@ inline void edgeStackParkedRoot() {
     scheduler.attach(heap);
     std::atomic<int> phase{0};
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             void* local = nullptr;
             uint8_t bits = 0x1;
             runtime::StackMap map{reinterpret_cast<uintptr_t>(&local), 1, &bits};
-            runtime::Scheduler::callOnLanguage(8 * 1024, map, [&] {
-                local = heap.allocate(32);
-                phase.store(1);
-                runtime::Scheduler::sleep(std::chrono::hours(1));
-            });
+            struct Frame {
+                runtime::StackFrame* frame;
+                ~Frame() { runtime::Scheduler::unpublishFrame(frame); }
+            } frame{runtime::Scheduler::publishFrame(map)};
+            local = heap.allocate(32);
+            phase.store(1);
+            runtime::Scheduler::sleep(std::chrono::hours(1));
         });
         return edgeDone();
     });
@@ -761,7 +748,7 @@ inline void edgeStackSafepointCollect() {
     scheduler.attach(heap);
     std::atomic<int> phase{0};
     auto hog = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             phase.store(1);
             while (phase.load() == 1) {
                 heap.allocate(32);
@@ -770,11 +757,13 @@ inline void edgeStackSafepointCollect() {
             void* keep = nullptr;
             uint8_t bits = 0x1;
             runtime::StackMap map{reinterpret_cast<uintptr_t>(&keep), 1, &bits};
-            runtime::Scheduler::callOnLanguage(8 * 1024, map, [&] {
-                keep = heap.allocate(16);
-                phase.store(3);
-                while (phase.load() == 3) runtime::Scheduler::safepoint();
-            });
+            struct Frame {
+                runtime::StackFrame* frame;
+                ~Frame() { runtime::Scheduler::unpublishFrame(frame); }
+            } frame{runtime::Scheduler::publishFrame(map)};
+            keep = heap.allocate(16);
+            phase.store(3);
+            while (phase.load() == 3) runtime::Scheduler::safepoint();
         });
         return edgeDone();
     });
@@ -796,7 +785,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(ready) == 0);
     EDGE_CHECK(edgeWrite(ready[1], "z", 1) == 1);
     auto already = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(ready[0], 0, std::chrono::seconds(2));
         });
         char byte = 0;
@@ -811,7 +800,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(idle) == 0);
     auto started = std::chrono::steady_clock::now();
     auto timed = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(idle[0], POLLIN, std::chrono::milliseconds(0));
         });
         return edgeDone();
@@ -825,7 +814,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(hung) == 0);
     edgeClose(hung[1]);
     auto hup = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(hung[0], POLLIN, std::chrono::seconds(2));
         });
         char byte = 1;
@@ -842,16 +831,13 @@ inline void edgeWait() {
     edgeClose(dead[1]);
     bool rejected = false;
     auto invalid = scheduler.submit([&] {
-        try {
-            runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
-                runtime::Scheduler::waitFd(closed, POLLIN, std::chrono::seconds(1));
-            });
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
+        runtime::Scheduler::callGeneratedOnce([&] {
+            runtime::Scheduler::waitFd(closed, POLLIN, std::chrono::seconds(1));
+        });
         return edgeDone();
     });
-    scheduler.join(invalid);
+    try { scheduler.join(invalid); }
+    catch (const std::runtime_error&) { rejected = true; }
     EDGE_CHECK(rejected);
 
     std::atomic<int> unwound{0};
@@ -859,7 +845,7 @@ inline void edgeWait() {
     int blocking[2];
     EDGE_CHECK(edgeMakePipe(blocking) == 0);
     auto parked = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+        runtime::Scheduler::callGeneratedOnce([&] {
             struct Guard {
                 std::atomic<int>& count;
                 ~Guard() { ++count; }
@@ -885,7 +871,7 @@ inline void edgeCancelCrowd() {
     tasks.reserve(count);
     for (int i = 0; i < count; ++i) {
         tasks.push_back(scheduler.submit([&] {
-            runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+            runtime::Scheduler::callGeneratedOnce([&] {
                 struct Guard {
                     std::atomic<int>& count;
                     ~Guard() { ++count; }
@@ -1060,7 +1046,7 @@ inline void edgeEventWaiters() {
     tasks.reserve(count);
     for (int i = 0; i < count; ++i) {
         tasks.push_back(scheduler.submit([&, i] {
-            runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+            runtime::Scheduler::callGeneratedOnce([&, i] {
                 runtime::Scheduler::waitFd(fds[i][0], POLLIN, std::chrono::seconds(10));
             });
             char byte = 0;

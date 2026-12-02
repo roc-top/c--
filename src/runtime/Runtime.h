@@ -1462,14 +1462,17 @@ template<class T, class U>
 bool operator!=(const PoolAlloc<T>& a, const PoolAlloc<U>& b) { return !(a == b); }
 
 // 连续的协程栈，遵循 Go 的 runtime/stack.go：
-// 初始 2KB，低端 928 字节保护区，其下是一个受保护页，
-// 扩容时复制已用后缀并加倍，硬上限 2MiB。宿主续体和
-// 系统调用留在系统栈上，因此语言栈在语言帧请求空间之前
-// 一直保持 2KB。
+// 初始 2KB，低端 928 字节是软件保护区（序言检查之前的余量），
+// 扩容时复制已用后缀并加倍，硬上限 2MiB。
+// 栈从 span 里切出来，同一映射里放多块同尺寸的栈。
+// 溢出靠序言里的比较，不给每块栈单独做 PROT_NONE 页。
+// 系统调用和调度留在线程自己的栈（g0）上。挂起只保存语言栈指针。
 constexpr size_t kStackMin = 2048;
 constexpr size_t kStackGuard = 928;
 constexpr size_t kStackMax = size_t(1) << 21;
 constexpr int kStackOrders = 11;
+// 每个尺寸的空闲栈合计超过这个字节数，就把已经全部空闲的 span 还给系统。
+constexpr size_t kStackCacheBytes = 64 * 1024;
 
 inline size_t stackPage() {
     static size_t page = 0;
@@ -1480,11 +1483,8 @@ inline size_t stackPage() {
     return page;
 }
 
-// 创建栈（语言栈或宿主栈）失败是不可恢复的：每个栈都带一个 PROT_NONE 保护页，
-// 单独占用内核的内存映射项。Linux 对映射数有上限（vm.max_map_count，常见 65530~262144），
-// 同时挂起的任务过多时 posix_memalign/mprotect 会因 ENOMEM 失败。
-// 这里给出明确的致命错误并以 70 退出，与“stack overflow”等致命错误一致，而不是让
-// bad_alloc 在工作线程里变成 terminate/abort。
+// 创建栈失败是不可恢复的。这里给出明确的致命错误并以 70 退出，
+// 与“stack overflow”等致命错误一致，而不是让 bad_alloc 在工作线程里变成 terminate/abort。
 [[noreturn]] inline void failStackCreate(const char* what) {
     // 多个工作线程可能同时失败：只让第一个打印并退出，其余等待进程结束。
     static std::atomic<bool> failing{false};
@@ -1499,16 +1499,33 @@ inline size_t stackPage() {
     std::_Exit(70);
 }
 
+struct StackSpan;
+
 struct StackBlock {
     uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
     StackBlock* next = nullptr;
+    StackSpan* span = nullptr;
     uint32_t order = 0;
+};
+
+// 一块映射，按固定尺寸切成若干语言栈。小栈多个共用一次 mmap；
+// 大于等于 32KB 的栈单独一次 mmap，空出来就可以整块还给系统。
+struct StackSpan {
+    uintptr_t mem = 0;
+    size_t bytes = 0;
+    StackBlock* blocks = nullptr;
+    StackSpan* next = nullptr;
+    uint32_t order = 0;
+    uint32_t capacity = 0;
+    uint32_t live = 0;
 };
 
 struct StackPool {
     std::mutex mu;
     StackBlock* bins[kStackOrders] = {};
-    std::vector<StackBlock*> all;
+    StackSpan* spans[kStackOrders] = {};
+    size_t freeBytes[kStackOrders] = {};
+    std::vector<StackSpan*> all;
     static int orderFor(size_t bytes) {
         size_t size = kStackMin;
         int order = 0;
@@ -1519,33 +1536,79 @@ struct StackPool {
         }
         return order;
     }
-    static StackBlock* create(int order) {
+    static size_t slotSize(int order) { return kStackMin << order; }
+    static StackSpan* create(int order) {
         if (order < 0 || order >= kStackOrders) throw std::bad_alloc();
-        size_t size = kStackMin << order;
-        size_t page = stackPage();
-        size_t bytes = page + size;
-        bytes = (bytes + page - 1) & ~(page - 1);
-        void* mem = nullptr;
-        if (posix_memalign(&mem, page, bytes) != 0) failStackCreate("a language stack");
-        if (mprotect(mem, page, PROT_NONE) != 0) {
-            runtime::platform::freeAligned(mem);
-            failStackCreate("a language stack");
+        size_t slot = slotSize(order);
+        size_t bytes = 0;
+        uint32_t capacity = 0;
+        if (slot >= 32 * 1024) {
+            size_t page = stackPage();
+            bytes = (slot + page - 1) & ~(page - 1);
+            capacity = 1;
+        } else {
+            bytes = 64 * 1024;
+            capacity = static_cast<uint32_t>(bytes / slot);
         }
-        StackBlock* block = nullptr;
+        void* mem = runtime::platform::mapAnonymous(bytes);
+        if (!mem) failStackCreate("a language stack");
+        StackSpan* span = nullptr;
         try {
-            block = new StackBlock;
+            span = new StackSpan;
+            span->blocks = new StackBlock[capacity];
         } catch (...) {
-            mprotect(mem, page, PROT_READ | PROT_WRITE);
-            runtime::platform::freeAligned(mem);
+            runtime::platform::unmapAnonymous(mem, bytes);
+            delete span;
             throw;
         }
-        block->mem = reinterpret_cast<uintptr_t>(mem);
-        block->lo = block->mem + page;
-        block->hi = block->lo + size;
-        block->guard = block->lo + kStackGuard;
-        block->initial = size;
-        block->order = static_cast<uint32_t>(order);
-        return block;
+        span->mem = reinterpret_cast<uintptr_t>(mem);
+        span->bytes = bytes;
+        span->order = static_cast<uint32_t>(order);
+        span->capacity = capacity;
+        auto base = reinterpret_cast<uintptr_t>(mem);
+        for (uint32_t i = 0; i < capacity; ++i) {
+            StackBlock& block = span->blocks[i];
+            block.lo = base + static_cast<uintptr_t>(i) * slot;
+            block.hi = block.lo + slot;
+            block.guard = block.lo + kStackGuard;
+            block.mem = block.lo;
+            block.initial = slot;
+            block.order = static_cast<uint32_t>(order);
+            block.span = span;
+            block.next = nullptr;
+        }
+        return span;
+    }
+    void destroySpanLocked(StackSpan* span) {
+        int order = static_cast<int>(span->order);
+        StackSpan** link = &spans[order];
+        while (*link && *link != span) link = &(*link)->next;
+        if (*link) *link = span->next;
+        StackBlock** bin = &bins[order];
+        while (*bin) {
+            if ((*bin)->span == span) *bin = (*bin)->next;
+            else bin = &(*bin)->next;
+        }
+        size_t slot = slotSize(order);
+        if (freeBytes[order] >= static_cast<size_t>(span->capacity) * slot)
+            freeBytes[order] -= static_cast<size_t>(span->capacity) * slot;
+        else freeBytes[order] = 0;
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (*it == span) { all.erase(it); break; }
+        }
+        runtime::platform::unmapAnonymous(reinterpret_cast<void*>(span->mem), span->bytes);
+        delete[] span->blocks;
+        delete span;
+    }
+    void reclaimLocked(int order) {
+        while (freeBytes[order] > kStackCacheBytes) {
+            StackSpan* victim = nullptr;
+            for (StackSpan* span = spans[order]; span; span = span->next) {
+                if (span->live == 0) { victim = span; break; }
+            }
+            if (!victim) break;
+            destroySpanLocked(victim);
+        }
     }
     StackBlock* alloc(size_t bytes) {
         int order = orderFor(bytes);
@@ -1555,27 +1618,44 @@ struct StackPool {
                 bins[order] = block->next;
                 block->next = nullptr;
                 block->initial = block->hi - block->lo;
+                if (block->span) ++block->span->live;
+                size_t slot = slotSize(order);
+                if (freeBytes[order] >= slot) freeBytes[order] -= slot;
                 return block;
             }
         }
-        StackBlock* block = create(order);
+        StackSpan* span = create(order);
         std::lock_guard<std::mutex> lock(mu);
-        all.push_back(block);
-        return block;
+        span->next = spans[order];
+        spans[order] = span;
+        all.push_back(span);
+        StackBlock* taken = &span->blocks[0];
+        taken->next = nullptr;
+        taken->initial = taken->hi - taken->lo;
+        span->live = 1;
+        for (uint32_t i = span->capacity; i-- > 1;) {
+            span->blocks[i].next = bins[order];
+            bins[order] = &span->blocks[i];
+            freeBytes[order] += slotSize(order);
+        }
+        reclaimLocked(order);
+        return taken;
     }
     void release(StackBlock* block) {
         if (!block) return;
         std::lock_guard<std::mutex> lock(mu);
-        block->next = bins[block->order];
-        bins[block->order] = block;
+        int order = static_cast<int>(block->order);
+        block->next = bins[order];
+        bins[order] = block;
+        if (block->span && block->span->live) --block->span->live;
+        freeBytes[order] += slotSize(order);
+        reclaimLocked(order);
     }
     ~StackPool() {
-        size_t page = stackPage();
-        for (StackBlock* block : all) {
-            void* mem = reinterpret_cast<void*>(block->mem);
-            mprotect(mem, page, PROT_READ | PROT_WRITE);
-            runtime::platform::freeAligned(mem);
-            delete block;
+        for (StackSpan* span : all) {
+            runtime::platform::unmapAnonymous(reinterpret_cast<void*>(span->mem), span->bytes);
+            delete[] span->blocks;
+            delete span;
         }
     }
 };
@@ -1631,6 +1711,7 @@ struct StackThread {
     unsigned char hostActive = 0;
     unsigned char yieldKind = 0;
 #if defined(_WIN32)
+    CONTEXT growContext{};
     // g0/OS 线程栈边界（进入宿主栈之前保存）。
     void* osStackBase = nullptr;
     void* osStackLimit = nullptr;
@@ -1647,6 +1728,17 @@ struct HostBlock;
 inline void rememberOsStackBounds(StackThread& thread) {
     if (!thread.osStackBase)
         runtime::platform::tibStackBounds(&thread.osStackBase, &thread.osStackLimit, &thread.osStackDealloc);
+    // Windows commits more g0 pages as the guard moves. A cached initial
+    // StackLimit becomes stale; restoring it makes SEH reject valid frames.
+    MEMORY_BASIC_INFORMATION region{};
+    if (thread.osStackBase && VirtualQuery(static_cast<char*>(thread.osStackBase) - 1,
+                                          &region, sizeof(region)) &&
+        region.State == MEM_COMMIT && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        if (reinterpret_cast<uintptr_t>(region.BaseAddress) < reinterpret_cast<uintptr_t>(thread.osStackLimit))
+            thread.osStackLimit = region.BaseAddress;
+        if (thread.systemStackBase == thread.osStackBase)
+            thread.systemStackLimit = thread.osStackLimit;
+    }
 }
 inline void useOsStackBounds(StackThread& thread) {
     rememberOsStackBounds(thread);
@@ -1692,9 +1784,30 @@ inline bool movableStackAddress(const void* address) {
     auto value = reinterpret_cast<uintptr_t>(address);
     return block && value >= block->lo && value < block->hi;
 }
-extern "C" void runtime_stack_grow(StackThread* thread) { thread->grow(thread); }
+inline void captureSystemStackLimit(StackThread& thread) {
+#if defined(_WIN32)
+    void* base = nullptr;
+    void* limit = nullptr;
+    void* dealloc = nullptr;
+    runtime::platform::tibStackBounds(&base, &limit, &dealloc);
+    if (base == thread.systemStackBase) thread.systemStackLimit = limit;
+    if (base == thread.osStackBase &&
+        reinterpret_cast<uintptr_t>(limit) < reinterpret_cast<uintptr_t>(thread.osStackLimit))
+        thread.osStackLimit = limit;
+#else
+    (void)thread;
+#endif
+}
+extern "C" void runtime_stack_grow(StackThread* thread) {
+    thread->grow(thread);
+    captureSystemStackLimit(*thread);
+}
 // 由汇编在系统调用后调用；该系统调用可能已在另一个 OS 线程上恢复。
-extern "C" StackThread* runtime_current_stack_thread() { return &stackThread(); }
+extern "C" StackThread* runtime_current_stack_thread() {
+    auto& thread = stackThread();
+    captureSystemStackLimit(thread);
+    return &thread;
+}
 
 #if defined(_WIN32) && defined(__x86_64__)
 // Win64：GS 基址即 TEB。切栈后写 StackBase/Limit；DeallocationStack 仍走
@@ -1716,6 +1829,8 @@ inline void stackSwitchGrow() {
     StackThread* thread = &stackThread();
     void (*fn)(StackThread*) = runtime_stack_grow;
 #if defined(__x86_64__) && defined(_WIN32)
+    RtlCaptureContext(&thread->growContext);
+    rememberOsStackBounds(*thread);
     void* sysBase = thread->systemStackBase;
     void* sysLimit = thread->systemStackLimit;
     void* sysDealloc = thread->systemStackDealloc;
@@ -1758,7 +1873,7 @@ inline void stackSwitchGrow() {
         :
         : [thread] "m"(thread), [fn] "m"(fn), [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit),
           [sysDealloc] "m"(sysDealloc), [stackOff] "i"(offsetof(StackThread, stack))
-        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc");
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
 #elif defined(__x86_64__)
     useSystemStackBounds(*thread);
     asm volatile(
@@ -1894,7 +2009,7 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread),
           [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc),
           [stackOff] "i"(offsetof(StackThread, stack))
-        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
 #elif defined(__x86_64__)
     useLanguageStackBounds(*thread);
     asm volatile(
@@ -1974,6 +2089,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     thread->oldHi = 0;
     thread->delta = 0;
 #if defined(__x86_64__) && defined(_WIN32)
+    rememberOsStackBounds(*thread);
     void* sysBase = thread->systemStackBase;
     void* sysLimit = thread->systemStackLimit;
     void* sysDealloc = thread->systemStackDealloc;
@@ -2022,7 +2138,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter),
           [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc),
           [stackOff] "i"(offsetof(StackThread, stack))
-        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15", "memory", "cc");
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "rbx", "r12", "r13", "r14", "r15", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
 #elif defined(__x86_64__)
     useSystemStackBounds(*thread);
     // 所有内存操作数都必须在切换到系统栈之前读出：切换后 rsp 指向系统栈，
@@ -2135,8 +2251,30 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "pushq %r13\n\t"
         "pushq %r14\n\t"
         "pushq %r15\n\t"
+        "subq $160, %rsp\n\t"
+        "movdqu %xmm6, 0(%rsp)\n\t"
+        "movdqu %xmm7, 16(%rsp)\n\t"
+        "movdqu %xmm8, 32(%rsp)\n\t"
+        "movdqu %xmm9, 48(%rsp)\n\t"
+        "movdqu %xmm10, 64(%rsp)\n\t"
+        "movdqu %xmm11, 80(%rsp)\n\t"
+        "movdqu %xmm12, 96(%rsp)\n\t"
+        "movdqu %xmm13, 112(%rsp)\n\t"
+        "movdqu %xmm14, 128(%rsp)\n\t"
+        "movdqu %xmm15, 144(%rsp)\n\t"
         "movq %rsp, (%rcx)\n\t"
         "movq %rdx, %rsp\n\t"
+        "movdqu 0(%rsp), %xmm6\n\t"
+        "movdqu 16(%rsp), %xmm7\n\t"
+        "movdqu 32(%rsp), %xmm8\n\t"
+        "movdqu 48(%rsp), %xmm9\n\t"
+        "movdqu 64(%rsp), %xmm10\n\t"
+        "movdqu 80(%rsp), %xmm11\n\t"
+        "movdqu 96(%rsp), %xmm12\n\t"
+        "movdqu 112(%rsp), %xmm13\n\t"
+        "movdqu 128(%rsp), %xmm14\n\t"
+        "movdqu 144(%rsp), %xmm15\n\t"
+        "addq $160, %rsp\n\t"
         "popq %r15\n\t"
         "popq %r14\n\t"
         "popq %r13\n\t"
@@ -2481,6 +2619,13 @@ public:
         std::atomic<PollDesc*> pollDesc{nullptr};
         PollDesc* oneshotPoll = nullptr;
         bool pollFailed = false;
+        // 语言栈上的生成代码。C++ 续体在 g0 上，不放进这条栈。
+        void (*langFn)(void*) = nullptr;
+        void* langArg = nullptr;
+        void (*langCleanup)(void*) = nullptr;
+        size_t langBytes = 0;
+        bool langUnwind = false;
+        bool langDone = false;
         static constexpr size_t kInlineFrameCap = 32;
         size_t inlineFrameTop = 0;
         StackFrame inlineFrames[kInlineFrameCap];
@@ -2534,63 +2679,74 @@ public:
         if (sp < thread.stack->guard || frameBytes > sp - thread.stack->guard)
             growStack(frameBytes, map);
     }
-    // 为一次调用进入语言栈。frameBytes 在函数体运行前预留，
-    // 因此函数体的序言时已有空间。map 是调用者的
-    // 指针字映射；扩容会改写它们以及所有已发布的帧。
-    template<class F>
-    static void callOnLanguage(size_t frameBytes, StackMap map, F&& fn) {
-        // 该入口会调用原生 C++ 回调，包括异常清理。
-        // 这些回调间接调用的库帧不在所提供的映射之内。
-        // 除调用者要求的帧大小之外，还需预留原生栈余量。
-        frameBytes = std::max(frameBytes, size_t(96 * 1024));
+    // 在语言栈上给随后的调用留出 frameBytes。当前帧已经分配，这里只保证它下面还有空间。
+    static void ensureLanguage(size_t frameBytes) {
         StackThread& thread = stackThread();
-        if (!thread.stack || !thread.scheduler)
-            throw std::logic_error("no language stack");
-        auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
-        bool fresh = !thread.onLanguage && thread.systemSp == nullptr;
-        if (fresh) scheduler->reserveLanguage(frameBytes);
-        ExecutionGate::Read world(scheduler->executionGate());
-        safepoint();
-        using Fn = typename std::remove_reference<F>::type;
-        struct Passed { Fn* fn; std::exception_ptr error; };
-        Passed passed{&fn, nullptr};
-        auto run = [](void* p) {
-            Passed* box = static_cast<Passed*>(p);
-            (*box->fn)();
-        };
-        Thunk thunk{run, &passed, nullptr};
-        {
-            FrameGuard guard(scheduler, map);
-            if (fresh) {
-                scheduler->reserveLanguage(frameBytes);
-                callOnStack(reinterpret_cast<void*>(stackThread().stack->hi), &Scheduler::runThunk, &thunk);
-                stackThread().systemSp = nullptr;
-            } else if (!stackThread().onLanguage) {
-                scheduler->reserveLanguage(frameBytes);
-                callOnStack(reinterpret_cast<void*>(resumeLanguageSp(stackThread())), &Scheduler::runThunk, &thunk);
-            } else {
-                scheduler->reserveLanguage(frameBytes);
-                try { fn(); }
-                catch (const Unwind&) { thunk.unwind = true; }
-                catch (...) { thunk.error = std::current_exception(); }
-            }
+        if (!thread.stack || !thread.onLanguage || !thread.systemSp || !thread.grow) return;
+        uintptr_t sp = currentSp();
+        if (sp < thread.stack->guard || frameBytes > sp - thread.stack->guard)
+            growStack(frameBytes);
+    }
+    struct EnterLanguage {};
+    // C++ 续体在 g0 上运行。frameBytes 与 map 不再把这段 C++ 放进语言栈。
+    template<class F>
+    static void callOnLanguage(size_t, StackMap, F&& fn) {
+        if (stackThread().onLanguage) systemCall(std::forward<F>(fn));
+        else fn();
+    }
+    // 进入生成代码。已在语言栈上则直接调用；否则记下入口，回到调度器再切栈。
+    // 调度器在 g0 上，不能把这次调用的 C++ 帧冻在线程栈里。
+    template<class F>
+    static void callGenerated(F&& fn, size_t frameBytes = 8 * 1024, bool unwindRoom = true) {
+        using Fn = typename std::decay<F>::type;
+        StackThread& thread = stackThread();
+        if (thread.onLanguage) {
+            fn();
+            return;
         }
-        if (fresh && !stackThread().frames) scheduler->shrinkIdle();
-#if defined(_WIN32)
-        // throw 前对齐 TEB 与当前 SP：嵌套 callOnLanguage 仍在语言栈上；
-        // fresh 路径从 callOnStack 返回后在宿主栈上。TEB 错位会崩在 ntdll!.chkstk。
-        if (thunk.unwind || thunk.error) {
-            StackThread& t = stackThread();
-            if (t.onLanguage) useLanguageStackBounds(t);
-            else if (t.hostActive) {
-                if (auto* task = static_cast<Task*>(t.task)) useHostStackBounds(task->host);
-            } else {
-                useSystemStackBounds(t);
-            }
+        auto* task = static_cast<Task*>(thread.task);
+        if (!task || !thread.scheduler) throw std::logic_error("callGenerated outside a task");
+        Fn* box = new Fn(std::forward<F>(fn));
+        if (task->langCleanup && task->langArg) task->langCleanup(task->langArg);
+        task->langCleanup = [](void* p) { delete static_cast<Fn*>(p); };
+        task->langArg = box;
+        task->langFn = [](void* p) { (*static_cast<Fn*>(p))(); };
+        task->langBytes = frameBytes;
+        task->langUnwind = unwindRoom;
+        task->langDone = false;
+        throw EnterLanguage();
+    }
+    static void callGenerated(void (*fn)(void*), void* arg) {
+        StackThread& thread = stackThread();
+        if (thread.onLanguage) {
+            if (fn) fn(arg);
+            return;
         }
-#endif
-        if (thunk.unwind) throw Unwind{};
-        if (thunk.error) std::rethrow_exception(thunk.error);
+        auto* task = static_cast<Task*>(thread.task);
+        if (!task || !thread.scheduler) throw std::logic_error("callGenerated outside a task");
+        if (task->langCleanup && task->langArg) task->langCleanup(task->langArg);
+        task->langCleanup = nullptr;
+        task->langFn = fn;
+        task->langArg = arg;
+        task->langBytes = 0;
+        task->langUnwind = true;
+        task->langDone = false;
+        throw EnterLanguage();
+    }
+    static bool languageReturned() {
+        auto* task = static_cast<Task*>(stackThread().task);
+        return task && task->langDone;
+    }
+    static void markLanguageDone() {
+        auto* task = static_cast<Task*>(stackThread().task);
+        if (!task) return;
+        task->langDone = true;
+        task->langFn = nullptr;
+    }
+    // 每个任务只进入一次语言栈。生成代码返回后，续体在 g0 上接着跑。
+    template<class F>
+    static void callGeneratedOnce(F&& fn, size_t frameBytes = 8 * 1024, bool unwindRoom = true) {
+        if (!languageReturned()) callGenerated(std::forward<F>(fn), frameBytes, unwindRoom);
     }
     // 在系统栈上运行 fn。语言指针映射保持已发布状态。
     template<class F>
@@ -3352,6 +3508,50 @@ private:
             auto moved = [&](uintptr_t addr) {
                 return static_cast<uintptr_t>(static_cast<std::intptr_t>(addr) + delta);
             };
+#if defined(_WIN32) && defined(__x86_64__)
+            // Win64 frame registers may point inside a frame. Unwind metadata,
+            // rather than [RBP], identifies the actual saved RBP slots.
+            CONTEXT context = thread->growContext;
+            while (context.Rsp >= sp && context.Rsp < old->hi) {
+                DWORD64 imageBase = 0;
+                auto* entry = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+                DWORD64 previousSp = context.Rsp;
+                if (entry) {
+                    void* handlerData = nullptr;
+                    DWORD64 establisher = 0;
+                    KNONVOLATILE_CONTEXT_POINTERS pointers{};
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip,
+                                     entry, &context, &handlerData, &establisher, &pointers);
+                    auto* saved = pointers.IntegerContext[5];
+                    if (saved && reinterpret_cast<uintptr_t>(saved) >= sp &&
+                        reinterpret_cast<uintptr_t>(saved) + sizeof(uintptr_t) <= old->hi &&
+                        inOld(*saved)) {
+                        uintptr_t adjusted = moved(*saved);
+                        std::memcpy(reinterpret_cast<void*>(moved(reinterpret_cast<uintptr_t>(saved))),
+                                    &adjusted, sizeof(adjusted));
+                    }
+                } else {
+                    // Generated language frames use the explicit RBP chain,
+                    // and currently do not publish Windows unwind metadata.
+                    uintptr_t fp = context.Rbp;
+                    if (fp >= context.Rsp && fp + 2 * sizeof(uintptr_t) <= old->hi &&
+                        fp >= sp && inOld(*reinterpret_cast<uintptr_t*>(fp)) &&
+                        *reinterpret_cast<uintptr_t*>(fp) > fp) {
+                        uintptr_t next = *reinterpret_cast<uintptr_t*>(fp);
+                        uintptr_t adjusted = moved(next);
+                        std::memcpy(reinterpret_cast<void*>(moved(fp)), &adjusted, sizeof(adjusted));
+                        context.Rip = *reinterpret_cast<uintptr_t*>(fp + sizeof(uintptr_t));
+                        context.Rsp = fp + 2 * sizeof(uintptr_t);
+                        context.Rbp = next;
+                    } else {
+                        if (context.Rsp + sizeof(uintptr_t) > old->hi) break;
+                        context.Rip = *reinterpret_cast<uintptr_t*>(context.Rsp);
+                        context.Rsp += sizeof(uintptr_t);
+                    }
+                }
+                if (context.Rsp <= previousSp) break;
+            }
+#else
             for (uintptr_t fp = thread->fp; inOld(fp); ) {
                 uintptr_t next = 0;
                 std::memcpy(&next, reinterpret_cast<void*>(fp), sizeof(next));
@@ -3360,6 +3560,7 @@ private:
                 std::memcpy(reinterpret_cast<void*>(moved(fp)), &adjusted, sizeof(adjusted));
                 fp = next;
             }
+#endif
             relocateWords(thread->map, sp, old->hi, delta);
             for (StackFrame* frame = thread->frames; frame; frame = frame->parent) {
                 StackMap map{frame->base, frame->nbits, frame->bits};
@@ -3413,6 +3614,30 @@ private:
                 thread.failed = nullptr;
                 std::rethrow_exception(error);
             }
+        }
+    }
+    // 把当前语言栈缩到 bytes（至少 kStackMin）。已用后缀放不下就保持原样。
+    // 在 g0 上复制，然后切回新的栈指针。调用方帧必须已经能放进目标大小。
+    void shrinkLanguageTo(size_t bytes, StackMap map = {}) {
+        StackThread& thread = stackThread();
+        if (!thread.onLanguage || !thread.stack || !thread.systemSp || !thread.grow || !thread.pool) return;
+        if (bytes < kStackMin) bytes = kStackMin;
+        size_t size = static_cast<size_t>(thread.stack->hi - thread.stack->lo);
+        if (size <= bytes) return;
+        uintptr_t sp = currentSp();
+        if (sp < thread.stack->lo || sp > thread.stack->hi) return;
+        size_t used = static_cast<size_t>(thread.stack->hi - sp);
+        if (bytes <= used + kStackGuard) return;
+        thread.shrinkTo = bytes;
+        thread.need = 0;
+        // 这次调用发布过的映射已经弹出，但调用方槽位还在栈上，缩栈时仍要改写。
+        thread.map = map;
+        thread.failed = nullptr;
+        stackSwitchGrow();
+        if (thread.failed) {
+            std::exception_ptr error = thread.failed;
+            thread.failed = nullptr;
+            std::rethrow_exception(error);
         }
     }
     void shrinkIdle() {
@@ -3569,32 +3794,75 @@ private:
         block->next = hostFree_;
         hostFree_ = block;
     }
-    static uintptr_t fabricateHost(HostBlock* host) {
-        uintptr_t hi = host->hi & ~uintptr_t(15);
+    static uintptr_t fabricateEntry(uintptr_t hi, void (*entry)()) {
+        hi &= ~uintptr_t(15);
 #if defined(__x86_64__) && defined(_WIN32)
-        // 与 Win64 stackSwap 一致：rbp/rbx/rsi/rdi/r12-r15 + 返回地址 = 72。
-        // dest 必须 16 字节对齐，这样 pop×8 + ret 后入口 rsp ≡ 8 (mod 16)，
-        // 满足 Win64 ABI；否则 trampoline 序言里的 movaps 会因未对齐而 SIGSEGV。
-        // 多留 8 字节使 (hi&~15)-80 仍保持对齐。
-        hi -= 80;
+        hi -= 272; // 160 XMM + 64 GPR + 8 return + 32 home + 8 alignment bytes.
+        // Leave the entry RSP at original hi - 40 (return + 32-byte home area).
         auto* slot = reinterpret_cast<uintptr_t*>(hi);
-        for (int i = 0; i < 8; ++i) slot[i] = 0;
-        slot[8] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        for (int i = 0; i < 28; ++i) slot[i] = 0;
+        slot[28] = reinterpret_cast<uintptr_t>(entry);
         return hi;
 #elif defined(__x86_64__)
         hi -= 64;
         auto* slot = reinterpret_cast<uintptr_t*>(hi);
         for (int i = 0; i < 6; ++i) slot[i] = 0;
-        slot[6] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        slot[6] = reinterpret_cast<uintptr_t>(entry);
         return hi;
 #elif defined(__aarch64__)
         hi -= 160;
         std::memset(reinterpret_cast<void*>(hi), 0, 160);
-        reinterpret_cast<uintptr_t*>(hi)[19] = reinterpret_cast<uintptr_t>(&Scheduler::hostTrampoline);
+        reinterpret_cast<uintptr_t*>(hi)[19] = reinterpret_cast<uintptr_t>(entry);
         return hi;
 #else
-        (void)host;
-        return 0;
+        (void)entry;
+        return hi;
+#endif
+    }
+    static uintptr_t fabricateHost(HostBlock* host) {
+        return fabricateEntry(host->hi, &Scheduler::hostTrampoline);
+    }
+    // 在语言栈上跑生成代码。g0 只留调度循环；挂起时从这条栈直接切回 g0。
+    static void languageTrampoline() {
+        StackThread& entered = stackThread();
+        auto* task = static_cast<Task*>(entered.task);
+        auto* machine = static_cast<Machine*>(entered.machine);
+        entered.onLanguage = 1;
+        entered.hostActive = 0;
+        if (machine) {
+            entered.systemSp = reinterpret_cast<void*>(machine->g0Sp);
+            machine->inLanguage.store(true, std::memory_order_release);
+        }
+        useLanguageStackBounds(entered);
+        Action action{Action::Done};
+        try {
+            if (task) {
+                // 在用户帧分配之前把栈撑开。挂起后的 C++ 展开不能再搬栈，
+                // 否则未进栈映射的运行时帧会拿着旧地址。
+                size_t reserve = task->langBytes;
+                if (task->langUnwind) reserve += kUnwindRoom;
+                if (reserve) ensureLanguage(reserve);
+                if (task->langFn) task->langFn(task->langArg);
+            }
+        } catch (const Unwind&) {
+            action = Action{Action::Done};
+        } catch (...) {
+            stackThread().failed = std::current_exception();
+            action = Action{Action::Done};
+        }
+        // resume 可能已在另一个 OS 线程上挂起并再次进入。切回 g0 前重新读取。
+        StackThread& thread = stackThread();
+        task = static_cast<Task*>(thread.task);
+        machine = static_cast<Machine*>(thread.machine);
+        if (task) task->parkedAction = std::move(action);
+        thread.yieldKind = 2;
+        thread.onLanguage = 0;
+        if (machine) machine->inLanguage.store(false, std::memory_order_release);
+#if defined(__x86_64__) || defined(__aarch64__)
+        useOsStackBounds(thread);
+        if (machine) stackSwap(&task->hostSp, machine->g0Sp);
+#else
+        (void)machine;
 #endif
     }
     static void hostTrampoline() {
@@ -3645,11 +3913,18 @@ private:
         // 机器：上面的引用属于挂起时所在的那个线程。
         StackThread& resumed = stackThread();
         auto* resumedMachine = static_cast<Machine*>(resumed.machine);
-        resumed.systemSp = task->savedSystemSp;
+        // 系统栈是当前线程的 g0，不跟着任务走。恢复到另一台 M 时必须改指向那台机器。
+        resumed.systemSp = resumedMachine ? reinterpret_cast<void*>(resumedMachine->g0Sp) : nullptr;
         resumed.heldSp = task->savedHeldSp;
         resumed.fp = task->savedFp;
         resumed.hostActive = task->savedHost;
         resumed.onLanguage = task->savedOnLanguage;
+#if defined(_WIN32)
+        rememberOsStackBounds(resumed);
+        resumed.systemStackBase = resumed.osStackBase;
+        resumed.systemStackLimit = resumed.osStackLimit;
+        resumed.systemStackDealloc = resumed.osStackDealloc;
+#endif
         if (resumed.onLanguage) useLanguageStackBounds(resumed);
         else if (task->host) useHostStackBounds(task->host);
         if (task->savedGate) {
@@ -4130,6 +4405,74 @@ private:
         suspendNetPoll(self, task, pd, ev, deadlineNs);
     }
 
+    void retireLanguage(Machine* self, Task* task) {
+        if (task->langCleanup && task->langArg) task->langCleanup(task->langArg);
+        task->langCleanup = nullptr;
+        task->langFn = nullptr;
+        task->langArg = nullptr;
+        task->langDone = true;
+        task->parked = false;
+        clearFrames();
+        StackBlock* block = stackThread().stack ? stackThread().stack : task->stack;
+        task->stack = nullptr;
+        task->hostSp = 0;
+        stackThread().stack = nullptr;
+        stackThread().onLanguage = 0;
+        stackThread().frames = nullptr;
+        stackThread().systemSp = nullptr;
+        releaseStack(self, block);
+    }
+    // 从 g0 切到语言栈。resume 为真时回到挂起的语言帧，否则从栈顶进入生成代码。
+    void driveLanguage(Machine* self, Task* task, bool resume, Action& action, std::exception_ptr& error, bool& yielded) {
+        if (!task->stack) task->stack = takeStack(self);
+        bindStack(self, task);
+        armSlice(self);
+#if defined(__x86_64__) || defined(__aarch64__)
+        if (resume) {
+            stackThread().heldSp = task->savedHeldSp;
+            stackThread().fp = task->savedFp;
+            stackThread().hostActive = task->savedHost;
+            stackThread().onLanguage = task->savedOnLanguage;
+        } else {
+            task->hostSp = fabricateEntry(task->stack->hi, &Scheduler::languageTrampoline);
+        }
+        stackThread().yieldKind = 0;
+        stackThread().failed = nullptr;
+        rememberOsStackBounds(stackThread());
+#if defined(_WIN32)
+        stackThread().systemStackBase = stackThread().osStackBase;
+        stackThread().systemStackLimit = stackThread().osStackLimit;
+        stackThread().systemStackDealloc = stackThread().osStackDealloc;
+#endif
+        useLanguageStackBounds(stackThread());
+        stackSwap(&self->g0Sp, task->hostSp);
+        useOsStackBounds(stackThread());
+        {
+            Action& parked = task->parkedAction;
+            action.kind = parked.kind;
+            action.delay = parked.delay;
+            action.dependency = std::move(parked.dependency);
+            action.fd = parked.fd;
+            action.events = parked.events;
+            action.pollDesc = parked.pollDesc;
+            action.deadlineNs = parked.deadlineNs;
+            if (parked.kind == Action::Park)
+                action.registerWake = std::move(parked.registerWake);
+            else
+                action.registerWake = nullptr;
+            parked.kind = Action::Done;
+        }
+        error = stackThread().failed;
+        stackThread().failed = nullptr;
+        yielded = stackThread().yieldKind == 1;
+        stackThread().hostActive = 0;
+#else
+        (void)self; (void)resume;
+        action = task->resume();
+        error = nullptr;
+        yielded = false;
+#endif
+    }
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
 #if defined(_WIN32)
@@ -4169,57 +4512,37 @@ private:
             closePoll(pd);
         }
         bool resumeParked = task->parked;
-        bool skip = task->cancelled.load(std::memory_order_acquire) && !resumeParked;
+        // 语言代码已经返回后，g0 上的收尾（等待子任务）仍要跑完，取消不能把它跳过。
+        bool skip = task->cancelled.load(std::memory_order_acquire) && !resumeParked && !task->langDone;
         Action action{Action::Done};
         std::exception_ptr error;
         bool yielded = false;
         try {
             if (!skip) {
-                if (!task->stack) task->stack = takeStack(self);
                 bindStack(self, task);
                 armSlice(self);
-#if defined(__x86_64__) || defined(__aarch64__)
-                if (resumeParked) {
-                    stackThread().systemSp = task->savedSystemSp;
-                    stackThread().heldSp = task->savedHeldSp;
-                    stackThread().fp = task->savedFp;
-                    stackThread().hostActive = task->savedHost;
-                    stackThread().onLanguage = task->savedOnLanguage;
-                } else {
-                    if (!task->host) {
-                        if (self->hostCache) { task->host = self->hostCache; self->hostCache = nullptr; }
-                        else task->host = takeHost();
+                self->inLanguage.store(false, std::memory_order_release);
+                for (;;) {
+                    bool resumeLang = resumeParked && task->savedOnLanguage && task->stack;
+                    bool freshLang = task->langFn && !task->langDone;
+                    if (resumeLang || freshLang) {
+                        driveLanguage(self, task, resumeLang, action, error, yielded);
+                        if (yielded) break;
+                        if (!error) task->boundMachine = nullptr;
+                        retireLanguage(self, task);
+                        resumeParked = false;
+                        continue;
                     }
-                    task->hostSp = fabricateHost(task->host);
+                    try {
+                        action = task->resume();
+                    } catch (const EnterLanguage&) {
+                        continue;
+                    }
+                    break;
                 }
-                stackThread().yieldKind = 0;
-                stackThread().failed = nullptr;
-                rememberOsStackBounds(stackThread());
-                useHostStackBounds(task->host);
-                stackSwap(&self->g0Sp, task->hostSp);
-                useOsStackBounds(stackThread());
-                // 逐字段取回挂起动作。整份 Action 拷贝会把空的 registerWake
-                // 弄成非法位型（Win64 已用 hex dump 确认），析构即 AV。
-                {
-                    Action& parked = task->parkedAction;
-                    action.kind = parked.kind;
-                    action.delay = parked.delay;
-                    action.dependency = parked.dependency;
-                    action.fd = parked.fd;
-                    action.events = parked.events;
-                    action.pollDesc = parked.pollDesc;
-                    action.deadlineNs = parked.deadlineNs;
-                    if (parked.kind == Action::Park)
-                        action.registerWake = std::move(parked.registerWake);
-                }
-                error = stackThread().failed;
-                yielded = stackThread().yieldKind == 1;
-                if (!yielded) task->boundMachine=nullptr;
-                stackThread().hostActive = 0;
-#else
-                action = task->resume();
-#endif
             }
+        } catch (const EnterLanguage&) {
+            error = std::make_exception_ptr(std::logic_error("language entry did not run"));
         } catch (...) { error = std::current_exception(); }
         if (yielded) {
             task->parked = true;
@@ -4228,15 +4551,11 @@ private:
         } else if (!skip) {
             task->parked = false;
             clearFrames();
-            shrinkIdle();
-            if (stackThread().stack) task->stack = stackThread().stack;
-            if (task->host) {
-                if (!self->hostCache) self->hostCache = task->host;
-                else releaseHost(task->host);
-                task->host = nullptr;
-                task->hostSp = 0;
-            }
+            StackBlock* block = stackThread().stack ? stackThread().stack : task->stack;
             unbindStack();
+            releaseStack(self, block);
+            task->stack = nullptr;
+            task->hostSp = 0;
         }
         if (!self->p) {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -4288,7 +4607,18 @@ private:
         AltSignalStack(const AltSignalStack&) = delete;
         AltSignalStack& operator=(const AltSignalStack&) = delete;
     };
+#if defined(_WIN32)
+    __attribute__((noinline)) static void prepareSystemStack() {
+        // Commit exception-dispatch headroom before publishing g0 bounds.
+        volatile unsigned char headroom[64 * 1024];
+        for (size_t i = 0; i < sizeof(headroom); i += 4096) headroom[i] = 0;
+        asm volatile("" :: "m"(headroom) : "memory");
+    }
+#endif
     void run(Machine* self) {
+#if defined(_WIN32)
+        prepareSystemStack();
+#endif
         AltSignalStack altSignalStack;
         tls() = self;
         preemptFlag() = &self->preempt;
@@ -4724,7 +5054,8 @@ inline void Scheduler::safepoint() {
 inline void Scheduler::suspend(Action action) {
     StackThread& thread = stackThread();
     if (thread.onLanguage && thread.scheduler) {
-        systemCall([&] { parkHere(std::move(action)); });
+        // 直接从语言栈切回 g0。systemCall 会把帧留在 g0 上，调度器就没法复用这条线程栈。
+        parkHere(std::move(action));
         return;
     }
     if (thread.hostActive && thread.scheduler) {
@@ -4736,12 +5067,9 @@ inline void Scheduler::suspend(Action action) {
 inline bool Scheduler::suspendQuiet(Action action) {
     StackThread& thread = stackThread();
     if (thread.onLanguage && thread.scheduler) {
-        bool resumed = true;
-        systemCall([&] {
-            try { parkHere(std::move(action)); }
-            catch (...) { resumed = false; }
-        });
-        return resumed;
+        try { parkHere(std::move(action)); }
+        catch (...) { return false; }
+        return true;
     }
     try { suspend(std::move(action)); }
     catch (...) { return false; }
@@ -4762,16 +5090,13 @@ inline bool Scheduler::waitPollQuiet(PollDesc* pd, short events, int64_t deadlin
     if (pd->consumeReady(events)) return true;
     StackThread& thread = stackThread();
     if (thread.onLanguage && thread.scheduler) {
-        bool resumed = true;
-        systemCall([&] {
-            Action action{Action::Poll};
-            action.pollDesc = pd;
-            action.events = events;
-            action.deadlineNs = deadlineNs;
-            try { parkHere(std::move(action)); }
-            catch (...) { resumed = false; }
-        });
-        return resumed;
+        Action action{Action::Poll};
+        action.pollDesc = pd;
+        action.events = events;
+        action.deadlineNs = deadlineNs;
+        try { parkHere(std::move(action)); }
+        catch (...) { return false; }
+        return true;
     }
     return waitPollQuietFallback(pd, events, deadlineNs);
 }
@@ -4779,14 +5104,11 @@ template <class RegisterFn>
 inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
     StackThread& thread = stackThread();
     if (thread.onLanguage && thread.scheduler) {
-        bool resumed = true;
-        systemCall([&] {
-            Action action{Action::Park};
-            action.registerWake = std::forward<RegisterFn>(reg);
-            try { parkHere(std::move(action)); }
-            catch (...) { resumed = false; }
-        });
-        return resumed;
+        Action action{Action::Park};
+        action.registerWake = std::forward<RegisterFn>(reg);
+        try { parkHere(std::move(action)); }
+        catch (...) { return false; }
+        return true;
     }
     Action action{Action::Park};
     action.registerWake = std::forward<RegisterFn>(reg);

@@ -5,12 +5,6 @@
 #include <cassert>
 #include <cstdio>
 #include <atomic>
-#include <csignal>
-#if !defined(_WIN32)
-#include <csetjmp>
-static sigjmp_buf stackGuardJump;
-static void stackGuardFault(int) { siglongjmp(stackGuardJump, 1); }
-#endif
 int main() {
  runtime::Heap h;
  void* root = h.allocate(32); runtime::Heap::Root guard(h, root);
@@ -141,42 +135,40 @@ int main() {
  assert(progressed == 1 && native.stats().nativeHandoffs >= 1 && native.stats().machines >= 2);
 
  runtime::Scheduler stacked(1);
+ auto bornTask = stacked.submit([] {
+   runtime::Scheduler::callGeneratedOnce([] {
+     auto born = runtime::Scheduler::currentStack();
+     assert(born.bytes() == runtime::Scheduler::stackMin);
+     assert(born.initial == runtime::Scheduler::stackMin);
+     assert(born.guard == born.lo + runtime::Scheduler::stackGuard);
+     volatile char* guardByte = reinterpret_cast<char*>(born.lo);
+     *guardByte = 0;
+   }, 0, false);
+   bool noStack = false;
+   try { runtime::Scheduler::currentStack(); }
+   catch (const std::logic_error&) { noStack = true; }
+   assert(noStack);
+   return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
+ });
+ stacked.join(bornTask);
  auto grown = stacked.submit([] {
-   auto first = runtime::Scheduler::currentStack();
-   assert(first.initial == runtime::Scheduler::stackMin);
-   assert(first.guard == first.lo + runtime::Scheduler::stackGuard);
-   assert(first.hi == first.lo + first.bytes());
-   assert(first.bytes() == runtime::Scheduler::stackMin);
-#if defined(_WIN32)
-   MEMORY_BASIC_INFORMATION guardInfo{};
-   void* belowPage = reinterpret_cast<char*>(first.lo) - 1;
-   assert(::VirtualQuery(belowPage, &guardInfo, sizeof(guardInfo)) == sizeof(guardInfo));
-   assert(guardInfo.Protect == PAGE_NOACCESS);
-#else
-   struct sigaction previousSegv{}, previousBus{}, fault{};
-   fault.sa_handler = stackGuardFault;
-   sigemptyset(&fault.sa_mask);
-   assert(sigaction(SIGSEGV, &fault, &previousSegv) == 0);
-   assert(sigaction(SIGBUS, &fault, &previousBus) == 0);
-   int faulted = 0;
-   if (sigsetjmp(stackGuardJump, 1) == 0) {
-     volatile char* below = reinterpret_cast<char*>(first.lo) - 1;
-     *below = 1;
-   } else faulted = 1;
-   sigaction(SIGSEGV, &previousSegv, nullptr);
-   sigaction(SIGBUS, &previousBus, nullptr);
-   assert(faulted == 1);
-#endif
-   volatile char* guardByte = reinterpret_cast<char*>(first.lo);
-   *guardByte = 0;
-   struct Locals {
-     int marker;
-     int* slot;
-     uint64_t token;
-   };
-   static_assert(offsetof(Locals, slot) == sizeof(uintptr_t), "pointer word");
-   static_assert(offsetof(Locals, token) == 2 * sizeof(uintptr_t), "integer word");
-   runtime::Scheduler::callOnLanguage(96 * 1024, {}, [&] {
+   // 语言栈只在生成代码里。C++ 续体在 g0 上，这里还没有语言栈。
+   runtime::Scheduler::callGeneratedOnce([] {
+     auto first = runtime::Scheduler::currentStack();
+     assert(first.initial == runtime::Scheduler::stackMin);
+     assert(first.guard == first.lo + runtime::Scheduler::stackGuard);
+     assert(first.hi == first.lo + first.bytes());
+     assert(first.bytes() >= runtime::Scheduler::stackMin);
+     // 软件保护区在栈内，可写。溢出靠序言检查，不靠 lo 下面的 PROT_NONE 页。
+     volatile char* guardByte = reinterpret_cast<char*>(first.lo);
+     *guardByte = 0;
+     struct Locals {
+       int marker;
+       int* slot;
+       uint64_t token;
+     };
+     static_assert(offsetof(Locals, slot) == sizeof(uintptr_t), "pointer word");
+     static_assert(offsetof(Locals, token) == 2 * sizeof(uintptr_t), "integer word");
      // volatile: prevent the compiler from spilling a pre-grow pointer value
      // back onto the relocated slot after rbp is adjusted.
      volatile Locals locals{};
@@ -210,37 +202,26 @@ int main() {
      int gotMarker = *reinterpret_cast<int volatile*>(oldMarker + delta);
      assert(gotSlot == oldMarker + delta && gotMarker == 0x51);
      assert(gotToken == oldMarker);
-   });
-   assert(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
-   runtime::Scheduler::callOnLanguage(96 * 1024, {}, [&] {
-     volatile Locals locals{};
-     locals.marker = 0x51;
-     uint8_t bits = 0x2;
-     uintptr_t oldMarker, oldSlot, oldToken;
-     const uint8_t* bitp;
-     asm volatile("" : "=r"(oldMarker) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&locals.marker))) : "memory");
-     asm volatile("" : "=r"(oldSlot) : "0"(reinterpret_cast<uintptr_t>(const_cast<int**>(&locals.slot))) : "memory");
-     asm volatile("" : "=r"(oldToken) : "0"(reinterpret_cast<uintptr_t>(const_cast<uint64_t*>(&locals.token))) : "memory");
-     asm volatile("" : "=r"(bitp) : "0"(&bits) : "memory");
-     locals.token = oldMarker;
-     locals.slot = reinterpret_cast<int*>(oldMarker);
-     asm volatile("" :: "m"(locals), "m"(bits) : "memory");
-     runtime::StackMap map{oldMarker, 3, bitp};
-     auto outer = runtime::Scheduler::currentStack();
-     assert(oldSlot >= outer.lo && oldSlot < outer.hi);
-     runtime::Scheduler::callOnLanguage(outer.bytes(), map, [] {});
-     auto nested = runtime::Scheduler::currentStack();
-     assert(nested.bytes() == outer.bytes() * 2);
-     uintptr_t step = nested.hi - outer.hi;
-     auto* nestedSlot = reinterpret_cast<uintptr_t volatile*>(oldSlot + step);
-     auto* nestedToken = reinterpret_cast<uint64_t volatile*>(oldToken + step);
-     auto* nestedMarker = reinterpret_cast<int volatile*>(oldMarker + step);
-     assert(*nestedSlot == oldMarker + step && *nestedMarker == 0x51);
+     // 运行中不缩栈。再翻一倍，指针按第二次搬迁后的位置核对。
+     map.base = oldBase + delta;
+     size_t midBytes = second.bytes();
+     uintptr_t midHi = second.hi;
+     asm volatile("" : "+r"(midBytes), "+r"(midHi) :: "memory");
+     runtime::Scheduler::growStack(midBytes, map);
+     asm volatile("" ::: "memory");
+     auto third = runtime::Scheduler::currentStack();
+     assert(third.bytes() == midBytes * 2);
+     uintptr_t step = third.hi - midHi;
+     auto* nestedSlot = reinterpret_cast<uintptr_t volatile*>(oldSlot + delta + step);
+     auto* nestedToken = reinterpret_cast<uint64_t volatile*>(oldToken + delta + step);
+     auto* nestedMarker = reinterpret_cast<int volatile*>(oldMarker + delta + step);
+     assert(*nestedSlot == oldMarker + delta + step && *nestedMarker == 0x51);
      assert(*nestedToken == oldMarker);
    });
-   auto back = runtime::Scheduler::currentStack();
-   assert(back.bytes() == runtime::Scheduler::stackMin);
-   assert(back.initial == runtime::Scheduler::stackMin);
+   bool released = false;
+   try { runtime::Scheduler::currentStack(); }
+   catch (const std::logic_error&) { released = true; }
+   assert(released);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
  stacked.join(grown);
@@ -248,21 +229,18 @@ int main() {
  runtime::Scheduler rooted(1);
  rooted.attach(stackHeap);
  auto stackRoot = rooted.submit([&] {
-   assert(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
-   runtime::Scheduler::callOnLanguage(96 * 1024, {}, [&] {
+   runtime::Scheduler::callGeneratedOnce([&] {
      void* slot = stackHeap.allocate(32);
      uint8_t bits = 0x1;
      runtime::StackMap map{reinterpret_cast<uintptr_t>(&slot), 1, &bits};
-     auto span = runtime::Scheduler::currentStack();
-     runtime::Scheduler::callOnLanguage(span.bytes() / 2, map, [&] {
-       runtime::Scheduler::systemCall([&] { stackHeap.collect(); });
-       assert(stackHeap.objects() == 1);
-       slot = nullptr;
-       runtime::Scheduler::systemCall([&] { stackHeap.collect(); });
-       assert(stackHeap.objects() == 0);
-     });
+     auto* frame = runtime::Scheduler::publishFrame(map);
+     runtime::Scheduler::systemCall([&] { stackHeap.collect(); });
+     assert(stackHeap.objects() == 1);
+     slot = nullptr;
+     runtime::Scheduler::systemCall([&] { stackHeap.collect(); });
+     assert(stackHeap.objects() == 0);
+     runtime::Scheduler::unpublishFrame(frame);
    });
-   assert(runtime::Scheduler::currentStack().bytes() == runtime::Scheduler::stackMin);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
  rooted.join(stackRoot);
@@ -278,18 +256,17 @@ int main() {
  survivor.collect(); replacement.collect();
  // 可移动栈上的显式根在登记之前即被拒绝。
  runtime::Scheduler stableRoots(1);
+ std::atomic<bool> rejected{false};
  auto rejectedRoot = stableRoots.submit([&] {
-   bool rejected = false;
-   runtime::Scheduler::callOnLanguage(128 * 1024, {}, [&] {
+   runtime::Scheduler::callGeneratedOnce([&] {
      void* local = nullptr;
      try { runtime::Heap::Root invalid(survivor, local); }
-     catch (const std::logic_error&) { rejected = true; }
+     catch (const std::logic_error&) { rejected.store(true); }
    });
-   assert(rejected);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
  stableRoots.join(rejectedRoot);
-
+ assert(rejected.load());
  {
    runtime::Scheduler scheduler(1);
    int result = 0;
@@ -319,7 +296,7 @@ int main() {
    runtime::Scheduler language(1);
    int value = 0;
    auto slept = language.submit([&] {
-     runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+     runtime::Scheduler::callGeneratedOnce([&] {
        value = 1;
        runtime::Scheduler::sleep(std::chrono::milliseconds(1));
        value = 2;
@@ -331,7 +308,7 @@ int main() {
    std::atomic<int> unwound{0};
    std::atomic<bool> entered{false};
    auto cancelled = language.submit([&] {
-     runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+     runtime::Scheduler::callGeneratedOnce([&] {
        struct Guard { std::atomic<int>& count; ~Guard() { ++count; } } guard{unwound};
        entered = true;
        runtime::Scheduler::sleep(std::chrono::hours(1));
@@ -346,7 +323,7 @@ int main() {
    int fds[2];
    assert(runtime_edges::edgeMakePipe(fds) == 0);
    auto reader = language.submit([&] {
-     runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+     runtime::Scheduler::callGeneratedOnce([&] {
        runtime::Scheduler::waitFd(fds[0], POLLIN, std::chrono::seconds(2));
      });
      char buf = 0;
@@ -365,7 +342,7 @@ int main() {
 
    std::atomic<int> phase{0};
    auto hog = language.submit([&] {
-     runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+     runtime::Scheduler::callGeneratedOnce([&] {
        phase = 1;
        while (phase.load() == 1) runtime::Scheduler::safepoint();
      });
