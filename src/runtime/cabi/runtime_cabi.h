@@ -1,3 +1,4 @@
+// ABI：二进制调用约定，规定参数传递、返回值和寄存器使用方式。
 // runtime_cabi.h：编译产物与运行时之间的稳定 C ABI 声明
 // 编译产物与运行时之间的稳定 C ABI。
 //
@@ -83,6 +84,7 @@ void cm_exit(int status) __attribute__((noreturn));
 void cm_stack_check(uint64_t frameBytes);
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits);
 
+// GC：垃圾回收，自动查找并释放不再使用的对象。
 // 发布一个帧：位图标记的字在 GC 时是精确根，栈增长时会被改写。
 // 返回的句柄交给 cm_frame_pop。nbits 为 0 时返回 NULL，cm_frame_pop(NULL) 是空操作。
 void* cm_frame_push(uintptr_t base, uint32_t nbits, const uint8_t* bits);
@@ -317,4 +319,4 @@ void cm_net_packet_free(int64_t packet);
 }
 #endif
 
-#endif // cminus_runtime_cabi_h
+#endif // 结束条件编译：cminus_runtime_cabi_h。

@@ -26,6 +26,6 @@ private:
 // 便捷函数：对一段内存计算摘要。
 std::string sha256Hex(const std::string& data);
 
-} // namespace build
+} // 结束 build 命名空间。
 
-#endif // build__Sha256_h
+#endif // 结束条件编译：build__Sha256_h。

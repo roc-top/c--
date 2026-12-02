@@ -1,4 +1,5 @@
 // Data.h：数据段与帧位图的声明
+// IR：中间表示，即编译器在源码与机器指令之间使用的指令形式。
 // 把 IR 模块的数据项与帧位图放进目标文件的数据节。各架构的代码生成共用。
 #ifndef backend_Data_h
 #define backend_Data_h
@@ -22,4 +23,4 @@ void placeData(obj::Object& out, const ir::Module& module, const std::vector<Fra
 
 } // 结束 backend 命名空间
 
-#endif // backend_Data_h
+#endif // 结束条件编译：backend_Data_h。

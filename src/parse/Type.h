@@ -85,4 +85,4 @@ ObjectDeclaration* fieldOwner(Parser* p, const Type& objectType, const std::stri
 ObjectDeclaration* methodOwner(Parser* p, const Type& objectType, const std::string& member);
 bool canAccessMember(Parser* p, BlockExprNode* from, ObjectDeclaration* owner, Access access);
 
-#endif // parse__Type_h
+#endif // 结束条件编译：parse__Type_h。

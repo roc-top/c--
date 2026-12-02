@@ -58,7 +58,7 @@ std::string hostArchName() {
 #endif
 }
 
-} // namespace
+} // 结束匿名命名空间。
 
 } // 结束匿名命名空间，以下为对外接口
 

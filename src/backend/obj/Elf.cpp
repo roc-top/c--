@@ -33,7 +33,7 @@ const uint64_t SHF_ALLOC = 2;
 const uint64_t SHF_EXECINSTR = 4;
 const uint64_t SHF_INFO_LINK = 0x40;
 
-// x86-64
+// 使用 x86-64 处理器架构的机器类型编号。
 const uint32_t R_X86_64_64 = 1;
 const uint32_t R_X86_64_PC32 = 2;
 const uint32_t R_X86_64_PLT32 = 4;

@@ -16,7 +16,7 @@ enum class Emit {
 
 struct Options {
     Emit emit = Emit::None;
-    std::string output;            // -o
+    std::string output;            // 输出文件路径，对应命令行的 -o 参数。
     std::string exeDir;            // 编译器自身所在目录
     std::string target;            // 目标平台，如 macos-x64；为空时用宿主平台
     std::vector<std::string> links;  // 额外的链接输入(目标文件或静态库)，按顺序传给链接器
@@ -38,4 +38,4 @@ int compile(const Options& options);
 
 } // 结束 backend 命名空间
 
-#endif // backend_Driver_h
+#endif // 结束条件编译：backend_Driver_h。

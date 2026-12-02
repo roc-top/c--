@@ -44,4 +44,4 @@ public:
     }
 };
 
-#endif // lexer__Token_h
+#endif // 结束条件编译：lexer__Token_h。

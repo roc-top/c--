@@ -351,8 +351,8 @@ inline int openFileUtf8(const char* path, int flags, int mode = 0666) {
     return fd;
 }
 
-} // namespace platform
-} // namespace runtime
+} // 结束 platform 命名空间。
+} // 结束 runtime 命名空间。
 
 using runtime::platform::mprotect;
 using runtime::platform::poll;
@@ -425,9 +425,9 @@ inline ssize_t sendtoSocket(int fd, const void* buf, size_t len, int flags, cons
 inline ssize_t recvfromSocket(int fd, void* buf, size_t len, int flags, sockaddr* from, socklen_t* fromlen) {
     return ::recvfrom(fd, buf, len, flags, from, fromlen);
 }
-} // namespace platform
-} // namespace runtime
+} // 结束 platform 命名空间。
+} // 结束 runtime 命名空间。
 
 inline int cm_os_close(int fd) { return ::close(fd); }
 
-#endif // _WIN32
+#endif // 结束条件编译：_WIN32。

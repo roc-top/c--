@@ -1,8 +1,11 @@
+// IR：中间表示，即编译器在源码与机器指令之间使用的指令形式。
 // IR.h：中间表示（IR）的声明
 // 后端中间表示：基本块 + 虚拟寄存器的三地址码。
 //
 // 设计要点：
+// SSA：静态单赋值形式，每个中间变量只赋值一次。
 //  1. 虚拟寄存器可以被多次赋值（不是 SSA），局部变量直接映射为虚拟寄存器。
+// GC：垃圾回收，自动查找并释放不再使用的对象。
 //  2. 每个虚拟寄存器带值类别：Int(非引用 64 位)、F32、F64、Ref(GC 引用)。
 //     帧映射据此标记引用槽，见 design/frame-layout.md。
 //  3. 窄整数在寄存器里按符号或零扩展保存；产生窄结果的运算之后显式插入 Ext。
@@ -62,6 +65,7 @@ enum class ExtKind : uint8_t { S8, S16, S32, Z8, Z16, Z32 };
 const char* extName(ExtKind e);
 
 // 被调用者种类：语言函数遵守 frame-layout.md 的语言约定，
+// ABI：二进制调用约定，规定参数传递、返回值和寄存器使用方式。
 // 运行时/外部函数遵守目标平台 C ABI。
 enum class CallKind : uint8_t { Language, Runtime };
 
@@ -149,4 +153,4 @@ std::string verify(const Module& m);
 } // 结束 ir 命名空间
 } // 结束 backend 命名空间
 
-#endif // backend_ir_IR_h
+#endif // 结束条件编译：backend_ir_IR_h。

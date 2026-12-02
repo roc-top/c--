@@ -106,4 +106,4 @@ enum class TokEnum {
 
 const char* tokenName(TokEnum t);
 
-#endif // lexer__TokEnum_h
+#endif // 结束条件编译：lexer__TokEnum_h。

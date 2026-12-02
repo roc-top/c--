@@ -25,6 +25,7 @@ static Token* typeToken(TokEnum kind, const char* text) {
 }
 
 // 编译器内建函数：print/println 在任何文件里都可用；__ 开头的内部函数直接对应运行时
+// ABI：二进制调用约定，规定参数传递、返回值和寄存器使用方式。
 // 的 C ABI 入口，只允许标准库调用(语义分析检查)，标准库在它们之上构建 IO 接口。
 static void registerBuiltins(Parser* p) {
     const char* names[] = {"println", "print"};

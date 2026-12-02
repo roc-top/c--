@@ -23,4 +23,4 @@ public:
 };
 
 
-#endif //exception__ParseException_h
+#endif // 结束条件编译：exception__ParseException_h。

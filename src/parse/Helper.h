@@ -27,11 +27,12 @@ public:
     static void debug();
     static void printJsonAst();
     static void semanticAnalysis();
+    // AST：抽象语法树，用树形结构表示源码中的语句和表达式。
     // 语义分析通过后，把类型与符号绑定写回 AST，供后端使用。
     static void annotate();
 };
 
-#endif // parse__Helper_h
+#endif // 结束条件编译：parse__Helper_h。
 
 
 

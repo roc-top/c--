@@ -371,4 +371,4 @@ private:
 
 } // runtime 命名空间结束
 
-#endif // runtime_EventPoller_h
+#endif // 结束条件编译：runtime_EventPoller_h。

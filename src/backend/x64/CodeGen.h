@@ -1,4 +1,5 @@
 // CodeGen.h：x86-64 代码生成的声明
+// IR：中间表示，即编译器在源码与机器指令之间使用的指令形式。
 // x86-64 代码生成：IR -> 机器码 + 帧描述位图 + 数据节。
 #ifndef backend_x64_CodeGen_h
 #define backend_x64_CodeGen_h
@@ -16,4 +17,4 @@ obj::Object generate(const ir::Module& module, const obj::Target& target);
 } // 结束 x64 命名空间
 } // 结束 backend 命名空间
 
-#endif // backend_x64_CodeGen_h
+#endif // 结束条件编译：backend_x64_CodeGen_h。

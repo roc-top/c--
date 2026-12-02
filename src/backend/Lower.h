@@ -1,3 +1,5 @@
+// IR：中间表示，即编译器在源码与机器指令之间使用的指令形式。
+// AST：抽象语法树，用树形结构表示源码中的语句和表达式。
 // Lower.h：AST 到 IR 降低的声明
 // 把带标注的 AST(Helper::pkg)降级为后端 IR。
 #ifndef backend_Lower_h
@@ -25,4 +27,4 @@ ir::Module lowerProgram();
 
 } // 结束 backend 命名空间
 
-#endif // backend_Lower_h
+#endif // 结束条件编译：backend_Lower_h。

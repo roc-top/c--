@@ -894,7 +894,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     return 0;
 }
 
-} // namespace
+} // 结束匿名命名空间。
 
 ProjectConfig loadProjectConfig(const std::string& root, bool isPackage, const std::string& configFile) {
     ProjectConfig cfg;
@@ -1057,6 +1057,6 @@ void prepareDirectCompile(const std::string& entryFile, std::map<std::string, st
     }
 }
 
-#endif // _WIN32
+#endif // 结束条件编译：_WIN32。
 
-} // namespace build
+} // 结束 build 命名空间。

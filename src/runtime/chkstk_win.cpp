@@ -1,5 +1,5 @@
-// Keep the toolchain's Win64 stack probe (__chkstk_ms).
-// Language stack spans are fully committed and checked before entering a large
-// frame, so probing their pages is safe. Native g0 stacks, however, rely on the
-// probe to touch each guard page and commit more stack. Replacing it with a
-// no-op skips those guards and breaks Windows exception unwinding.
+// 保留工具链提供的 Win64 栈探测函数 __chkstk_ms，用它逐页检查即将使用的栈内存。
+// 语言任务使用的栈区域会提前提交物理内存，并在进入需要较大栈空间的函数前检查容量，
+// 因此逐页访问这些内存是安全的。原生 g0 栈（工作线程用于执行系统代码的栈）则依赖
+// 栈探测逐个触碰保护页，让 Windows 按需提交更多栈内存。如果把探测函数替换成
+// 什么也不做的空函数，就会跳过保护页，导致 Windows 无法正确沿调用链处理异常。

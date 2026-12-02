@@ -186,6 +186,7 @@ private:
     }
 
     void divide(const ir::Inst& in) {
+        // IR：中间表示，即编译器在源码与机器指令之间使用的指令形式。
         // 硬件除零得 0，INT64_MIN / -1 回绕，都与 IR 语义一致；余数需要单独处理除零。
         ld(T0, in.a);
         ld(T1, in.b);
@@ -195,7 +196,7 @@ private:
             default: {
                 bool isSigned = in.op == Op::SRem;
                 if (isSigned) a_.sdivRR(T2, T0, T1); else a_.udivRR(T2, T0, T1);
-                a_.msubRRR(T2, T2, T1, T0);    // a - (a/b)*b
+                a_.msubRRR(T2, T2, T1, T0);    // 用“被除数减去商乘以除数”计算余数，即 a - (a/b)*b。
                 a_.cmpImm(T1, 0);
                 a_.csel(T2, XZR, T2, EQ);      // 除数为 0 时余数为 0
                 st(in.dst, T2);

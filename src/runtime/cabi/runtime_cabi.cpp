@@ -1,3 +1,4 @@
+// ABI：二进制调用约定，规定参数传递、返回值和寄存器使用方式。
 // runtime_cabi.cpp：C ABI 的实现，供生成的机器码调用
 // 把 Runtime.h 的 C++ 接口包装成 runtime_cabi.h 中的稳定 C ABI。
 //
@@ -889,6 +890,7 @@ void copyElements(char* dst, const char* src, uint64_t elemSize, uint64_t count,
 
 // ---------------------------------------------------------------------------
 // 根槽位池：替代每次数组操作新建的 Heap::Root / RootedSlots。
+// GC：垃圾回收，自动查找并释放不再使用的对象。
 // 每个槽位是 GC 可见的原生内存，占用与释放只用原子位图，不分配、不取堆锁；
 // 写入走 Heap::store，因此标记期间的写屏障与 Heap::Root 的语义一致。
 // 槽位位于永不释放的块中，与线程无关：操作即使挂起并迁移到其他工作线程，
@@ -2368,6 +2370,7 @@ uint32_t cm_str_at(const uint8_t* data, int64_t length, int64_t index) {
 }
 
 // ---------------------------------------------------------------------------
+// NFC：Unicode 规范合成，把等价的字符序列整理成统一形式。
 // @std.text：UTF-8 校验/解码与 NFC 规范化
 // ---------------------------------------------------------------------------
 
@@ -3234,6 +3237,7 @@ bool snapshotBytes(void* array, std::string& out) {
 }
 
 // 方向锁：同一时间只有一个协程在该方向做系统调用。
+// CAS：原子比较并交换，只有旧值符合预期时才写入新值。
 // 无竞争路径通过 state (0 空闲, 1 独享无等待者, 2 有等待者) 在语言栈上一次 CAS 完成，无需切换系统栈。
 struct DirLock {
     std::atomic<uint32_t> state{0};
@@ -3552,6 +3556,7 @@ void releaseDir(DirLock& d) {
     });
 }
 
+// RAII：利用对象生命周期管理资源，离开作用域时自动释放。
 // RAII 持有方向锁。
 class DirHold {
 public:
@@ -3953,7 +3958,7 @@ bool fillOsRandom(unsigned char* buf, size_t len) {
     return true;
 #endif
 }
-} // namespace
+} // 结束匿名命名空间。
 
 void* cm_random_bytes(int64_t n) {
     if (n < 0) {

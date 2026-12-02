@@ -18,7 +18,7 @@ const uint32_t K[64] = {
 
 inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
-} // namespace
+} // 结束匿名命名空间。
 
 Sha256::Sha256() {
     const uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -103,4 +103,4 @@ std::string sha256Hex(const std::string& data) {
     return h.finish();
 }
 
-} // namespace build
+} // 结束 build 命名空间。

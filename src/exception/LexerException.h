@@ -45,4 +45,4 @@ public:
 };
 
 
-#endif //exception__LexException_h
+#endif // 结束条件编译：exception__LexException_h。

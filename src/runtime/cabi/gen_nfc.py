@@ -3,7 +3,7 @@
 
 数据来自 Python 的 unicodedata(版本写在输出文件头)。重新生成:
   python3 src/runtime/cabi/gen_nfc.py > src/runtime/cabi/unicode_nfc_data.inc
-Hangul 音节由算法处理，不在表里。
+韩文音节（Hangul）由算法直接分解和合成，因此不需要逐个写入数据表。
 """
 import sys
 import unicodedata as ud
@@ -29,9 +29,9 @@ for cp in range(0x110000):
     else:
         ccc_ranges.append([cp, cp, c])
 
-decomps = []   # (cp, offset, length)
+decomps = []   # 每项记录原字符码点、分解结果在 pool 中的起始位置、分解后的码点数量。
 pool = []
-pairs = []     # (first, second, composite)
+pairs = []     # 每项记录两个待合成的码点，以及合成后的单个字符码点。
 for cp in range(0x110000):
     if cp in HANGUL or 0xD800 <= cp <= 0xDFFF:
         continue

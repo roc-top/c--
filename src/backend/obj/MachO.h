@@ -17,4 +17,4 @@ std::vector<uint8_t> writeMachO(const Object& object, Arch arch);
 } // 结束 obj 命名空间
 } // 结束 backend 命名空间
 
-#endif // backend_obj_MachO_h
+#endif // 结束条件编译：backend_obj_MachO_h。

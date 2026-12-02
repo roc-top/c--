@@ -53,4 +53,4 @@ private:
     Utf8Char consumeUtf8();
 };
 
-#endif // lexer__Lexer_h
+#endif // 结束条件编译：lexer__Lexer_h。

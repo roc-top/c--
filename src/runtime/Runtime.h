@@ -478,6 +478,7 @@ private:
     Span* classes_[kClasses] = {};
     Phase phase_ = Phase::Idle;
     uint8_t markColor_ = 0;
+    // GC：垃圾回收，自动查找并释放不再使用的对象。
     // 堆目标的下限（对应 Go 的 4MB 最小堆）。过小会让每几十个请求就触发一轮完整 GC，固定开销占满。
     enum : size_t { kMinHeapTarget = 4u * 1024u * 1024u };
     size_t accounted_ = 0, liveBytes_ = 0, allocatedSince_ = 0, targetBytes_ = size_t(kMinHeapTarget);
@@ -1728,8 +1729,8 @@ struct HostBlock;
 inline void rememberOsStackBounds(StackThread& thread) {
     if (!thread.osStackBase)
         runtime::platform::tibStackBounds(&thread.osStackBase, &thread.osStackLimit, &thread.osStackDealloc);
-    // Windows commits more g0 pages as the guard moves. A cached initial
-    // StackLimit becomes stale; restoring it makes SEH reject valid frames.
+    // Windows 会随着保护页的位置移动，为 g0 系统栈提交更多内存。最初缓存的
+    // StackLimit（栈边界）随后就会过时；恢复旧边界会让结构化异常处理机制 SEH 错误地拒绝有效栈帧。
     MEMORY_BASIC_INFORMATION region{};
     if (thread.osStackBase && VirtualQuery(static_cast<char*>(thread.osStackBase) - 1,
                                           &region, sizeof(region)) &&
@@ -2457,6 +2458,7 @@ public:
     static void suspend(Action action);
     static void checkpoint() { safepoint(); }
     static void safepoint();
+    // ABI：二进制调用约定，规定参数传递、返回值和寄存器使用方式。
     // 不抛异常的挂起/安全点，供 C ABI 在很小的语言栈上使用：取消展开在系统栈上被吞掉，
     // 以返回值报告，避免在只剩几百字节的语言栈上启动 C++ 异常。
     // 返回 true 表示正常恢复，false 表示任务已被取消(或等待本身失败)。
@@ -3509,8 +3511,8 @@ private:
                 return static_cast<uintptr_t>(static_cast<std::intptr_t>(addr) + delta);
             };
 #if defined(_WIN32) && defined(__x86_64__)
-            // Win64 frame registers may point inside a frame. Unwind metadata,
-            // rather than [RBP], identifies the actual saved RBP slots.
+            // Win64 的帧寄存器可能指向栈帧内部，不能直接把它当作栈帧起点。需要读取异常展开元数据，
+            // 才能找到真正保存旧 RBP 的槽位；仅访问 RBP 指向的内存无法可靠定位。
             CONTEXT context = thread->growContext;
             while (context.Rsp >= sp && context.Rsp < old->hi) {
                 DWORD64 imageBase = 0;
@@ -3531,8 +3533,8 @@ private:
                                     &adjusted, sizeof(adjusted));
                     }
                 } else {
-                    // Generated language frames use the explicit RBP chain,
-                    // and currently do not publish Windows unwind metadata.
+                    // 编译器生成的语言栈帧使用明确的 RBP 链：每个栈帧记录上一层栈帧的位置，便于沿调用链查找。
+                    // 这些栈帧目前没有向 Windows 登记异常展开元数据，因此需要按语言自身的栈帧约定处理。
                     uintptr_t fp = context.Rbp;
                     if (fp >= context.Rsp && fp + 2 * sizeof(uintptr_t) <= old->hi &&
                         fp >= sp && inOld(*reinterpret_cast<uintptr_t*>(fp)) &&
@@ -3797,8 +3799,8 @@ private:
     static uintptr_t fabricateEntry(uintptr_t hi, void (*entry)()) {
         hi &= ~uintptr_t(15);
 #if defined(__x86_64__) && defined(_WIN32)
-        hi -= 272; // 160 XMM + 64 GPR + 8 return + 32 home + 8 alignment bytes.
-        // Leave the entry RSP at original hi - 40 (return + 32-byte home area).
+        hi -= 272; // 空间按字节计算：XMM 向量寄存器占 160，通用寄存器占 64，返回地址占 8，调用预留区占 32，对齐填充占 8。
+        // 入口栈指针 RSP 放在原始栈顶 hi 下方 40 字节处，为返回地址和 32 字节调用预留区留出位置。
         auto* slot = reinterpret_cast<uintptr_t*>(hi);
         for (int i = 0; i < 28; ++i) slot[i] = 0;
         slot[28] = reinterpret_cast<uintptr_t>(entry);
@@ -4609,7 +4611,7 @@ private:
     };
 #if defined(_WIN32)
     __attribute__((noinline)) static void prepareSystemStack() {
-        // Commit exception-dispatch headroom before publishing g0 bounds.
+        // 先为异常分发过程提交足够的备用栈内存，再公布 g0 系统栈的边界，确保异常处理时也有可用空间。
         volatile unsigned char headroom[64 * 1024];
         for (size_t i = 0; i < sizeof(headroom); i += 4096) headroom[i] = 0;
         asm volatile("" :: "m"(headroom) : "memory");

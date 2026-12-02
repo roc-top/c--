@@ -287,7 +287,7 @@ void writeValue(std::string& out, const JsonValue& v, int depth) {
     }
 }
 
-} // namespace
+} // 结束匿名命名空间。
 
 JsonValue parseJson(const std::string& text) {
     Parser parser(text);
@@ -301,4 +301,4 @@ std::string writeJson(const JsonValue& value) {
     return out;
 }
 
-} // namespace build
+} // 结束 build 命名空间。

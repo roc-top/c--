@@ -38,7 +38,7 @@ struct PackageInfo {
     std::string version;         // path 依赖为空
     std::string source;          // 来源目录的绝对路径
     std::string sha256;          // 源码快照摘要
-    std::string snapshotDir;     // .cminus/packages/<name>/<sha256>
+    std::string snapshotDir;     // 依赖包快照目录：.cminus/packages/<name>/<sha256>，按包名和内容摘要区分不同快照。
 };
 
 // 每个目标的依赖闭包：包名 -> 包信息。
@@ -73,6 +73,6 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
 void prepareDirectCompile(const std::string& entryFile, std::map<std::string, std::string>& packageRoots,
                           std::string& projectRoot);
 
-} // namespace build
+} // 结束 build 命名空间。
 
-#endif // build__Project_h
+#endif // 结束条件编译：build__Project_h。

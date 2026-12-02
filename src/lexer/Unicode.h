@@ -120,4 +120,4 @@ inline std::string encodeUtf8(std::uint32_t cp) {
     return utf8;
 }
 
-#endif // lexer__Unicode_h
+#endif // 结束条件编译：lexer__Unicode_h。
