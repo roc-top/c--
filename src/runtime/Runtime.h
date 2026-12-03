@@ -41,11 +41,18 @@
 
 #include "EventPoller.h"
 
+// ARM64 栈桥接中的 blr 对编译器不可见，调用点需显式声明 LR 和 SIMD clobber。
 // 线程局部状态通过不透明的访问器读取。任务可能在任一挂起点之后
 // 在另一个 OS 线程上恢复，因此编译器不得复用调用前算出的线程局部地址。
 // noinline 加上汇编屏障，使每次调用都重新读取。
 #define CM_OPAQUE_TLS __attribute__((noinline))
 #define CM_TLS_FENCE() asm volatile("" ::: "memory")
+// Linux AAPCS64 的 x18 可被普通 C++ 调用改写；Apple/Windows 保留它。
+#if defined(__aarch64__) && defined(__linux__)
+#define CM_ARM64_PLATFORM_CLOBBER "x18",
+#else
+#define CM_ARM64_PLATFORM_CLOBBER
+#endif
 
 namespace runtime {
 
@@ -1895,7 +1902,13 @@ extern "C" StackThread* runtime_current_stack_thread() {
     "movq %%rax, %%gs:0x1478\n"
 #endif
 
+// POSIX 栈搬迁须向调用方暴露 clobber。Win64 的 RtlCaptureContext
+// 具有 returns_twice 语义，GCC 禁止强制内联，保持原有调用方式。
+#if defined(_WIN32)
 inline bool stackSwitchGrow() {
+#else
+__attribute__((always_inline)) inline bool stackSwitchGrow() {
+#endif
     StackThread* thread = &stackThread();
     void (*fn)(StackThread*) = runtime_stack_grow;
 #if defined(__x86_64__) && defined(_WIN32)
@@ -2001,7 +2014,11 @@ inline bool stackSwitchGrow() {
         : [thread] "m"(thread), [fn] "m"(fn)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
-          "x24", "x25", "x26", "x27", "x28", "memory", "cc");
+          "x24", "x25", "x26", "x27", "x28", CM_ARM64_PLATFORM_CLOBBER "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
     useLanguageStackBounds(*thread);
 #else
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
@@ -2133,7 +2150,11 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         :
         : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", CM_ARM64_PLATFORM_CLOBBER "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
     useSystemStackBounds(*thread);
 #else
     (void)sp; (void)fn; (void)arg;
@@ -2245,6 +2266,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     asm volatile(
         "ldr x19, %[thread]\n"
         "ldr x20, %[fn]\n"
+        "ldr x21, %[getter]\n"
         "ldr x0, %[arg]\n"
         "mov x2, sp\n"
         "str x2, [x19, #56]\n"
@@ -2253,8 +2275,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
         "blr x20\n"
-        "ldr x2, %[getter]\n"
-        "blr x2\n"
+        "blr x21\n"
         "mov x19, x0\n"
         "ldr x2, [x19, #56]\n"
         "mov sp, x2\n"
@@ -2270,7 +2291,11 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         :
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", CM_ARM64_PLATFORM_CLOBBER "x30",
+          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
 #else
     thread->onLanguage = 1;
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
@@ -2379,6 +2404,39 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "popq %rbp\n\t"
         "ret\n\t");
 }
+#elif defined(__aarch64__) && defined(__linux__)
+// 使用文件级汇编，确保 GCC/Clang 都不会插入序言；弱符号允许多个翻译单元包含此头。
+void stackSwap(uintptr_t* save, uintptr_t dest) __asm__("cm_stack_swap_arm64");
+__asm__(".text\n"
+        ".balign 16\n"
+        ".weak cm_stack_swap_arm64\n"
+        ".type cm_stack_swap_arm64, %function\n"
+        "cm_stack_swap_arm64:\n"
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "ret\n\t"
+        ".size cm_stack_swap_arm64, .-cm_stack_swap_arm64\n");
 #elif defined(__aarch64__)
 __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
     __asm__ __volatile__(
@@ -3028,7 +3086,9 @@ public:
     // 每个已发布的帧映射以及 map 本身都会被改写。只有被标记为指针、
     // 且其值位于旧栈范围内的字才会移动。
     // 保存的帧指针是已知的槽位。
-    static bool growStack(size_t frameBytes, StackMap map = {}) {
+    // AAPCS64 间接传递较大的 StackMap；普通调用可能缓存旧栈参数区地址。
+    // 内联使搬迁桥接的 clobber 对调用方可见，避免复用旧参数区。
+    __attribute__((always_inline)) static inline bool growStack(size_t frameBytes, StackMap map = {}) {
         StackThread& thread = stackThread();
         if (!thread.stack || !thread.systemSp || !thread.grow || !thread.onLanguage)
             return false;

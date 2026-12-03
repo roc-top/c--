@@ -172,7 +172,8 @@ int main() {
      // back onto the relocated slot after rbp is adjusted.
      volatile Locals locals{};
      locals.marker = 0x51;
-     uint8_t bits = 0x2;
+     // 映射位图必须跨两次搬迁保持有效，生成代码同样将其放在只读静态区。
+     static const uint8_t bits = 0x2;
      uintptr_t oldBase, oldMarker, oldSlot, oldToken;
      const uint8_t* bitp;
      asm volatile("" : "=r"(oldBase) : "0"(reinterpret_cast<uintptr_t>(const_cast<Locals*>(&locals))) : "memory");

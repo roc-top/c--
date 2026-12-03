@@ -6,13 +6,17 @@
 using Clock=std::chrono::steady_clock;
 __attribute__((noinline)) double probe(){
  volatile unsigned char bytes[768*1024];
- for(size_t i=0;i<sizeof(bytes);i+=4096)bytes[i]=static_cast<unsigned char>(i/4096);
+ // 原生编译器可能缓存数组地址；跨栈搬迁保留的指针必须显式登记。
+ volatile unsigned char* volatile data = bytes;
+ const uint8_t pointerBits = 1;
+ runtime::StackMap map{reinterpret_cast<uintptr_t>(&data), 1, &pointerBits};
+ for(size_t i=0;i<sizeof(bytes);i+=4096)data[i]=static_cast<unsigned char>(i/4096);
  auto before=runtime::Scheduler::currentStack();
  if(before.bytes()<1024*1024)throw std::runtime_error("expected at least 1MiB initial block");
  if(before.bytes()==runtime::Scheduler::stackMax)return 0;
- auto start=Clock::now();runtime::Scheduler::growStack(before.bytes());auto end=Clock::now();
+ auto start=Clock::now();runtime::Scheduler::growStack(before.bytes(), map);auto end=Clock::now();
  if(runtime::Scheduler::currentStack().bytes()!=runtime::Scheduler::stackMax)throw std::runtime_error("expected 2MiB grown block");
- for(size_t i=0;i<sizeof(bytes);i+=4096)if(bytes[i]!=static_cast<unsigned char>(i/4096))throw std::runtime_error("stack data corrupted");
+ for(size_t i=0;i<sizeof(bytes);i+=4096)if(data[i]!=static_cast<unsigned char>(i/4096))throw std::runtime_error("stack data corrupted");
  asm volatile(""::"m"(bytes):"memory");
  return std::chrono::duration<double,std::micro>(end-start).count();
 }
