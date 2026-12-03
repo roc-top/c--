@@ -1,0 +1,15 @@
+import @std.time;
+void leaf() {
+    defer println("leaf cleanup");
+    sleep(1);
+    println("unreachable");
+}
+void middle() {
+    defer println("middle cleanup");
+    await leaf();
+}
+int main() {
+    defer println("main cleanup");
+    await middle();
+    return 0;
+}

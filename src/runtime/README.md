@@ -1,244 +1,225 @@
-# Runtime implementation status
+# 运行时实现进展
 
-Runtime.h provides an independently usable C++14 foundation. Build the regression
-check with `c++ -std=c++14 -pthread test/runtime_test.cpp`.
-Locate runtime bottlenecks with `test/bench_runtime.sh`.
+运行时是程序执行时所依赖的基础设施，负责分配内存、回收不用的对象、调度协程，以及等待输入输出。本目录的 `Runtime.h` 提供可独立使用的 C++14 基础实现。
 
-Heap provides zeroed, nonmoving allocations, explicit exact root slots,
-type-directed scanners, interior-pointer lookup, incremental marking, and an
-old/new-reference barrier. Small objects come from size-class spans and a
-freelist; the block that contains a pointer is found through a page table.
-All managed slot reads and writes must use load/store;
-root slots must outlive their guards. Scanners must not allocate or mutate heap
-metadata. Mark and sweep run in separate phases and allocation assists marking.
-Idle load is an atomic read. An idle store announces itself with one
-seq_cst exchange on a per-thread flag, then publishes the pointer with a
-plain atomic store. A collection sets a gate and waits until those flags
-are clear before scanning. The collector drops the heap lock between mark and sweep batches. A wide gray
-set is marked by several threads; a single chain stays on one thread. Allocation
-waits for that parallel phase so the page map is not mutated underneath it.
-Sweep assist counts slots visited, and a span with no live objects is unmapped
-after the cycle.
+构建运行时回归测试：
 
-Scheduler runs host continuations on the system stack. The coroutine's own
-stack starts at 2KB with a 928-byte guard at the low end and a protected page
-below it, the same shape as Go's _StackMin and stackGuard. Language frames
-enter that stack through callOnLanguage with their frame size and a stack map.
-A prologue that would cross the guard copies the used suffix onto a block
-twice as large, up to 2MiB. Every published frame is rewritten: a stack map
-lists which words are pointers, and only those words move, and only when the
-value lies inside the copied suffix. An integer is left unchanged. Saved frame
-pointers are adjusted from the frame chain. When the used portion is under a
-quarter of the block, the next check copies onto a smaller block, and an idle
-stack returns to 2KB. systemCall runs a runtime or library call on the system
-stack while the language maps stay published. Collection reads those maps and
-treats the marked words as roots. Each P has its own
-mutex, local run queue, and lock-free inbox. A worker of another scheduler is
-not treated as a local P. Host submissions follow a worker that is already polling, and fall back to
-round-robin when every machine is parked. Task blocks come from a slab freelist.
-Completing a task does not take the live-list mutex; the next submit unlinks it.
-Idle Ps steal about half of another queue, and every 61 scheduling ticks a P
-checks the global queue. A machine with an empty queue spins briefly before
-parking, so a short task does not pay for a thread wakeup. Action::Ready is
-queued behind existing local work. enterNative drops the P and keeps a spare M
-parked; the spare is woken only when a queue already has work. leaveNative
-acquires a P again before the continuation finishes. stop() requeues sleepers
-before any worker is allowed to exit. Continuations must return promptly and
-must not call join/stop on their scheduler.
+```sh
+c++ -std=c++14 -pthread test/runtime_test.cpp
+```
 
-Heap collection is phased: mark, then batched sweep. Allocation during marking
-is born live and performs a bounded assist. CMINUS_GC_GROWTH (default 100) is
-the heap growth percent; CMINUS_GC_BUDGET is a soft byte budget that triggers
-collection without failing the allocation. stats() reports live bytes, target,
-scan, barrier, assist and sweep backlog. P barrier buffers registered through
-attach() are flushed before marking finishes.
+这条命令编译测试程序；编译成功后还需要运行生成的可执行文件。定位性能瓶颈可使用 `test/bench_runtime.sh`。
 
-Still required for design conformance: native callbacks that re-enter through a P.
-Asynchronous machine-code preemption is not planned; see the preemption note below. No language syntax is wired to these APIs yet.
+> 本文同时保留了基础实现说明和后续改进记录，部分段落描述的是不同阶段的状态。例如，语言栈执行从串行改为并行，任务容量从直接拒绝改为排队准入，取消控制也从异常展开改为返回状态。阅读时应结合后面的更新，不能把早期限制全部当作当前限制。各项测试结果是原记录中的验证情况，不代表本次文档修改重新执行了测试。
 
-Event-driven I/O: pollerLoop waits on an EventPoller (kqueue on Apple, epoll on
-Linux) that is synced to the live wait set, so an idle waiter costs no polling
-wakeups. The Linux epoll branch has not been compiled or run on this host; the
-kqueue branch passes sched_event_waiters.
+## 先认识几个术语
 
-P barrier buffers: each P's buffer is guarded by its own mutex and bound to the
-worker thread before it runs a task. While marking, a store that holds a shared
-lease records old and new referents there without taking the heap lock, and a
-full buffer drains under the heap lock. Unbound threads keep the heap-lock path.
-Verified by gc_barrier_buffer, gc_p_buffer and runtime_test.
+- **堆（Heap）**：保存动态创建对象的内存区域。
+- **GC（垃圾回收）**：从仍在使用的引用出发，找出存活对象，再回收其他对象。
+- **根（root）与根槽位**：GC 查找对象的起点，以及存放这些引用的具体位置。
+- **G、M、P**：G 是协程任务；M 是执行任务的操作系统线程；P 是运行任务所需的调度资源。M 获得 P 后才能按调度规则执行任务。
+- **语言栈与系统栈**：语言栈保存 c-- 函数的调用现场，可以搬迁；系统栈用于执行宿主 C++ 和系统调用。`g0` 指运行时代码使用的系统栈上下文。
+- **续体（continuation）**：描述“下一步继续做什么”的回调或状态。
+- **安全点（safepoint）**：运行时能检查取消、调度或 GC 请求的位置。
+- **RAII**：C++ 根据对象生命周期自动清理资源的机制，例如离开作用域时释放锁。
 
-Loop and entry preemption is cooperative: the compiler emits cm_safepoint at each
-loop head and cm_stack_check at each function entry, and both honor the monitor's
-preemption request. The preempt_loop e2e program (single P) spins a call-free loop
-until another task runs.
+## 堆内存和垃圾回收
 
-Migration: a task that parks may resume on any M. Thread-local state is read
-through noinline accessors with an asm fence, so no caller reuses a TLS address
-across a call. Every host-side frame that spans a park re-reads its thread and
-machine afterwards: parkHere, runThunk, stackCheckLanguage, hostTrampoline and the
-callOnSystem assembly, which reloads its StackThread after the system call. The
-M binding of parked tasks is removed. Verified by sched_migration (tasks sleep
-repeatedly, checking task identity, stack, heap allocation, nested language calls
-and exceptions across resumes, and requiring at least one thread change) and by
-the full ctest suite. Before the trampoline fix, the same change crashed in
-finishTask.
+### 对象分配与引用访问
 
-Stop-the-world: collection waits only for G's that run language code. A G blocked
-in blockingCall drops its leases, and a parked G has dropped them at park time, so
-neither delays collection. A running G parks its lease at its next safepoint.
-gc_per_g_parking checks both the blocked and parked cases and a spinning G that
-reaches safepoints.
+`Heap` 分配的内存会清零，堆对象本身不会搬迁。它支持精确登记根槽位、按类型扫描引用，以及根据对象内部地址找到所属对象。这里“精确”表示明确知道哪些位置是指针，不把恰好长得像地址的整数当成指针。
 
-Preemption decision: preemption stays cooperative. Asynchronous machine-code
-preemption is not implemented. The design allows it only at compiler-certified
-intervals, and the compiler does not emit those. Limits of the chosen scheme: a
-G that spins inside native or FFI code never reaches a safepoint and cannot be
-preempted, and straight-line code between safepoints runs to completion before
-the request is honored.
+小对象按大小类别从内存块（span）分配，空闲位置由空闲链表管理。页表记录地址与内存块之间的对应关系，因此可以从一个指针快速找到包含它的块。
 
-The runtime is exported as the CMake interface target `cminus_runtime`.
-The separate test project includes `runtime_test` in CTest and `check`.
-`Action::Await` registers a completion waiter without blocking an M; dependencies
-must belong to the same scheduler. Cyclic waits remain a caller error. Optional
-submit cleanup executes before completion publication, including cancellation and
-failure. Native cleanup callbacks cannot suspend. allocateInto publishes a new
-allocation to an already registered root atomically with respect to collection;
-prefer it over allocate followed by a separate store when collectors run on other
-threads. Repeated registration of one root slot is reference counted.
+所有受管理引用槽位都必须经由 `load`、`store` 读写。不能绕过这些入口直接修改引用，否则 GC 可能看不到变化。根槽位的存储空间必须比保护它的 guard 活得更久；扫描函数不能分配内存，也不能修改堆的管理信息。
 
-TaskGroup.h adds explicit structured groups with cancellation on first failure,
-cleanup-before-completion propagation, suspended group waits via poll(), host
-wait(), and serialized result commit. Result conversion must happen before commit
-and the commit callback must not throw. Groups are host-owned: their destructor
-cancels and joins children, and must never run on a scheduler worker. Descendant
-groups are not automatically attached; compiler integration remains outstanding.
-CleanupStack supports scope-depth unwinding, reverse defer order and preservation
-of secondary diagnostics. These are runtime APIs, not implemented language syntax.
+### 标记、屏障和清扫
 
-Atomic.h implements coroutine-owned set admission with target deduplication,
-all-or-nothing acquisition, and conflict-order fairness. Disjoint requests may
-proceed independently. release wakes only waiters registered with watch() whose
-targets overlap the released set. release finds those waiters from the
-targets it frees, rather than scanning every held target and every waiter.
-Compiler path revalidation and ordinary-access
-instrumentation are not yet implemented. It does not constitute language atomic
-support.
-Concurrent host stop() calls are serialized to prevent racing thread joins.
+GC 分为两个阶段：先标记仍然可达的对象，再分批清扫不可达对象。标记期间新分配的对象直接视为存活，分配操作还会协助做一小部分标记工作，避免回收工作全部积压给单独的线程。
 
-Stack/GC safety: a per-Heap recursive execution gate now serializes language
-stack calls, frame publication/removal, relocation, and heap scanning. Runtime
-calls and same-thread collections may re-enter it. This deliberately sacrifices
-parallel language-stack execution until per-G parking is verified;
-a language call must not wait for another language call while holding this gate.
-Host continuations remain on native stacks. Heap::Root requires stable native
-storage for both the slot and guard; movable-stack locations are rejected before
-registration. Use published StackMap frames for language references. Barrier
-buffer registration is idempotent and detach flushes pending marks before removal;
-scheduler destruction and switching heaps unregister old buffers. Attached heaps
-must outlive their scheduler, and attachment must occur while tasks are quiescent.
+引用屏障会记录修改前、修改后的引用，帮助 GC 在程序仍在修改对象关系时保持正确。空闲状态下，`load` 只需一次原子读取。空闲状态下的 `store` 先对每线程标志做一次 `seq_cst` 原子交换，再用普通原子存储发布指针。`seq_cst` 表示较强的全局顺序约束，目的是让回收线程可靠地观察到正在进行的写入。
 
-submitStackful/suspend provide a native-stack fallback for nested host calls.
-The body runs on a dedicated stable native thread and hands scheduling actions
-back to the ordinary scheduler. Await and sleep retain locals and resume at the
-suspension point. Cancellation wakes a suspended body and unwinds its RAII frames
-before task completion. Bodies must not swallow the private cancellation signal
-with catch(...), and must reach suspend/return for shutdown to complete.
-This fallback uses one OS thread per body, not migratable M:N language contexts.
-It is intended for bounded host integration, not millions of stackful tasks.
-No implicit scheduler worker TLS/P is available in the body; do not call language
-stack gateways or enterNative/leaveNative there. Explicit Heap::Root guards are
-required for managed native locals and captured arguments. Attach, movable stack
-metadata and compiler lowering remain separate from this native fallback.
+收集器设置一道入口门闩，等待这些线程标志清除后才扫描。标记和清扫都分批进行，各批之间释放堆锁。待扫描对象很多、分支较宽时，可以由多个线程并行标记；如果对象只形成一条引用链，则仍由一个线程推进。并行标记期间，分配要等待，避免页映射被同时修改。
 
-The execution gate is now owned by Heap (or an unattached Scheduler), so unrelated
-heaps do not serialize each other. A shared Heap still serializes language-stack
-execution and collection; per-G parking is covered by the Stop-the-world note above.
-Scheduler::blockingCall wraps an unmapped host operation with enterNative and
-leaveNative, including exception paths. It drops P so queued tasks can proceed.
-Mapped language frames are rejected at this gateway until they have a stable-root
-native boundary. Raw sleep/read/mutex calls are not intercepted; callers must use
-the gateway. Loop and entry safepoints are in place (see Loop and entry preemption).
+清扫协助量按访问过的槽位计算。一轮回收结束后，如果某个 span 已没有存活对象，就解除它的内存映射。
 
-Stackful bodies now expose checkpoint(): after a monotonic 2ms budget the body
-suspends with Ready and resumes on its retained native stack. A single-P compute
-loop with checkpoints therefore permits unrelated short tasks to run. sleep()
-uses the scheduler timer, rejecting negative durations; zero performs a checkpoint.
-These are cooperative entry points. The current frontend emits no executable
-loops, so it cannot yet insert checkpoints automatically. Arbitrary C++ loops,
-raw libc I/O, and mutex calls remain opaque. Per-G stop-the-world coordination
-and parallel mapped-language execution are still not implemented.
+### GC 参数与统计
 
-Atomic watch now rechecks admission while registering and immediately notifies
-outside the lock if the conflict disappeared. P handoff broadcasts to avoid
-notifying only another native-capacity waiter. Stackful resume drops P while
-waiting for its body thread; the gateway does not establish worker TLS in that
-thread. Stackful instances have a per-scheduler cap of 64 and reject excess
-submissions before creating a thread. This cap does not implement queued native
-capacity or guarantee progress for arbitrary mutually dependent blocking bodies.
-Same-Heap mapped language calls remain serialized pending per-G parking.
+- `CMINUS_GC_GROWTH`：堆增长百分比，默认值为 100。
+- `CMINUS_GC_BUDGET`：软性的字节预算。达到预算会触发回收，不会仅因达到此值就让分配失败。
+- `stats()`：报告存活字节数、目标大小、扫描量、屏障开销、协助工作量，以及尚未完成的清扫工作。
 
-Mapped language calls now share an ExecutionGate read lease, permitting same-Heap
-parallel execution. Heap runtime boundaries and GC request an exclusive lease;
-a thread temporarily parks its own read leases on upgrade and restores them on
-return. Frame publish/removal uses a read lease, excluding GC without excluding
-other language tasks. Fresh unpublished stack allocation need not stop other
-language tasks. Long language calls without runtime boundaries can still delay
-collection; this is cooperative coordination, and preemption is cooperative as well.
-Stackful submission now allocates a native thread lazily when execution capacity
-is available. Capacity contenders suspend on an admitted task's completion and
-retry after it finishes. Cancellation uses the ordinary Await cancellation path.
-The 64-thread bound remains; mutually dependent tasks that require more than 64
-simultaneously live native stacks can still deadlock. Admission is not FIFO.
+通过 `attach()` 登记的 P 屏障缓冲区，必须在标记结束前全部刷新。
 
-Capacity requests now receive FIFO admission tickets; cancelled tickets expire
-and are skipped. Language checkpoint() parks its shared execution leases when a
-GC/exclusive boundary is pending. This only works at explicit checkpoints or
-runtime boundaries; arbitrary uninstrumented native loops remain uninterruptible.
-A direct Await from an admitted stackful body onto a capacity-pending task while
-all 64 slots are held raises a capacity-dependency runtime error and unwinds the
-body instead of silently sleeping forever. This is fail-fast detection, not a
-solution for arbitrary indirect dependency cycles or raw host joins.
+### 每个 P 的屏障缓冲区
 
-Worker discovery now follows a publish/park handshake. searchers_ counts only
-machines looking for runnable work, not machines executing user code. Submission
-publishes the task, performs a seq-cst fence, and checks discovery responsibility.
-With no searcher and an idle P, publication notifies sleepers and may start a
-bounded spare M. A machine removes its searching state before executing a task
-or parking. Before parking it rechecks all work sources under the scheduler lock;
-before executing it hands off discovery responsibility. awake_ is only a placement
-hint and never suppresses wakeup by itself. Because native P waiters share the
-condition variable, this implementation broadcasts discovery notifications;
-it does not yet implement Go's per-M notes or exact spinning-wakeup reservation.
-Validation: language_parallel, blocking_handoff and await_cancel_boundary each
-passed 100 repeated runs; the complete 33-test Release suite passed.
+每个 P 的缓冲区有自己的互斥锁，并在运行任务前绑定到工作线程。标记期间，持有共享执行租约的引用写入，可以先把旧引用和新引用记在缓冲区中，不必每次获取堆锁；缓冲区满后，再持有堆锁批量处理。没有绑定 P 的线程继续使用堆锁路径。
 
-Discovery wakeups now use a per-M condition variable and a mutex-protected
-notification token. A token is assigned to one parked M and consumed by that M;
-spurious wakeups do not consume another M's work notification. Pending discovery
-notifications suppress redundant M creation. park publishes its parked state and
-rechecks work while holding the same scheduler mutex used by publishers.
-The shared CV remains for host joins, native P reacquisition and shutdown
-coordination. Those notifications no longer serve as discovery notes. Shutdown
-also sets every parked M's token, allowing all workers to exit.
+相关验证记录：`gc_barrier_buffer`、`gc_p_buffer` 和 `runtime_test`。
 
-Native host-context tasks used to be bound to the M that first executed them. That
-binding was removed; see Migration above.
-Queue stealing still redistributes tasks before first execution. Poll snapshots now retain Task
-handles and immutable deadline/generation values. A readiness event is checked
-against the live request generation and fd under the scheduler lock before wake;
-cancellation invalidates that generation. Poll registration is performed while
-holding the cancellation lock, eliminating the cancel-before-add window.
-Capacity event queuing, arbitrary dependency analysis and no-throw result-commit
-contracts remain separate work; these safety fixes do not resolve them.
+## 调度器和可搬迁语言栈
 
-The 2MiB cap applies to the movable language stack, excluding its protected page.
-Host/system stacks and the native-thread Stackful fallback are separate.
+### 栈如何增长和缩小
 
-Darwin/Clang custom-stack callbacks must be built with -fno-stack-check. Apple's
-native stack checker probes beyond the active frame using pthread-stack
-assumptions and faults on a valid large custom stack before growth occurs.
-The cminus_runtime interface target propagates this flag; runtime test targets
-also set it. Explicit frame checks and protected pages remain enabled. This flag
-does not make arbitrary uninstrumented native code safe to execute on a movable
-stack. Unpublished, inactive stacks now shrink without taking the heap gate;
-other tasks' read leases no longer cause oversized empty stacks to be retained.
+宿主续体在系统栈上运行。协程自己的语言栈初始为 2KB，低地址端留出 928 字节保护余量，下方另有受保护页；这个布局参照 Go 的 `_StackMin` 和 `stackGuard`。
+
+语言函数通过 `callOnLanguage` 进入语言栈，同时提供栈帧大小和栈映射（stack map）。栈映射说明栈中哪些机器字保存了指针，GC 和栈搬迁都依赖它。
+
+函数入口检查发现当前调用将越过保护边界时，会把正在使用的栈尾部复制到两倍大的内存块中，最大为 2MiB。搬迁时：
+
+1. 遍历所有已经公布给运行时的栈帧。
+2. 根据栈映射找到指针位置。
+3. 只调整指向已复制栈区域的指针，普通整数保持原值。
+4. 根据栈帧链调整保存的帧指针。
+
+已用空间小于整块的四分之一时，下次检查可以复制到较小的块；空闲栈回到 2KB。2MiB 上限只约束可搬迁语言栈，不包含下方的受保护页，也不约束系统栈或原生线程回退方案。
+
+`systemCall` 把运行时或库调用放到系统栈执行，期间语言栈映射仍保持公布状态。GC 读取这些映射，把其中标出的引用作为根。
+
+### 任务队列与工作窃取
+
+每个 P 有独立互斥锁、本地运行队列和无锁收件箱。其他调度器的工作线程不算当前调度器的本地 P。
+
+宿主提交任务时，优先跟随已经在轮询工作的线程；所有 M 都已休眠时，退回轮转分配。任务控制块从 slab 空闲链表取得。任务完成时不获取存活任务链表的互斥锁，下一次提交再把完成项从链表摘除。
+
+空闲 P 会从其他队列窃取约一半任务。每经过 61 个调度节拍，P 检查一次全局队列，避免只顾本地任务。队列为空的 M 会先短暂自旋，也就是短时间主动查找工作，再进入休眠，减少短任务频繁唤醒线程的代价。`Action::Ready` 排在现有本地任务之后。
+
+`enterNative` 交出 P，并保留一个休眠的备用 M；只有队列已有工作时才唤醒备用线程。`leaveNative` 在续体完成前重新取得 P。`stop()` 在允许工作线程退出前，先将休眠任务重新入队。续体必须及时返回，不能在自身调度器的工作线程上调用该调度器的 `join` 或 `stop`。
+
+### 协作式抢占
+
+编译器在循环头生成 `cm_safepoint`，在函数入口生成 `cm_stack_check`，二者都会响应监控器的抢占请求。`preempt_loop` 端到端用例使用单个 P，让一个没有函数调用的循环持续计算，验证另一个任务仍能获得运行机会。
+
+Intel Mac 与 Linux 的 x64 后端还会生成异步安全区间。信号处理器验证当前时间片代号、PC 和语言栈余量后，把恢复 PC 改到该区间的入口跳板。跳板通过普通 ABI 调用让出 G，恢复后重做尚未提交的 IR 指令。活跃值保存在原有栈槽中，GC 继续使用精确栈图。异步抢占与协作式时间片让出都把 G 放到全局就绪队列末尾。宿主已有 SIGURG 处理器、工作线程屏蔽信号或备用栈不可用时，继续使用协作安全点。
+
+这意味着：安全点之间的直线代码会先执行完；如果 G 在原生代码或 FFI（外部函数接口）中无限循环，始终不抵达安全点，就无法被这套机制抢占。原文早期记录中“尚未连接语言语法”“前端尚不能生成可执行循环”等描述属于集成过程中的阶段性状态，应结合后续安全点实现记录阅读。
+
+### 挂起后可以换线程恢复
+
+任务挂起后，可以在任意 M 上恢复，不再绑定最初执行它的 M。因此，恢复后不能继续使用挂起前缓存的线程局部存储（TLS）地址。
+
+实现通过禁止内联的访问函数和汇编屏障重新读取线程状态。跨越挂起点的宿主栈帧都必须重新取得当前线程和 M，包括 `parkHere`、`runThunk`、`stackCheckLanguage`、`hostTrampoline`。`callOnSystem` 汇编也会在系统调用后重新加载 `StackThread`。
+
+`sched_migration` 反复让任务休眠，检查恢复后的任务身份、栈、堆分配、嵌套语言调用和异常，并要求至少发生一次线程切换。原记录还通过了完整 `ctest` 测试；在修复 trampoline（栈切换跳板）之前，同样的变更会在 `finishTask` 崩溃。工作窃取仍可在任务首次执行前重新分配任务。
+
+## 事件驱动输入输出
+
+`pollerLoop` 通过 `EventPoller` 等待事件，Apple 平台使用 kqueue，Linux 使用 epoll。轮询器登记的内容与当前仍有效的等待请求保持同步，因此单纯等待事件的空闲任务不需要周期性唤醒。
+
+Linux epoll 分支已在 Fedora 42 容器中实机验证（`sched_event_waiters` 及完整 runtime 用例）；kqueue 分支通过同一用例。
+
+轮询快照会保留任务句柄，以及不可变的期限和请求世代编号。唤醒任务前，在调度器锁内核对事件对应的文件描述符（fd）和当前世代；取消会使旧世代失效，防止过期事件误唤醒任务。登记轮询请求时同时持有取消锁，消除“先取消、后登记”造成的遗漏窗口。
+
+## GC 如何与语言栈协同
+
+### 根登记和生命周期要求
+
+`Heap::Root` 的槽位和 guard 都必须存放在位置稳定的原生存储中。位于可搬迁语言栈上的位置会在登记前被拒绝；语言栈引用应通过已经公布的 `StackMap` 栈帧暴露给 GC。
+
+`allocateInto` 会把新分配对象写入一个已经登记的根槽位，并保证这一步相对于 GC 是原子的。有其他线程运行收集器时，应优先使用它，避免先 `allocate`、再单独 `store` 之间出现未保护窗口。同一个根槽位重复登记采用引用计数。
+
+屏障缓冲区重复登记不会产生额外登记；`detach` 先刷新待处理标记，再移除缓冲区。调度器析构或切换堆时会注销旧缓冲区。被附加的堆必须比调度器活得更久，附加操作必须在任务静止时进行。
+
+### 从串行执行门发展到共享租约
+
+早期实现使用每个 Heap 的递归执行门，把语言栈调用、栈帧公布和移除、搬迁、堆扫描串行化。同线程的运行时调用和回收允许重入。这种做法保证安全，但牺牲同一堆上的语言任务并行；持有执行门时不能等待另一个语言调用。宿主续体仍在原生栈上执行。
+
+执行门后来由 Heap 持有；未附加堆的 Scheduler 则自行持有。互不相关的堆不再互相阻塞。
+
+进一步的实现让带栈映射的语言调用共享 `ExecutionGate` 的读租约，因此同一个 Heap 上的语言任务可以并行。堆运行时边界和 GC 申请独占租约；线程升级为独占访问前，会暂时交还自身读租约，返回时恢复。栈帧公布和移除使用读租约，阻止 GC 同时扫描，但不会阻止其他语言任务。尚未公布的新栈分配也不必暂停其他语言任务。
+
+### 暂停相关任务后再扫描
+
+Stop-the-world 在这里表示 GC 等待相关语言任务让出访问资格。只需等待正在执行语言代码的 G：阻塞在 `blockingCall` 中的 G 已交还租约，已挂起的 G 也在挂起时交还租约，所以它们不会拖延回收。仍在运行的 G 在下一个安全点暂存并交还租约。
+
+`gc_per_g_parking` 覆盖阻塞、挂起，以及不断计算但能够到达安全点的任务。`checkpoint()` 在发现 GC 或其他独占请求时也会交还共享执行租约。长时间没有运行时边界或检查点的语言调用仍可能拖延回收；未经插桩的原生循环不能被强行打断。早期“尚未实现每 G 暂停和并行执行”的记录由后续这些改进补充。
+
+## 宿主接口、任务等待和任务组
+
+运行时以 CMake 接口目标 `cminus_runtime` 导出。独立测试项目把 `runtime_test` 纳入 CTest 和 `check`。
+
+`Action::Await` 登记完成等待者，不阻塞 M；等待依赖必须属于同一调度器。循环等待仍由调用方负责避免。提交任务时可提供清理回调，清理在公布完成状态前执行，取消和失败也遵守此顺序。原生清理回调不能挂起。多个宿主并发调用 `stop()` 会被串行化，防止同时回收同一工作线程。
+
+`TaskGroup.h` 提供显式的结构化任务组：首次失败时取消相关任务，先清理再传播完成状态，通过 `poll()` 挂起等待，也支持宿主 `wait()`，并串行提交结果。结果转换必须在提交前完成，提交回调不能抛异常。
+
+任务组归宿主管理。其析构函数会取消并等待子任务，因此绝不能在调度器工作线程上执行。后代任务组不会自动加入父组；原记录中的编译器集成尚待完成。`CleanupStack` 支持按作用域深度退出、按登记逆序执行 `defer`，并保留次要错误诊断。这些能力本身是运行时 API，不能仅凭接口存在就认定对应语言语法已经实现。
+
+## 原子资源集合访问
+
+`Atomic.h` 按协程管理一组目标的访问资格：先去重，再以“全部取得或全部不取得”的方式准入，并对相互冲突的请求维持顺序公平。不相交的请求可以独立推进。
+
+`release` 从本次释放的目标找到队首，只唤醒全部目标都可准入的请求。取消队首时同样检查后继。对于身份不变的直接目标，快照失效后会释放独占权并重新取样，同时保留原来的排队位置，避免热点计数器上的任务反复排到队尾。路径可能重新绑定的目标仍按原流程重新解析。
+
+登记 `watch` 时会再次检查能否准入；如果冲突已消失，就在锁外立即通知，避免错过唤醒。编译器的访问路径重新校验和普通访问插桩尚未实现，因此这些接口不能单独构成完整的语言级 `atomic` 支持。
+
+## 原生阻塞调用与有栈回退方案
+
+### 阻塞操作必须经过网关
+
+`Scheduler::blockingCall` 用 `enterNative`、`leaveNative` 包装没有栈映射的宿主操作，错误路径也会恢复状态。它交出 P，使排队任务能够继续运行。带栈映射的语言帧在建立稳定根的原生边界前，不能通过这个网关。
+
+直接调用原生 `sleep`、`read` 或互斥锁不会被自动拦截，调用者必须主动使用网关。原生调用返回时先尝试取得空闲 P。若所有 P 都有工作，调度线程在任务边界按等待顺序直接交接 P。归还时清除当前线程的堆缓存绑定，接到 P 后重新绑定，后台任务持续就绪时也能恢复原生调用。
+
+### `submitStackful` 与 `suspend`
+
+这是一种用于嵌套宿主调用的原生栈回退方案：函数体在专用、位置稳定的原生线程上执行，把调度动作交回普通调度器。等待和休眠会保留局部变量，恢复后从挂起位置继续。
+
+取消会唤醒已挂起的函数体。早期回退实现通过私有取消信号展开 RAII 栈帧，因此要求不能用 `catch(...)` 吞掉信号，而且必须到达 `suspend` 或返回才能完成关闭。后文记录的控制流更新改为检查返回状态并正常返回，使用接口时应遵守相应更新后的契约。
+
+该回退方案每个执行中的函数体需要一个操作系统线程，不是可在线程间迁移的 M:N 语言上下文，适合有限规模的宿主集成，不适合数百万个有栈任务。
+
+函数体中没有隐式的调度工作线程 TLS/P，不能调用语言栈网关或 `enterNative`、`leaveNative`。受管理的原生局部变量和捕获参数必须显式使用 `Heap::Root`。附加堆、可搬迁栈元数据和编译器降级仍是另一套集成工作。
+
+### 检查点和线程容量
+
+有栈函数体可显式调用 `checkpoint()`：按单调时钟计算的运行预算达到 2 毫秒后，以 `Ready` 挂起，再从保留的原生栈恢复。单 P 的计算循环通过定期检查点，也能让无关短任务执行。
+
+这一原生接口的 `sleep()` 使用调度器定时器，拒绝负时长；零时长执行一次检查点。这些都是协作式入口，不会自动识别任意 C++ 循环、原始 libc I/O 或互斥锁调用。
+
+每个调度器最多保留 64 个此类原生线程。最初实现会在创建线程前拒绝超额提交，后来改为执行容量可用时才延迟创建线程。竞争容量的任务等待已准入任务完成，再重试；取消复用普通 Await 取消路径。恢复有栈函数体时，调度线程等待其原生线程期间会交出 P，网关不会在函数体线程里建立工作线程 TLS。
+
+容量准入后来又增加 FIFO 票号，按先申请先准入的顺序处理，取消的票号过期后跳过。但 64 线程限制仍然存在：如果任务依赖要求同时存在超过 64 个原生栈，仍可能死锁。
+
+当全部 64 个位置已占用，而已准入的有栈函数体直接 Await 一个仍在等容量的任务时，运行时会报告容量依赖错误并退出函数体，避免悄悄永远等待。这只是针对直接依赖的快速失败检测，不能解决任意间接依赖环或原始宿主 `join`。容量事件排队、通用依赖分析和不抛异常的结果提交契约仍是独立工作。
+
+## 如何避免任务入队后没人执行
+
+### 发布任务与线程休眠的握手
+
+`searchers_` 只统计正在寻找可运行任务的 M，不统计正在执行用户代码的 M。提交方先发布任务，执行顺序一致性内存屏障，再检查由谁负责发现工作。
+
+如果没有搜索者且有空闲 P，就通知休眠线程，必要时在限制内启动备用 M。M 在执行任务或休眠前退出搜索状态；休眠前持有调度器锁重新检查所有工作来源，执行任务前则交接发现工作的责任。`awake_` 仅用于分配位置的提示，不能单独作为不唤醒线程的理由。
+
+早期因为原生 P 等待者共用条件变量，发现工作时采用广播；还没有 Go 那样的每 M 通知和精确的自旋唤醒预留。该阶段 `language_parallel`、`blocking_handoff`、`await_cancel_boundary` 各重复通过 100 次，完整的 33 项 Release 测试通过。
+
+### 每个 M 独立接收通知
+
+后续实现为每个 M 配置条件变量，并使用互斥锁保护通知令牌。令牌指定给某个已休眠的 M，也只由该 M 消费；条件变量偶尔无故返回的“虚假唤醒”，不会消耗其他 M 的工作通知。待处理通知会抑制重复创建 M。
+
+休眠方在与发布方相同的调度器锁内，公布休眠状态并重新检查任务。共享条件变量仍用于宿主等待、原生线程重新取得 P 和关闭协调，但不再充当发现工作的通知。关闭时也会设置所有休眠 M 的令牌，使工作线程能够退出。
+
+## 自定义栈的平台限制
+
+Darwin/Clang 下的自定义栈回调必须使用 `-fno-stack-check` 构建。Apple 原生栈检查器按 pthread 栈的假设，在当前帧之外探测内存；合法的大型自定义栈可能在来得及扩容前就因此触发访问错误。
+
+`cminus_runtime` 接口目标会传播该编译选项，运行时测试目标也会设置它。显式栈帧检查和受保护页仍然启用。关闭原生栈检查并不意味着可以在可搬迁栈上安全执行任意未经插桩的原生代码。
+
+尚未公布且未活动的栈，缩小时不再获取堆执行门，避免其他任务的读租约导致空栈一直保留过大的内存。
+
+## 最新控制流约定：通过返回值报告调度结果
+
+协程控制现在通过返回值完成，不再借助 C++ 异常展开来暂停、取消或切换执行流程。
+
+- `callGenerated` 返回 `EnterLanguage` 动作，g0 续体必须把该动作返回给调度器。
+- 调用 `callGeneratedOnce` 前，应通过 `languageReturned()` 判断语言调用是否已经返回，避免重复发起同一步骤。
+- 取消、停止和等待失败返回 `ResumeStatus`。原生调用者必须检查状态并正常返回，让局部对象按正常控制流执行 RAII 清理。
+- `join` 以及 TaskGroup 的完成、提交接口返回 `Scheduler::Result`。
+- `systemCall`、`blockingCall`、`callOnLanguage` 的原生错误以可选 `exception_ptr` 返回，调用方负责检查。
+
+C ABI（语言代码与原生运行时之间的二进制接口）在 g0 上把可报告的原生错误转成语言待处理异常，绝不把 C++ 异常重新抛到语言栈上。语言入口回调不得抛出 C++ 异常。
+
+不再保留固定 16KiB 的异常展开余量。C ABI 仍保留 8KiB 桥接栈帧预算，生成的函数也仍然逐帧检查容量。移除异常展开路径，只减少这一路径需要的空间，并不消除原生函数调用本身的栈需求。
+
+## 仍需关注的集成边界
+
+原记录列出的设计符合性工作包括：原生回调通过 P 重新进入运行时。异步机器码抢占的实现约束见 [x64 异步抢占实现约束](../../design/async-preemption-amd64.md)。运行时 API、编译器接入和语言语法是不同层次；判断某项语言特性是否可用，需要同时检查对应集成状态，不能只看底层接口是否存在。

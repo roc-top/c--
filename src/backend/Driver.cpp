@@ -358,7 +358,7 @@ int link(const Options& options, const obj::Target& target, const std::string& o
             return 1;
         argv = {cxx, "-o", temp, objectPath};
         argv.insert(argv.end(), options.links.begin(), options.links.end());
-        argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lws2_32"});
+        argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lws2_32", "-lwinmm", "-lntdll"});
     } else {
         std::cerr << "目标 " << identity << ": 当前版本尚未实现该平台的链接\n"
                   << "  原因: 只支持 macOS、Linux 与 Windows 目标的链接。\n"

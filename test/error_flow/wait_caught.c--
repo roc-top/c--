@@ -1,0 +1,13 @@
+import @std.time;
+int main() {
+    try {
+        defer println("cleanup");
+        sleep(1);
+        println("unreachable");
+    } catch (RuntimeError e) {
+        println("caught wait");
+    }
+    sleep(1);
+    println("continued");
+    return 0;
+}

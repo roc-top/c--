@@ -1,0 +1,15 @@
+void leaf() { println("unreachable"); }
+void middle() {
+    defer println("middle cleanup");
+    await leaf();
+}
+int main() {
+    try {
+        defer println("main cleanup");
+        await middle();
+    } catch (RuntimeError e) {
+        println("caught task failure");
+    }
+    println("continued");
+    return 0;
+}

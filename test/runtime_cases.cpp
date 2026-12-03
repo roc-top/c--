@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
    s.cancel(t); s.cancel(t); s.join(t); CHECK(cleanup==1);
  } else if(name == "foreign_handle") {
    Scheduler a(1),b(1); auto t=a.submit([]{return done();}); bool rejected=false;
-   try {b.join(t);} catch(const std::invalid_argument&){rejected=true;}
+   rejected=b.join(t).status==Scheduler::ResumeStatus::InvalidContext;
    CHECK(rejected); a.join(t);
  } else if(name == "cross_scheduler") {
    Scheduler a(1),b(1); Scheduler::Handle child;
@@ -60,13 +60,13 @@ int main(int argc, char** argv) {
    Scheduler s(2); std::atomic<int> cleanup{0};
    for(int i=0;i<100;++i) s.submit([]{return Scheduler::Action{Scheduler::Action::Sleep,std::chrono::hours(1)};},[&]{++cleanup;});
    std::thread a([&]{s.stop();}),b([&]{s.stop();}); a.join(); b.join(); CHECK(cleanup==100);
-   bool rejected=false; try{s.submit([]{return done();});}catch(const std::runtime_error&){rejected=true;} CHECK(rejected);
+   bool rejected=!s.submit([]{return done();}); CHECK(rejected);
  } else if(name == "group_failure") {
    Scheduler s(2); TaskGroup g(s); std::atomic<int> cleanup{0};
    g.spawn([]() -> Scheduler::Action {throw std::runtime_error("primary");},[&]{++cleanup;});
-   bool failed=false; try{g.wait();}catch(const std::runtime_error&){failed=true;}
+   bool failed=g.wait().status==Scheduler::ResumeStatus::Failed;
    CHECK(failed && cleanup==1); int result=0;
-   try{g.commit([&]{result=1;});}catch(const std::runtime_error&){} CHECK(result==0);
+   CHECK(!g.commit([&]{result=1;})); CHECK(result==0);
  } else if(name == "cleanup_errors") {
    CleanupStack c; std::vector<int> order; std::vector<std::exception_ptr> errors;
    c.push([&]{order.push_back(1);throw std::runtime_error("one");});
@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
  } else if(name == "invalid_await") {
    Scheduler s(1); bool failed=false;
    auto t=s.submit([]{return Scheduler::Action{Scheduler::Action::Await};});
-   try{s.join(t);}catch(const std::invalid_argument&){failed=true;}CHECK(failed);
+   failed=s.join(t).status==Scheduler::ResumeStatus::Failed;CHECK(failed);
  } else if(name == "blocking_handoff") {
    Scheduler s(1); std::mutex mu; std::condition_variable cv; bool completed=false;
    auto parent=s.submit([&]{
@@ -103,12 +103,70 @@ int main(int argc, char** argv) {
      s.blockingCall([&]{std::unique_lock<std::mutex> lock(mu);CHECK(cv.wait_for(lock,std::chrono::seconds(2),[&]{return completed;}));});
      s.join(child);return done();
    });s.join(parent);
+ } else if(name == "native_return_under_load") {
+   Scheduler scheduler(1);
+   std::atomic<bool> entered{false}, backgroundRan{false}, nativeReturned{false};
+   auto native = scheduler.submit([&] {
+     const auto error = scheduler.blockingCall([&] {
+       entered.store(true);
+       while (!backgroundRan.load()) std::this_thread::yield();
+     });
+     CHECK(!error);
+     nativeReturned.store(true);
+     return done();
+   });
+   while (!entered.load()) std::this_thread::yield();
+   auto background = scheduler.submit([&] {
+     backgroundRan.store(true);
+     return nativeReturned.load() ? done() : Scheduler::Action{Scheduler::Action::Ready};
+   });
+   CHECK(scheduler.join(native).status == Scheduler::ResumeStatus::Completed);
+   CHECK(scheduler.join(background).status == Scheduler::ResumeStatus::Completed);
+ } else if(name == "native_return_continuous_ready") {
+   Scheduler scheduler(1);
+   std::atomic<bool> entered{false}, releaseNative{false}, nativeReturned{false};
+   auto native = scheduler.submit([&] {
+     const auto error = scheduler.blockingCall([&] {
+       entered.store(true);
+       while (!releaseNative.load()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+     });
+     CHECK(!error);
+     nativeReturned.store(true);
+     return done();
+   });
+   while (!entered.load()) std::this_thread::yield();
+   auto keeper = scheduler.submit([&] {
+     if (!nativeReturned.load()) return Scheduler::Action{Scheduler::Action::Ready};
+     return done();
+   });
+   releaseNative.store(true);
+   CHECK(scheduler.join(native).status == Scheduler::ResumeStatus::Completed);
+   CHECK(scheduler.join(keeper).status == Scheduler::ResumeStatus::Completed);
  } else if(name == "compute_checkpoint") {
    Scheduler s(1); std::atomic<bool> started{false}, release{false};
    auto compute=s.submitStackful([&]{started=true;while(!release.load()) Scheduler::checkpoint();});
    while(!started.load()) std::this_thread::yield();
    auto shortTask=s.submit([&]{release=true;return done();});
    s.join(shortTask);s.join(compute);
+ } else if(name == "language_slice_fairness") {
+   Scheduler scheduler(1);
+   std::atomic<bool> running{false}, shortRan{false};
+   auto compute = scheduler.submit([&] {
+     if (!Scheduler::languageReturned()) return Scheduler::callGeneratedOnce([&] {
+       running.store(true);
+       while (!shortRan.load()) {
+         if (!Scheduler::safepoint()) return;
+       }
+     });
+     return done();
+   });
+   while (!running.load()) std::this_thread::yield();
+   auto shortTask = scheduler.submit([&] {
+     shortRan.store(true);
+     return done();
+   });
+   CHECK(scheduler.join(shortTask).status == Scheduler::ResumeStatus::Completed);
+   CHECK(scheduler.join(compute).status == Scheduler::ResumeStatus::Completed);
  } else if(name == "atomic_watch_boundary") {
    AtomicDomain domain; bool woke=false;
    CHECK(domain.acquire(1,{1})); CHECK(!domain.acquire(2,{1}));
@@ -141,6 +199,8 @@ int main(int argc, char** argv) {
  else if(name == "stack_off_language") runtime_edges::edgeStackOffLanguage();
  else if(name == "stack_parked_root") runtime_edges::edgeStackParkedRoot();
  else if(name == "stack_safepoint_collect") runtime_edges::edgeStackSafepointCollect();
+ else if(name == "entry_relocation") runtime_edges::edgeEntryRelocation();
+ else if(name == "status_flow") runtime_edges::edgeStatusFlow();
  else if(name == "sched_wait_edges") runtime_edges::edgeWait();
  else if(name == "sched_cancel_crowd") runtime_edges::edgeCancelCrowd();
  else if(name == "sched_event_waiters") runtime_edges::edgeEventWaiters();

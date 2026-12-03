@@ -1,0 +1,17 @@
+import @std.task;
+void noop() {}
+int main() {
+    Canceller c = Canceller::withTimeout(10000);
+    try {
+        defer println("cleanup");
+        await (c) { go noop(); }
+        println("unreachable");
+    } catch (CancelledError e) {
+        println("wrong cancellation");
+    } catch (RuntimeError e) {
+        println("caught timer");
+    }
+    await (c) { go noop(); }
+    println("continued");
+    return 0;
+}

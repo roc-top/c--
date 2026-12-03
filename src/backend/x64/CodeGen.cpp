@@ -40,10 +40,17 @@ Abi abiFor(const obj::Target& target) {
     return abi;
 }
 
+struct AsyncSite {
+    uint32_t begin;
+    uint32_t end;
+    uint32_t landing;
+};
+
 class FnGen {
 public:
-    FnGen(Asm& a, const ir::Function& fn, const Abi& abi, std::vector<FrameBits>& bitsOut)
-        : a_(a), fn_(fn), abi_(abi), bitsOut_(bitsOut) {}
+    FnGen(Asm& a, const ir::Function& fn, const Abi& abi, std::vector<FrameBits>& bitsOut,
+          std::vector<AsyncSite>* asyncSites)
+        : a_(a), fn_(fn), abi_(abi), bitsOut_(bitsOut), asyncSites_(asyncSites) {}
 
     void run(std::vector<obj::Symbol>& symbols) {
         layout();
@@ -60,8 +67,22 @@ public:
         for (size_t i = 0; i < fn_.blocks.size(); ++i) {
             a_.bind(labels_[i]);
             for (const ir::Inst& in : fn_.blocks[i].insts) {
-                gen(in, static_cast<int>(i) + 1);
+                if (asyncSites_ && restartable(in.op)) {
+                    const auto begin = static_cast<uint32_t>(a_.size());
+                    const int resume = a_.newLabel();
+                    a_.bind(resume);
+                    gen(in, static_cast<int>(i) + 1);
+                    const auto end = static_cast<uint32_t>(a_.size());
+                    if (begin != end) asyncRegions_.push_back({begin, end, resume});
+                } else {
+                    gen(in, static_cast<int>(i) + 1);
+                }
             }
+        }
+        for (const auto& region : asyncRegions_) {
+            asyncSites_->push_back({region.begin, region.end, static_cast<uint32_t>(a_.size())});
+            callC("cm_async_preempt");
+            a_.jmp(region.resume);
         }
         a_.resolveLabels();
     }
@@ -71,6 +92,31 @@ private:
     const ir::Function& fn_;
     const Abi& abi_;
     std::vector<FrameBits>& bitsOut_;
+    std::vector<AsyncSite>* asyncSites_;
+    struct RestartRegion {
+        uint32_t begin, end;
+        int resume;
+    };
+    std::vector<RestartRegion> asyncRegions_;
+
+    // 这类指令只读私有的虚拟寄存器槽位，结果要么是跳转，要么只做一次最终的槽位写入。
+    // 所以信号无论落在这一段里的哪条机器指令边界上，重新执行都是安全的：
+    // 要么那次最终写入还没真正发生，重跑一遍没有副作用；
+    // 要么 PC 早就离开了这段区间，压根不会再跑这块代码。
+    static bool restartable(Op op) {
+        switch (op) {
+            case Op::Const: case Op::FConst: case Op::Mov:
+            case Op::Add: case Op::Sub: case Op::Mul:
+            case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
+            case Op::And: case Op::Or: case Op::Xor:
+            case Op::Shl: case Op::AShr: case Op::LShr:
+            case Op::Neg: case Op::Not: case Op::FNeg: case Op::Cmp: case Op::Ext:
+            case Op::Br: case Op::Jmp:
+                return true;
+            default:
+                return false;
+        }
+    }
 
     std::vector<int> labels_;
     std::vector<int32_t> slotTop_;
@@ -220,6 +266,12 @@ private:
 
     void genCall(const ir::Inst& in) {
         bool rt = in.callKind == ir::CallKind::Runtime;
+        // 原生桥需要的栈空间在调用点现场检查，而不是每个协程一进入就先预留一大块。
+        // 就算检查过程中发生栈增长，参数值也还老老实实待在被 GC 认得的帧槽位里，不会丢。
+        if (rt && in.sym != "cm_stack_check") {
+            a_.movRI(abi_.args[0], 4096);
+            callC("cm_stack_check");
+        }
         int nregs = static_cast<int>(abi_.args.size());
 
         struct RegArg { int reg; Reg v; bool flt; VT t; };
@@ -465,14 +517,20 @@ private:
 
 } // 结束匿名命名空间
 
+// 异步抢占认证表与跳板。平台上下文适配覆盖 macOS、Linux 与 Windows（均为 x64）。
+static bool asyncPreemptTarget(const obj::Target& target) {
+    return target.os == obj::Os::MacOS || target.os == obj::Os::Linux || target.os == obj::Os::Windows;
+}
+
 obj::Object generate(const ir::Module& module, const obj::Target& target) {
     obj::Object out;
     Abi abi = abiFor(target);
     Asm a;
     std::vector<FrameBits> frameBits;
+    std::vector<AsyncSite> asyncSites;
 
     for (const ir::Function& fn : module.functions) {
-        FnGen(a, fn, abi, frameBits).run(out.symbols);
+        FnGen(a, fn, abi, frameBits, asyncPreemptTarget(target) ? &asyncSites : nullptr).run(out.symbols);
     }
     out.text.bytes = a.code;
     out.text.align = 16;
@@ -487,6 +545,23 @@ obj::Object generate(const ir::Module& module, const obj::Target& target) {
     }
 
     placeData(out, module, frameBits);
+    if (asyncPreemptTarget(target)) {
+        while (out.data.bytes.size() % 8) out.data.bytes.push_back(0);
+        const auto table = static_cast<uint32_t>(out.data.bytes.size());
+        out.symbols.push_back({"cm_async_sites", true, obj::Sec::Data, table});
+        std::map<uint32_t, std::string> labels;
+        for (const auto& site : asyncSites) {
+            for (uint32_t offset : {site.begin, site.end, site.landing}) {
+                auto label = labels.emplace(offset, "cm$async$" + std::to_string(offset));
+                if (label.second)
+                    out.symbols.push_back({label.first->second, true, obj::Sec::Text, offset});
+                const auto field = static_cast<uint32_t>(out.data.bytes.size());
+                out.relocs.push_back({obj::Sec::Data, field, label.first->second, obj::RelocKind::Abs64, 0});
+                out.data.bytes.resize(field + 8, 0);
+            }
+        }
+        out.data.bytes.resize(out.data.bytes.size() + 24, 0);
+    }
     return out;
 }
 

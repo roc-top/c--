@@ -1,0 +1,15 @@
+void noop() {}
+int main() {
+    try {
+        defer println("cleanup");
+        await { go noop(); }
+        println("unreachable");
+    } catch (CancelledError e) {
+        println("wrong cancellation");
+    } catch (RuntimeError e) {
+        println("caught creation");
+    }
+    await noop();
+    println("continued");
+    return 0;
+}

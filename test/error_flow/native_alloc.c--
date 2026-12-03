@@ -1,0 +1,13 @@
+import @std.file;
+int main() {
+    try {
+        defer println("cleanup");
+        exists("missing");
+        println("unreachable");
+    } catch (RuntimeError e) {
+        println("caught native");
+    }
+    exists("missing");
+    println("continued");
+    return 0;
+}

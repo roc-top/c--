@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -96,15 +98,21 @@ public:
     int add(int fd, short events, void* token) {
         if (fd < 0) return EBADF;
 #if defined(_WIN32)
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto& e : entries_) {
-            if (e.fd == fd) {
-                e.events = events;
-                e.token = token;
-                return 0;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto& e : entries_) {
+                if (e.fd == fd) {
+                    e.events = events;
+                    e.token = token;
+                    return 0;
+                }
             }
+            entries_.push_back(Entry{fd, events, token});
         }
-        entries_.push_back(Entry{fd, events, token});
+        // WSAPoll 用调用时的 entries_ 快照作参数：阻塞等待期间新增的 fd 不在本次
+        // 快照里，其事件要到下一次收割才可见。必须打断当前等待让循环重建集合，
+        // 否则新 fd（如非阻塞 connect 的套接字）的就绪事件可能永远无人观察。
+        breakWait();
         return 0;
 #elif defined(__linux__)
         struct epoll_event ev{};
@@ -226,6 +234,21 @@ public:
             }
         }
         int n = platform::poll(pfds.data(), static_cast<unsigned long>(pfds.size()), timeoutMs);
+        {
+            static const bool trace = [] {
+                const char* v = std::getenv("CMINUS_NET_TRACE");
+                return v && v[0] && v[0] != '0';
+            }();
+            if (trace) {
+                std::fprintf(stderr, "[poller] wsapoll nfd=%zu timeout=%d n=%d\n", pfds.size(), timeoutMs, n);
+                for (size_t i = 0; i < pfds.size(); ++i)
+                    std::fprintf(stderr, "[poller]   fd=%lld want=%04x rev=%04x\n",
+                                 static_cast<long long>(pfds[i].fd),
+                                 static_cast<unsigned>(pfds[i].events),
+                                 static_cast<unsigned>(pfds[i].revents));
+                std::fflush(stderr);
+            }
+        }
         if (n < 0) {
             // 登记表与 closesocket 之间的竞态：WSAPoll 对已关闭套接字返回 WSAEINVAL/ENOTSOCK。
             if (errno == EINTR || errno == EINVAL || errno == ENOTSOCK) return 0;

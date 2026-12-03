@@ -168,7 +168,10 @@ bool takeEquals(int64_t handle, const char* expected) {
 
 void testIo() {
     cm_stack_check(512);
-    const char* path = "cabi_io_test.txt";
+    // ctest -j 会并发运行 runtime_cabi/runtime_cabi_workers_*：文件名必须按进程隔离。
+    char pathBuffer[64];
+    std::snprintf(pathBuffer, sizeof pathBuffer, "cabi_io_test_%ld.txt", static_cast<long>(::getpid()));
+    const char* path = pathBuffer;
     int64_t w = cm_io_open(bytes(path), std::strlen(path), bytes("w"), 1);
     CHECK(w >= 3);
     CHECK(cm_io_write(w, bytes("one\ntwo\r\n\nlast"), 14) == 14);

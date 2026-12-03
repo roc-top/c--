@@ -32,7 +32,7 @@ int main() {
  std::atomic<int> cleaned{0};
  auto failing = single.submit([]() -> runtime::Scheduler::Action { throw std::runtime_error("failure"); }, [&] { ++cleaned; });
  bool caught = false;
- try { single.join(failing); } catch (const std::runtime_error&) { caught = true; }
+ caught = single.join(failing).status == runtime::Scheduler::ResumeStatus::Failed;
  assert(caught && cleaned == 1);
  void* nested = nullptr;
  runtime::Heap::Root outer(h, nested);
@@ -53,7 +53,7 @@ int main() {
    runtime::TaskGroup group(single);
    group.spawn([]() -> runtime::Scheduler::Action { throw std::runtime_error("group failure"); });
    bool failed = false;
-   try { group.wait(); } catch (const std::runtime_error&) { failed = true; }
+   failed = group.wait().status == runtime::Scheduler::ResumeStatus::Failed;
    assert(failed);
  }
  runtime::CleanupStack defers; std::vector<int> order;
@@ -136,24 +136,23 @@ int main() {
 
  runtime::Scheduler stacked(1);
  auto bornTask = stacked.submit([] {
-   runtime::Scheduler::callGeneratedOnce([] {
+   if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
      auto born = runtime::Scheduler::currentStack();
      assert(born.bytes() == runtime::Scheduler::stackMin);
      assert(born.initial == runtime::Scheduler::stackMin);
      assert(born.guard == born.lo + runtime::Scheduler::stackGuard);
      volatile char* guardByte = reinterpret_cast<char*>(born.lo);
      *guardByte = 0;
-   }, 0, false);
+   }, 0);
    bool noStack = false;
-   try { runtime::Scheduler::currentStack(); }
-   catch (const std::logic_error&) { noStack = true; }
+   noStack = runtime::Scheduler::currentStack().bytes() == 0;
    assert(noStack);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
  stacked.join(bornTask);
  auto grown = stacked.submit([] {
    // 语言栈只在生成代码里。C++ 续体在 g0 上，这里还没有语言栈。
-   runtime::Scheduler::callGeneratedOnce([] {
+   if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
      auto first = runtime::Scheduler::currentStack();
      assert(first.initial == runtime::Scheduler::stackMin);
      assert(first.guard == first.lo + runtime::Scheduler::stackGuard);
@@ -219,8 +218,7 @@ int main() {
      assert(*nestedToken == oldMarker);
    });
    bool released = false;
-   try { runtime::Scheduler::currentStack(); }
-   catch (const std::logic_error&) { released = true; }
+   released = runtime::Scheduler::currentStack().bytes() == 0;
    assert(released);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
@@ -229,7 +227,7 @@ int main() {
  runtime::Scheduler rooted(1);
  rooted.attach(stackHeap);
  auto stackRoot = rooted.submit([&] {
-   runtime::Scheduler::callGeneratedOnce([&] {
+   if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
      void* slot = stackHeap.allocate(32);
      uint8_t bits = 0x1;
      runtime::StackMap map{reinterpret_cast<uintptr_t>(&slot), 1, &bits};
@@ -258,10 +256,9 @@ int main() {
  runtime::Scheduler stableRoots(1);
  std::atomic<bool> rejected{false};
  auto rejectedRoot = stableRoots.submit([&] {
-   runtime::Scheduler::callGeneratedOnce([&] {
+   if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
      void* local = nullptr;
-     try { runtime::Heap::Root invalid(survivor, local); }
-     catch (const std::logic_error&) { rejected.store(true); }
+     rejected.store(bool(runtime::Scheduler::systemCall([&] { runtime::Heap::Root invalid(survivor, local); })));
    });
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
@@ -296,7 +293,7 @@ int main() {
    runtime::Scheduler language(1);
    int value = 0;
    auto slept = language.submit([&] {
-     runtime::Scheduler::callGeneratedOnce([&] {
+     if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
        value = 1;
        runtime::Scheduler::sleep(std::chrono::milliseconds(1));
        value = 2;
@@ -308,7 +305,7 @@ int main() {
    std::atomic<int> unwound{0};
    std::atomic<bool> entered{false};
    auto cancelled = language.submit([&] {
-     runtime::Scheduler::callGeneratedOnce([&] {
+     if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
        struct Guard { std::atomic<int>& count; ~Guard() { ++count; } } guard{unwound};
        entered = true;
        runtime::Scheduler::sleep(std::chrono::hours(1));
@@ -323,7 +320,7 @@ int main() {
    int fds[2];
    assert(runtime_edges::edgeMakePipe(fds) == 0);
    auto reader = language.submit([&] {
-     runtime::Scheduler::callGeneratedOnce([&] {
+     if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
        runtime::Scheduler::waitFd(fds[0], POLLIN, std::chrono::seconds(2));
      });
      char buf = 0;
@@ -342,7 +339,7 @@ int main() {
 
    std::atomic<int> phase{0};
    auto hog = language.submit([&] {
-     runtime::Scheduler::callGeneratedOnce([&] {
+     if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
        phase = 1;
        while (phase.load() == 1) runtime::Scheduler::safepoint();
      });

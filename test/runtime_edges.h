@@ -320,7 +320,7 @@ inline void edgeGcPerGParking() {
         return edgeDone();
     });
     auto parked = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             void* keep = heap.allocate(16);
             EDGE_CHECK(keep != nullptr);
             parkedReady.store(1);
@@ -341,7 +341,7 @@ inline void edgeGcPerGParking() {
     std::atomic<bool> stop{false};
     std::atomic<int> spinning{0};
     auto spinner = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             spinning.store(1);
             while (!stop.load()) runtime::Scheduler::safepoint();
         });
@@ -368,7 +368,7 @@ inline void edgeMigration() {
     std::vector<runtime::Scheduler::Handle> tasks;
     for (int t = 0; t < 8; ++t) {
         tasks.push_back(scheduler.submit([&] {
-            runtime::Scheduler::callGeneratedOnce([&] {
+            if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
                 uint64_t key = runtime::Scheduler::currentTaskKey();
                 auto stack = runtime::Scheduler::currentStack();
                 size_t bytes = stack.bytes();
@@ -381,12 +381,10 @@ inline void edgeMigration() {
                     bytes = nowBytes;
                     EDGE_CHECK(heap.allocate(32) != nullptr);
                     bool caught = false;
-                    try {
-                        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+                    caught = bool(runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
                             runtime::Scheduler::sleep(std::chrono::milliseconds(0));
                             throw std::runtime_error("edge");
-                        });
-                    } catch (const std::runtime_error&) { caught = true; }
+                        }));
                     EDGE_CHECK(caught);
                 }
             });
@@ -543,23 +541,20 @@ inline void edgeStackOverflow() {
     std::atomic<int> overflowed{0};
     std::atomic<size_t> last{0};
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
-            try {
-                // 从 2KB 翻倍，第 11 次会超过 2MiB 上限。
-                while (steps.load() < 12) {
-                    steps.fetch_add(1);
-                    last.store(edgeGrowOnce());
-                }
-            } catch (const std::runtime_error&) {
-                overflowed.store(1);
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
+            while (steps.load() < 12) {
+                steps.fetch_add(1);
+                auto before = runtime::Scheduler::currentStack().bytes();
+                auto after = edgeGrowOnce();
+                last.store(after);
+                if (after == before) { overflowed.store(1); break; }
             }
             auto mid = runtime::Scheduler::currentStack();
             EDGE_CHECK(mid.bytes() >= runtime::Scheduler::stackMin);
             EDGE_CHECK(mid.bytes() <= runtime::Scheduler::stackMax);
         });
         bool released = false;
-        try { runtime::Scheduler::currentStack(); }
-        catch (const std::logic_error&) { released = true; }
+        released = runtime::Scheduler::currentStack().bytes() == 0;
         EDGE_CHECK(released);
         return edgeDone();
     });
@@ -618,7 +613,7 @@ inline void edgeStackMap() {
     runtime::Scheduler scheduler(1);
     scheduler.attach(heap);
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             volatile Words words{};
             volatile int marker = 0x11;
             words.outside = outsideObj;
@@ -643,8 +638,7 @@ inline void edgeStackMap() {
             growVerify(base, oldInside, oldRaw, oldHi, oldLo, oldOutside, bitp);
         });
         bool released = false;
-        try { runtime::Scheduler::currentStack(); }
-        catch (const std::logic_error&) { released = true; }
+        released = runtime::Scheduler::currentStack().bytes() == 0;
         EDGE_CHECK(released);
         return edgeDone();
     });
@@ -656,7 +650,7 @@ inline void edgeStackMap() {
 inline void edgeStackGuardSyscall() {
     runtime::Scheduler scheduler(1);
     auto task = scheduler.submit([] {
-        runtime::Scheduler::callGeneratedOnce([] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
             auto span = runtime::Scheduler::currentStack();
             EDGE_CHECK(span.guard == span.lo + runtime::Scheduler::stackGuard);
             runtime::Scheduler::systemCall([&] {
@@ -672,37 +666,16 @@ inline void edgeStackGuardSyscall() {
 }
 
 inline void edgeStackOffLanguage() {
-    bool outside = false;
-    try {
-        runtime::Scheduler::callGenerated([] {});
-    } catch (const std::logic_error&) {
-        outside = true;
-    }
-    EDGE_CHECK(outside);
-    bool negative = false;
-    try {
-        runtime::Scheduler::sleep(std::chrono::milliseconds(-1));
-    } catch (const std::invalid_argument&) {
-        negative = true;
-    }
-    EDGE_CHECK(negative);
-    bool badFd = false;
-    try {
-        runtime::Scheduler::waitFd(-1, POLLIN, std::chrono::milliseconds(0));
-    } catch (const std::invalid_argument&) {
-        badFd = true;
-    }
-    EDGE_CHECK(badFd);
-
+    EDGE_CHECK(runtime::Scheduler::callGenerated([] {}).kind == runtime::Scheduler::Action::Failed);
+    EDGE_CHECK(runtime::Scheduler::sleep(std::chrono::milliseconds(-1)) == runtime::Scheduler::ResumeStatus::InvalidContext);
+    EDGE_CHECK(runtime::Scheduler::waitFd(-1, POLLIN) == runtime::Scheduler::ResumeStatus::InvalidContext);
     runtime::Scheduler scheduler(1);
     auto task = scheduler.submit([] {
         bool grew = false, checked = false;
-        try { runtime::Scheduler::growStack(16); }
-        catch (const std::logic_error&) { grew = true; }
-        try { runtime::Scheduler::stackCheck(16); }
-        catch (const std::logic_error&) { checked = true; }
+        grew = !runtime::Scheduler::growStack(16);
+        checked = !runtime::Scheduler::stackCheck(16);
         EDGE_CHECK(grew && checked);
-        runtime::Scheduler::callGeneratedOnce([] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
             runtime::Scheduler::stackCheck(32);
             auto span = runtime::Scheduler::currentStack();
             EDGE_CHECK(span.bytes() >= runtime::Scheduler::stackMin);
@@ -719,7 +692,7 @@ inline void edgeStackParkedRoot() {
     scheduler.attach(heap);
     std::atomic<int> phase{0};
     auto task = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             void* local = nullptr;
             uint8_t bits = 0x1;
             runtime::StackMap map{reinterpret_cast<uintptr_t>(&local), 1, &bits};
@@ -748,7 +721,7 @@ inline void edgeStackSafepointCollect() {
     scheduler.attach(heap);
     std::atomic<int> phase{0};
     auto hog = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             phase.store(1);
             while (phase.load() == 1) {
                 heap.allocate(32);
@@ -785,7 +758,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(ready) == 0);
     EDGE_CHECK(edgeWrite(ready[1], "z", 1) == 1);
     auto already = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(ready[0], 0, std::chrono::seconds(2));
         });
         char byte = 0;
@@ -800,7 +773,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(idle) == 0);
     auto started = std::chrono::steady_clock::now();
     auto timed = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(idle[0], POLLIN, std::chrono::milliseconds(0));
         });
         return edgeDone();
@@ -814,7 +787,7 @@ inline void edgeWait() {
     EDGE_CHECK(edgeMakePipe(hung) == 0);
     edgeClose(hung[1]);
     auto hup = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             runtime::Scheduler::waitFd(hung[0], POLLIN, std::chrono::seconds(2));
         });
         char byte = 1;
@@ -831,13 +804,12 @@ inline void edgeWait() {
     edgeClose(dead[1]);
     bool rejected = false;
     auto invalid = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
-            runtime::Scheduler::waitFd(closed, POLLIN, std::chrono::seconds(1));
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
+            rejected = runtime::Scheduler::waitFd(closed, POLLIN, std::chrono::seconds(1)) == runtime::Scheduler::ResumeStatus::WaitFailed;
         });
         return edgeDone();
     });
-    try { scheduler.join(invalid); }
-    catch (const std::runtime_error&) { rejected = true; }
+    EDGE_CHECK(bool(scheduler.join(invalid))); // A handled wait error is not a failed task.
     EDGE_CHECK(rejected);
 
     std::atomic<int> unwound{0};
@@ -845,7 +817,7 @@ inline void edgeWait() {
     int blocking[2];
     EDGE_CHECK(edgeMakePipe(blocking) == 0);
     auto parked = scheduler.submit([&] {
-        runtime::Scheduler::callGeneratedOnce([&] {
+        if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
             struct Guard {
                 std::atomic<int>& count;
                 ~Guard() { ++count; }
@@ -871,7 +843,7 @@ inline void edgeCancelCrowd() {
     tasks.reserve(count);
     for (int i = 0; i < count; ++i) {
         tasks.push_back(scheduler.submit([&] {
-            runtime::Scheduler::callGeneratedOnce([&] {
+            if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&] {
                 struct Guard {
                     std::atomic<int>& count;
                     ~Guard() { ++count; }
@@ -892,24 +864,15 @@ inline void edgeLanguageExceptions() {
     runtime::Scheduler scheduler(1);
     bool sawSystem = false, sawBlocking = false;
     auto failing = scheduler.submit([&] {
-        runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
-            try {
-                runtime::Scheduler::systemCall([] { throw std::runtime_error("system"); });
-            } catch (const std::runtime_error&) {
-                sawSystem = true;
-            }
-            try {
-                scheduler.blockingCall([] { throw std::runtime_error("blocking"); });
-            } catch (const std::runtime_error&) {
-                sawBlocking = true;
-            }
+        auto error = runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
+            sawSystem = bool(runtime::Scheduler::systemCall([] { throw std::runtime_error("system"); }));
+            sawBlocking = bool(scheduler.blockingCall([] { throw std::runtime_error("blocking"); }));
             throw std::runtime_error("language");
         });
-        return edgeDone();
+        return error ? runtime::Scheduler::Action{runtime::Scheduler::Action::Failed} : edgeDone();
     });
     bool failed = false;
-    try { scheduler.join(failing); }
-    catch (const std::runtime_error&) { failed = true; }
+    failed = scheduler.join(failing).status == runtime::Scheduler::ResumeStatus::Failed;
     EDGE_CHECK(failed && sawSystem && sawBlocking);
     int ran = 0;
     auto follow = scheduler.submit([&] {
@@ -959,19 +922,16 @@ inline void edgeGroup() {
     group.commit([&] { result = 7; });
     EDGE_CHECK(result == 7);
     bool sealed = false;
-    try { group.spawn([] { return edgeDone(); }); }
-    catch (const std::logic_error&) { sealed = true; }
+    sealed = !group.spawn([] { return edgeDone(); });
     EDGE_CHECK(sealed);
     bool repeated = false;
-    try { group.commit([] {}); }
-    catch (const std::logic_error&) { repeated = true; }
+    repeated = group.commit([] {}).status == runtime::Scheduler::ResumeStatus::InvalidContext;
     EDGE_CHECK(repeated);
 
     runtime::TaskGroup cancelled(scheduler);
     cancelled.cancel();
     bool rejected = false;
-    try { cancelled.spawn([] { return edgeDone(); }); }
-    catch (const runtime::CancelledError&) { rejected = true; }
+    rejected = !cancelled.spawn([] { return edgeDone(); });
     EDGE_CHECK(rejected);
 }
 
@@ -993,6 +953,39 @@ inline void edgeAtomic() {
     EDGE_CHECK(domain.acquire(3, {9}));
     domain.release(2);
     domain.release(3);
+    // The first request needs both targets. A release on either target
+    // must not wake the later conflicting request while it is queued.
+    EDGE_CHECK(domain.acquire(10, {4}));
+    EDGE_CHECK(domain.acquire(11, {5}));
+    EDGE_CHECK(!domain.acquire(12, {4, 5}));
+    EDGE_CHECK(!domain.acquire(13, {4}));
+    EDGE_CHECK(!domain.acquire(14, {4}));
+    int first = 0, second = 0, third = 0;
+    domain.watch(12, [&] { ++first; });
+    domain.watch(13, [&] { ++second; });
+    domain.watch(14, [&] { ++third; });
+    domain.release(10);
+    EDGE_CHECK(first == 0 && second == 0 && third == 0);
+    domain.release(11);
+    EDGE_CHECK(first == 1 && second == 0 && third == 0);
+    domain.cancel(12);
+    EDGE_CHECK(first == 1 && second == 1 && third == 0);
+    EDGE_CHECK(domain.acquire(13, {4}));
+    domain.release(13);
+    EDGE_CHECK(third == 1);
+    EDGE_CHECK(domain.acquire(14, {4}));
+    domain.release(14);
+    EDGE_CHECK(domain.acquire(15, {4}));
+    EDGE_CHECK(!domain.acquire(16, {4}));
+    int later = 0;
+    domain.watch(16, [&] { ++later; });
+    domain.release(15, true);
+    EDGE_CHECK(!domain.conflictsWithHeld(16, 4));
+    EDGE_CHECK(later == 0 && !domain.acquire(16, {4}));
+    EDGE_CHECK(domain.acquire(15, {4}));
+    domain.release(15);
+    EDGE_CHECK(later == 1 && domain.acquire(16, {4}));
+    domain.release(16);
     domain.release(99);
     int woke = 0;
     domain.watch(7, [&] { ++woke; });
@@ -1008,8 +1001,7 @@ inline void edgeCleanup() {
     stack.push([] {});
     stack.push([] {});
     bool rejected = false;
-    try { stack.unwind(4); }
-    catch (const std::logic_error&) { rejected = true; }
+    rejected = bool(stack.unwind(4));
     EDGE_CHECK(rejected && stack.depth() == 3);
     EDGE_CHECK(!stack.unwind(1) && stack.depth() == 1);
     stack.unwind(0);
@@ -1046,7 +1038,7 @@ inline void edgeEventWaiters() {
     tasks.reserve(count);
     for (int i = 0; i < count; ++i) {
         tasks.push_back(scheduler.submit([&, i] {
-            runtime::Scheduler::callGeneratedOnce([&, i] {
+            if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&, i] {
                 runtime::Scheduler::waitFd(fds[i][0], POLLIN, std::chrono::seconds(10));
             });
             char byte = 0;
@@ -1071,7 +1063,98 @@ inline void edgeEventWaiters() {
     }
 }
 
+inline void edgeEntryRelocation() {
+    {
+        runtime::StackPool pool;
+        runtime::StackBlock* blocks[8];
+        for (int i = 0; i < 8; ++i) {
+            blocks[i] = pool.alloc(16 * 1024);
+            *reinterpret_cast<unsigned char*>(blocks[i]->lo) = static_cast<unsigned char>(i + 1);
+        }
+        for (int i = 0; i < 4; ++i) pool.release(blocks[i]);
+        pool.release(blocks[4]);
+        for (int i = 5; i < 8; ++i)
+            EDGE_CHECK(*reinterpret_cast<unsigned char*>(blocks[i]->lo) == i + 1);
+        auto* reused = pool.alloc(16 * 1024);
+        EDGE_CHECK(reused == blocks[4]);
+        pool.release(reused);
+        for (int i = 5; i < 8; ++i) pool.release(blocks[i]);
+        EDGE_CHECK(pool.all.size() == 1);
+    }
+    using S = runtime::Scheduler;
+    for (int workers : {1, 4}) {
+        S scheduler(workers);
+        std::atomic<int> calls{0}, returned{0};
+        std::vector<S::Handle> tasks;
+        const size_t budgets[] = {0, 2048, 8192, 960 * 1024};
+        for (int i = 0; i < 128; ++i) {
+            size_t budget = budgets[i % 4];
+            tasks.push_back(scheduler.submit([&, budget] {
+                if (!S::languageReturned()) return S::callGeneratedOnce([&] { ++calls; }, budget);
+                ++returned;
+                return edgeDone();
+            }));
+        }
+        for (auto& task : tasks) EDGE_CHECK(bool(scheduler.join(task)));
+        EDGE_CHECK(calls == 128 && returned == 128);
+    }
+}
+
+inline void edgeStatusFlow() {
+    using S = runtime::Scheduler;
+    S scheduler(1);
+    std::atomic<int> entered{0}, cleaned{0}, after{0};
+    auto task = scheduler.submit([&] {
+        if (!S::languageReturned()) return S::callGeneratedOnce([&] {
+            struct Guard { std::atomic<int>& n; ~Guard() { ++n; } } guard{cleaned};
+            EDGE_CHECK(S::suspend(S::Action{S::Action::Await}) == S::ResumeStatus::InvalidContext);
+            EDGE_CHECK(S::currentStack().bytes() >= S::stackMin);
+            entered.store(1);
+            if (S::sleep(std::chrono::hours(1)) != S::ResumeStatus::Completed) return;
+            ++after;
+        });
+        return edgeDone();
+    });
+    while (!entered.load()) std::this_thread::yield();
+    EDGE_CHECK(scheduler.cancel(task) == S::ResumeStatus::Completed);
+    EDGE_CHECK(scheduler.join(task).status == S::ResumeStatus::Cancelled);
+    EDGE_CHECK(cleaned == 1 && after == 0);
+    EDGE_CHECK(scheduler.join({}).status == S::ResumeStatus::InvalidContext);
+    auto completed = scheduler.submit([] { return edgeDone(); });
+    EDGE_CHECK(bool(scheduler.join(completed)));
+    scheduler.cancel(completed);
+    EDGE_CHECK(bool(scheduler.join(completed)));
+    entered = 0; cleaned = 0;
+    auto native = scheduler.submitStackful([&] {
+        struct Guard { std::atomic<int>& n; ~Guard() { ++n; } } guard{cleaned};
+        entered = 1;
+        while (S::checkpoint()) std::this_thread::yield();
+    });
+    while (!entered.load()) std::this_thread::yield();
+    scheduler.cancel(native);
+    EDGE_CHECK(scheduler.join(native).status == S::ResumeStatus::Cancelled);
+    EDGE_CHECK(cleaned == 1);
+    auto original = std::make_exception_ptr(std::runtime_error("status payload"));
+    auto failedBody = [original] {
+        S::Action action{S::Action::Failed};
+        action.error = original;
+        return action;
+    };
+    auto failed = scheduler.join(scheduler.submit(failedBody));
+    EDGE_CHECK(failed.status == S::ResumeStatus::Failed && failed.error == original);
+    runtime::TaskGroup group(scheduler);
+    group.spawn(failedBody);
+    auto groupResult = group.wait();
+    EDGE_CHECK(groupResult.status == S::ResumeStatus::Failed && groupResult.error == original);
+    bool committed = false;
+    EDGE_CHECK(!group.commit([&] { committed = true; }) && !committed);
+    EDGE_CHECK(S::systemCall([&] { std::rethrow_exception(original); }) == original);
+    EDGE_CHECK(scheduler.blockingCall([&] { std::rethrow_exception(original); }) == original);
+}
+
 inline void runAll() {
+    edgeEntryRelocation();
+    edgeStatusFlow();
     edgeGcSize();
     edgeGcInterior();
     edgeGcMarkStore();

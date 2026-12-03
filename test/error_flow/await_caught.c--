@@ -1,0 +1,14 @@
+import @std.time;
+void child() { sleep(5); }
+int main() {
+    try {
+        defer println("cleanup");
+        await child();
+        println("unreachable");
+    } catch (RuntimeError e) {
+        println("caught await failure");
+    }
+    await child();
+    println("continued");
+    return 0;
+}

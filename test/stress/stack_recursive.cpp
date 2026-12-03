@@ -33,9 +33,9 @@ int main(){
  for(int parallel:{1,4}){
  runtime::Scheduler scheduler(parallel);std::vector<std::vector<double>> samples(parallel);std::vector<runtime::Scheduler::Handle> tasks;
  for(int t=0;t<parallel;++t)tasks.push_back(scheduler.submit([&,t]{
-   runtime::Scheduler::callGeneratedOnce([&,t]{
+   if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&,t]{
      for(int i=0;i<201;++i)samples[t].push_back(probe());
-     bool overflow=false;try{runtime::Scheduler::growStack(runtime::kStackMax);}catch(const std::runtime_error&){overflow=true;}
+     bool overflow=!runtime::Scheduler::growStack(runtime::kStackMax);
      if(!overflow)throw std::runtime_error("growth overflow not rejected");
    },960*1024);
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};

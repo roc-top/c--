@@ -68,6 +68,8 @@ enum {
 // 创建堆和调度器，在语言栈上运行 entry，完成后停止调度器。
 // 返回 entry 的返回值；存在未捕获异常时返回 1 并输出诊断。
 int cm_rt_run(int (*entry)(void));
+struct CmAsyncPreemptSite;
+int cm_rt_run_with_async_sites(int (*entry)(void), const struct CmAsyncPreemptSite* sites);
 
 // 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
 int cm_main(void);

@@ -75,7 +75,7 @@ def main():
                 check(source.stem, False, "编译失败\n" + out + err)
                 continue
             code, out, err = run([str(exe)], 120)
-            expect = (here / "ok" / (source.stem + ".expect")).read_text()
+            expect = (here / "ok" / (source.stem + ".expect")).read_text(encoding="utf-8")
             lines = expect.splitlines()
             want_code = int(lines[0])
             want_out = "\n".join(lines[1:]) + ("\n" if len(lines) > 1 else "")
@@ -98,7 +98,7 @@ def main():
                 check("fail " + source.stem, False, "编译失败\n" + out + err)
                 continue
             code, out, err = run([str(exe)], 60)
-            lines = (here / "fail" / (source.stem + ".expect")).read_text().splitlines()
+            lines = (here / "fail" / (source.stem + ".expect")).read_text(encoding="utf-8").splitlines()
             want_code = int(lines[0])
             ok = code == want_code and lines[1] in err
             check("fail " + source.stem, ok, "" if ok else "exit=%s\n%s%s" % (code, out, err))

@@ -16,9 +16,9 @@ private:
     sync::SpinLock mutex_;
     std::unordered_map<Target, Owner> held_;
     std::unordered_map<Owner, std::vector<Target>> byOwner_;
-    std::unordered_map<Target, std::vector<Owner>> waitByTarget_;
+    std::unordered_map<Target, std::deque<Owner>> waitByTarget_;
     std::unordered_map<Target, std::vector<PassiveWait>> passiveByTarget_;
-    std::vector<Request> waiting_;
+    std::unordered_map<Owner, Request> waiting_;
     std::unordered_map<Owner, std::function<void()>> wake_;
     void remember(Owner owner, const std::vector<Target>& targets) {
         auto& owned = byOwner_[owner];
@@ -34,17 +34,33 @@ private:
             auto found = waitByTarget_.find(target);
             if (found == waitByTarget_.end()) continue;
             auto& owners = found->second;
-            owners.erase(std::remove(owners.begin(), owners.end(), request.owner), owners.end());
+            if (owners.front() == request.owner) owners.pop_front();
+            else owners.erase(std::remove(owners.begin(), owners.end(), request.owner), owners.end());
             if (owners.empty()) waitByTarget_.erase(found);
         }
     }
-    static bool overlaps(const std::vector<Target>& a, const std::vector<Target>& b) {
-        size_t i=0,j=0;
-        while(i<a.size() && j<b.size()) {
-            if(a[i]==b[j]) return true;
-            if(a[i]<b[j]) ++i; else ++j;
+    bool eligible(const Request& request) const {
+        for (auto target : request.targets) {
+            auto waiting = waitByTarget_.find(target);
+            if (waiting != waitByTarget_.end() && waiting->second.front() != request.owner)
+                return false;
+            auto held = held_.find(target);
+            if (held != held_.end() && held->second != request.owner)
+                return false;
         }
-        return false;
+        return true;
+    }
+
+    void collectReady(Target target, std::vector<std::function<void()>>& notify) {
+        auto waiting = waitByTarget_.find(target);
+        if (waiting == waitByTarget_.end()) return;
+        const Owner first = waiting->second.front();
+        auto wake = wake_.find(first);
+        if (wake == wake_.end()) return;
+        auto request = waiting_.find(first);
+        if (request == waiting_.end() || !eligible(request->second)) return;
+        notify.push_back(std::move(wake->second));
+        wake_.erase(wake);
     }
 public:
     bool acquire(Owner owner, std::vector<Target> targets) {
@@ -62,17 +78,17 @@ public:
             return true;
         }
         queued:
-        auto own = std::find_if(waiting_.begin(),waiting_.end(),[&](const Request& r){return r.owner==owner;});
-        if(own==waiting_.end()) { waiting_.push_back({owner,targets}); own=std::prev(waiting_.end()); indexWait(*own); }
-        else if(own->targets!=targets) throw std::logic_error("changed pending atomic request");
-        for(auto it=waiting_.begin();it!=own;++it) if(overlaps(it->targets,targets)) return false;
-        for(auto target:targets) {
-            auto it=held_.find(target);
-            if(it!=held_.end() && it->second!=owner) return false;
+        auto own = waiting_.find(owner);
+        if (own == waiting_.end()) {
+            own = waiting_.emplace(owner, Request{owner, targets}).first;
+            indexWait(own->second);
+        } else if (own->second.targets != targets) {
+            throw std::logic_error("changed pending atomic request");
         }
+        if (!eligible(own->second)) return false;
         for(auto target:targets) held_[target]=owner;
         remember(owner, targets);
-        unwait(*own);
+        unwait(own->second);
         waiting_.erase(own); return true;
     }
     // 仅唤醒目标与被释放集合有重叠的等待者。
@@ -81,27 +97,27 @@ public:
         bool ready = true;
         {
             std::lock_guard<sync::SpinLock> lock(mutex_);
-            auto own = std::find_if(waiting_.begin(), waiting_.end(), [&](const Request& r) { return r.owner == owner; });
-            if (own != waiting_.end()) {
-                for (auto it = waiting_.begin(); it != own; ++it)
-                    if (overlaps(it->targets, own->targets)) ready = false;
-                for (auto target : own->targets) {
-                    auto held = held_.find(target);
-                    if (held != held_.end() && held->second != owner) ready = false;
-                }
-            }
+            const auto own = waiting_.find(owner);
+            ready = own == waiting_.end() || eligible(own->second);
             if (!ready) wake_[owner] = std::move(wake);
         }
         if (ready && wake) wake();
     }
 
-    void release(Owner owner) {
+    // 在同一批地址上重试时的特殊处理：释放所有权，但保留它在等待队列中的位置。
+    // 这样某次更新拿到的快照已经过时，也不用在每次更新成功后重新排到队尾、
+    // 把整个队列再绕一圈。
+    void release(Owner owner, bool retrySameTargets = false) {
         std::vector<std::function<void()>> notify;
         {
             std::lock_guard<sync::SpinLock> lock(mutex_);
             std::vector<Target> released;
             auto owned = byOwner_.find(owner);
             if (owned != byOwner_.end()) {
+                if (retrySameTargets) {
+                    waiting_.emplace(owner, Request{owner, owned->second});
+                    for (auto target : owned->second) waitByTarget_[target].push_front(owner);
+                }
                 released = std::move(owned->second);
                 byOwner_.erase(owned);
                 for (auto target : released) {
@@ -120,14 +136,7 @@ public:
                     for (auto& pw : passive->second) notify.push_back(std::move(pw.wake));
                     passiveByTarget_.erase(passive);
                 }
-                auto waiting = waitByTarget_.find(target);
-                if (waiting == waitByTarget_.end()) continue;
-                for (auto waiter : waiting->second) {
-                    auto found = wake_.find(waiter);
-                    if (found == wake_.end()) continue;
-                    notify.push_back(std::move(found->second));
-                    wake_.erase(found);
-                }
+                collectReady(target, notify);
             }
         }
         for (auto& fn : notify) if (fn) fn();
@@ -148,20 +157,26 @@ public:
         if (!blocked && wake) wake();
     }
     void cancel(Owner owner) {
-        std::lock_guard<sync::SpinLock> lock(mutex_);
-        for (auto it = waiting_.begin(); it != waiting_.end(); ) {
-            if (it->owner != owner) { ++it; continue; }
-            unwait(*it);
-            it = waiting_.erase(it);
+        std::vector<std::function<void()>> notify;
+        {
+            std::lock_guard<sync::SpinLock> lock(mutex_);
+            auto request = waiting_.find(owner);
+            if (request != waiting_.end()) {
+                unwait(request->second);
+                auto targets = std::move(request->second.targets);
+                waiting_.erase(request);
+                for (auto target : targets) collectReady(target, notify);
+            }
+            for (auto it = passiveByTarget_.begin(); it != passiveByTarget_.end(); ) {
+                auto& list = it->second;
+                list.erase(std::remove_if(list.begin(), list.end(),
+                           [owner](const PassiveWait& pw) { return pw.viewer == owner; }), list.end());
+                if (list.empty()) it = passiveByTarget_.erase(it);
+                else ++it;
+            }
+            wake_.erase(owner);
         }
-        for (auto it = passiveByTarget_.begin(); it != passiveByTarget_.end(); ) {
-            auto& list = it->second;
-            list.erase(std::remove_if(list.begin(), list.end(),
-                       [&](const PassiveWait& pw) { return pw.viewer == owner; }), list.end());
-            if (list.empty()) it = passiveByTarget_.erase(it);
-            else ++it;
-        }
-        wake_.erase(owner);
+        for (auto& fn : notify) if (fn) fn();
     }
 };
 }

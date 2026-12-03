@@ -2,10 +2,6 @@
 #include "Runtime.h"
 
 namespace runtime {
-class CancelledError : public std::runtime_error {
-public: CancelledError() : std::runtime_error("task group cancelled") {}
-};
-
 // 宿主持有的结构化任务组。调度器的生命周期长于任务组。任务组的提交
 // 与封口是串行化的；子任务完成时从不等待其他工作线程。
 class TaskGroup {
@@ -38,15 +34,15 @@ public:
     ~TaskGroup() {
         // 仅限宿主边界使用；不允许在工作线程内部销毁。
         cancel();
-        try { wait(); } catch (...) {}
+        wait();
     }
     Scheduler::Handle spawn(Scheduler::Continuation body, std::function<void()> cleanup = {}) {
         auto state = state_;
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->sealed) throw std::logic_error("task group already sealed");
-        if (state->cancelled) throw CancelledError();
+        if (state->sealed || state->cancelled) return {};
         auto task = state->scheduler.submit(std::move(body), std::move(cleanup),
             [state](std::exception_ptr e, bool cancelled) { state->fail(e, cancelled); });
+        if (!task) { state->cancelled = true; return {}; }
         state->children.push_back(task);
         return task;
     }
@@ -68,29 +64,32 @@ public:
             return {Scheduler::Action::Await, {}, child};
         return {Scheduler::Action::Done};
     }
-    void finish() {
+    Scheduler::Result finish() {
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (!state_->sealed) throw std::logic_error("unsealed task group");
+        if (!state_->sealed) return {Scheduler::ResumeStatus::InvalidContext, {}};
         for (auto& child : state_->children) if (!state_->scheduler.done(child))
-            throw std::logic_error("task group still running");
-        if (state_->primary) std::rethrow_exception(state_->primary);
-        if (state_->cancelled) throw CancelledError();
+            return {Scheduler::ResumeStatus::InvalidContext, {}};
+        if (state_->primary) return {Scheduler::ResumeStatus::Failed, state_->primary};
+        return {state_->cancelled ? Scheduler::ResumeStatus::Cancelled : Scheduler::ResumeStatus::Completed, {}};
     }
-    void wait() {
+    Scheduler::Result wait() {
         seal();
         std::vector<Scheduler::Handle> children;
         { std::lock_guard<std::mutex> lock(state_->mutex); children = state_->children; }
-        for (auto& child : children) try { state_->scheduler.join(child); } catch (...) {}
-        finish();
+        for (auto& child : children) state_->scheduler.join(child);
+        return finish();
     }
-    // 编译器先准备好全部类型转换。提交阶段只能包含
-    // 不抛出异常的存储；取消与成功提交共用同一把锁。
-    void commit(const std::function<void()>& stores) {
-        finish();
+    Scheduler::Result commit(const std::function<void()>& stores) {
+        auto result = finish();
+        if (!result) return result;
         std::lock_guard<std::mutex> lock(state_->mutex);
-        if (state_->cancelled) throw CancelledError();
-        if (state_->committed) throw std::logic_error("results already committed");
-        stores(); state_->committed = true;
+        if (state_->cancelled) return {Scheduler::ResumeStatus::Cancelled, {}};
+        if (state_->committed) return {Scheduler::ResumeStatus::InvalidContext, {}};
+        std::exception_ptr error;
+        try { stores(); } catch (...) { error = std::current_exception(); }
+        if (error) return {Scheduler::ResumeStatus::Failed, error};
+        state_->committed = true;
+        return {};
     }
 };
 
@@ -103,7 +102,7 @@ public:
     size_t depth() const { return actions_.size(); }
     std::exception_ptr unwind(size_t depth, std::exception_ptr primary = {},
                               std::vector<std::exception_ptr>* diagnostics = nullptr) {
-        if (depth > actions_.size()) throw std::logic_error("invalid cleanup depth");
+        if (depth > actions_.size()) return primary ? primary : std::make_exception_ptr(std::logic_error("invalid cleanup depth"));
         while (actions_.size() > depth) {
             auto action = std::move(actions_.back()); actions_.pop_back();
             try { action(); } catch (...) {

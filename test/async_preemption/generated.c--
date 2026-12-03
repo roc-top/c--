@@ -1,0 +1,21 @@
+import @std.time;
+
+void shortTask() {
+    sleep(25);
+    println("short task");
+}
+
+void compute() {
+    int value = 0;
+    for (int i = 0; i < 20000000; i++) {
+        value += i % 5;
+    }
+    println("compute " ~ value);
+}
+
+int main() {
+    go shortTask();
+    sleep(1);
+    await compute();
+    return 0;
+}

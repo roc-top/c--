@@ -530,6 +530,10 @@ set(_cli_cases
     "cfg_args_reserved|build|尚未实现|test/project_bad/args_reserved"
     "cfg_args_output_value|build|中有非选项的词: other.c--|test/project_bad/args_output_value"
     "cfg_type_desktop|build|--type=desktop 尚未实现|test/project_bad/type_desktop")
+if(WIN32)
+    # build 子命令未在 Windows 实现；依赖它的用例注册了也只会失败。
+    list(FILTER _cli_cases EXCLUDE REGEX "^(cli_build_|cfg_)")
+endif()
 foreach(_case IN LISTS _cli_cases)
     string(REPLACE "|" ";" _parts "${_case}")
     list(GET _parts 0 _name)
@@ -590,6 +594,9 @@ endforeach()
 # 项目根是最近一层含 config.json 的祖先目录：入口在 app/ 下，仍能 import 项目根下的 lib.util。
 cminus_add_e2e_test("${CMINUS_ROOT}/test/project_root/app/project_root.c--")
 
+# Windows 上 build 子命令尚未实现（src/build/Project.cpp），syslink 测试依赖
+# sh 假链接器与冒号分隔 PATH；这三项仅 POSIX 注册。
+if(NOT WIN32)
 # c-- build：依赖包快照、cminus.lock、对象缓存与 check 目标。
 add_test(NAME build_project COMMAND ${CMAKE_COMMAND}
     -DCMINUS_RUN_BUILD=1
@@ -618,6 +625,7 @@ add_test(NAME link_system_driver COMMAND ${CMAKE_COMMAND}
     -DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/link_system
     -P "${CMINUS_ROOT}/test/CMakeLists.txt")
 set_tests_properties(link_system_driver PROPERTIES TIMEOUT 120 LABELS "build")
+endif()
 
 file(WRITE "${CMAKE_BINARY_DIR}/run_tests.in" [=[
 #!/bin/sh
@@ -666,13 +674,13 @@ target_link_libraries(runtime_cases PRIVATE Threads::Threads)
 add_dependencies(check runtime_cases)
 foreach(_case gc_graph gc_barrier gc_buffer gc_zero timer await_race
         cancel_cleanup foreign_handle cross_scheduler shutdown group_failure
-        cleanup_errors atomic_fairness stackful_nested await_cancel_boundary heap_detach invalid_await blocking_handoff compute_checkpoint atomic_watch_boundary language_parallel stackful_capacity_queue)
+        cleanup_errors atomic_fairness stackful_nested await_cancel_boundary heap_detach invalid_await blocking_handoff native_return_under_load native_return_continuous_ready compute_checkpoint language_slice_fairness atomic_watch_boundary language_parallel stackful_capacity_queue)
     add_test(NAME runtime_${_case} COMMAND runtime_cases ${_case})
     set_tests_properties(runtime_${_case} PROPERTIES TIMEOUT 5 LABELS runtime)
 endforeach()
 foreach(_case gc_size_edges gc_interior_edge gc_mark_store gc_barrier_buffer gc_p_buffer gc_wide_chain gc_mutator_chunks gc_oversize
         stack_overflow stack_map_edges stack_guard_syscall stack_off_language stack_parked_root stack_safepoint_collect
-        sched_wait_edges sched_event_waiters sched_migration gc_per_g_parking sched_cancel_crowd sched_language_exceptions sched_zero group_boundaries atomic_boundaries cleanup_depth)
+        entry_relocation status_flow sched_wait_edges sched_event_waiters sched_migration gc_per_g_parking sched_cancel_crowd sched_language_exceptions sched_zero group_boundaries atomic_boundaries cleanup_depth)
     add_test(NAME runtime_${_case} COMMAND runtime_cases ${_case})
     set_tests_properties(runtime_${_case} PROPERTIES TIMEOUT 15 LABELS runtime)
 endforeach()
@@ -692,7 +700,7 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 if(WIN32)
     foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
-        target_link_libraries(${_target} PRIVATE ws2_32)
+        target_link_libraries(${_target} PRIVATE ws2_32 winmm ntdll)
         target_sources(${_target} PRIVATE "${CMINUS_ROOT}/src/runtime/chkstk_win.cpp")
     endforeach()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -734,3 +742,73 @@ add_dependencies(check stack_large_regression)
 add_test(NAME extreme_lang COMMAND python3 "${CMINUS_ROOT}/test/extreme/run.py"
     --compiler $<TARGET_FILE:c--> --mode lang)
 set_tests_properties(extreme_lang PROPERTIES TIMEOUT 180 LABELS extreme)
+
+# Failure injection is isolated from the production runtime and compiler path.
+cminus_add_rt_library("${CMINUS_ROOT}" cminus_rt_fault)
+target_compile_definitions(cminus_rt_fault PRIVATE CMINUS_RUNTIME_TESTING=1)
+set_target_properties(cminus_rt_fault PROPERTIES ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fault-runtime")
+add_custom_target(error_flow_compiler ALL
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:c-->" "${CMAKE_BINARY_DIR}/fault-runtime/$<TARGET_FILE_NAME:c-->"
+    DEPENDS c-- cminus_rt_fault)
+foreach(_case spawn_go spawn_alloc spawn_await spawn_group spawn_group_partial await_caught wait_caught wait_chain native_caught native_alloc native_chain entry_chain timer_caught main_failure)
+    foreach(_workers 1 4)
+        add_test(NAME runtime_error_${_case}_${_workers} COMMAND ${CMAKE_COMMAND}
+            -DCMINUS_RUN_E2E=1
+            "-DCMINUS_COMPILER=${CMAKE_BINARY_DIR}/fault-runtime/$<TARGET_FILE_NAME:c-->"
+            "-DCMINUS_SOURCE=${CMINUS_ROOT}/test/error_flow/${_case}.c--"
+            "-DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/error-flow/${_case}-${_workers}"
+            -P "${CMINUS_ROOT}/test/CMakeLists.txt")
+        string(REGEX REPLACE "_.*" "" _fault "${_case}")
+        if(_case STREQUAL "spawn_alloc" OR _case STREQUAL "native_alloc")
+            set(_fault "${_case}")
+        endif()
+        set(_nth 1)
+        if(_case STREQUAL "entry_chain" OR _case STREQUAL "spawn_group_partial")
+            set(_nth 2)
+        endif()
+        set_tests_properties(runtime_error_${_case}_${_workers} PROPERTIES LABELS "runtime;error_flow"
+            TIMEOUT 60 ENVIRONMENT "CMINUS_TEST_FAULT=${_fault};CMINUS_TEST_FAULT_NTH=${_nth};CMINUS_WORKERS=${_workers}")
+    endforeach()
+endforeach()
+
+add_dependencies(check error_flow_compiler)
+
+set(_preempt_testable FALSE)
+if(UNIX)
+    set(_preempt_testable TRUE)
+elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    # Windows 的异步抢占传输（SuspendThread + Rip 重写）仅在 x64 提供。
+    set(_preempt_testable TRUE)
+endif()
+if(_preempt_testable)
+    add_executable(preempt_signal_test "${CMINUS_ROOT}/test/preempt_signal_test.cpp")
+    target_link_libraries(preempt_signal_test PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(preempt_signal_test PRIVATE ws2_32 winmm ntdll)
+    endif()
+    target_compile_options(preempt_signal_test PRIVATE -UNDEBUG)
+    add_dependencies(check preempt_signal_test)
+    add_test(NAME runtime_preempt_signal COMMAND preempt_signal_test)
+    set_tests_properties(runtime_preempt_signal PROPERTIES TIMEOUT 5 LABELS runtime)
+    # 异步抢占已覆盖 macOS、Linux 与 Windows 的 x64。
+    set(_preempt_async_x64 FALSE)
+    if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        set(_preempt_async_x64 TRUE)
+    endif()
+    if(_preempt_async_x64)
+        if(APPLE)
+            target_compile_options(preempt_signal_test PRIVATE -fno-stack-check)
+        endif()
+        add_test(NAME runtime_async_preemption COMMAND preempt_signal_test async)
+        set_tests_properties(runtime_async_preemption PROPERTIES TIMEOUT 10 LABELS runtime)
+        add_test(NAME runtime_async_preemption_generated COMMAND ${CMAKE_COMMAND}
+            -DCMINUS_RUN_E2E=1
+            "-DCMINUS_COMPILER=${CMAKE_BINARY_DIR}/fault-runtime/$<TARGET_FILE_NAME:c-->"
+            "-DCMINUS_SOURCE=${CMINUS_ROOT}/test/async_preemption/generated.c--"
+            "-DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/async-preemption"
+            -P "${CMINUS_ROOT}/test/CMakeLists.txt")
+        set_tests_properties(runtime_async_preemption_generated PROPERTIES
+            TIMEOUT 30 LABELS runtime ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_TEST_ASYNC_ONLY=1")
+    endif()
+endif()

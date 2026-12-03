@@ -304,12 +304,12 @@ private:
             for (auto& c : x->catches) r |= scan(c.body);
             return r;
         }
-        if (auto x = dynamic_cast<GoStatement*>(e)) return scanCallParts(dynamic_cast<CallExpr*>(x->call));
+        if (dynamic_cast<GoStatement*>(e)) return true;
         if (auto x = dynamic_cast<CallExpr*>(e)) {
             if (x->target == CallExpr::Target::Method || x->target == CallExpr::Target::Dup) return true;
             bool r = scanCallParts(x);
             if (x->function && !x->function->isBuiltin && isThrowing(x->function)) r = true;
-            if (x->function && x->function->cancellable) r = true;
+            if (x->function && (x->function->cancellable || x->function->intrinsic)) r = true;
             return r;
         }
         if (auto x = dynamic_cast<VariableExpr*>(e)) {
@@ -637,6 +637,7 @@ private:
         if (results >= 1) out.first = fn_.newReg(t0);
         // newReg 可能使 in 引用失效(regTypes 与 blocks 是不同容器，这里引用仍然有效)
         fn_.blocks[cur_].insts.back().dst = out.first;
+        if (sym == "cm_alloc" || sym == "cm_alloc_array") checkPending();
         return out;
     }
 
@@ -2023,7 +2024,7 @@ private:
             } else {
                 v.a = callRt(fnDecl->intrinsic, args, 1, VT::Int).first;
             }
-            if (fnDecl->cancellable) checkPending();
+            checkPendingCall(c->parenToken);
             return v;
         }
         if (fnDecl->isBuiltin) {
@@ -2451,6 +2452,7 @@ private:
         if (!c) fail(x->token, "go 后面必须是调用");
         Launch l = launch(c, false, x->token);
         callRt("cm_task_release", {l.handle});
+        checkPendingCall(x->token);
     }
 
     Val lowerAwait(AwaitExpr* x) {
@@ -2516,6 +2518,7 @@ private:
             mov(slots[i].objReg, prep.obj);
             Reg fnAddr = symAddr(prep.thunkName);
             callRt("cm_group_go", {group, fnAddr, slots[i].objReg, locAddr(entry.goToken)});
+            checkPendingCall(entry.goToken);
             jmp(nextB);
             start(nextB);
         }

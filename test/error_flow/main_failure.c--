@@ -1,0 +1,4 @@
+int main() {
+    defer println("main cleanup");
+    return 0;
+}

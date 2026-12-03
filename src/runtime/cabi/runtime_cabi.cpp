@@ -50,6 +50,19 @@ using runtime::StackMap;
 
 namespace {
 
+// x64 上，生成代码会在调用点先检查原生桥的空间够不够，
+// 所以这里进入 C ABI 时不必再预留（预算为 0）。
+// ARM 后端还没完成验证，暂时保留原来的 8KB 进入预算。
+#if defined(__x86_64__)
+constexpr size_t kLanguageEntryBudget = 0;
+#else
+constexpr size_t kLanguageEntryBudget = 8 * 1024;
+#endif
+
+#ifdef CMINUS_RUNTIME_TESTING
+std::atomic<bool> g_asyncPreempted{false};
+#endif
+
 Heap* g_heap = nullptr;
 Scheduler* g_sched = nullptr;
 
@@ -67,21 +80,47 @@ alignas(16) char g_cancelSentinel[16];
     std::_Exit(70);
 }
 
-// 在系统栈上执行 fn。非语言栈(宿主线程)上直接执行。
-// 异常在系统栈上捕获：从未抛到语言栈上展开，语言栈的余量不足以支撑 libunwind。
+// 故障注入只编译进单独的回归测试版运行时，正式版本里没有这些代码。
+#ifdef CMINUS_RUNTIME_TESTING
+bool testFault(const char* site) {
+    const char* wanted = std::getenv("CMINUS_TEST_FAULT");
+    if (!wanted || std::strcmp(wanted, site) != 0) return false;
+    static std::atomic<unsigned> hits{0};
+    const char* nth = std::getenv("CMINUS_TEST_FAULT_NTH");
+    return hits.fetch_add(1) + 1 == static_cast<unsigned>(nth ? std::strtoul(nth, nullptr, 10) : 1);
+}
+#else
+inline bool testFault(const char*) { return false; }
+#endif
+
+bool suspendLanguage(Scheduler::Action action) {
+    if ((action.kind == Scheduler::Action::Sleep && testFault("wait")) ||
+        (action.kind == Scheduler::Action::Await && testFault("await"))) {
+        Scheduler::recordResumeStatus(Scheduler::ResumeStatus::WaitFailed);
+        return false;
+    }
+    return Scheduler::suspendQuiet(std::move(action));
+}
+int resumeFailure();
+
+void raiseRuntimeError(const char* message, const CmSrcLoc* loc);
+void reportCurrentRuntimeFailure(const char* message) noexcept;
+
+// 原生层的 C++ 异常统一在 g0（系统栈）上接住，再发布成语言的异常状态。
+// 不会把异常重新抛回到会被搬动的语言栈上。另外，内存不足（OOM）的报错路径
+// 不允许再分配内存。
 template <class F>
 void onSystem(F&& fn) {
-    Scheduler::systemCall([&] {
+    auto error = Scheduler::systemCall([&] {
         try {
             fn();
         } catch (const std::exception& e) {
-            fatal(e.what());
+            reportCurrentRuntimeFailure(e.what());
         } catch (...) {
-            // 取消展开(Scheduler::Unwind)在这里不会出现：只有 park 类入口会产生，
-            // 它们自己处理。其余情况视为内部错误。
-            fatal("unexpected exception crossing the C ABI");
+            reportCurrentRuntimeFailure("native runtime operation failed");
         }
     });
+    if (error) Scheduler::systemCall([] { fatal("cannot report native runtime error"); });
 }
 
 // ---- 位图扫描器 -----------------------------------------------------------
@@ -113,7 +152,7 @@ Heap::Scanner arrayScanner(uint64_t elemSize, uint64_t count, const CmTypeDesc* 
 }
 
 void* makeLanguageError(const CmClassInfo* info, const char* message) {
-    if (!g_heap || !info) return g_cancelSentinel;
+    if (!g_heap || !info) fatal("language exception machinery unavailable");
     size_t len = message ? std::strlen(message) : 0;
     void* obj = g_heap->allocate(24, objectScanner(&info->layout));
     Heap::Root guard(*g_heap, obj);
@@ -307,8 +346,23 @@ PendingState& pending() {
 void raiseRuntimeError(const char* message, const CmSrcLoc* loc) {
     PendingState& state = pending();
     void* exc = makeLanguageError(g_clsRuntimeError, message);
-    state.primary.set(exc, loc);
-    state.secondary.clear();
+    PendingState incoming;
+    incoming.primary.set(exc, loc);
+    state.mergeIncoming(incoming);
+}
+
+// 总是在 g0 上调用，而且不会向外抛异常。如果连错误对象都分配/登记不出来，
+// 说明连安全报错这条路都走不通了——这是最后一道无法挽回的报错防线，只能直接终止进程。
+void reportRuntimeFailure(PendingState& destination, const char* message, const CmSrcLoc* loc = nullptr) noexcept {
+    try {
+        PendingState incoming;
+        incoming.primary.set(makeLanguageError(g_clsRuntimeError, message), loc);
+        destination.mergeIncoming(incoming);
+    } catch (...) { fatal("cannot construct language runtime error"); }
+}
+
+void reportCurrentRuntimeFailure(const char* message) noexcept {
+    reportRuntimeFailure(pending(), message);
 }
 
 void raiseCancelledOrTimeout(bool timedOut, const CmSrcLoc* loc) {
@@ -470,13 +524,18 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
 
 // 在语言栈上等待单个子任务完成；若调用方被取消，则先向子任务传播取消并屏蔽等待直到子任务清理完毕。
 __attribute__((noinline))
+bool taskFinished(const std::shared_ptr<TaskCtx>& child) {
+    if (!child || !g_sched) return true;
+    return child->handle ? g_sched->done(child->handle) : child->done;
+}
+
 void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
     if (!child || !g_sched) return;
     for (;;) {
         bool finished = false;
         bool callerCancelling = false;
         onSystem([&] {
-            finished = g_sched->done(child->handle);
+            finished = taskFinished(child);
             if (!finished && propagateCallerCancel) {
                 PendingState& st = pending();
                 callerCancelling = (st.primary.exception != nullptr) || Scheduler::currentTaskCancelledNow();
@@ -495,11 +554,12 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
         action.dependency = child->handle;
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
-            Scheduler::suspendQuiet(action);
+            bool resumed = suspendLanguage(action);
             Scheduler::popCancelShield();
+            if (!resumed) resumeFailure();
         } else {
-            if (!Scheduler::suspendQuiet(action)) {
-                // 调用方刚刚收到取消：下一轮循环向 child 传播取消并屏蔽等待其收尾。
+            if (!suspendLanguage(action)) {
+                resumeFailure();
                 continue;
             }
         }
@@ -526,7 +586,7 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
                 }
                 if (group->stopped) shieldedWait = true;
                 for (const auto& c : group->children) {
-                    if (c && !g_sched->done(c->handle)) {
+                    if (c && !taskFinished(c)) {
                         nextChild = c;
                         break;
                     }
@@ -539,10 +599,11 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
         action.dependency = nextChild->handle;
         if (shieldedWait) {
             Scheduler::pushCancelShield();
-            Scheduler::suspendQuiet(action);
+            bool resumed = suspendLanguage(action);
             Scheduler::popCancelShield();
+            if (!resumed) resumeFailure();
         } else {
-            Scheduler::suspendQuiet(action);
+            if (!suspendLanguage(action)) resumeFailure();
         }
     }
 }
@@ -567,7 +628,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
                     cancelGroupLocked(group, toCancel);
                 }
                 for (const auto& c : group->children) {
-                    if (c && !g_sched->done(c->handle)) {
+                    if (c && !taskFinished(c)) {
                         nextChild = c;
                         break;
                     }
@@ -580,10 +641,11 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         action.dependency = nextChild->handle;
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
             Scheduler::pushCancelShield();
-            Scheduler::suspendQuiet(action);
+            bool resumed = suspendLanguage(action);
             Scheduler::popCancelShield();
+            if (!resumed) resumeFailure();
         } else {
-            Scheduler::suspendQuiet(action);
+            if (!suspendLanguage(action)) resumeFailure();
         }
     }
 
@@ -637,7 +699,7 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
             if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
                 cancelGroupLocked(group, toCancel);
             for (const auto& c : group->children) {
-                if (c && !g_sched->done(c->handle)) {
+                if (c && !taskFinished(c)) {
                     nextChild = c;
                     break;
                 }
@@ -713,16 +775,26 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     preCancelled = true;
             }
         }
-        child->handle = g_sched->submit(
+        std::exception_ptr submitError;
+        try {
+#ifdef CMINUS_RUNTIME_TESTING
+        if (testFault("spawn_alloc")) throw std::bad_alloc();
+#endif
+        if (!testFault("spawn")) child->handle = g_sched->submit(
             [weak]() -> Scheduler::Action {
                 std::shared_ptr<TaskCtx> self = weak.lock();
                 if (!self) return Scheduler::Action{Scheduler::Action::Done};
                 Scheduler::setCurrentTaskContext(self.get());
+                if (testFault("entry")) {
+                    Scheduler::Action failed{Scheduler::Action::Failed};
+                    failed.error = std::make_exception_ptr(std::runtime_error("native task entry failed"));
+                    return failed;
+                }
                 if (!Scheduler::languageReturned()) {
                     self->atEntry = true;
                     if (!Scheduler::currentTaskCancelledNow()) {
                         // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
-                        Scheduler::callGenerated([self] { self->fn(self->arg); });
+                        return Scheduler::callGenerated([self] { self->fn(self->arg); }, kLanguageEntryBudget);
                     } else {
                         self->pendingState.primary.set(g_cancelSentinel);
                         Scheduler::markLanguageDone();
@@ -754,10 +826,45 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 return Scheduler::Action{Scheduler::Action::Done};
             },
             [weak] {
+                if (auto self = weak.lock()) self->argRoot.reset();
+            },
+            [weak](std::exception_ptr nativeError, bool cancelled) {
                 if (auto self = weak.lock()) {
-                    self->argRoot.reset();
+                    std::vector<Scheduler::Handle> toCancel;
+                    if (nativeError) {
+                        reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(g_groupMutex);
+                        if (nativeError) {
+                            self->unhandled.mergeIncoming(self->pendingState);
+                            self->pendingState.clearAll();
+                            self->unhandled.primary.created = self->createdAt;
+                            if (auto pg = self->parentGroup.lock()) {
+                                pg->failure.mergeIncoming(self->unhandled);
+                                cancelGroupLocked(pg, toCancel);
+                            }
+                        }
+                        if (!self->done) self->cancelledEnded = !nativeError && cancelled;
+                        self->done = true;
+                    }
+                    applyCancels(toCancel);
                 }
             });
+        } catch (...) { submitError = std::current_exception(); }
+        if (!child->handle) {
+            child->done = true;
+            child->argRoot.reset();
+            if (group) {
+                auto& children = group->children;
+                children.erase(std::remove(children.begin(), children.end(), child), children.end());
+            }
+            if (auto* parent = currentTask()) {
+                if (parent->singleAwaited == child) parent->singleAwaited.reset();
+            }
+            reportRuntimeFailure(pending(), submitError ? "coroutine creation failed" : "coroutine submission failed", createdAt);
+            return {};
+        }
     }
 
     if (preCancelled) g_sched->cancel(child->handle);
@@ -832,10 +939,8 @@ void rawWriteSlot(void* addr, const void* inBuf, uint32_t size, int isRef) {
 // 返回 false 表示等待期间当前任务被取消(已写入取消哨兵)。
 template <class OpFn>
 bool runCoordinated(uintptr_t target, OpFn&& op) {
-    if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
-        onSystem([&] { op(); });
-        return true;
-    }
+    // 分片锁保证这几件事不会同时发生：普通访问、新的 atomic 持有者
+    // 执行的“排空”，以及活跃区数量从 0 开始变化的那一瞬间（包括 0→1 的切换）。
     AtomicDomain::Owner me = currentAtomicOwner();
     size_t shard = atomicShardOf(target);
     for (;;) {
@@ -1268,6 +1373,10 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 int cm_rt_run(int (*entry)(void)) {
+    return cm_rt_run_with_async_sites(entry, nullptr);
+}
+
+int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sites) {
     int result = 0;
     try {
         size_t procs = std::thread::hardware_concurrency();
@@ -1280,7 +1389,12 @@ int cm_rt_run(int (*entry)(void)) {
         Heap heap;
         g_heap = &heap;
         attachRootPool(heap);
-        Scheduler scheduler(procs ? procs : 1);
+        bool cooperativePreemption = true;
+#ifdef CMINUS_RUNTIME_TESTING
+        cooperativePreemption = std::getenv("CMINUS_TEST_ASYNC_ONLY") == nullptr;
+        g_asyncPreempted.store(false, std::memory_order_relaxed);
+#endif
+        Scheduler scheduler(procs ? procs : 1, sites, cooperativePreemption);
         g_sched = &scheduler;
         scheduler.attach(heap);
         g_cancellers.clear();
@@ -1295,13 +1409,20 @@ int cm_rt_run(int (*entry)(void)) {
             Scheduler::setCurrentTaskContext(mainCtx.get());
             if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
-                Scheduler::callGenerated([entry, &result] { result = entry(); });
+                return Scheduler::callGenerated([entry, &result] { result = entry(); }, kLanguageEntryBudget);
             }
+            if (testFault("main")) return Scheduler::Action{Scheduler::Action::Failed};
             // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
             // 退出码是 main 的返回值；未处理异常时为 1。
             bool uncaught = false;
             onSystem([&] {
                 uncaught = reportUncaught();
+#ifdef CMINUS_RUNTIME_TESTING
+                if (!cooperativePreemption && !g_asyncPreempted.load(std::memory_order_relaxed)) {
+                    std::fputs("async preemption test reached process exit without a signal landing\n", stderr);
+                    uncaught = true;
+                }
+#endif
                 mainCtx->unhandled.clearAll();
                 std::fflush(stdout);
                 std::fflush(stderr);
@@ -1311,7 +1432,18 @@ int cm_rt_run(int (*entry)(void)) {
             return Scheduler::Action{Scheduler::Action::Done};
         });
         mainCtx->handle = task;
-        scheduler.join(task);
+        auto outcome = scheduler.join(task);
+        if (outcome.status == Scheduler::ResumeStatus::Failed ||
+            outcome.status == Scheduler::ResumeStatus::InvalidContext)
+        {
+            if (g_clsRuntimeError) {
+                reportRuntimeFailure(mainCtx->pendingState, "main coroutine operation failed");
+                reportPendingBundle(mainCtx->pendingState);
+            } else {
+                std::fprintf(stderr, "uncaught RuntimeError: main coroutine creation failed\n");
+            }
+            std::_Exit(1);
+        }
         mainCtx.reset();
         scheduler.stop();
         g_sched = nullptr;
@@ -1321,7 +1453,13 @@ int cm_rt_run(int (*entry)(void)) {
         g_clsCancelledError = nullptr;
         g_clsTimeoutError = nullptr;
     } catch (const std::exception& e) {
-        fatal(e.what());
+        std::fprintf(stderr, "uncaught RuntimeError: runtime startup failed: %s\n", e.what());
+        std::fflush(stderr);
+        std::_Exit(1);
+    } catch (...) {
+        std::fprintf(stderr, "uncaught RuntimeError: runtime startup failed\n");
+        std::fflush(stderr);
+        std::_Exit(1);
     }
     std::fflush(stdout);
     return result;
@@ -1374,28 +1512,35 @@ void cm_stack_check(uint64_t frameBytes) {
         }
     }
     failIfCannotGrow(frameBytes);
-    try {
-        Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes));
-    } catch (...) {
+    if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes)))
         onSystem([&] { fatal("stack check failed"); });
-    }
 }
 
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     failIfCannotGrow(frameBytes);
-    try {
-        Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes), StackMap{base, nbits, bits});
-    } catch (...) {
+    if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes), StackMap{base, nbits, bits}))
         onSystem([&] { fatal("stack growth failed"); });
-    }
 }
 
 void* cm_frame_push(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
-    return Scheduler::publishFrameFast(base, nbits, bits);
+    auto* frame = Scheduler::publishFrameFast(base, nbits, bits);
+    if (!frame && nbits && bits)
+        onSystem([] { fatal("cannot publish GC frame"); });
+    return frame;
 }
 
 void cm_frame_pop(void* frame) {
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
+}
+
+// 只有站在编译器认证过的指令边界上，才会跳进这个函数。
+// 因此这里不需要做栈增长，也不需要调用任何语言函数，直接挂起即可；
+// 恢复后原样回到被打断的那个分支继续执行。
+void cm_async_preempt(void) {
+#ifdef CMINUS_RUNTIME_TESTING
+    g_asyncPreempted.store(true, std::memory_order_relaxed);
+#endif
+    Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Preempted});
 }
 
 void cm_safepoint(void) {
@@ -1640,8 +1785,9 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
             else
                 targetGroup = parent->implicitGroup;
         }
-        auto child = spawnTaskInternal(fn, arg, targetGroup, false, createdAt);
-        handle = new std::shared_ptr<TaskCtx>(std::move(child));
+        std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
+        *holder = spawnTaskInternal(fn, arg, targetGroup, false, createdAt);
+        if (*holder) handle = holder.release();
     });
     return handle;
 }
@@ -1652,15 +1798,19 @@ void* cm_go_awaited(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
     onSystem([&] {
         TaskCtx* parent = currentTask();
         if (parent) parent->atEntry = false;
-        auto child = spawnTaskInternal(fn, arg, nullptr, true, createdAt);
-        handle = new std::shared_ptr<TaskCtx>(std::move(child));
+        std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
+        *holder = spawnTaskInternal(fn, arg, nullptr, true, createdAt);
+        if (*holder) handle = holder.release();
     });
     return handle;
 }
 
 int cm_await(void* task) {
-    if (!task || !g_sched) fatal("await on invalid task");
-    Scheduler::ensureLanguage(4096);
+    if (!task || !g_sched) {
+        if (!pending().primary.exception)
+            onSystem([] { raiseRuntimeError("await on invalid task", nullptr); });
+        return 1;
+    }
     std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
     waitChildComplete(child, true);
     int failed = 0;
@@ -1747,7 +1897,8 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
                 group->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
                 std::weak_ptr<GroupCtx> weakGroup = group;
                 auto slept = std::make_shared<bool>(false);
-                group->timerHandle = g_sched->submit([weakGroup, ms, slept]() -> Scheduler::Action {
+                try {
+                if (!testFault("timer")) group->timerHandle = g_sched->submit([weakGroup, ms, slept]() -> Scheduler::Action {
                     if (!*slept) {
                         *slept = true;
                         return Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(ms)};
@@ -1767,6 +1918,15 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
                     applyCancels(toCancel);
                     return Scheduler::Action{Scheduler::Action::Done};
                 });
+                } catch (...) { /* 先不管：等下面撤销完绑定，再统一上报错误 */ }
+                if (!group->timerHandle) {
+                    st &= ~kCancelBound;
+                    g_cancellers.erase(cancObj);
+                    group->cancellerRoot.reset();
+                    group->canceller = nullptr;
+                    reportRuntimeFailure(pending(), "deadline timer creation failed", loc);
+                    return;
+                }
             }
         }
 
@@ -2115,21 +2275,49 @@ int cm_atomic_enter(const CmSrcLoc* loc) {
         uint64_t shardMask = 0;
         for (auto target : reg->targets) shardMask |= (uint64_t{1} << atomicShardOf(target));
         for (const auto& p : reg->paths) shardMask |= (uint64_t{1} << atomicShardOf(reinterpret_cast<uintptr_t>(p.slotAddr)));
-        for (size_t s = 0; s < kAtomicShards; ++s) {
-            if ((shardMask >> s) & 1) {
-                std::lock_guard<runtime::sync::SpinLock> drain(g_atomicShards[s].lock);
+        const auto drainShards = [shardMask] {
+            for (size_t s = 0; s < kAtomicShards; ++s) {
+                if ((shardMask >> s) & 1) {
+                    std::lock_guard<runtime::sync::SpinLock> drain(g_atomicShards[s].lock);
+                }
             }
-        }
+        };
+        const auto scalarValuesMatch = [reg] {
+            for (const auto& pv : reg->preValues) {
+                if (readScalarBits(pv.slotAddr, pv.size) != pv.preBits) return false;
+            }
+            return true;
+        };
+        drainShards();
 
         bool valid = true;
         for (const auto& p : reg->paths) {
             void* cur = g_heap ? g_heap->load(*p.slotAddr) : *p.slotAddr;
             if (cur != p.observed) { valid = false; break; }
         }
-        if (valid) {
-            for (const auto& pv : reg->preValues) {
-                if (readScalarBits(pv.slotAddr, pv.size) != pv.preBits) { valid = false; break; }
+        valid = valid && scalarValuesMatch();
+        if (!valid && reg->paths.empty()) {
+            // 这个 G 挂起期间，直接槽位和任务私有数组的身份（指向）不会变，
+            // 可能变的只有标量值。所以可以放心释放所有权、重新读一遍值，
+            // 再凭保留的位置在各队列里原地重新占位。
+            try {
+                g_atomicDomain.release(me, true);
+                for (auto& pv : reg->preValues) {
+                    const size_t shard = atomicShardOf(reinterpret_cast<uintptr_t>(pv.slotAddr));
+                    std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
+                    pv.preBits = readScalarBits(pv.slotAddr, pv.size);
+                }
+                if (!g_atomicDomain.acquire(me, reg->targets))
+                    throw std::logic_error("atomic retry lost its reserved position");
+            } catch (...) {
+                g_atomicDomain.cancel(me);
+                g_atomicDomain.release(me);
+                g_activeAtomicCount.fetch_sub(1, std::memory_order_release);
+                reg->resetRecords();
+                throw;
             }
+            drainShards();
+            valid = scalarValuesMatch();
         }
         if (!valid) {
             g_atomicDomain.release(me);
@@ -2680,7 +2868,8 @@ struct Use {
     std::shared_ptr<Stream> stream;
     bool owned = false;
     int error = 0;
-    explicit Use(int64_t handle) : stream(findStream(handle)) {
+    void acquire(int64_t handle) {
+        stream = findStream(handle);
         if (!stream || stream->closed) { error = -EBADF; return; }
         for (;;) {
             if (!stream->busy.exchange(true, std::memory_order_acq_rel)) {
@@ -2697,16 +2886,16 @@ struct Use {
                 wait();
                 continue;
             }
-            try {
-                // 等锁期间交出 P，让持锁者能 leaveNative / 跑完并释放 busy。
-                g_sched->blockingCall(wait);
-            } catch (...) {
-                error = -ECANCELED;
+            // 等锁期间交出 P；阻塞接口以错误数据返回，不展开语言栈。
+            if (g_sched->blockingCall(wait)) {
+                auto status = Scheduler::lastResumeStatus();
+                error = status == Scheduler::ResumeStatus::Cancelled ? -ECANCELED : -EIO;
+                if (error == -EIO) onSystem([] { raiseRuntimeError("native stream wait failed", nullptr); });
                 return;
             }
         }
     }
-    ~Use() {
+    void release() {
         if (!owned) return;
         {
             std::lock_guard<std::mutex> lock(stream->waitMu);
@@ -2714,6 +2903,8 @@ struct Use {
         }
         stream->waitCv.notify_one();
     }
+    explicit Use(int64_t handle) { onSystem([&] { acquire(handle); }); }
+    ~Use() { onSystem([&] { release(); stream.reset(); }); }
     Use(const Use&) = delete;
     Use& operator=(const Use&) = delete;
 };
@@ -2725,7 +2916,18 @@ void cancelPending() {
     });
 }
 
-// 等待 fd 就绪(语言栈上调用)。返回 0，或 -ECANCELED。
+// 把调度器的等待结果翻译成语言层现有的“待处理异常”。
+int resumeFailure() {
+    auto status = Scheduler::lastResumeStatus();
+    if (status == Scheduler::ResumeStatus::Cancelled) {
+        cancelPending();
+        return -ECANCELED;
+    }
+    onSystem([&] { raiseRuntimeError("scheduler wait failed", nullptr); });
+    return -EIO;
+}
+
+// 等待 fd 就绪(语言栈上调用)。返回 0 或明确的错误码。
 int waitFor(int fd, short events) {
     if (!g_sched) { // 宿主线程(测试)：没有调度器可挂起
         struct pollfd pfd = {fd, events, 0};
@@ -2738,10 +2940,7 @@ int waitFor(int fd, short events) {
     action.fd = fd;
     action.events = events ? events : static_cast<short>(POLLIN);
     action.delay = std::chrono::milliseconds(-1);
-    if (!Scheduler::suspendQuiet(action)) {
-        cancelPending();
-        return -ECANCELED;
-    }
+    if (!suspendLanguage(action)) return resumeFailure();
     return 0;
 }
 
@@ -2750,12 +2949,14 @@ int waitFor(int fd, short events) {
 template <class F>
 bool blocking(F&& fn) {
     if (!g_sched) { fn(); return true; }
-    try {
-        g_sched->blockingCall(fn);
-    } catch (...) {
-        return false;
+    auto error = g_sched->blockingCall(fn);
+    if (!error) return true;
+    auto status = Scheduler::lastResumeStatus();
+    if (status != Scheduler::ResumeStatus::Cancelled) {
+        if (!g_heap || !g_clsRuntimeError) fatal("native blocking operation failed");
+        onSystem([] { raiseRuntimeError("native blocking operation failed", nullptr); });
     }
-    return true;
+    return false;
 }
 
 const int64_t kWouldBlock = INT64_MIN;
@@ -3108,6 +3309,10 @@ int64_t cm_io_eof(int64_t handle) {
 int64_t cm_io_exists(const uint8_t* path, int64_t pathLength) {
     int64_t result = 0;
     onSystem([&] {
+#ifdef CMINUS_RUNTIME_TESTING
+        if (testFault("native")) throw std::runtime_error("native operation failed");
+        if (testFault("native_alloc")) throw std::bad_alloc();
+#endif
         std::string name(reinterpret_cast<const char*>(path), pathLength > 0 ? static_cast<size_t>(pathLength) : 0);
         struct stat info;
         result = !name.empty() && name.find('\0') == std::string::npos && ::stat(name.c_str(), &info) == 0;
@@ -3127,18 +3332,14 @@ int64_t cm_io_remove(const uint8_t* path, int64_t pathLength) {
 
 int64_t cm_io_sleep(int64_t milliseconds) {
     if (milliseconds < 0) return -EINVAL;
-    Scheduler::ensureLanguage(4096);
     if (!g_sched) {
         onSystem([&] { std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds)); });
         return 0;
     }
     bool resumed = milliseconds == 0
         ? Scheduler::safepointQuiet()
-        : Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(milliseconds)});
-    if (!resumed) {
-        cancelPending();
-        return -ECANCELED;
-    }
+        : suspendLanguage(Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(milliseconds)});
+    if (!resumed) return resumeFailure();
     return 0;
 }
 
@@ -3580,7 +3781,7 @@ private:
     bool held_ = false;
 };
 
-enum class Wait { Ready, Closed, Cancelled };
+enum class Wait { Ready, Closed, Cancelled, Failed };
 
 // 宿主线程(测试)没有调度器：直接在系统栈上阻塞等待。
 Wait waitHost(NetSocket& s, short events, int64_t deadline) {
@@ -3603,10 +3804,56 @@ Wait waitHost(NetSocket& s, short events, int64_t deadline) {
     return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
 }
 
+// 调度器挂起-唤醒等待：POSIX 的主路径。Windows 上经 CMINUS_WIN_POLLER=park
+// 启用同一路径（绕过 waitNet 里 poll(0)+Sleep 的忙轮询），默认仍走 legacy。
+Wait waitParked(NetSocket& s, short events, int64_t deadline) {
+    Scheduler::PollDesc* pd = s.pd.load(std::memory_order_acquire);
+    if (!pd) return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
+    int64_t deadlineNs = (deadline == kNoDeadline) ? 0 : deadline * 1000000LL;
+    runtime::netMile(5, static_cast<uintptr_t>(events), static_cast<uintptr_t>(s.fd),
+                     static_cast<uintptr_t>(deadlineNs));
+    if (runtime::netTraceEnabled()) {
+        std::fprintf(stderr, "[cab] waitParked enter fd=%d ev=%04x deadlineNs=%lld pd=%p\n",
+                     s.fd, static_cast<unsigned>(events), static_cast<long long>(deadlineNs),
+                     static_cast<void*>(pd));
+        std::fflush(stderr);
+    }
+    bool ok = Scheduler::waitPollQuiet(pd, events, deadlineNs);
+    runtime::netMile(6, static_cast<uintptr_t>(ok ? 1 : 0), static_cast<uintptr_t>(s.fd),
+                     static_cast<uintptr_t>(static_cast<int>(Scheduler::lastResumeStatus())));
+    if (runtime::netTraceEnabled()) {
+        std::fprintf(stderr, "[cab] waitParked fd=%d ev=%04x ok=%d closed=%d resume=%d\n",
+                     s.fd, static_cast<unsigned>(events), ok ? 1 : 0,
+                     s.closed.load(std::memory_order_acquire) ? 1 : 0,
+                     static_cast<int>(Scheduler::lastResumeStatus()));
+        std::fflush(stderr);
+    }
+    if (ok) {
+        return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
+    }
+    if (s.closed.load(std::memory_order_acquire)) return Wait::Closed;
+    auto status = Scheduler::lastResumeStatus();
+    return status == Scheduler::ResumeStatus::Cancelled
+        ? Wait::Cancelled : Wait::Failed;
+}
+
+#if defined(_WIN32)
+// Windows 网络等待策略：legacy（默认）为 poll(0)+Sleep(1ms)，已在 Win11 验证；
+// park 走与 POSIX 相同的挂起-唤醒路径，待虚拟机实测 AV 遗留问题后决定默认值。
+bool winParkNetPoll() {
+    static const bool park = [] {
+        const char* mode = std::getenv("CMINUS_WIN_POLLER");
+        return mode && std::strcmp(mode, "park") == 0;
+    }();
+    return park;
+}
+#endif
+
 // 挂起直到 fd 满足 events、期限到达、套接字关闭或任务取消。语言栈帧仅含标量寄存器参数，零堆分配。
 Wait waitNet(NetSocket& s, short events, int64_t deadline) {
     if (!g_sched) return waitHost(s, events, deadline);
 #if defined(_WIN32)
+    if (winParkNetPoll()) return waitParked(s, events, deadline);
     // Win64：waitPollQuiet(park Poll) 返回后再 systemCall 会 AV；Sleep park 则正常。
     // WSAPoll 的 events 不能带 POLLERR/HUP/NVAL（否则 WSAEINVAL）；那些只出现在 revents。
     // 用 poll(0) + Sleep(1ms) 协作等待，单 M 下也能让对端 go 前进。
@@ -3626,17 +3873,11 @@ Wait waitNet(NetSocket& s, short events, int64_t deadline) {
             int64_t left = deadline - monotonicNowMs();
             if (left <= 0) return Wait::Ready;
         }
-        if (!Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(1)}))
-            return Wait::Cancelled;
+        if (!suspendLanguage(Scheduler::Action{Scheduler::Action::Sleep, std::chrono::milliseconds(1)}))
+            return Scheduler::lastResumeStatus() == Scheduler::ResumeStatus::Cancelled ? Wait::Cancelled : Wait::Failed;
     }
 #else
-    Scheduler::PollDesc* pd = s.pd.load(std::memory_order_acquire);
-    if (!pd) return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
-    int64_t deadlineNs = (deadline == kNoDeadline) ? 0 : deadline * 1000000LL;
-    if (Scheduler::waitPollQuiet(pd, events, deadlineNs)) {
-        return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
-    }
-    return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Cancelled;
+    return waitParked(s, events, deadline);
 #endif
 }
 
@@ -3683,10 +3924,8 @@ int64_t runNet(NetSocket& s, bool writing, short events, const char* what, Step&
         });
         if (readyNow) continue;
         Wait w = waitNet(s, events, deadline);
-        if (w == Wait::Cancelled) {
-            cancelPending();
-            return -1;
-        }
+        if (w == Wait::Cancelled) { cancelPending(); return -1; }
+        if (w == Wait::Failed) return failNet(false, what, "等待失败", EIO);
     }
 }
 
@@ -4034,7 +4273,8 @@ int64_t cm_net_tcp_connect(const uint8_t* host, int64_t hostLength, int64_t port
         });
         while (state == 1) {
             Wait w = waitNet(*op->sock, POLLOUT, kNoDeadline);
-            if (w != Wait::Ready) { cancelPending(); return -1; }
+            if (w == Wait::Cancelled) { cancelPending(); return -1; }
+            if (w != Wait::Ready) return failNet(false, "连接等待失败", nullptr, EIO);
             onSystem([&] {
                 if (Scheduler::PollDesc* pd = op->sock->pd.load(std::memory_order_acquire))
                     pd->clearReady(POLLOUT);
@@ -4217,6 +4457,7 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
             return failNet(true, "写入", "超时");
         Wait w = waitNet(*lease, POLLOUT, deadline);
         if (w == Wait::Cancelled) { cancelPending(); return -1; }
+        if (w == Wait::Failed) return failNet(false, "写入等待失败", nullptr, EIO);
     }
     std::string* out = remData.get();
     int64_t remTotal = static_cast<int64_t>(out->size());
