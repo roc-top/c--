@@ -3,6 +3,9 @@
 GitHub Actions → ARM64 extreme smoke → Run workflow，选择包含最新代码和此
 workflow 的分支；platform 可选 all 或单独 linux/macos/windows。只允许手动触发，不设定时、push 或 PR 触发。
 默认运行时重复 100 次、每组压力样本 100 万任务；可调整到 1–1000 次、1–100 万任务。
+`test_filter` 留空时运行全量；定位单个用例时可填写 CTest 正则，例如
+`^runtime_stackful_capacity_queue$`。挂起的容量队列会由 LLDB 在 8 秒后暂停，
+保存活线程栈和寄存器；Windows ARM64 还保留原始帧指针链供展开失败时参考。
 
 三端独立运行：Linux Ubuntu 24.04 ARM64 / GCC，macOS 15 ARM64 / Apple Clang，
 Windows 11 ARM64 / MSYS2 CLANGARM64。Windows 使用原生 ARM64 Clang/MinGW ABI，

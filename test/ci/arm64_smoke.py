@@ -78,6 +78,11 @@ def main():
             prefix = [debugger, '--batch', '-ex', 'set pagination off', '-ex', 'run',
                 '-ex', 'thread apply all bt full', '-ex', 'info registers', '--args']
         else:
+            if name == 'runtime_stackful_capacity_queue':
+                run('debug-' + name, [debugger, '--batch', '-o',
+                    'command script import ' + shlex.quote(str(ROOT / 'test/ci/capture_hang.py')),
+                    '-o', 'capture-hang', '--'] + command, 45, extra=extra, cwd=cwd)
+                return
             prefix = [debugger, '--batch', '-o', 'run', '-k', 'thread backtrace all',
                 '-k', 'register read', '--']
         run('debug-' + name, prefix + command, 180, extra=extra, cwd=cwd)
@@ -95,18 +100,24 @@ def main():
         '-DCMAKE_BUILD_TYPE=RelWithDebInfo', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'], 300)
     built = configured and run('build', ['cmake', '--build', BUILD, '--parallel', '2', '--verbose'], 1800)
     if built:
+        test_filter = os.getenv('SMOKE_TEST_FILTER', '')
+        selection = ['-R', test_filter] if test_filter else []
         run('test-inventory', ['ctest', '--test-dir', BUILD, '--show-only=json-v1'])
-        run('full-regression', ['ctest', '--test-dir', BUILD, '--verbose', '--no-tests=error',
+        run('full-regression', ['ctest', '--test-dir', BUILD] + selection + ['--verbose', '--no-tests=error',
             '--timeout', '180', '--parallel', '1', '--output-junit', OUT / 'regression.xml'], 1800)
         # Capture failures now: later CTest runs overwrite LastTestsFailed.log.
         failed = BUILD / 'Testing/Temporary/LastTestsFailed.log'
         if failed.exists():
             (OUT / 'failed-tests.txt').write_bytes(failed.read_bytes())
-        run('runtime-repeat', ['ctest', '--test-dir', BUILD, '-R', '^runtime($|_)',
+        run('runtime-repeat', ['ctest', '--test-dir', BUILD, '-R', test_filter or '^runtime($|_)',
             '--repeat', f'until-fail:{args.repeat}', '--verbose', '--no-tests=error',
             '--timeout', '120', '--parallel', '1', '--output-junit', OUT / 'repeat.xml'], 3000)
         if failed.exists():
             (OUT / 'repeat-failed-tests.txt').write_bytes(failed.read_bytes())
+        if os.name == 'nt':
+            system32 = pathlib.Path(os.environ['SystemRoot']) / 'System32'
+            run('network-after-repeat', [system32 / 'netstat.exe', '-ano'], 45)
+            run('tcp-port-range', [system32 / 'netsh.exe', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'], 30)
         # Re-run up to five failed CTest commands under a native debugger.
         # Original failures stay failures even if a timing-sensitive rerun passes.
         try:
