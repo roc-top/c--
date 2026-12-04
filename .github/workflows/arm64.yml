@@ -19,6 +19,11 @@ on:
       test_filter:
         description: Optional CTest regex for focused diagnosis (empty runs all)
         default: ''
+      suite:
+        description: Suite to run (smoke=ARM64 regression, http=six-end HTTP probe)
+        type: choice
+        options: [smoke, http]
+        default: smoke
 
 permissions:
   contents: read
@@ -26,6 +31,7 @@ permissions:
 jobs:
   smoke:
     name: ARM64 ${{ matrix.os }}
+    if: inputs.suite != 'http'
     strategy:
       fail-fast: false
       matrix:
@@ -114,3 +120,92 @@ jobs:
             build-arm64-smoke/e2e/
             build-arm64-smoke/fault-runtime/
             build-arm64-smoke/error-flow/
+  http:
+    name: HTTP ${{ matrix.name }}
+    if: inputs.suite != 'smoke'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: macos-x64, os: macos-15-intel }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: windows-x64, os: windows-2022, msystem: CLANG64, pkgs: 'git mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python' }
+          - { name: windows-arm64, os: windows-11-arm, msystem: CLANGARM64, pkgs: 'git mingw-w64-clang-aarch64-toolchain mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-python' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: ${{ startsWith(matrix.os, 'windows') && 'msys2 {0}' || 'bash' }}
+    env:
+      CXX: ${{ startsWith(matrix.os, 'linux') && 'g++' || 'clang++' }}
+      HTTP_WORKERS: '1,4,8'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows toolchain
+        if: startsWith(matrix.os, 'windows')
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.pkgs }}
+      - name: Linux tools
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ ninja-build python3-venv
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: macOS tools
+        if: startsWith(matrix.os, 'macos')
+        run: command -v ninja || brew install ninja
+      - name: Build compiler
+        run: |
+          cmake -S test -B build-http -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build-http --target c-- --parallel 2
+      - name: Build HTTP server
+        run: |
+          build-http/c-- bench/http_server.c-- -o build-http/http_server
+          SERVER=build-http/http_server
+          if [ ! -f "$SERVER" ] && [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
+          [ -f "$SERVER" ] || { echo 'server binary missing'; ls -l build-http/; exit 1; }
+          echo "SERVER=$SERVER" >> "$GITHUB_ENV"
+      - name: Run HTTP probes
+        run: |
+          IFS=',' read -r -a WS <<< "$HTTP_WORKERS"
+          status=0
+          for w in "${WS[@]}"; do
+            w="${w// /}"
+            [ -n "$w" ] || continue
+            echo "== workers=$w =="
+            CMINUS_WORKERS="$w" python3 test/http/run.py --server "$SERVER" --port 8080 --out "http-results/w${w}" || status=1
+          done
+          exit $status
+      - name: Summarize results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          for path in sorted(glob.glob('http-results/*/results.json')):
+              try:
+                  data = json.load(open(path, encoding='utf-8'))
+              except (OSError, ValueError) as error:
+                  print(path, 'unreadable:', error)
+                  continue
+              failed = [r['name'] for r in data['results'] if not r['passed']]
+              print(path, '| checks:', len(data['results']), '| failed:', failed or 'none')
+          PY
+      - name: Upload HTTP evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: |
+            http-results/
+            build-http/CMakeCache.txt
