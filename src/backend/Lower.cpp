@@ -2022,7 +2022,8 @@ private:
             } else if (ret.isVoid()) {
                 callRt(fnDecl->intrinsic, args);
             } else {
-                v.a = callRt(fnDecl->intrinsic, args, 1, VT::Int).first;
+                // 数组等引用返回值必须进入 GC 帧位图；异常检查也可能触发调度。
+                v.a = callRt(fnDecl->intrinsic, args, 1, isRefType(ret) ? VT::Ref : VT::Int).first;
             }
             checkPendingCall(c->parenToken);
             return v;
