@@ -64,9 +64,9 @@ jobs:
         run: |
           cmake -S test -B build-http -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
           cmake --build build-http --target c-- --parallel 2
-      - name: Build HTTP server example
+      - name: Build HTTP server
         run: |
-          build-http/c-- document/examples/http_server.c-- -o build-http/http_server
+          build-http/c-- bench/http_server.c-- -o build-http/http_server
           SERVER=build-http/http_server
           if [ ! -f "$SERVER" ] && [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
           [ -f "$SERVER" ] || { echo 'server binary missing'; ls -l build-http/; exit 1; }
@@ -80,7 +80,7 @@ jobs:
             [ -n "$w" ] || continue
             for ((r = 1; r <= HTTP_REPEAT; r++)); do
               echo "== workers=$w repeat=$r =="
-              CMINUS_WORKERS="$w" python3 test/http/run.py --server "$SERVER" --out "http-results/w${w}-r${r}" || status=1
+              CMINUS_WORKERS="$w" python3 test/http/run.py --server "$SERVER" --port 8080 --out "http-results/w${w}-r${r}" || status=1
             done
           done
           exit $status

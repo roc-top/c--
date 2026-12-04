@@ -2,11 +2,11 @@
 """Portable HTTP example integration probe; local server and bounded requests."""
 import argparse, concurrent.futures, hashlib, json, os, platform, socket, statistics, subprocess, time
 from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('--server',required=True);p.add_argument('--out',required=True);a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--server',required=True);p.add_argument('--out',required=True);p.add_argument('--port',type=int,default=18080);a=p.parse_args()
 out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
 results=[];env=os.environ.copy();env['CMINUS_PROCS']='4'
 log=open(out/'server.log','wb');server=subprocess.Popen([str(Path(a.server).resolve())],stdout=log,stderr=subprocess.STDOUT,env=env)
-def connect():return socket.create_connection(('127.0.0.1',18080),timeout=5)
+def connect():return socket.create_connection(('127.0.0.1',a.port),timeout=5)
 class Client:
  def __init__(self):self.s=connect();self.f=self.s.makefile('rb')
  def response(self):
@@ -111,6 +111,6 @@ finally:
  try:server.wait(timeout=5)
  except subprocess.TimeoutExpired:server.kill();server.wait()
  log.close()
- report=dict(platform=platform.platform(),python=platform.python_version(),workers=4,server_sha256=hashlib.sha256(Path(a.server).read_bytes()).hexdigest(),server_alive_after_tests=alive,termination='external process termination; graceful shutdown unsupported by sample',results=results)
+ report=dict(platform=platform.platform(),python=platform.python_version(),port=a.port,workers=os.getenv('CMINUS_WORKERS'),server_sha256=hashlib.sha256(Path(a.server).read_bytes()).hexdigest(),server_alive_after_tests=alive,termination='external process termination; graceful shutdown unsupported by sample',results=results)
  (out/'results.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report,indent=2));raise SystemExit(any(not r['passed'] for r in results))
