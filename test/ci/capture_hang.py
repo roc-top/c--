@@ -25,9 +25,17 @@ def capture(debugger, command, result, internal_dict):
         print('Capacity probe still running after 8s; stopping for thread snapshot', flush=True)
         print(process.Stop(), flush=True)
     if process.GetState() in (lldb.eStateStopped, lldb.eStateCrashed):
-        debugger.HandleCommand('thread backtrace all -c 32')
-        debugger.HandleCommand('register read')
         for thread in process:
+            print('THREAD', thread.GetThreadID(), thread.GetStopDescription(256), flush=True)
+            for index, frame in enumerate(thread):
+                if index >= 32:
+                    break
+                print(frame, flush=True)
+            top = thread.GetFrameAtIndex(0)
+            registers = top.GetRegisters()
+            if registers.GetSize():
+                for register in registers.GetValueAtIndex(0):
+                    print(register.GetName(), register.GetValue(), flush=True)
             for frame in thread:
                 function = frame.GetFunctionName() or ''
                 if 'Scheduler::' not in function:
