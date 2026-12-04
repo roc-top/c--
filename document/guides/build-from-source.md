@@ -12,7 +12,7 @@
 | Linux（GNU/glibc） | 支持 C++14 的 GCC 与标准库、GNU binutils、静态 C++/GCC 运行库、CMake 3.29+、Python 3 | `build-linux/c--` |
 | Windows x64 | MSYS2 UCRT64 的 MinGW-w64 POSIX GCC、CMake 3.29+、Ninja、Python 3 | `build-windows/c--.exe` |
 
-macOS/Linux 使用 C++14；Windows 宿主使用 C++17 的文件系统支持，暂不支持 MSVC 和 Windows ARM64。CMake 会试编译所需的 C++14 语言与标准库功能；Linux 还会检查 `libstdc++.a`、`libgcc.a`、`libgcc_eh.a`。仅安装新版 CMake 不能补齐旧编译器缺失的功能。
+macOS/Linux 使用 C++14；Windows 宿主（x64 与 ARM64）使用 C++17 的文件系统支持，暂不支持 MSVC；Windows ARM64 需在 MSYS2 CLANGARM64 环境中构建。CMake 会试编译所需的 C++14 语言与标准库功能；Linux 还会检查 `libstdc++.a`、`libgcc.a`、`libgcc_eh.a`。仅安装新版 CMake 不能补齐旧编译器缺失的功能。
 
 先检查工具版本：
 
@@ -226,3 +226,7 @@ Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名�
 | macOS 提示运行库最低系统版本高于链接目标 | 统一 `CMAKE_OSX_DEPLOYMENT_TARGET`，重新配置并重编译运行时 |
 
 `.cminus/native/` 是编译缓存，可删除后重新生成；不属于源码或编译器发行资源。项目的 `.cminus/packages/` 还可能保存依赖副本，删除后需重新准备相应依赖。
+
+## Linux ARM64 本地模拟测试
+
+Intel 宿主机可使用 Docker 的 ARM64/QEMU 环境，执行真实编译器与运行时测试。构建镜像、运行和代理配置见 [Linux ARM64 验收入口](../../test/arm64-linux/README.md)。构建目录与 x64 分离。Linux、macOS、Windows 三个平台的 ARM64 已由 GitHub Actions 原生 ARM64 运行器完成全量回归与稳定性复跑（见 `.github/workflows/arm64.yml`），本地 Docker/QEMU 方案仅用于无 ARM 硬件时的补充验证。

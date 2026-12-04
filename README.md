@@ -43,11 +43,15 @@ Windows PowerShell：
 | --- | --- | --- |
 | macOS Intel / Apple Silicon | Apple Clang + macOS SDK | 已有构建验证 |
 | Linux GNU/glibc | GCC + GNU 链接资源 | Linux 原生构建已获实机确认，含 Fedora 42 |
+| Linux ARM64 | GCC + GNU 链接资源 | GitHub Actions 原生 ARM64 全量回归通过 |
 | Windows x64 | MSYS2 UCRT64 / MinGW-w64 POSIX | Windows 原生构建已获实机确认 |
+| Windows ARM64 | MSYS2 CLANGARM64 | GitHub Actions 原生 ARM64 全量回归通过 |
 
-Windows 宿主暂不支持 MSVC 或 Windows ARM64。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
+Linux、macOS、Windows 三个平台的 ARM64 均已在 GitHub Actions 原生 ARM64 运行器上完成全量回归与 `runtime` 重复压测，六端（三种系统 × x64/ARM64）HTTP 服务器集成探测亦全部通过；入口见 [arm64.yml](.github/workflows/arm64.yml)。无 ARM 硬件时可在 Intel 宿主机用 Docker/QEMU 复跑 Linux ARM64，见 [Linux ARM64 验收](test/arm64-linux/README.md)。
 
-目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。Android/iOS/iPadOS 与移动打包尚未实现，`--platform=android|ios|ipados` 会报错。跨平台链接需要匹配目标的运行时、系统库和可在宿主执行的链接器；选择 `--platform` 不会自动下载这些资源。移动真机交互和部分 ARM64/RISC-V 运行时验收仍有待办，见 [平台验收范围](TODO.md#多架构与移动平台设备测试暂缓)。
+Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具链。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
+
+目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。Android/iOS/iPadOS 与移动打包尚未实现，`--platform=android|ios|ipados` 会报错。跨平台链接需要匹配目标的运行时、系统库和可在宿主执行的链接器；选择 `--platform` 不会自动下载这些资源。移动真机交互与 RISC-V 等架构的运行时验收仍有待办。
 
 发行时分发 `cmake --install` 生成的完整目录，保留标准库和链接资源。普通用户编译源码不依赖仓库的 Python 脚本；移动打包仍需对应 SDK、JDK 和签名工具。详情见 [构建与发行指南](document/guides/build-from-source.md)。
 
