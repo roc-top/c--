@@ -183,8 +183,18 @@ int main(int argc, char** argv) {
    auto a=s.submit(body),b=s.submit(body);s.join(a);s.join(b);
  } else if(name == "stackful_capacity_queue") {
    Scheduler s(2);std::atomic<int> complete{0};std::vector<Scheduler::Handle> tasks;
+   std::atomic<bool> finished{false};
+   std::thread progress([&] {
+     unsigned ticks=0;
+     while(!finished.load()) {
+       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+       if(++ticks%10==0)
+         std::fprintf(stderr,"stackful_capacity_queue: elapsed=%us complete=%d/96\n",ticks/10,complete.load());
+     }
+   });
    for(int i=0;i<96;++i) tasks.push_back(s.submitStackful([&]{Scheduler::sleep(std::chrono::milliseconds(20));++complete;}));
-   for(auto& task:tasks)s.join(task);CHECK(complete==96);
+   for(auto& task:tasks)s.join(task);
+   finished=true;progress.join();CHECK(complete==96);
  } else if(name == "gc_size_edges") runtime_edges::edgeGcSize();
  else if(name == "gc_interior_edge") runtime_edges::edgeGcInterior();
  else if(name == "gc_mark_store") runtime_edges::edgeGcMarkStore();

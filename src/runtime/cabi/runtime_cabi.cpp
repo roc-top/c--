@@ -2930,7 +2930,7 @@ int resumeFailure() {
 // 等待 fd 就绪(语言栈上调用)。返回 0 或明确的错误码。
 int waitFor(int fd, short events) {
     if (!g_sched) { // 宿主线程(测试)：没有调度器可挂起
-        struct pollfd pfd = {fd, events, 0};
+        struct pollfd pfd = {runtime::platform::pollFd(fd), events, 0};
         runtime::platform::poll(&pfd, 1, -1);
         return 0;
     }
@@ -3020,7 +3020,7 @@ size_t utf8Missing(const char* data, size_t length) {
 int64_t fillOnce(Stream& s, size_t want) {
     if (s.pos == s.buffer.size()) { s.buffer.clear(); s.pos = 0; s.scanned = 0; }
     if (!s.regular) {
-        struct pollfd pfd = {s.fd, POLLIN, 0};
+        struct pollfd pfd = {runtime::platform::pollFd(s.fd), POLLIN, 0};
         int ready = runtime::platform::poll(&pfd, 1, 0);
         if (ready == 0) return kWouldBlock;
     }
@@ -3245,7 +3245,7 @@ int64_t cm_io_write(int64_t handle, const uint8_t* data, int64_t length) {
                 if (put < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN) {
-                        struct pollfd pfd = {s.fd, POLLOUT, 0};
+                        struct pollfd pfd = {runtime::platform::pollFd(s.fd), POLLOUT, 0};
                         runtime::platform::poll(&pfd, 1, -1);
                         continue;
                     }
@@ -3381,7 +3381,6 @@ constexpr int64_t kNoDeadline = -1;          // 期限是 monotonicMilliseconds(
 constexpr size_t kMaxReadChunk = 1u << 20;   // 单次 TCP 读取的上限，更大的请求由调用方循环读取
 constexpr size_t kMaxUdpPayload = 65507;     // IPv4 UDP 载荷上限，IPv6 也采用同一上限
 constexpr size_t kUdpBufferBytes = 65536;    // 接收缓冲，大于任何合法报文
-constexpr size_t kReadScratchBytes = 65536;  // TCP 读取的每线程暂存区
 
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
@@ -3899,30 +3898,8 @@ int64_t runNet(NetSocket& s, bool writing, short events, const char* what, Step&
             if (result < 0) return failNet(false, what, "失败", static_cast<int>(-result));
             return result;
         }
-        // 边沿触发可能在登记等待前就丢了可读/挂起事件；用一次 0 超时的 poll 做水平确认，
-        // 避免对端已关闭时仍睡到 readDeadline（短连接 churn 会把存活内存拖满整个超时窗口）。
-        bool readyNow = false;
-        onSystem([&] {
-#if defined(_WIN32)
-            // WSAPoll：POLLERR/HUP/NVAL 只能出现在 revents，写入 events 会 WSAEINVAL。
-            short want = events;
-#else
-            short want = static_cast<short>(events | POLLERR | POLLHUP | POLLNVAL);
-#if defined(__linux__)
-            want = static_cast<short>(want | POLLRDHUP);
-#endif
-#endif
-            struct pollfd pfd{};
-#if defined(_WIN32)
-            pfd.fd = static_cast<SOCKET>(s.fd);
-#else
-            pfd.fd = s.fd;
-#endif
-            pfd.events = want;
-            pfd.revents = 0;
-            if (runtime::platform::poll(&pfd, 1, 0) > 0 && pfd.revents) readyNow = true;
-        });
-        if (readyNow) continue;
+        // PollDesc 在通知先到时保存 kReady，登记先完成时直接唤醒等待者。
+        // 无需再用 poll(0) 检查就绪状态。
         Wait w = waitNet(s, events, deadline);
         if (w == Wait::Cancelled) { cancelPending(); return -1; }
         if (w == Wait::Failed) return failNet(false, what, "等待失败", EIO);
@@ -4368,6 +4345,36 @@ int64_t cm_net_tcp_accept(int64_t listener) {
     return handle;
 }
 
+int64_t cm_net_tcp_read_into(int64_t handle, void* bytes, int64_t offset, int64_t count) {
+    auto* array = static_cast<ArrayObject*>(bytes);
+    if (!array || offset < 0 || count < 0 || offset > array->length || count > array->length - offset)
+        return failNet(false, "readInto: 缓冲区范围非法");
+    if (!count) return 0;
+    Lease lease = findNet(handle);
+    if (!lease || lease->kind != NetSocket::Stream) return failNet(false, "套接字已关闭或不是 TCP 流");
+    DirHold hold(*lease, lease->readLock);
+    if (!hold.acquire()) return -1;
+    RootSet roots;
+    onSystem([&] { roots.add(bytes); });
+    int64_t got = runNet(*lease, false, POLLIN, "读取", [&](bool& wouldBlock) -> int64_t {
+        {
+            std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[atomicShardOf(reinterpret_cast<uintptr_t>(bytes))].lock);
+            auto* target = static_cast<ArrayObject*>(roots.get(0));
+            for (;;) {
+                ssize_t n = runtime::platform::recvSocket(lease->fd,
+                    static_cast<char*>(target->data) + offset,
+                    static_cast<size_t>(count) > kMaxReadChunk ? kMaxReadChunk : static_cast<size_t>(count), 0);
+                if (n >= 0) { return n; }
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }
+                return -errno;
+            }
+        }
+    });
+    onSystem([&] { roots.release(); });
+    return got;
+}
+
 void* cm_net_tcp_read(int64_t handle, int64_t count) {
     if (count < 0) { failNet(false, "read: count 不能为负数"); return nullptr; }
     if (count == 0) return makeByteArray(nullptr, 0);
@@ -4377,19 +4384,23 @@ void* cm_net_tcp_read(int64_t handle, int64_t count) {
     if (!hold.acquire()) return nullptr;
     size_t want = static_cast<size_t>(count) > kMaxReadChunk ? kMaxReadChunk : static_cast<size_t>(count);
     void* result = nullptr;
+    RootSet roots;
+    onSystem([&] {
+        void* header = g_heap->allocate(sizeof(ArrayObject), objectScanner(&kByteArrayDesc));
+        roots.add(header);
+        void* data = g_heap->allocate(want, {});
+        auto* array = static_cast<ArrayObject*>(header);
+        g_heap->store(array->data, data);
+        array->length = 0;
+        array->capacity = static_cast<int64_t>(want);
+    });
     int64_t got = runNet(*lease, false, POLLIN, "读取", [&](bool& wouldBlock) -> int64_t {
-        // 每线程暂存区：避免每次读取都分配并清零整块缓冲。结果数组在同一次系统栈调用中构造。
-        static thread_local char scratch[kReadScratchBytes];
-        std::unique_ptr<char[]> large;
-        char* buf = scratch;
-        if (want > sizeof scratch) {
-            large.reset(new char[want]);
-            buf = large.get();
-        }
+        auto* array = static_cast<ArrayObject*>(roots.get(0));
         for (;;) {
-            ssize_t n = runtime::platform::recvSocket(lease->fd, buf, want, 0);
+            ssize_t n = runtime::platform::recvSocket(lease->fd, array->data, want, 0);
             if (n >= 0) {
-                result = newByteArray(buf, static_cast<size_t>(n));
+                array->length = static_cast<int64_t>(n);
+                result = array;
                 return static_cast<int64_t>(n);
             }
             if (errno == EINTR) continue;
@@ -4397,6 +4408,7 @@ void* cm_net_tcp_read(int64_t handle, int64_t count) {
             return -errno;
         }
     });
+    onSystem([&] { roots.release(); });
     hold.release();
     if (got < 0) return nullptr;
     return result;

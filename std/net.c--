@@ -42,6 +42,12 @@ public class TcpStream {
         return stream;
     }
 
+    // 写入调用方缓冲区，返回实际字节数；count > 0 时 0 表示 EOF。
+    // 读取完成前，调用方不得修改或在其他任务中使用该缓冲区。
+    public int64 readInto(char buffer[], int64 offset, int64 count) {
+        return __net_tcp_read_into(this.handle, buffer, offset, count);
+    }
+
     // 最多读取 count 字节，允许短读。返回空数组表示对端已关闭写入。count 为 0 时立即返回空数组。
     public char[] read(int64 count) {
         if (count < 0) {
@@ -161,6 +167,7 @@ public class BufferedReader {
     public TcpStream stream;
     public char buffer[];
     public int64 start;
+    public int64 end;
 
     public BufferedReader(TcpStream source) {
         char empty[] = {};
@@ -171,35 +178,49 @@ public class BufferedReader {
 
     // 从流读入一块数据并接到缓冲末尾。返回 false 表示对端已关闭。
     bool fill() {
-        char more[] = this.stream.read(65536);
-        if (more.length == 0) {
-            return false;
-        }
-        if (this.start >= this.buffer.length) {
-            this.buffer = more;
-        } else {
-            char kept[] = this.buffer[this.start:];
-            this.buffer = kept ~ more;
+        int64 remaining = this.end - this.start;
+        if (remaining > 0 && this.start > 0) {
+            int64 i = 0;
+            while (i < remaining) { this.buffer[i] = this.buffer[this.start + i]; i++; }
         }
         this.start = 0;
-        return true;
+        this.end = remaining;
+        if (this.end == this.buffer.length) {
+            int64 size = this.buffer.length * 2;
+            if (size < 4096) { size = 4096; }
+            char grown[] = {};
+            int64 i = 0;
+            while (i < size) {
+                if (i < remaining) { grown[] = this.buffer[i]; }
+                else { grown[] = '\0'; }
+                i++;
+            }
+            this.buffer = grown;
+        }
+        int64 n = this.stream.readInto(this.buffer, this.end, this.buffer.length - this.end);
+        this.end = this.end + n;
+        return n > 0;
     }
 
-    // 读到分隔符为止，返回不含分隔符的内容，并消费分隔符。
-    // 分隔符前的内容超过 maxLength 个字节，或分隔符出现前对端关闭，抛出 RuntimeError。
-    public char[] readUntil(char delimiter, int64 maxLength) {
+    // 当前行在 buffer 中的起点；下次读取可能替换 buffer。
+    public int64 lineStart;
+
+    // 消费分隔符并返回其下标，不复制行数据。
+    // 超过 maxLength 或分隔符前遇到 EOF 时抛出 RuntimeError。
+    // 调用方应在下一次读取前完成解析。
+    public int64 readUntilIndex(char delimiter, int64 maxLength) {
         int64 scanned = this.start;
         while (true) {
             int64 index = __bytes_index_of(this.buffer, scanned, (int64)delimiter);
-            if (index >= 0) {
+            if (index >= 0 && index < this.end) {
                 if (index - this.start > maxLength) {
                     throw new RuntimeError("readUntil: 超过 " ~ maxLength ~ " 字节仍未遇到分隔符");
                 }
-                char line[] = this.buffer[this.start:index];
+                this.lineStart = this.start;
                 this.start = index + 1;
-                return line;
+                return index;
             }
-            int64 seen = this.buffer.length - this.start;
+            int64 seen = this.end - this.start;
             if (seen > maxLength) {
                 throw new RuntimeError("readUntil: 超过 " ~ maxLength ~ " 字节仍未遇到分隔符");
             }
@@ -210,12 +231,18 @@ public class BufferedReader {
         }
     }
 
+    // 返回独立的行副本，不含分隔符。
+    public char[] readUntil(char delimiter, int64 maxLength) {
+        int64 end = this.readUntilIndex(delimiter, maxLength);
+        return this.buffer[this.lineStart:end];
+    }
+
     // 最多读取 count 字节。缓冲为空时直接读流。
     public char[] read(int64 count) {
         if (count < 0) {
             throw new RuntimeError("read: count 不能为负数");
         }
-        int64 available = this.buffer.length - this.start;
+        int64 available = this.end - this.start;
         if (available == 0) {
             return this.stream.read(count);
         }
@@ -233,7 +260,7 @@ public class BufferedReader {
         if (count < 0) {
             throw new RuntimeError("readExactly: count 不能为负数");
         }
-        while (this.buffer.length - this.start < count) {
+        while (this.end - this.start < count) {
             if (!this.fill()) {
                 throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端已关闭");
             }

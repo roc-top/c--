@@ -40,8 +40,11 @@ public:
         platform::ensureWinsock();
         wakeSend_ = INVALID_SOCKET;
         wakeRecv_ = INVALID_SOCKET;
-        if (!makeWakePair(wakeSend_, wakeRecv_))
-            throw std::runtime_error("event poller wake pair unavailable");
+        const char* stage = "unknown";
+        int error = 0;
+        if (!makeWakePair(wakeSend_, wakeRecv_, stage, error))
+            throw std::runtime_error(std::string("event poller wake pair unavailable: ") +
+                                     stage + " WSA=" + std::to_string(error));
         platform::setNonBlocking(static_cast<int>(wakeRecv_));
         platform::setNonBlocking(static_cast<int>(wakeSend_));
 #elif defined(__linux__)
@@ -80,8 +83,8 @@ public:
 
     ~EventPoller() {
 #if defined(_WIN32)
-        if (wakeSend_ != INVALID_SOCKET) ::closesocket(wakeSend_);
-        if (wakeRecv_ != INVALID_SOCKET) ::closesocket(wakeRecv_);
+        platform::closeSocketAbortively(wakeSend_);
+        platform::closeSocketAbortively(wakeRecv_);
 #elif defined(__linux__)
         if (wakeFd_ >= 0) ::close(wakeFd_);
         if (fd_ >= 0) ::close(fd_);
@@ -337,42 +340,36 @@ private:
         void* token;
     };
 
-    static bool makeWakePair(SOCKET& sendSock, SOCKET& recvSock) {
-        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listener == INVALID_SOCKET) return false;
+    static bool makeWakePair(SOCKET& sendSock, SOCKET& recvSock,
+                             const char*& stage, int& error) {
+        SOCKET listener = INVALID_SOCKET, client = INVALID_SOCKET, accepted = INVALID_SOCKET;
+        auto fail = [&](const char* operation) {
+            stage = operation;
+            error = ::WSAGetLastError(); // Capture before cleanup changes it.
+            if (listener != INVALID_SOCKET) ::closesocket(listener);
+            platform::closeSocketAbortively(client);
+            platform::closeSocketAbortively(accepted);
+            return false;
+        };
+        listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) return fail("socket(listener)");
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = 0;
-        if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::closesocket(listener);
-            return false;
-        }
+        if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+            return fail("bind");
         int alen = sizeof(addr);
-        if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) {
-            ::closesocket(listener);
-            return false;
-        }
-        if (::listen(listener, 1) != 0) {
-            ::closesocket(listener);
-            return false;
-        }
-        SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (client == INVALID_SOCKET) {
-            ::closesocket(listener);
-            return false;
-        }
-        if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::closesocket(client);
-            ::closesocket(listener);
-            return false;
-        }
-        SOCKET accepted = ::accept(listener, nullptr, nullptr);
+        if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &alen) != 0)
+            return fail("getsockname");
+        if (::listen(listener, 1) != 0) return fail("listen");
+        client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (client == INVALID_SOCKET) return fail("socket(client)");
+        if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+            return fail("connect");
+        accepted = ::accept(listener, nullptr, nullptr);
+        if (accepted == INVALID_SOCKET) return fail("accept");
         ::closesocket(listener);
-        if (accepted == INVALID_SOCKET) {
-            ::closesocket(client);
-            return false;
-        }
         sendSock = client;
         recvSock = accepted;
         return true;

@@ -4,9 +4,22 @@
 #include <vector>
 #include <stdexcept>
 using Clock=std::chrono::steady_clock;
+// Consume by value in a fresh native frame: do not carry push_back's temporary
+// reference across probe(), which may relocate the caller's stack.
+__attribute__((noinline)) void recordSample(std::vector<double>& samples, double value) {
+ samples.push_back(value);
+}
 __attribute__((noinline)) double probe(int depth=192){
  volatile unsigned char bytes[4096];
- bytes[0]=static_cast<unsigned char>(depth);bytes[4095]=static_cast<unsigned char>(depth+1);
+ volatile unsigned char* volatile data = bytes;
+ static const uint8_t pointerBits = 1;
+ runtime::StackMap map{reinterpret_cast<uintptr_t>(&data), 1, &pointerBits};
+ // Every ancestor frame survives the leaf's growth; publish all pointer slots.
+ struct Frame {
+   runtime::StackFrame* frame;
+   ~Frame() { runtime::Scheduler::unpublishFrame(frame); }
+ } frame{runtime::Scheduler::publishFrame(map)};
+ data[0]=static_cast<unsigned char>(depth);data[4095]=static_cast<unsigned char>(depth+1);
  double elapsed;
  if(depth>1) elapsed=probe(depth-1);
  else {
@@ -19,7 +32,7 @@ __attribute__((noinline)) double probe(int depth=192){
    elapsed=std::chrono::duration<double,std::micro>(end-start).count();
    }
  }
- if(bytes[0]!=static_cast<unsigned char>(depth)||bytes[4095]!=static_cast<unsigned char>(depth+1))throw std::runtime_error("stack data corrupted");
+ if(data[0]!=static_cast<unsigned char>(depth)||data[4095]!=static_cast<unsigned char>(depth+1))throw std::runtime_error("stack data corrupted");
  asm volatile(""::"m"(bytes):"memory");return elapsed;
 }
 
@@ -34,7 +47,7 @@ int main(){
  runtime::Scheduler scheduler(parallel);std::vector<std::vector<double>> samples(parallel);std::vector<runtime::Scheduler::Handle> tasks;
  for(int t=0;t<parallel;++t)tasks.push_back(scheduler.submit([&,t]{
    if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&,t]{
-     for(int i=0;i<201;++i)samples[t].push_back(probe());
+     for(int i=0;i<201;++i)recordSample(samples[t],probe());
      bool overflow=!runtime::Scheduler::growStack(runtime::kStackMax);
      if(!overflow)throw std::runtime_error("growth overflow not rejected");
    },960*1024);
