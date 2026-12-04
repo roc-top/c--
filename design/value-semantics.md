@@ -36,3 +36,7 @@ wchar 为固定 32 位 Unicode 标量类型，合法范围 U+0000～U+10FFFF，�
 - char 可向 wchar 转换：ASCII 字节原样保留，其余字节返回 U+0000。整数转 wchar 必须显式转换，常量转换检查标量有效性。浮点直接转 wchar 不支持。
 - wchar 可比较及用作条件，可显式转整数；不隐式参与整数算术，不支持自增减或整数回绕。
 - 动态整数转 wchar 由原生后端检查：非法标量抛出可捕获的 RuntimeError，消息为“整数不是合法的 Unicode 标量”。
+
+## null
+
+空值字面量、允许赋值的类型及比较规则见 [null.md](null.md)。string 保持空字符串默认值，不接受 null；var、类引用和数组引用接受 null。

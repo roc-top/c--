@@ -11,6 +11,8 @@
 | [object.md](object.md) | 设计 | 类与构造、对象共享、参数与返回值、字段布局及 GC |
 | [array.md](array.md) | 设计 | 共享数组对象、扩容、参数与返回值、数据指针缓存及结构独占 |
 | [value-semantics.md](value-semantics.md) | 设计 | 零值、对象按引用比较、`char` 与 `wchar` |
+| [null.md](null.md) | 设计 | 独立空值、引用赋值边界、严格比较及缺失字段区别 |
+| [var.md](var.md) | 设计 | 带类型动态值、24 字节布局、GC 引用槽和三槽调用约定 |
 | [numeric-semantics.md](numeric-semantics.md) | 设计 | 整数提升、溢出、除零和硬件浮点 |
 | [atomic.md](atomic.md) | 设计 | 标量与数组集合独占；普通访问同样遵守隔离 |
 

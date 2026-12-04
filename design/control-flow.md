@@ -94,7 +94,7 @@ for {
 ### 遍历数组
 
 ```cpp
-int values[] = {10, 20, 30};
+int values[] = [10, 20, 30];
 int sum = 0;
 for (int value : values) {
     sum += value;

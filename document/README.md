@@ -13,6 +13,8 @@
 
 - [switch 分支匹配](guides/switch.md)：显式终止、范围及 Unicode 集合。
 
+- [var 动态值](guides/var.md)：类型保留、判断、严格断言和内联数组。
+
 ## 按章节学习
 
 1. [第 1 章：环境与第一个程序](chapters/01-getting-started.md)
