@@ -153,7 +153,7 @@ def main():
             workdir = item['cwd'].replace(str(ROOT), '.', 1)
             lines += ['# ' + item['name'], '(cd ' + shlex.quote(workdir) + ' && ' +
                       (prefix + ' ' if prefix else '') + shlex.join(command) + ')']
-    (OUT / 'replay-failures.sh').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    (OUT / 'replay-failures.sh').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
     failed_names = [r['name'] for r in results if r['status'] != 0]
     print('Failures:', failed_names, flush=True)
     return int(bool(failed_names))
