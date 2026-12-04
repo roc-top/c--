@@ -55,6 +55,7 @@ jobs:
           msystem: CLANGARM64
           update: true
           install: >-
+            git
             mingw-w64-clang-aarch64-toolchain
             mingw-w64-clang-aarch64-cmake
             mingw-w64-clang-aarch64-ninja
@@ -110,3 +111,4 @@ jobs:
             build-arm64-smoke/objfmt/
             build-arm64-smoke/e2e/
             build-arm64-smoke/fault-runtime/
+            build-arm64-smoke/error-flow/
