@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded ARM64 smoke suite; keep every command, output and failure for replay."""
+"""Bounded native smoke suite (ARM64/x64); keep every command, output and failure for replay."""
 import argparse
 import json
 import os
@@ -21,7 +21,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repeat', type=int, default=int(os.getenv('SMOKE_REPEAT', '100')))
     parser.add_argument('--tasks', type=int, default=int(os.getenv('SMOKE_TASKS', '1000000')))
+    parser.add_argument('--arch', choices=('arm64', 'x64', 'any'), default=os.getenv('SMOKE_ARCH', 'arm64'))
     args = parser.parse_args()
+    expected_machines = {'arm64': ('arm64', 'aarch64'), 'x64': ('x86_64', 'amd64', 'x64')}
     if not 1 <= args.repeat <= 1000 or not 1 <= args.tasks <= 1000000:
         parser.error('repeat must be 1..1000; tasks must be 1..1000000')
     OUT.mkdir(exist_ok=True)
@@ -33,10 +35,11 @@ def main():
                     commit=os.getenv('GITHUB_SHA'), run_url=(
                         f"https://github.com/{os.getenv('GITHUB_REPOSITORY')}/actions/runs/{os.getenv('GITHUB_RUN_ID')}"),
                     repeat=args.repeat, tasks=args.tasks,
-                    environment={k: os.getenv(k) for k in ('CXX', 'CC', 'MSYSTEM', 'RUNNER_ARCH', 'RUNNER_OS')})
+                    environment={k: os.getenv(k) for k in ('CXX', 'CC', 'MSYSTEM', 'RUNNER_ARCH', 'RUNNER_OS', 'SMOKE_ARCH')})
     (OUT / 'environment.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-    if platform.machine().lower() not in ('arm64', 'aarch64'):
-        raise SystemExit('Native ARM64 Python/host required: ' + platform.machine())
+    expected = expected_machines.get(args.arch)
+    if expected and platform.machine().lower() not in expected:
+        raise SystemExit(f'Native {args.arch} Python/host required: ' + platform.machine())
 
     def run(name, command, timeout=120, extra=None, cwd=ROOT):
         command = [str(x) for x in command]

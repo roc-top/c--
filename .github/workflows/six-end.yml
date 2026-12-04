@@ -1,0 +1,113 @@
+name: Six-end extreme smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Runtime repetitions (1-1000)
+        default: '100'
+        required: true
+      tasks:
+        description: Tasks per stress sample (1-1000000)
+        default: '1000000'
+        required: true
+      test_filter:
+        description: Optional CTest regex for focused diagnosis (empty runs all)
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, arch: x64, cxx: g++ }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, arch: arm64, cxx: g++ }
+          - { name: macos-x64, os: macos-15-intel, arch: x64, cxx: clang++ }
+          - { name: macos-arm64, os: macos-15, arch: arm64, cxx: clang++ }
+          - { name: windows-x64, os: windows-2022, arch: x64, cxx: clang++, msystem: CLANG64, pkgs: 'git mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python' }
+          - { name: windows-arm64, os: windows-11-arm, arch: arm64, cxx: clang++, msystem: CLANGARM64, pkgs: 'git mingw-w64-clang-aarch64-toolchain mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-python' }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: ${{ startsWith(matrix.os, 'windows') && 'msys2 {0}' || 'bash' }}
+    env:
+      CXX: ${{ matrix.cxx }}
+      SMOKE_ARCH: ${{ matrix.arch }}
+      SMOKE_REPEAT: ${{ inputs.repeat }}
+      SMOKE_TASKS: ${{ inputs.tasks }}
+      SMOKE_TEST_FILTER: ${{ inputs.test_filter }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows toolchain
+        if: startsWith(matrix.os, 'windows')
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.pkgs }}
+      - name: Linux tools and core dumps
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ ninja-build python3-venv gdb
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+          mkdir -p ci-results/dumps
+          sudo sysctl -w "kernel.core_pattern=$GITHUB_WORKSPACE/ci-results/dumps/core.%e.%p"
+          # The 4-way recursive fanout probe requires at least 300000 mappings.
+          current_maps=$(sysctl -n vm.max_map_count)
+          if (( current_maps < 1048576 )); then
+            sudo sysctl -w vm.max_map_count=1048576
+          fi
+      - name: macOS tools and core dumps
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          command -v ninja || brew install ninja
+          mkdir -p ci-results/dumps
+          sudo sysctl -w "kern.corefile=$GITHUB_WORKSPACE/ci-results/dumps/core.%N.%P"
+      - name: Windows crash dumps
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:GITHUB_WORKSPACE 'ci-results/dumps'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value $folder -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+      - name: Run full regression and extreme smoke
+        run: |
+          ulimit -c unlimited || true
+          python3 test/ci/arm64_smoke.py --arch "$SMOKE_ARCH"
+      - name: Upload logs and reproduction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: six-end-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          include-hidden-files: true
+          path: |
+            ci-results/
+            build-arm64-smoke/Testing/
+            build-arm64-smoke/CMakeCache.txt
+            build-arm64-smoke/CMakeFiles/CMakeConfigureLog.yaml
+            build-arm64-smoke/compile_commands.json
+            build-arm64-smoke/*test*
+            build-arm64-smoke/runtime*
+            build-arm64-smoke/stack_large_regression*
+            build-arm64-smoke/c--*
+            build-arm64-smoke/*.a
+            build-arm64-smoke/objfmt/
+            build-arm64-smoke/e2e/
+            build-arm64-smoke/fault-runtime/
+            build-arm64-smoke/error-flow/
