@@ -31,37 +31,42 @@ namespace runtime_edges {
 inline int edgeMakePipe(int fds[2]) {
 #if defined(_WIN32)
     runtime::platform::ensureWinsock();
+    auto failed = [](const char* stage, int error) {
+        std::fprintf(stderr, "edgeMakePipe %s failed: WSA=%d\n", stage, error);
+        ::WSASetLastError(error);
+        return -1;
+    };
     SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener == INVALID_SOCKET) return -1;
+    if (listener == INVALID_SOCKET) return failed("socket(listener)", ::WSAGetLastError());
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(listener, 1) != 0) {
+    auto closeListener = [&](const char* stage, int error) {
         ::closesocket(listener);
-        return -1;
-    }
+        return failed(stage, error);
+    };
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+        return closeListener("bind", ::WSAGetLastError());
+    if (::listen(listener, 1) != 0)
+        return closeListener("listen", ::WSAGetLastError());
     int len = sizeof(addr);
-    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-        ::closesocket(listener);
-        return -1;
-    }
+    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+        return closeListener("getsockname", ::WSAGetLastError());
     SOCKET client = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (client == INVALID_SOCKET) {
-        ::closesocket(listener);
-        return -1;
-    }
+    if (client == INVALID_SOCKET)
+        return closeListener("socket(client)", ::WSAGetLastError());
     if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        int error = ::WSAGetLastError();
         ::closesocket(client);
-        ::closesocket(listener);
-        return -1;
+        return closeListener("connect", error);
     }
     SOCKET server = ::accept(listener, nullptr, nullptr);
+    int acceptError = server == INVALID_SOCKET ? ::WSAGetLastError() : 0;
     ::closesocket(listener);
     if (server == INVALID_SOCKET) {
         ::closesocket(client);
-        return -1;
+        return failed("accept", acceptError);
     }
     fds[0] = static_cast<int>(server);
     fds[1] = static_cast<int>(client);
@@ -1058,8 +1063,15 @@ inline void edgeEventWaiters() {
     for (auto& task : tasks) scheduler.join(task);
     EDGE_CHECK(woke == count);
     for (auto& pair : fds) {
+#if defined(_WIN32)
+        // All bytes have been consumed and tasks joined. Avoid accumulating
+        // 256 TIME_WAIT connections per sample in the 100-process stress run.
+        runtime::platform::closeSocketAbortively(static_cast<SOCKET>(pair[0]));
+        runtime::platform::closeSocketAbortively(static_cast<SOCKET>(pair[1]));
+#else
         edgeClose(pair[0]);
         edgeClose(pair[1]);
+#endif
     }
 }
 

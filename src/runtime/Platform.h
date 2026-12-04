@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -63,6 +64,17 @@ inline void ensureWinsock() {
         return ::WSAStartup(MAKEWORD(2, 2), &data) == 0 ? 1 : -1;
     }();
     if (ready < 0) throw std::runtime_error("WSAStartup failed");
+}
+
+// Only for private wake channels / fully consumed test connections. Never use
+// this for a user stream whose peer still expects queued data or graceful EOF.
+inline void closeSocketAbortively(SOCKET socket) {
+    if (socket == INVALID_SOCKET) return;
+    linger reset{1, 0};
+    if (::setsockopt(socket, SOL_SOCKET, SO_LINGER,
+                     reinterpret_cast<const char*>(&reset), sizeof(reset)) != 0)
+        std::fprintf(stderr, "SO_LINGER reset failed: WSA=%d\n", ::WSAGetLastError());
+    ::closesocket(socket);
 }
 
 // C++ 异常 / chkstk 读 TEB 的 StackBase/StackLimit/DeallocationStack。

@@ -107,6 +107,10 @@ def main():
             '--timeout', '120', '--parallel', '1', '--output-junit', OUT / 'repeat.xml'], 3000)
         if failed.exists():
             (OUT / 'repeat-failed-tests.txt').write_bytes(failed.read_bytes())
+        if os.name == 'nt':
+            system32 = pathlib.Path(os.environ['SystemRoot']) / 'System32'
+            run('network-after-repeat', [system32 / 'netstat.exe', '-ano'], 45)
+            run('tcp-port-range', [system32 / 'netsh.exe', 'int', 'ipv4', 'show', 'dynamicport', 'tcp'], 30)
         # Re-run up to five failed CTest commands under a native debugger.
         # Original failures stay failures even if a timing-sensitive rerun passes.
         try:
