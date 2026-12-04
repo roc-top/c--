@@ -5,14 +5,14 @@
 //   ./http_server
 //
 // 压测（另开终端）：
-//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:18080/health
-//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:18080/plain
-//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:18080/large
-//   ab -n 200000 -c 100 -k http://127.0.0.1:18080/health
+//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:8080/health
+//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:8080/plain
+//   wrk -t4 -c100 -d30s --latency http://127.0.0.1:8080/large
+//   ab -n 200000 -c 100 -k http://127.0.0.1:8080/health
 //   # 带请求体：
-//   ab -n 100000 -c 100 -k -p body.txt http://127.0.0.1:18080/echo
+//   ab -n 100000 -c 100 -k -p body.txt http://127.0.0.1:8080/echo
 //
-// 只监听 127.0.0.1:18080（修改下面 main 中的常量即可换端口）。
+// 只监听 127.0.0.1:8080（修改下面 main 中的常量即可换端口）。
 //
 // 路由：
 //   GET  /health  固定的小 JSON（约 16 字节），测每请求的固定开销
@@ -47,8 +47,8 @@ char lower(char c) {
 }
 
 // line 从 begin 开始是否以 want 开头（区分大小写）。
-bool startsAt(char line[], int64 begin, char want[]) {
-    if (line.length - begin < want.length) {
+bool startsAt(char line[], int64 begin, int64 end, char want[]) {
+    if (end - begin < want.length) {
         return false;
     }
     int64 i = 0;
@@ -62,8 +62,8 @@ bool startsAt(char line[], int64 begin, char want[]) {
 }
 
 // 同上，但忽略 line 中的大小写；want 必须是小写。
-bool startsAtLower(char line[], int64 begin, char want[]) {
-    if (line.length - begin < want.length) {
+bool startsAtLower(char line[], int64 begin, int64 end, char want[]) {
+    if (end - begin < want.length) {
         return false;
     }
     int64 i = 0;
@@ -77,10 +77,10 @@ bool startsAtLower(char line[], int64 begin, char want[]) {
 }
 
 // 从 begin 起是否出现 word（忽略大小写，word 必须是小写）。
-bool containsLower(char line[], int64 begin, char word[]) {
+bool containsLower(char line[], int64 begin, int64 end, char word[]) {
     int64 i = begin;
-    while (i + word.length <= line.length) {
-        if (startsAtLower(line, i, word)) {
+    while (i + word.length <= end) {
+        if (startsAtLower(line, i, end, word)) {
             return true;
         }
         i = i + 1;
@@ -89,11 +89,11 @@ bool containsLower(char line[], int64 begin, char word[]) {
 }
 
 // 解析十进制整数，允许前导空白与行尾 \r。非法返回 -1，超过 limit 返回 -2。
-int64 parseLength(char line[], int64 begin, int64 limit) {
+int64 parseLength(char line[], int64 begin, int64 end, int64 limit) {
     int64 i = begin;
     int64 value = 0;
     bool any = false;
-    while (i < line.length) {
+    while (i < end) {
         char c = line[i];
         if (c >= '0' && c <= '9') {
             value = value * 10 + ((int64)c - 48);
@@ -192,17 +192,18 @@ void serve(TcpStream conn, Shared s) {
         BufferedReader reader = new BufferedReader(conn);
         while (true) {
             conn.setReadDeadline(monotonicMilliseconds() + 30000);
-            char request[] = reader.readUntil('\n', 8192);
+            int64 requestEnd = reader.readUntilIndex('\n', 8192);
+            char request[] = reader.buffer;
 
             // 路由只看请求行
             int route = 0;
-            if (startsAt(request, 0, s.getHealth)) {
+            if (startsAt(request, reader.lineStart, requestEnd, s.getHealth)) {
                 route = 1;
-            } else if (startsAt(request, 0, s.getPlain)) {
+            } else if (startsAt(request, reader.lineStart, requestEnd, s.getPlain)) {
                 route = 2;
-            } else if (startsAt(request, 0, s.getLarge)) {
+            } else if (startsAt(request, reader.lineStart, requestEnd, s.getLarge)) {
                 route = 3;
-            } else if (startsAt(request, 0, s.postEcho)) {
+            } else if (startsAt(request, reader.lineStart, requestEnd, s.postEcho)) {
                 route = 4;
             }
 
@@ -211,19 +212,21 @@ void serve(TcpStream conn, Shared s) {
             bool close = false;
             int bad = 0;   // 0 正常，1 请求头非法，2 请求体过大
             while (true) {
-                char header[] = reader.readUntil('\n', 8192);
-                if (header.length == 0 || (header.length == 1 && header[0] == '\r')) {
+                int64 headerEnd = reader.readUntilIndex('\n', 8192);
+                char header[] = reader.buffer;
+                int64 begin = reader.lineStart;
+                if (headerEnd == begin || (headerEnd - begin == 1 && header[begin] == '\r')) {
                     break;
                 }
-                if (startsAtLower(header, 0, s.hdrLength)) {
-                    bodyLength = parseLength(header, s.hdrLength.length, 1048576);
+                if (startsAtLower(header, begin, headerEnd, s.hdrLength)) {
+                    bodyLength = parseLength(header, begin + s.hdrLength.length, headerEnd, 1048576);
                     if (bodyLength == -1) {
                         bad = 1;
                     } else if (bodyLength == -2) {
                         bad = 2;
                     }
-                } else if (startsAtLower(header, 0, s.hdrConnection)) {
-                    if (containsLower(header, s.hdrConnection.length, s.word)) {
+                } else if (startsAtLower(header, begin, headerEnd, s.hdrConnection)) {
+                    if (containsLower(header, begin + s.hdrConnection.length, headerEnd, s.word)) {
                         close = true;
                     }
                 }
@@ -268,7 +271,7 @@ void serve(TcpStream conn, Shared s) {
 }
 
 int main() {
-    int64 port = 18080;
+    int64 port = 8080;
     Shared shared = buildShared();
     TcpListener server = TcpListener::listen("127.0.0.1", port);
     println("http_server 监听 127.0.0.1:" ~ server.localPort());
