@@ -63,6 +63,11 @@ jobs:
           echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
           mkdir -p ci-results/dumps
           sudo sysctl -w "kernel.core_pattern=$GITHUB_WORKSPACE/ci-results/dumps/core.%e.%p"
+          # The 4-way recursive fanout probe requires at least 300000 mappings.
+          current_maps=$(sysctl -n vm.max_map_count)
+          if (( current_maps < 1048576 )); then
+            sudo sysctl -w vm.max_map_count=1048576
+          fi
       - name: macOS tools and core dumps
         if: matrix.os == 'macos'
         run: |
