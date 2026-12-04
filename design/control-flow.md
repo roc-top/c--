@@ -111,7 +111,7 @@ for (int value : values) {
 
 ## break 和 continue
 
-`break` 退出最近的一层循环，不会一次退出所有外层循环。`continue` 跳过本轮剩余语句，继续最近循环的下一步。
+`break` 退出最近的一层循环或 switch，不会一次退出所有外层结构。`continue` 跳过本轮剩余语句，继续最近循环的下一步。
 
 | 循环 | continue 后去哪里 |
 | --- | --- |
@@ -121,7 +121,7 @@ for (int value : values) {
 | 无条件 for | 开始下一轮 |
 | 数组范围遍历 | 进入下一个元素，没有剩余元素则结束 |
 
-break、continue 只能用于循环中，不支持带标签跳转。条件式循环要特别注意：如果更新变量的语句在 continue 后面，它不会执行，可能导致无限循环。
+break 只能用于循环或 switch 中；continue 必须有外层循环，在 switch 内仍指向最近的外层循环。不支持带标签跳转。条件式循环要特别注意：如果更新变量的语句在 continue 后面，它不会执行，可能导致无限循环。
 
 ## return：结束当前函数
 
@@ -157,3 +157,7 @@ for (int i = 0; i < 3; i++) {
 ```
 
 多个 defer 后登记先执行。退出 atomic 边界要释放隔离权；离开任务组要遵守任务收束规则，不能用 return 或异常遗留仍在运行的受管理任务。具体规则见 [exception.md](exception.md)、[atomic.md](atomic.md) 和 [coroutine.md](coroutine.md)。
+
+## switch：多分支匹配
+
+语法及语义见 [switch.md](switch.md)。分支必须显式终止，不允许隐式贯穿或可达路径直接落到分支末尾。

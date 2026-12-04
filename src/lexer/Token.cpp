@@ -136,6 +136,7 @@ const char* tokenName(TokEnum t) {
         case TokEnum::TILDE:        return "TILDE";
         case TokEnum::TILDE_ASS:    return "TILDE_ASS";
         case TokEnum::AT:           return "AT";
+        case TokEnum::DOT_DOT: return "DOT_DOT";
         case TokEnum::DOT:          return "DOT";
         case TokEnum::DOT_DOT_DOT:  return "DOT_DOT_DOT";
         case TokEnum::COLON:        return "COLON";

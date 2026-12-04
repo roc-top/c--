@@ -1,0 +1,71 @@
+int calls = 0;
+int once() { calls++; return 8; }
+int classify(wchar ch) {
+    switch (ch) {
+        case 'a'..'z' { return 1; }
+        case Unicode.Script.Han { return 2; }
+        case Unicode.Script.Hangul { return 3; }
+        case Unicode.Script.Hiragana, Unicode.Script.Katakana { return 4; }
+        case Unicode.Category.DecimalNumber { return 5; }
+        default { return 0; }
+    }
+}
+void failSwitch() { throw new RuntimeError("switch throw"); }
+int main() {
+    int n = 0;
+    switch (once()) {
+        case -10..0 { n = 1; break; }
+        case 1, 7..9 { n = 2; break; }
+        default { n = 3; break; }
+    }
+    println("once " ~ calls ~ " " ~ n);
+    string command = "start";
+    const string STOP = "stop";
+    switch (command) {
+        case STOP, "quit" { println("bad"); break; }
+        case "start" { println("start"); break; }
+    }
+    switch (true) {
+        case true { println("bool"); break; }
+        case false { println("bad"); break; }
+    }
+    const int BASE = 10;
+    switch (12) {
+        case BASE + 1..BASE + 3 { println("const"); break; }
+    }
+    println("unicode " ~ classify('a') ~ classify('中') ~ classify('한') ~ classify('あ') ~ classify('ア') ~ classify('９') ~ classify('٠') ~ classify('!'));
+    int sum = 0;
+    for (int i = 0; i < 4; i++) {
+        switch (i) {
+            case 0 { continue; }
+            case 1 {
+                int j = 0;
+                while (true) { j++; break; }
+                sum += j;
+                break;
+            }
+            default { sum += i; break; }
+        }
+    }
+    println("loop " ~ sum);
+    switch (1) {
+        case 1 {
+            defer { println("cleanup"); }
+            switch ('A') { case 'A' { println("nested"); break; } }
+            break;
+        }
+    }
+    uint64 high = 18446744073709551615;
+    switch (high) {
+        case 18446744073709551614..18446744073709551615 { println("uint64"); break; }
+    }
+    int64 low = -9223372036854775808;
+    switch (low) { case -9223372036854775808..-1 { println("int64"); break; } }
+    switch (100) { case 1 { println("bad"); break; } }
+    try {
+        switch (1) {
+            case 1 { defer { println("throw cleanup"); } failSwitch(); break; }
+        }
+    } catch (RuntimeError e) { println(e.message); }
+    return 0;
+}

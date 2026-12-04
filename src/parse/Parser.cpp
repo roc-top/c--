@@ -687,6 +687,10 @@ bool Parser::parseStatement(BlockExprNode* b) {
         b->body.push_back(parseIfStatement(b));
         return true;
     }
+    if (match(TokEnum::SWITCH)) {
+        b->body.push_back(parseSwitchStatement(b));
+        return true;
+    }
     // 处理while语句
     if (match(TokEnum::WHILE)) {
         b->body.push_back(parseWhileStatement(b));
@@ -1122,7 +1126,7 @@ ExprNode* Parser::parseForStatement(BlockExprNode* b) {
 ExprNode* Parser::parseJumpStatement() {
     Token* t = current;
     advance();
-    if (loopDepth == 0) {
+    if (loopDepth == 0 && (t->tokenType == TokEnum::CONTINUE || switchDepth == 0)) {
         throw ParseException(lexer, t, std::string(t->tokenType == TokEnum::BREAK ? "break" : "continue") +
                                        " 只能用在循环中");
     }
@@ -1179,7 +1183,8 @@ ExprNode* Parser::parseTryStatement(BlockExprNode* b) {
 ExprNode* Parser::parseDeferStatement(BlockExprNode* b) {
     Token* t = consume(TokEnum::DEFER, "需要 'defer' 关键字");
     // 清理代码里不能跳到外层循环，也不能重新抛出。
-    int savedLoop = loopDepth, savedCatch = catchDepth;
+    int savedLoop = loopDepth, savedCatch = catchDepth, savedSwitch = switchDepth;
+    switchDepth = 0;
     loopDepth = 0;
     catchDepth = 0;
     ++deferDepth;
@@ -1192,6 +1197,7 @@ ExprNode* Parser::parseDeferStatement(BlockExprNode* b) {
     }
     --deferDepth;
     loopDepth = savedLoop;
+    switchDepth = savedSwitch;
     catchDepth = savedCatch;
     return new DeferStatement(t, body);
 }
@@ -1490,4 +1496,45 @@ void Parser::resolveImport(ImportExpr* import) {
             t->next = member->next;
         }
     }
+}
+
+ExprNode* Parser::parseSwitchStatement(BlockExprNode* b) {
+    Token* t = consume(TokEnum::SWITCH, "需要 switch");
+    consume(TokEnum::L_PAREN, "需要 '('");
+    auto* stmt = new SwitchStatement(t, parseTernary());
+    consume(TokEnum::R_PAREN, "需要 ')'");
+    consume(TokEnum::L_CURLY, "需要 '{'");
+    ++switchDepth;
+    bool seenDefault = false;
+    while (!match(TokEnum::R_CURLY)) {
+        SwitchCase c; c.token = current;
+        if (seenDefault) throw ParseException(lexer, current, "default 必须位于最后且只能有一个");
+        if (match(TokEnum::DEFAULT)) {
+            advance(); c.isDefault = true; seenDefault = true;
+        } else {
+            consume(TokEnum::CASE, "需要 case 或 default");
+            do {
+                SwitchMatch m; m.token = current;
+                if (match(TokEnum::IDENTIFIER) && current->value == "Unicode" &&
+                    current->next->tokenType == TokEnum::DOT) {
+                    advance(); advance();
+                    Token* group = consume(TokEnum::IDENTIFIER, "需要 Unicode 分类");
+                    consume(TokEnum::DOT, "需要 '.'");
+                    Token* name = consume(TokEnum::IDENTIFIER, "需要 Unicode 集合名");
+                    m.unicode = group->value + "." + name->value;
+                } else {
+                    m.low = parseTernary();
+                    if (match(TokEnum::DOT_DOT)) { advance(); m.high = parseTernary(); }
+                }
+                c.matches.push_back(std::move(m));
+                if (!match(TokEnum::COMMA)) break;
+                advance();
+            } while (true);
+        }
+        c.body = parseBlockStatement(b);
+        stmt->cases.push_back(std::move(c));
+    }
+    consume(TokEnum::R_CURLY, "需要 '}'");
+    --switchDepth;
+    return stmt;
 }

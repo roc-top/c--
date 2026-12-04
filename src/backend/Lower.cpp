@@ -256,6 +256,9 @@ private:
         }
         if (auto x = dynamic_cast<IfStatement*>(e))
             return containsAtomic(x->thenBranch) || containsAtomic(x->elseBranch);
+        if (auto x = dynamic_cast<SwitchStatement*>(e)) {
+            for (auto& c : x->cases) if (containsAtomic(c.body)) return true;
+        }
         if (auto x = dynamic_cast<WhileStatement*>(e)) return containsAtomic(x->body);
         if (auto x = dynamic_cast<DoWhileStatement*>(e)) return containsAtomic(x->body);
         if (auto x = dynamic_cast<ForStatement*>(e)) return containsAtomic(x->body);
@@ -297,6 +300,11 @@ private:
         if (auto x = dynamic_cast<ReturnStatement*>(e)) return scan(x->value);
         if (auto x = dynamic_cast<IfStatement*>(e))
             return scan(x->condition) | scan(x->thenBranch) | scan(x->elseBranch);
+        if (auto x = dynamic_cast<SwitchStatement*>(e)) {
+            bool r = scan(x->value);
+            for (auto& c : x->cases) r |= scan(c.body);
+            return r;
+        }
         if (auto x = dynamic_cast<BlockStatement*>(e)) return scanList(x->body);
         if (auto x = dynamic_cast<DeferStatement*>(e)) return true;
         if (auto x = dynamic_cast<TryStatement*>(e)) {
@@ -2091,6 +2099,8 @@ private:
                 jmp(join);
             }
             start(join);
+        } else if (auto x = dynamic_cast<SwitchStatement*>(s)) {
+            lowerSwitch(x);
         } else if (auto x = dynamic_cast<WhileStatement*>(s)) {
             int head = newBlock(), body = newBlock(), done = newBlock();
             jmp(head);
@@ -2119,7 +2129,10 @@ private:
             lowerFor(x);
         } else if (auto x = dynamic_cast<JumpStatement*>(s)) {
             if (loops_.empty()) fail(x->token, "循环外的跳转");
-            LoopRec lp = loops_.back();
+            auto target = loops_.rbegin();
+            if (!x->isBreak()) while (target != loops_.rend() && target->cont < 0) ++target;
+            if (target == loops_.rend()) fail(x->token,"continue 没有外层循环");
+            LoopRec lp = *target;
             exitScopes(lp.depth);
             jmp(x->isBreak() ? lp.brk : lp.cont);
             start(newBlock());
@@ -2800,6 +2813,55 @@ private:
         start(step);
         for (ExprNode* item : f->update) lowerExpr(item);
         jmp(head);
+        start(done);
+    }
+
+    void switchRanges(Reg value, const std::vector<std::pair<uint64_t,uint64_t>>& rs,
+                      size_t begin, size_t end, bool unsign, int yes, int no) {
+        if (begin == end) { jmp(no); return; }
+        size_t mid = begin + (end - begin) / 2;
+        auto r = rs[mid];
+        int left = begin == mid ? no : newBlock();
+        int right = mid + 1 == end ? no : newBlock();
+        int checkHigh = newBlock();
+        br(cmp(unsign ? Cond::ULt : Cond::SLt, value, constInt(static_cast<int64_t>(r.first))),left,checkHigh);
+        start(checkHigh);
+        br(cmp(unsign ? Cond::ULe : Cond::SLe,value,constInt(static_cast<int64_t>(r.second))),yes,right);
+        if (begin != mid) { start(left); switchRanges(value,rs,begin,mid,unsign,yes,no); }
+        if (mid + 1 != end) { start(right); switchRanges(value,rs,mid+1,end,unsign,yes,no); }
+    }
+
+    void lowerSwitch(SwitchStatement* x) {
+        loc(x->token);
+        const Type& type = x->value->semType;
+        // Snapshot before branch bodies can modify the original variable.
+        Val value = newVal(type); movVal(value,lowerExpr(x->value));
+        int done = newBlock(), otherwise = done;
+        std::vector<int> bodies;
+        for (auto& c : x->cases) {
+            bodies.push_back(newBlock());
+            if (c.isDefault) otherwise = bodies.back();
+        }
+        for (size_t i=0; i<x->cases.size(); ++i) {
+            auto& c = x->cases[i];
+            for (auto& m : c.matches) {
+                int next = newBlock();
+                if (type.isString()) {
+                    Reg eq = ext(callRt("cm_str_eq",{value.a,value.b,symAddr(stringSym(m.stringValue),VT::Ref),
+                        constInt(static_cast<int64_t>(m.stringValue.size()))},1).first,ExtKind::S32);
+                    br(cmp(Cond::Ne,eq,constInt(0)),bodies[i],next);
+                } else {
+                    switchRanges(value.a,m.ranges,0,m.ranges.size(),type.isUnsigned() || type.isWchar(),bodies[i],next);
+                }
+                start(next);
+            }
+        }
+        jmp(otherwise);
+        loops_.push_back({done,-1,scopes_.size()});
+        for (size_t i=0; i<x->cases.size(); ++i) {
+            start(bodies[i]); lowerBlock(x->cases[i].body); jmp(done);
+        }
+        loops_.pop_back();
         start(done);
     }
 

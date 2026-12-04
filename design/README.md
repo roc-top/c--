@@ -24,6 +24,7 @@
 | [project-build.md](project-build.md) | 设计 | `config.json` 的结构、目标与选项、依赖来源、`cminus.lock` 与 `build` 子命令 |
 | [ufcs.md](ufcs.md) | 设计 | `a.f(b)` 按自由函数解析的顺序 |
 | [control-flow.md](control-flow.md) | 设计 | 条件、循环、数组遍历、跳转和退出清理 |
+| [switch.md](switch.md) | 设计 | 常量、范围与 Unicode 集合匹配，显式终止和严格重叠检查 |
 | [exception.md](exception.md) | 设计 | 抛出与捕获、defer、异常传播、取消及运行时清理 |
 | [coroutine.md](coroutine.md) | 设计 | go、await、共享数据、异常与取消 |
 

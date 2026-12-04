@@ -1,0 +1,1 @@
+int main() { switch (10) { case 1..10 { break; } case 10..20 { break; } } return 0; }

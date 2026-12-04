@@ -5,6 +5,9 @@
 #include "../parse/Parser.h"
 #include "../exception/ParseException.h"
 #include <cmath>
+#include "../lexer/Unicode.h"
+#include "unicode/SwitchUnicode.h"
+#include <algorithm>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -393,7 +396,10 @@ static bool containsLoopJump(ExprNode* s, bool wantBreak) {
     if (!s) return false;
     if (auto j = dynamic_cast<JumpStatement*>(s)) return j->isBreak() == wantBreak;
     if (auto blk = dynamic_cast<BlockStatement*>(s)) {
-        for (ExprNode* x : blk->body) if (containsLoopJump(x, wantBreak)) return true;
+        for (ExprNode* x : blk->body) {
+            if (containsLoopJump(x, wantBreak)) return true;
+            if (!canComplete(x)) break;
+        }
         return false;
     }
     if (auto i = dynamic_cast<IfStatement*>(s)) {
@@ -403,6 +409,10 @@ static bool containsLoopJump(ExprNode* s, bool wantBreak) {
         if (containsLoopJump(t->body, wantBreak)) return true;
         for (const CatchClause& c : t->catches) if (containsLoopJump(c.body, wantBreak)) return true;
         return false;
+    }
+    if (auto sw = dynamic_cast<SwitchStatement*>(s)) {
+        if (wantBreak) return false;
+        for (auto& c : sw->cases) if (containsLoopJump(c.body,false)) return true;
     }
     if (auto a = dynamic_cast<AtomicStatement*>(s)) return containsLoopJump(a->body, wantBreak);
     return false;
@@ -418,6 +428,12 @@ static bool canComplete(ExprNode* s) {
     if (auto i = dynamic_cast<IfStatement*>(s)) {
         if (!i->elseBranch) return true;
         return canComplete(i->thenBranch) || canComplete(i->elseBranch);
+    }
+    if (auto sw = dynamic_cast<SwitchStatement*>(s)) {
+        for (auto& c : sw->cases) {
+            if (containsLoopJump(c.body,true) || canComplete(c.body)) return true;
+        }
+        return !sw->exhaustive;
     }
     if (auto w = dynamic_cast<WhileStatement*>(s)) {
         return !isTrueLiteral(w->condition) || containsLoopJump(w->body, true);
@@ -1773,6 +1789,11 @@ void checkAtomicStmt(Parser* p, BlockExprNode* b, ExprNode* s, const std::set<st
         if (ifs->elseBranch) checkAtomicStmt(p, ifs->elseBranch, ifs->elseBranch, lockedPaths);
         return;
     }
+    if (auto* sw = dynamic_cast<SwitchStatement*>(s)) {
+        checkAtomicExpr(p,b,sw->value,lockedPaths);
+        for (auto& c : sw->cases) checkAtomicStmt(p,c.body,c.body,lockedPaths);
+        return;
+    }
     if (auto* ws = dynamic_cast<WhileStatement*>(s)) {
         checkAtomicExpr(p, b, ws->condition, lockedPaths);
         checkAtomicStmt(p, ws->body, ws->body, lockedPaths);
@@ -1875,5 +1896,201 @@ bool AtomicStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     }
     body->semanticAnalysis(p, b);
     checkAtomicStmt(p, body, body, lockedPaths);
+    return true;
+}
+
+static bool switchConstant(Parser* p, BlockExprNode* b, ExprNode* e, i128& value,
+                           std::set<VarDeclarator*>& active) {
+    if (auto l = dynamic_cast<LiteralExpr*>(e)) {
+        if (l->token->tokenType == TokEnum::CHAR) {
+            value = l->token->value.empty() ? 0 : static_cast<char>(l->token->value[0]); return true;
+        }
+        if (l->token->tokenType == TokEnum::WCHAR) { value = decodeUtf8(l->token->value, 0).cp; return true; }
+    }
+    if (auto v = dynamic_cast<VariableExpr*>(e)) {
+        if (v->token->value == "true" || v->token->value == "false") { value = v->token->value == "true"; return true; }
+        auto d = lookupVariableDecl(p, b, v->token);
+        if (!d || !d->isConst || !d->initExpr || !active.insert(d).second) return false;
+        bool ok = switchConstant(p, b, d->initExpr, value, active); active.erase(d); return ok;
+    }
+    if (auto c = dynamic_cast<TypeCastExpr*>(e)) {
+        if (!switchConstant(p, b, c->expr, value, active)) return false;
+        Type t = c->inferType(p,b);
+        if (t.isWchar()) return value >= 0 && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff);
+        if (t.isBool()) { value = value != 0; return true; }
+        if (t.isInteger() || t.isChar()) { value = wrapTo(value,t); return true; }
+        return false;
+    }
+    ConstInt ci;
+    if (constEval(p,e,ci)) { value = ci.v; return true; }
+    if (auto bin = dynamic_cast<BinaryExpr*>(e)) {
+        const TokEnum op = bin->opToken->tokenType;
+        const bool shift = op == TokEnum::SH_L || op == TokEnum::SH_R;
+        if (!shift && op != TokEnum::ADD && op != TokEnum::MIN && op != TokEnum::MUL && op != TokEnum::DIV
+            && op != TokEnum::MOD && op != TokEnum::AND && op != TokEnum::OR && op != TokEnum::XOR) return false;
+        ConstInt l, r;
+        if (!switchConstant(p,b,bin->left,l.v,active) || !switchConstant(p,b,bin->right,r.v,active)) return false;
+        l.t = bin->left->inferType(p,b); r.t = bin->right->inferType(p,b);
+        if (shift) {
+            Type t = integerPromote(l.t);
+            const int width = t.integerBits();
+            if (r.v < 0) throw ParseException(p->lexer, bin->opToken, "移位量不能为负数");
+            if (r.v >= width) throw ParseException(p->lexer, bin->opToken, "移位量达到或超过提升后的位宽");
+            const int amount = static_cast<int>(r.v);
+            const i128 lv = wrapTo(l.v, t);
+            if (op == TokEnum::SH_R) {
+                value = lv >> amount;
+            } else if (t.isUnsigned()) {
+                value = wrapTo(static_cast<i128>(static_cast<std::uint64_t>(lv) << amount), t);
+            } else {
+                if (lv < 0) throw ParseException(p->lexer, bin->opToken, "负数不能左移");
+                u128 shifted = static_cast<u128>(lv) << amount;
+                u128 limit = (static_cast<u128>(1) << (width - 1)) - 1;
+                if (shifted > limit) constOverflow(p, bin->opToken);
+                value = static_cast<i128>(shifted);
+            }
+            return true;
+        }
+        Type t = usualArithmetic(l.t, r.t);
+        if (!t.isInteger()) return false;
+        const i128 a = wrapTo(l.v, t), b = wrapTo(r.v, t);
+        const bool isSigned = !t.isUnsigned();
+        i128 res = 0;
+        switch (op) {
+            case TokEnum::ADD:
+            case TokEnum::MIN:
+            case TokEnum::MUL:
+                if (isSigned) {
+                    res = op == TokEnum::ADD ? a + b : op == TokEnum::MIN ? a - b : a * b;
+                    if (!fitsType(res, t)) constOverflow(p, bin->opToken);
+                } else {
+                    std::uint64_t ua = static_cast<std::uint64_t>(a), ub = static_cast<std::uint64_t>(b);
+                    std::uint64_t ur = op == TokEnum::ADD ? ua + ub : op == TokEnum::MIN ? ua - ub : ua * ub;
+                    res = wrapTo(static_cast<i128>(ur), t);
+                }
+                break;
+            case TokEnum::DIV:
+                res = b == 0 ? 0 : a / b;
+                if (isSigned && !fitsType(res, t)) constOverflow(p, bin->opToken);
+                break;
+            case TokEnum::MOD: res = b == 0 ? 0 : a % b; break;
+            case TokEnum::AND: res = a & b; break;
+            case TokEnum::OR:  res = a | b; break;
+            default:           res = a ^ b; break;
+        }
+        value = wrapTo(res, t);
+        return true;
+    }
+    if (auto u = dynamic_cast<UnaryExpr*>(e)) {
+        i128 n; if (!switchConstant(p,b,u->operand,n,active)) return false;
+        Type t = integerPromote(u->operand->inferType(p,b));
+        n = wrapTo(n,t);
+        if (u->opToken->tokenType == TokEnum::MIN) {
+            n = -n; if (!t.isUnsigned() && !fitsType(n,t)) constOverflow(p,u->opToken);
+        } else if (u->opToken->tokenType == TokEnum::ADD) {}
+        else if (u->opToken->tokenType == TokEnum::TILDE) n = ~n;
+        else return false;
+        value = wrapTo(n,t); return true;
+    }
+    return false;
+}
+static bool switchString(Parser* p, BlockExprNode* b, ExprNode* e, std::string& value,
+                         std::set<VarDeclarator*>& active) {
+    if (auto l = dynamic_cast<LiteralExpr*>(e)) {
+        if (l->token->tokenType != TokEnum::STR_STRING) return false;
+        value = l->token->value; return true;
+    }
+    if (auto v = dynamic_cast<VariableExpr*>(e)) {
+        auto d = lookupVariableDecl(p,b,v->token);
+        if (!d || !d->isConst || !d->initExpr || !active.insert(d).second) return false;
+        bool ok = switchString(p,b,d->initExpr,value,active); active.erase(d); return ok;
+    }
+    return false;
+}
+Type SwitchStatement::inferType(Parser*, BlockExprNode*) const { return Type::none(); }
+bool SwitchStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
+    Type t = value->inferType(p,b);
+    require(p,token,t.isInteger() || t.isChar() || t.isWchar() || t.isBool() || t.isString(),
+            "switch 仅支持整数、字符、bool 和 string");
+    struct Seen { i128 a, z; Token* token; };
+    std::vector<Seen> seen;
+    std::set<std::string> strings;
+    exhaustive = false;
+    for (const auto& c : cases) {
+        exhaustive |= c.isDefault;
+        for (const auto& m : c.matches) {
+            m.ranges.clear(); std::vector<std::pair<i128,i128>> ranges;
+            if (!m.unicode.empty()) {
+                require(p,m.token,t.isWchar(),"Unicode 集合匹配仅用于 wchar");
+                auto it = switchUnicodeSets().find(m.unicode);
+                require(p,m.token,it != switchUnicodeSets().end(),"未知 Unicode 集合: " + m.unicode);
+                for (auto r : it->second) ranges.push_back({r.first,r.second});
+            } else {
+                Type lt = m.low->inferType(p,b);
+                std::set<VarDeclarator*> active;
+                if (t.isString()) {
+                    require(p,m.token,!m.high && lt.isString() && switchString(p,b,m.low,m.stringValue,active),
+                            "字符串 case 必须是编译期字符串常量且不能使用范围");
+                    require(p,m.token,strings.insert(m.stringValue).second,"switch 匹配集合重叠：重复字符串");
+                    continue;
+                }
+                auto endpoint = [&](ExprNode* e) {
+                    Type et = e->inferType(p,b); i128 n = 0; std::set<VarDeclarator*> visiting;
+                    require(p,m.token, t.isBool() ? et.isBool() :
+                            (t.isChar() || t.isWchar()) ? (et.isChar() || et.isWchar()) :
+                            (et.isInteger() || et.isChar() || et.isWchar()), "case 类型与 switch 不匹配");
+                    require(p,m.token,switchConstant(p,b,e,n,visiting),"case 必须是编译期常量");
+                    bool fits = t.isBool() ? (n == 0 || n == 1) : t.isWchar() ?
+                        (n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff)) : fitsType(n,t);
+                    require(p,m.token,fits,"case 常量超出 switch 类型范围"); return n;
+                };
+                i128 lo = endpoint(m.low), hi = m.high ? endpoint(m.high) : lo;
+                if (m.high) {
+                    Type ht = m.high->inferType(p,b);
+                    require(p,m.token,!t.isBool(),"bool 不支持范围");
+                    require(p,m.token,(lt.isChar() || lt.isWchar()) == (ht.isChar() || ht.isWchar()),
+                            "范围端点不能混用字符与整数");
+                    if (lt.isChar() || lt.isWchar()) {
+                        auto group = [](i128 n) { return n >= 48 && n <= 57 ? 1 : n >= 65 && n <= 90 ? 2 : n >= 97 && n <= 122 ? 3 : 0; };
+                        require(p,m.token,group(lo) && group(lo) == group(hi),"字符范围必须位于同组 ASCII 字母或数字内");
+                    }
+                    require(p,m.token,lo <= hi,"case 范围下限大于上限");
+                }
+                ranges.push_back({lo,hi});
+            }
+            // Check against earlier match items, not against disjoint intervals within this item.
+            for (auto r : ranges) for (auto old : seen) {
+                if (r.first <= old.z && old.a <= r.second) {
+                    i128 overlap = std::max(r.first,old.a);
+                    std::ostringstream example;
+                    if (t.isWchar() || t.isChar()) example << "U+" << std::hex << static_cast<uint64_t>(overlap);
+                    else if (t.isUnsigned()) example << static_cast<uint64_t>(overlap);
+                    else example << static_cast<int64_t>(overlap);
+                    throw ParseException(p->lexer,m.token,"switch 匹配集合重叠，例如 " + example.str() +
+                        "；先前匹配位于 " + std::to_string(old.token->row) + ":" + std::to_string(old.token->col));
+                }
+            }
+            for (auto r : ranges) {
+                seen.push_back({r.first,r.second,m.token});
+                m.ranges.push_back({static_cast<uint64_t>(r.first),static_cast<uint64_t>(r.second)});
+            }
+        }
+        c.body->semanticAnalysis(p,b);
+        require(p,c.token,!canComplete(c.body),"switch 分支必须显式 break、return、throw 或 continue，不能落到分支末尾");
+    }
+    if (!t.isString() && !exhaustive) {
+        const int bits = t.isWchar() ? 32 : t.integerBits();
+        i128 lo = t.isBool() || t.isWchar() || t.isUnsigned() ? 0 : -(static_cast<i128>(1) << (bits-1));
+        i128 hi = t.isBool() ? 1 : t.isWchar() ? 0x10ffff : t.isUnsigned() ?
+            (static_cast<i128>(1) << bits)-1 : (static_cast<i128>(1) << (bits-1))-1;
+        std::sort(seen.begin(),seen.end(),[](const Seen& a,const Seen& z) { return a.a < z.a; });
+        i128 cursor = lo;
+        for (auto r : seen) {
+            if (t.isWchar() && cursor == 0xd800) cursor = 0xe000;
+            if (r.a != cursor) break;
+            cursor = r.z + 1;
+        }
+        exhaustive = cursor > hi;
+    }
     return true;
 }

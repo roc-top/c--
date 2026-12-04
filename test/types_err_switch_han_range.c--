@@ -1,0 +1,1 @@
+int main() { wchar ch = '中'; switch (ch) { case '一'..'龥' { break; } } return 0; }

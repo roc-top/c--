@@ -179,6 +179,8 @@ Token* Lexer::next() {
             case '.': {
                 Token* t = new Token(index++, row, col++, TokEnum::DOT, ".");
                 if (!eof() && source[index] == '.') {
+                    t->tokenType = TokEnum::DOT_DOT;
+                    t->value = "..";
                     int i = index + 1;
                     if (i < static_cast<int>(source.length()) && source[i] == '.') {
                         t->tokenType = TokEnum::DOT_DOT_DOT;
@@ -187,6 +189,7 @@ Token* Lexer::next() {
                         col += 2;
                         return t;
                     }
+                    index++; col++;
                 }
                 return t;
             }
@@ -812,7 +815,8 @@ Token* Lexer::lexDecimalDigit(int startIndex, int startCol) {
         throw LexerException(index, row, col, source, filePath, "数字不能以下划线结尾");
     }
 
-    if (!eof() && source[index] == '.') {
+    if (!eof() && source[index] == '.' &&
+        !(index + 1 < static_cast<int>(source.size()) && source[index + 1] == '.')) {
         isDouble = true;
         buff += '.';
         advanceByte();

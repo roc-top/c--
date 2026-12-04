@@ -19,6 +19,7 @@ enum class TokEnum {
     NOT, NOT_EQ,                     // ! !=
     TILDE, TILDE_ASS,                // ~  ~=
     AT,                              // @
+    DOT_DOT,
     DOT,                             // .
     DOT_DOT_DOT,                     // ...
     COLON,                           // :

@@ -1,0 +1,1 @@
+int main() { char ch = 'a'; switch (ch) { case Unicode.Script.Latin { break; } } return 0; }

@@ -1,0 +1,1 @@
+int main() { switch (65) { case 'A'..90 { break; } } return 0; }

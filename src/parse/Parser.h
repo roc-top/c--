@@ -97,6 +97,8 @@ private:
     int catchDepth = 0;
     // 当前所处的循环嵌套层数，用来拒绝循环外的 break / continue。
     int loopDepth = 0;
+    int switchDepth = 0;
+    ExprNode* parseSwitchStatement(BlockExprNode* b);
 
     // 表达式解析方法
     // 解析后缀链式 如 a() a[10] a.b

@@ -1,0 +1,1 @@
+int main() { wchar ch = 'a'; switch (ch) { case Unicode.Script.NoSuchScript { break; } } return 0; }

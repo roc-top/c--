@@ -11,6 +11,8 @@
 | 学习并运行第一个程序 | [入门教程](tutorial.md) |
 | 查阅类型、表达式和语言规则 | [语言参考](reference.md) |
 
+- [switch 分支匹配](guides/switch.md)：显式终止、范围及 Unicode 集合。
+
 ## 按章节学习
 
 1. [第 1 章：环境与第一个程序](chapters/01-getting-started.md)

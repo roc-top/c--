@@ -832,3 +832,29 @@ AtomicStatement::~AtomicStatement() {
     for (auto* t : targets) delete t;
     delete body;
 }
+
+SwitchStatement::~SwitchStatement() {
+    delete value;
+    for (auto& c : cases) {
+        for (auto& m : c.matches) { delete m.low; delete m.high; }
+        delete c.body;
+    }
+}
+std::string SwitchStatement::toString() const { return "switch (" + value->toString() + ")"; }
+std::string SwitchStatement::toJsonString(int indent) const {
+    std::string s = "{\"type\":\"Switch\",\"value\":" + value->toJsonString(indent) + ",\"cases\":[";
+    bool first = true;
+    for (auto& c : cases) {
+        if (!first) s += ","; first = false;
+        s += "{\"default\":" + std::string(c.isDefault ? "true" : "false") + ",\"matches\":[";
+        bool fm = true;
+        for (auto& m : c.matches) {
+            if (!fm) s += ","; fm = false;
+            s += "{\"unicode\":\"" + m.unicode + "\",\"low\":" +
+                (m.low ? m.low->toJsonString(indent) : "null") + ",\"high\":" +
+                (m.high ? m.high->toJsonString(indent) : "null") + "}";
+        }
+        s += "],\"body\":" + c.body->toJsonString(indent) + "}";
+    }
+    return s + "]}";
+}

@@ -1,0 +1,1 @@
+int main() { wchar ch = '0'; switch (ch) { case '0'..'9' { break; } case Unicode.Category.DecimalNumber { break; } } return 0; }

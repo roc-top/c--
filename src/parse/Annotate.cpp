@@ -234,6 +234,9 @@ struct Annotator {
             expr(x->condition, b);
             block(x->thenBranch);
             if (x->elseBranch) block(x->elseBranch);
+        } else if (auto x = dynamic_cast<SwitchStatement*>(s)) {
+            expr(x->value,b);
+            for (auto& c : x->cases) block(c.body);
         } else if (auto x = dynamic_cast<WhileStatement*>(s)) {
             expr(x->condition, b);
             block(x->body);

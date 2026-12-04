@@ -1,0 +1,13 @@
+0
+once 1 2
+start
+bool
+const
+unicode 12344550
+loop 6
+nested
+cleanup
+uint64
+int64
+throw cleanup
+switch throw

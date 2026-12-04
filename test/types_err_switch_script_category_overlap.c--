@@ -1,0 +1,1 @@
+int main() { wchar ch = 'a'; switch (ch) { case Unicode.Script.Latin { break; } case Unicode.Category.Letter { break; } } return 0; }

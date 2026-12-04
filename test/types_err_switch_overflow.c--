@@ -1,0 +1,1 @@
+int main() { int8 v = 1; switch (v) { case 128 { break; } } return 0; }

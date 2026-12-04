@@ -474,6 +474,35 @@ public:
     ~IfStatement();
 };
 
+struct SwitchMatch {
+    Token* token = nullptr;
+    ExprNode* low = nullptr;
+    ExprNode* high = nullptr;
+    std::string unicode;
+    // Semantic-normalized disjoint numeric intervals (raw 64-bit endpoint bits).
+    mutable std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    mutable std::string stringValue;
+};
+struct SwitchCase {
+    Token* token = nullptr;
+    bool isDefault = false;
+    std::vector<SwitchMatch> matches;
+    BlockStatement* body = nullptr;
+};
+class SwitchStatement : public ExprNode {
+public:
+    Token* token;
+    ExprNode* value;
+    std::vector<SwitchCase> cases;
+    mutable bool exhaustive = false;
+    SwitchStatement(Token* t, ExprNode* v) : token(t), value(v) {}
+    ~SwitchStatement();
+    std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
+    Type inferType(Parser*, BlockExprNode*) const override;
+    bool semanticAnalysis(Parser*, BlockExprNode*) const override;
+};
+
 // while语句
 class WhileStatement : public ExprNode {
 public:
