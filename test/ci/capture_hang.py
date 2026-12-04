@@ -1,0 +1,50 @@
+"""LLDB command: launch the capacity probe asynchronously and capture a hang."""
+import os
+import time
+import lldb
+
+
+def capture(debugger, command, result, internal_dict):
+    debugger.SetAsync(True)
+    target = debugger.GetSelectedTarget()
+    process = target.LaunchSimple(['stackful_capacity_queue'], None, os.getcwd())
+    if not process.IsValid():
+        result.SetError('Could not launch capacity probe')
+        return
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        for stream in (process.GetSTDOUT, process.GetSTDERR):
+            output = stream(65536)
+            if output:
+                print(output, end='', flush=True)
+        state = process.GetState()
+        if state in (lldb.eStateExited, lldb.eStateCrashed, lldb.eStateStopped):
+            break
+        time.sleep(0.05)
+    if process.GetState() in (lldb.eStateRunning, lldb.eStateStepping):
+        print('Capacity probe still running after 8s; stopping for thread snapshot', flush=True)
+        print(process.Stop(), flush=True)
+    if process.GetState() in (lldb.eStateStopped, lldb.eStateCrashed):
+        debugger.HandleCommand('thread backtrace all -c 32')
+        debugger.HandleCommand('register read')
+        for thread in process:
+            for frame in thread:
+                function = frame.GetFunctionName() or ''
+                if 'Scheduler::' not in function:
+                    continue
+                owner = frame.FindVariable('this')
+                if owner.IsValid() and owner.GetValueAsUnsigned():
+                    scheduler = owner.Dereference()
+                    print('Scheduler frame', function, flush=True)
+                    for member in ('idlePCount_', 'globalSize_', 'nativeReturnPending_',
+                                   'nativeWaiters_', 'timers_', 'stackfulCount_', 'stackfulQueue_'):
+                        value = scheduler.GetChildMemberWithName(member)
+                        if value.IsValid():
+                            print(member, value, flush=True)
+                    break
+    print('Final state:', process.GetState(), 'exit:', process.GetExitStatus(), flush=True)
+    process.Kill()
+
+
+def __lldb_init_module(debugger, internal_dict):
+    debugger.HandleCommand('command script add -f capture_hang.capture capture-hang')

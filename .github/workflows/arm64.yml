@@ -16,6 +16,9 @@ on:
         description: Tasks per stress sample (1-1000000)
         default: '1000000'
         required: true
+      test_filter:
+        description: Optional CTest regex for focused diagnosis (empty runs all)
+        default: ''
 
 permissions:
   contents: read
@@ -36,6 +39,7 @@ jobs:
       CXX: ${{ matrix.os == 'linux' && 'g++' || 'clang++' }}
       SMOKE_REPEAT: ${{ inputs.repeat }}
       SMOKE_TASKS: ${{ inputs.tasks }}
+      SMOKE_TEST_FILTER: ${{ inputs.test_filter }}
       PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v4
