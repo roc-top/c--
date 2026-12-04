@@ -147,7 +147,7 @@ int runCommand(const std::vector<std::string>& argv) {
     if (rc < 0) {
         std::cerr << "无法启动链接器: " << argv[0] << "\n"
                   << "  原因: 该文件不存在或无法执行。\n"
-                  << "  处理: 确认 MSYS2 UCRT64 的 g++ 已在 PATH 中。\n";
+                  << "  处理: 确认 MSYS2 的 C++ 编译器（UCRT64 的 g++ 或 clangarm64 的 clang++）已在 PATH 中。\n";
         return 127;
     }
     return static_cast<int>(rc);
@@ -284,6 +284,20 @@ bool resolveLinker(const std::string& identity, const char* systemTool, std::str
     return false;
 }
 
+// 探测工具是否存在但不输出错误；需要尝试多个候选工具时先静默探测，全部失败再统一报错。
+bool findTool(const char* name, std::string& out) {
+    std::string found = findInPath(name);
+    if (found.empty()) return false;
+    out = found;
+    return true;
+}
+
+bool isClangTool(const std::string& path) {
+    size_t slash = path.find_last_of("/\\");
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    return base.find("clang") != std::string::npos;
+}
+
 // 链接到临时路径，成功后再替换目标；失败时保留旧产物并清理临时文件。
 int link(const Options& options, const obj::Target& target, const std::string& objectPath,
          const std::string& output) {
@@ -353,12 +367,28 @@ int link(const Options& options, const obj::Target& target, const std::string& o
         argv.insert(argv.end(), options.links.begin(), options.links.end());
         argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lm"});
     } else if (target.os == obj::Os::Windows) {
+        // Windows x86_64 的工具链一般在 UCRT64（g++ + libstdc++），
+        // ARM64 则在 clangarm64（clang++ + libc++，没有 g++）。
+        // 这里按可用性选择 C++ 编译器，并链接与之匹配的标准库。
         std::string cxx;
-        if (!resolveLinker(identity, "g++", cxx) && !resolveLinker(identity, "c++", cxx))
+        std::string stdlib;
+        if (findTool("g++", cxx)) {
+            stdlib = "-lstdc++";
+        } else if (findTool("clang++", cxx)) {
+            stdlib = "-lc++";
+        } else if (findTool("c++", cxx)) {
+            stdlib = isClangTool(cxx) ? "-lc++" : "-lstdc++";
+        } else {
+            std::cerr << "目标 " << identity << ": 找不到 C++ 编译器驱动\n"
+                      << "  原因: 系统 PATH 中没有 g++、clang++ 或 c++，编译器需要它们完成链接。\n"
+                      << "  搜索的 PATH: " << pathSearched() << "\n"
+                      << "  处理: x86_64 用 MSYS2 UCRT64 安装 mingw-w64-ucrt-x86_64-gcc；"
+                         "ARM64 用 MSYS2 clangarm64 安装 mingw-w64-clang-aarch64-clang。\n";
             return 1;
+        }
         argv = {cxx, "-o", temp, objectPath};
         argv.insert(argv.end(), options.links.begin(), options.links.end());
-        argv.insert(argv.end(), {runtime, "-lstdc++", "-lpthread", "-lws2_32", "-lwinmm", "-lntdll"});
+        argv.insert(argv.end(), {runtime, stdlib, "-lpthread", "-lws2_32", "-lwinmm", "-lntdll"});
     } else {
         std::cerr << "目标 " << identity << ": 当前版本尚未实现该平台的链接\n"
                   << "  原因: 只支持 macOS、Linux 与 Windows 目标的链接。\n"

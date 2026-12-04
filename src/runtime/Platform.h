@@ -67,7 +67,7 @@ inline void ensureWinsock() {
 
 // C++ 异常 / chkstk 读 TEB 的 StackBase/StackLimit/DeallocationStack。
 // 切到自定义栈时必须一并改写，否则 RtlRaiseException→.chkstk 会按错误边界探测。
-// DeallocationStack 在 x64 TEB 固定偏移 0x1478（Win10/11）。
+// DeallocationStack 在 x64 与 ARM64 的 TEB 中均为固定偏移 0x1478（Win10/11）。
 enum : uintptr_t { kTebDeallocationStack = 0x1478 };
 
 inline void* tibDeallocationStack() {
@@ -197,6 +197,10 @@ inline int poll(pollfd* fds, unsigned long nfds, int timeoutMs) {
     }
     return n;
 }
+
+// Winsock 的 pollfd::fd 是 64 位 SOCKET（x64 与 ARM64 均是），
+// 由文件描述符 int 初始化必须显式转换，否则 clang 按窄化报错。
+inline SOCKET pollFd(int fd) { return static_cast<SOCKET>(fd); }
 
 inline int setsockoptInt(int fd, int level, int optname, int value) {
     int rc = ::setsockopt(static_cast<SOCKET>(fd), level, optname,
@@ -403,6 +407,7 @@ inline int closeFd(int fd) { return ::close(fd); }
 inline int poll(struct pollfd* fds, nfds_t nfds, int timeoutMs) {
     return ::poll(fds, nfds, timeoutMs);
 }
+inline int pollFd(int fd) { return fd; }
 inline int setsockoptInt(int fd, int level, int optname, int value) {
     return ::setsockopt(fd, level, optname, &value, sizeof(value));
 }

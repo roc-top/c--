@@ -29,7 +29,7 @@ function(cminus_add_rt_library root)
     if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${_rt_target} PRIVATE -fno-stack-check)
     endif()
-    if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         # 自定义栈：禁用 chkstk 探测与栈 cookie（搬迁后 cookie 校验会 0xC0000409）。
         target_compile_options(${_rt_target} PRIVATE -fno-stack-check -fno-stack-protector)
     endif()

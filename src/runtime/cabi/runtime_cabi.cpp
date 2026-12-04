@@ -2930,7 +2930,7 @@ int resumeFailure() {
 // 等待 fd 就绪(语言栈上调用)。返回 0 或明确的错误码。
 int waitFor(int fd, short events) {
     if (!g_sched) { // 宿主线程(测试)：没有调度器可挂起
-        struct pollfd pfd = {fd, events, 0};
+        struct pollfd pfd = {runtime::platform::pollFd(fd), events, 0};
         runtime::platform::poll(&pfd, 1, -1);
         return 0;
     }
@@ -3020,7 +3020,7 @@ size_t utf8Missing(const char* data, size_t length) {
 int64_t fillOnce(Stream& s, size_t want) {
     if (s.pos == s.buffer.size()) { s.buffer.clear(); s.pos = 0; s.scanned = 0; }
     if (!s.regular) {
-        struct pollfd pfd = {s.fd, POLLIN, 0};
+        struct pollfd pfd = {runtime::platform::pollFd(s.fd), POLLIN, 0};
         int ready = runtime::platform::poll(&pfd, 1, 0);
         if (ready == 0) return kWouldBlock;
     }
@@ -3245,7 +3245,7 @@ int64_t cm_io_write(int64_t handle, const uint8_t* data, int64_t length) {
                 if (put < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN) {
-                        struct pollfd pfd = {s.fd, POLLOUT, 0};
+                        struct pollfd pfd = {runtime::platform::pollFd(s.fd), POLLOUT, 0};
                         runtime::platform::poll(&pfd, 1, -1);
                         continue;
                     }

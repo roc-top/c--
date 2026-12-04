@@ -1900,6 +1900,21 @@ extern "C" StackThread* runtime_current_stack_thread() {
     "movq %%rax, %%gs:0x10\n" \
     "movq 32(" blockReg "), %%rax\n" \
     "movq %%rax, %%gs:0x1478\n"
+#elif defined(_WIN32) && defined(__aarch64__)
+// Windows ARM64 的 TEB 基址固定在 x18（平台保留寄存器，只读使用）。
+// StackBase/StackLimit 偏移与 Win64 一致；DeallocationStack 同为 0x1478，
+// 与 platform::kTebDeallocationStack 保持同步。
+#define CM_WIN_TEB_APPLY_SYS_ARM64(baseReg, limitReg, deallocReg) \
+    "str " baseReg ", [x18, #0x8]\n" \
+    "str " limitReg ", [x18, #0x10]\n" \
+    "str " deallocReg ", [x18, #0x1478]\n"
+#define CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64(blockReg) \
+    "ldr x3, [" blockReg ", #8]\n" \
+    "ldr x4, [" blockReg "]\n" \
+    "ldr x5, [" blockReg ", #32]\n" \
+    "str x3, [x18, #0x8]\n" \
+    "str x4, [x18, #0x10]\n" \
+    "str x5, [x18, #0x1478]\n"
 #endif
 
 // POSIX 栈搬迁须向调用方暴露 clobber。Win64 的 RtlCaptureContext
@@ -1986,8 +2001,22 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
     useLanguageStackBounds(*thread);
 #elif defined(__aarch64__)
+#if defined(_WIN32)
+    // TEB 边界在切到目标栈之后再写：提前写会让仍运行在语言栈上的代码
+    // 看到系统边界，UCRT/_chkstk 会按错误边界探测。
+    rememberOsStackBounds(*thread);
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+#else
     useSystemStackBounds(*thread);
+#endif
     asm volatile(
+#if defined(_WIN32)
+        "ldr x3, %[sysBase]\n"
+        "ldr x4, %[sysLimit]\n"
+        "ldr x5, %[sysDealloc]\n"
+#endif
         "ldr x0, %[thread]\n"
         "ldr x1, %[fn]\n"
         "mov x2, sp\n"
@@ -1996,11 +2025,20 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         "ldr x2, [x0, #48]\n"
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
+#if defined(_WIN32)
+        CM_WIN_TEB_APPLY_SYS_ARM64("x3", "x4", "x5")
+#endif
         "stp x0, x30, [sp, #-16]!\n"
         "blr x1\n"
         "ldp x0, x30, [sp], #16\n"
         "ldr x2, [x0, #16]\n"
         "mov sp, x2\n"
+#if defined(_WIN32)
+        "ldr x6, [x0, %[stackOff]]\n"
+        "cbz x6, 9f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
+        "9:\n"
+#endif
         "ldr x2, [x0, #32]\n"
         "cmp x29, x2\n"
         "b.lo 1f\n"
@@ -2011,12 +2049,13 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         "add x29, x29, x2\n"
         "1:\n"
         :
-        : [thread] "m"(thread), [fn] "m"(fn)
+        : [thread] "m"(thread), [fn] "m"(fn), [stackOff] "i"(offsetof(StackThread, stack))
+#if defined(_WIN32)
+        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
+#endif
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
-          "x24", "x25", "x26", "x27", "x28", CM_ARM64_PLATFORM_CLOBBER "x30",
+          "x12", "x13", "x14", "x15", "x16", "x17", CM_ARM64_PLATFORM_CLOBBER "x30",
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
     useLanguageStackBounds(*thread);
@@ -2124,11 +2163,21 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
     useSystemStackBounds(*thread);
 #elif defined(__aarch64__)
     useLanguageStackBounds(*thread);
+#if defined(_WIN32)
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+#endif
     asm volatile(
         "ldr x9, %[sp]\n"
         "ldr x10, %[fn]\n"
         "ldr x11, %[arg]\n"
         "ldr x12, %[thread]\n"
+#if defined(_WIN32)
+        "ldr x22, %[sysBase]\n"
+        "ldr x23, %[sysLimit]\n"
+        "ldr x24, %[sysDealloc]\n"
+#endif
         "stp x29, x30, [sp, #-16]!\n"
         "stp x19, x20, [sp, #-16]!\n"
         "stp x21, x22, [sp, #-16]!\n"
@@ -2138,9 +2187,19 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         "mov x19, sp\n"
         "str x19, [x12, #48]\n"
         "mov sp, x9\n"
+#if defined(_WIN32)
+        "bic sp, sp, #15\n"
+        "ldr x6, [x12, %[stackOff]]\n"
+        "cbz x6, 9f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
+        "9:\n"
+#endif
         "mov x0, x11\n"
         "blr x10\n"
         "mov sp, x19\n"
+#if defined(_WIN32)
+        CM_WIN_TEB_APPLY_SYS_ARM64("x22", "x23", "x24")
+#endif
         "ldp x27, x28, [sp], #16\n"
         "ldp x25, x26, [sp], #16\n"
         "ldp x23, x24, [sp], #16\n"
@@ -2148,11 +2207,13 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         "ldp x19, x20, [sp], #16\n"
         "ldp x29, x30, [sp], #16\n"
         :
-        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
+        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread), [stackOff] "i"(offsetof(StackThread, stack))
+#if defined(_WIN32)
+        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
+#endif
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", CM_ARM64_PLATFORM_CLOBBER "x30",
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
     useSystemStackBounds(*thread);
@@ -2263,22 +2324,43 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
           "r12", "r13", "r14", "r15", "memory", "cc");
 #elif defined(__aarch64__)
+#if defined(_WIN32)
+    rememberOsStackBounds(*thread);
+    void* sysBase = thread->systemStackBase;
+    void* sysLimit = thread->systemStackLimit;
+    void* sysDealloc = thread->systemStackDealloc;
+#endif
+    // Windows ARM64 与 Win64 同样在切换到位后写 TEB：先系统栈、回到语言栈后再写语言边界。
     asm volatile(
         "ldr x19, %[thread]\n"
         "ldr x20, %[fn]\n"
         "ldr x21, %[getter]\n"
         "ldr x0, %[arg]\n"
+#if defined(_WIN32)
+        "ldr x3, %[sysBase]\n"
+        "ldr x4, %[sysLimit]\n"
+        "ldr x5, %[sysDealloc]\n"
+#endif
         "mov x2, sp\n"
         "str x2, [x19, #56]\n"
         "str x29, [x19, #8]\n"
         "ldr x2, [x19, #48]\n"
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
+#if defined(_WIN32)
+        CM_WIN_TEB_APPLY_SYS_ARM64("x3", "x4", "x5")
+#endif
         "blr x20\n"
         "blr x21\n"
         "mov x19, x0\n"
         "ldr x2, [x19, #56]\n"
         "mov sp, x2\n"
+#if defined(_WIN32)
+        "ldr x6, [x19, %[stackOff]]\n"
+        "cbz x6, 9f\n"
+        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
+        "9:\n"
+#endif
         "ldr x2, [x19, #32]\n"
         "cmp x29, x2\n"
         "b.lo 1f\n"
@@ -2289,11 +2371,13 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         "add x29, x29, x2\n"
         "1:\n"
         :
-        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
+        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter), [stackOff] "i"(offsetof(StackThread, stack))
+#if defined(_WIN32)
+        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
+#endif
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", CM_ARM64_PLATFORM_CLOBBER "x30",
           "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
 #else
