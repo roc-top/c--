@@ -1,13 +1,14 @@
 """LLDB command: launch the capacity probe asynchronously and capture a hang."""
 import os
 import time
+import struct
 import lldb
 
 
 def capture(debugger, command, result, internal_dict):
     debugger.SetAsync(True)
     target = debugger.GetSelectedTarget()
-    process = target.LaunchSimple(['stackful_capacity_queue'], None, os.getcwd())
+    process = target.LaunchSimple(None, None, os.getcwd())
     if not process.IsValid():
         result.SetError('Could not launch capacity probe')
         return
@@ -32,6 +33,24 @@ def capture(debugger, command, result, internal_dict):
                     break
                 print(frame, flush=True)
             top = thread.GetFrameAtIndex(0)
+            if 'windows' in target.GetTriple() and 'aarch64' in target.GetTriple():
+                # Some Windows system frames retain authenticated return-address
+                # bits which this LLDB cannot unwind. Keep a bounded raw FP chain
+                # alongside the normal unwinder; normalize only code addresses.
+                fp = top.FindRegister('fp').GetValueAsUnsigned()
+                if not fp:
+                    fp = top.FindRegister('x29').GetValueAsUnsigned()
+                for _ in range(32):
+                    error = lldb.SBError()
+                    memory = process.ReadMemory(fp, 16, error)
+                    if error.Fail() or len(memory) != 16:
+                        break
+                    parent, saved_lr = struct.unpack('<QQ', memory)
+                    pc = saved_lr & ((1 << 47) - 1)
+                    print('RAW-FP', hex(fp), hex(saved_lr), target.ResolveLoadAddress(pc), flush=True)
+                    if parent <= fp or parent - fp > 128 * 1024 * 1024:
+                        break
+                    fp = parent
             registers = top.GetRegisters()
             if registers.GetSize():
                 for register in registers.GetValueAtIndex(0):
