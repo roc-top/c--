@@ -5049,6 +5049,13 @@ private:
     }
     // 从 g0 切到语言栈。resume 为真时回到挂起的语言帧，否则从栈顶进入生成代码。
     void driveLanguage(Machine* self, Task* task, bool resume, Action& action, std::exception_ptr& error, bool& yielded) {
+#if defined(_WIN32)
+        // A suspended language stack retains the Windows host/TEB context.
+        // Bind only when entering that stack. Pinning plain continuations (in
+        // particular FIFO stackful admission requests) can strand the head on
+        // a machine without a P while other machines keep retrying its tail.
+        task->boundMachine.store(self, std::memory_order_release);
+#endif
         if (!task->stack) task->stack = takeStack(self);
         bindStack(self, task);
         armSlice(self);
@@ -5101,18 +5108,6 @@ private:
     }
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
-#if defined(_WIN32)
-        // Win64：钉在首次执行的 M，避免多 M 迁移弄乱宿主栈/TEB。
-        // 迁移本身在 POSIX 上已验证，但 Win64 的宿主栈/TEB 恢复与 MXCSR 隔离
-        // 未在 VM 上实测过，先保留钉扎；实测通过后再放开。
-        if (!owner) {
-            void* expected = nullptr;
-            if (task->boundMachine.compare_exchange_strong(expected, self, std::memory_order_acq_rel))
-                owner = self;
-            else
-                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
-        }
-#endif
         if (owner && owner != self) {
             std::lock_guard<std::mutex> lock(mutex_);
             owner->pinned.push_back(task);owner->pinnedCount.fetch_add(1,std::memory_order_release);

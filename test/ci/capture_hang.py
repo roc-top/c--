@@ -67,7 +67,10 @@ def capture(debugger, command, result, internal_dict):
                                    'nativeWaiters_', 'timers_', 'stackfulCount_', 'stackfulQueue_'):
                         value = scheduler.GetChildMemberWithName(member)
                         if value.IsValid():
-                            print(member, value, flush=True)
+                            summary = value.GetSummary() or value.GetValue()
+                            if not summary and value.GetNumChildren():
+                                summary = value.GetChildAtIndex(0).GetValue()
+                            print(member, summary or value.GetTypeName(), flush=True)
                     break
     print('Final state:', process.GetState(), 'exit:', process.GetExitStatus(), flush=True)
     process.Kill()
