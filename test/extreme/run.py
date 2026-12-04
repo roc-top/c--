@@ -1,20 +1,34 @@
 #!/usr/bin/env python3
 """语法、语义、GC 泄漏和调度压力的边界测试。失败不中断后续项目。"""
-import argparse, os, pathlib, subprocess, sys, tempfile
+import argparse, contextlib, json, os, pathlib, subprocess, sys, tempfile
 
 root = pathlib.Path(__file__).resolve().parents[2]
 here = pathlib.Path(__file__).resolve().parent
+run_index = 0
 
 def run(cmd, timeout, cwd=None):
+    global run_index
+    run_index += 1
+    log_dir = os.environ.get("CMINUS_EXTREME_LOG_DIR")
+    def record(status, out, err):
+        if log_dir:
+            folder = pathlib.Path(log_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            stem = folder / ("%04d" % run_index)
+            stem.with_suffix(".stdout").write_text(out, encoding="utf-8")
+            stem.with_suffix(".stderr").write_text(err, encoding="utf-8")
+            stem.with_suffix(".json").write_text(json.dumps(dict(command=[str(x) for x in cmd],
+                cwd=str(cwd or pathlib.Path.cwd()), timeout=timeout, status=status), indent=2), encoding="utf-8")
+        return status, out, err
     try:
         result = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     except subprocess.TimeoutExpired as error:
         text = (error.stdout or b"").decode("utf-8", "replace")
         err = (error.stderr or b"").decode("utf-8", "replace")
-        return "timeout", text, err
+        return record("timeout", text, err)
     out = result.stdout.decode("utf-8", "replace")
     err = result.stderr.decode("utf-8", "replace")
-    return result.returncode, out, err
+    return record(result.returncode, out, err)
 
 def linux_max_map_count():
     """Linux 的 vm.max_map_count；非 Linux 或读取失败返回 None（表示没有该限制）。"""
@@ -60,7 +74,11 @@ def main():
         if not ok:
             failed.append(name)
 
-    with tempfile.TemporaryDirectory(prefix="cminus-extreme-") as tmp:
+    retained = os.environ.get("CMINUS_EXTREME_WORK_DIR")
+    if retained:
+        pathlib.Path(retained).mkdir(parents=True, exist_ok=True)
+    context = contextlib.nullcontext(retained) if retained else tempfile.TemporaryDirectory(prefix="cminus-extreme-")
+    with context as tmp:
         work = pathlib.Path(tmp)
         for source in sorted((here / "ok").glob("*.c--")):
             exe = work / source.stem
