@@ -4362,6 +4362,9 @@ private:
         StackThread& entered = stackThread();
         auto* task = static_cast<Task*>(entered.task);
         auto* machine = static_cast<Machine*>(entered.machine);
+        auto* scheduler = static_cast<Scheduler*>(entered.scheduler);
+        ExecutionGate* leaseGate = scheduler ? &scheduler->executionGate() : nullptr;
+        if (leaseGate) leaseGate->lock_shared();
         entered.onLanguage = 1;
         entered.hostActive = 0;
         if (machine) {
@@ -4390,6 +4393,7 @@ private:
         thread.yieldKind = 2;
         thread.onLanguage = 0;
         if (machine) machine->inLanguage.store(false, std::memory_order_release);
+        if (leaseGate) leaseGate->unlock_shared();
 #if defined(__x86_64__) || defined(__aarch64__)
         useOsStackBounds(thread);
         if (machine) stackSwap(&task->hostSp, machine->g0Sp);
