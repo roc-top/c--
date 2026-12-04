@@ -299,6 +299,7 @@ void* cm_random_bytes(int64_t n);
 int64_t cm_net_tcp_connect(const uint8_t* host, int64_t hostLength, int64_t port);
 int64_t cm_net_tcp_listen(const uint8_t* host, int64_t hostLength, int64_t port);
 int64_t cm_net_tcp_accept(int64_t listener);
+int64_t cm_net_tcp_read_into(int64_t handle, void* bytes, int64_t offset, int64_t count);
 void* cm_net_tcp_read(int64_t handle, int64_t count);          // 返回 char[]；空数组表示对端已关闭
 int64_t cm_net_tcp_write(int64_t handle, void* bytes);         // 写满为止，返回字节数
 int64_t cm_net_tcp_close_write(int64_t handle);

@@ -15,7 +15,20 @@ void echoOnce(TcpListener server) {
 void echoClient(int64 port) {
     TcpStream client = TcpStream::connect("127.0.0.1", port);
     client.writeAll(encodeUTF8("hello"));
-    char echo[] = client.readExactly(5);
+    char storage[] = {'!', '!', '!', '!', '!', '!', '!'};
+    int64 received = 0;
+    while (received < 5) {
+        int64 n = client.readInto(storage, 1 + received, 5 - received);
+        if (n == 0) { throw new RuntimeError("early EOF"); }
+        received = received + n;
+    }
+    if (storage[0] != '!' || storage[6] != '!') { throw new RuntimeError("readInto bounds"); }
+    if (client.readInto(storage, 0, 0) != 0) { throw new RuntimeError("zero read"); }
+    try {
+        client.readInto(storage, 6, 2);
+        throw new Exception("missing range error");
+    } catch (RuntimeError e) {}
+    char echo[] = storage[1:6];
     println("echo " ~ decodeUTF8(echo));
     char tail[] = client.read(10);
     println("eof " ~ tail.length);

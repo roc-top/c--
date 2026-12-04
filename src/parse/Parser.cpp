@@ -70,6 +70,7 @@ static void registerBuiltins(Parser* p) {
         {"__net_tcp_connect", "cm_net_tcp_connect", "si", 'i', true},
         {"__net_tcp_listen", "cm_net_tcp_listen", "si", 'i', true},
         {"__net_tcp_accept", "cm_net_tcp_accept", "i", 'i', true},
+        {"__net_tcp_read_into", "cm_net_tcp_read_into", "iaii", 'i', true},
         {"__net_tcp_read", "cm_net_tcp_read", "ii", 'a', true},
         {"__net_tcp_write", "cm_net_tcp_write", "ia", 'i', true},
         {"__net_tcp_close_write", "cm_net_tcp_close_write", "i", 'i', true},
