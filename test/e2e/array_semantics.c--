@@ -7,7 +7,7 @@ int[] append(int values[], int value) {
 }
 
 int[] makeArray() {
-    int result[] = {1, 2, 3};
+    int result[] = [1, 2, 3];
     return result;
 }
 
@@ -31,19 +31,19 @@ int main() {
     println("d " ~ d.length ~ " " ~ d.capacity);
 
     // 自动扩容：翻倍直到放下
-    int g[2] = {10, 20};
+    int g[2] = [10, 20];
     g[] = 30;
     println("g " ~ g.length ~ " " ~ g.capacity);
     g[] = 40;
     println("g " ~ g.length ~ " " ~ g.capacity);
     g[] = 50;
     println("g " ~ g.length ~ " " ~ g.capacity);
-    int c[2] = {10, 20, 30};
+    int c[2] = [10, 20, 30];
     println("c " ~ c.length ~ " " ~ c.capacity);
     int b[] = g;
     b[] = 60;
     println("alias " ~ g.length ~ " " ~ g[5]);
-    int h[3] = {1, 2, 3};
+    int h[3] = [1, 2, 3];
     h[] = 4;
     h[] = 5;
     h[] = 6;
@@ -61,38 +61,38 @@ int main() {
     }
 
     // 切片：新数组；起点含终点不含
-    int s[] = {1, 2, 3, 4, 5};
+    int s[] = [1, 2, 3, 4, 5];
     int part[] = s[1:3];
     part[0] = 20;
     println("slice " ~ part.length ~ " " ~ part[0] ~ " " ~ part[1] ~ " " ~ s[1]);
     println("sl " ~ s[:2].length ~ " " ~ s[3:].length ~ " " ~ s[:].length ~ " " ~ s[3:1].length ~ " " ~ s[-5:99].length);
 
     // 切片赋值：数量必须相同，重叠先保存右侧
-    int r[] = {1, 2, 3, 4};
-    r[1:3] = {20, 30};
+    int r[] = [1, 2, 3, 4];
+    r[1:3] = [20, 30];
     println("repl " ~ r[0] ~ " " ~ r[1] ~ " " ~ r[2] ~ " " ~ r[3]);
     r[0:2] = r[1:3];
     println("overlap " ~ r[0] ~ " " ~ r[1] ~ " " ~ r[2] ~ " " ~ r[3]);
     try {
-        r[1:3] = {1};
+        r[1:3] = [1];
         println("no");
     } catch (RuntimeError err2) {
         println("mismatch caught " ~ r[1]);
     }
 
     // 函数参数与返回值共享同一个数组
-    int f[] = {1, 2};
+    int f[] = [1, 2];
     int f2[] = append(f, 3);
     println("func " ~ f.length ~ " " ~ f2.length ~ " " ~ f2[2]);
     int mk[] = makeArray();
     println("mk " ~ mk.length ~ " " ~ total(mk));
 
     // 多维数组每层单独管理容量
-    int m[2][2] = {{1, 2}, {3, 4}};
+    int m[2][2] = [[1, 2], [3, 4]];
     m[1][] = 5;
     println("m " ~ m.length ~ " " ~ m[1].length ~ " " ~ m[1][2] ~ " " ~ m[0].length);
     int rows[][];
-    int row0[] = {7};
+    int row0[] = [7];
     rows[] = row0;
     rows[0][] = 8;
     println("rows " ~ rows.length ~ " " ~ row0.length ~ " " ~ rows.capacity ~ " " ~ rows[0].capacity);
@@ -101,7 +101,7 @@ int main() {
     println("dup " ~ m[0][0]);
 
     // 字符串与对象元素
-    string names[] = {"a", "b"};
+    string names[] = ["a", "b"];
     names[] = "c";
     println("names " ~ names.length ~ " " ~ names[2] ~ names[9]);
     Box boxes[];
@@ -114,7 +114,7 @@ int main() {
     println("holder " ~ hd.items.length ~ " " ~ hd.items.capacity);
 
     // 范围遍历的次数在进入循环时确定
-    int loop[] = {1, 2, 3};
+    int loop[] = [1, 2, 3];
     int n = 0;
     for (int v : loop) {
         loop[] = v;
@@ -130,15 +130,15 @@ int main() {
     println("inc " ~ inc.length ~ " " ~ inc[0] ~ " " ~ inc[1]);
 
     // 拼接与字面量赋值
-    int j1[] = {1, 2};
-    int j2[] = {3};
+    int j1[] = [1, 2];
+    int j2[] = [3];
     int joined[] = j1 ~ j2;
     println("joined " ~ joined.length ~ " " ~ joined[2]);
     int lit[];
-    lit = {4, 5, 6};
+    lit = [4, 5, 6];
     println("lit " ~ lit.length ~ " " ~ lit.capacity ~ " " ~ lit[2]);
-    uint8 bytes[] = {1, 2};
-    bytes = {7, 8, 9};
+    uint8 bytes[] = [1, 2];
+    bytes = [7, 8, 9];
     println("bytes " ~ bytes.length ~ " " ~ bytes[2]);
 
     // 大量追加：触发多次扩容

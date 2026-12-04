@@ -12,6 +12,7 @@
 #include "../Runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -258,7 +259,7 @@ struct AtomicPathStep {
 struct AtomicScalarPre {
     void* slotAddr = nullptr;
     uint32_t size = 0;
-    uint64_t preBits = 0;
+    std::array<uint64_t, 3> preBits{};
 };
 
 struct AtomicRegion {
@@ -401,6 +402,7 @@ const char* errorName(int kind) {
         case CM_ERR_OVERFLOW: return "size overflow";
         case CM_ERR_BAD_CAST: return "invalid cast";
         case CM_ERR_NEGATIVE_SIZE: return "negative array length";
+        case CM_ERR_VAR_TYPE: return "var 类型断言失败";
         case CM_ERR_BAD_CONVERSION: return "浮点数超出整数范围";
         case CM_ERR_BAD_SCALAR: return "整数不是合法的 Unicode 标量";
     }
@@ -904,8 +906,27 @@ uint64_t readScalarBits(const void* addr, uint32_t size) {
     return v;
 }
 
+// Called on g0 while the scalar's shard is held, or after exclusive admission.
+// var keeps the reference in a fixed third lane, independent of the type tag.
+std::array<uint64_t, 3> readAtomicBits(const void* addr, uint32_t size) {
+    std::array<uint64_t, 3> bits{};
+    if (size == sizeof(CmVar)) {
+        std::memcpy(bits.data(), addr, 16);
+        void* ref = *reinterpret_cast<void* const*>(static_cast<const char*>(addr) + 16);
+        if (g_heap) ref = g_heap->load(ref);
+        bits[2] = reinterpret_cast<uintptr_t>(ref);
+    } else {
+        bits[0] = readScalarBits(addr, size);
+    }
+    return bits;
+}
+
 void rawReadSlot(const void* addr, void* outBuf, uint32_t size, int isRef) {
-    if (isRef == 2) {
+    if (isRef == 3) {
+        std::memcpy(outBuf,addr,16);
+        auto* src = reinterpret_cast<void* const*>(static_cast<const char*>(addr)+16);
+        *reinterpret_cast<void**>(static_cast<char*>(outBuf)+16) = g_heap ? g_heap->load(*src) : *src;
+    } else if (isRef == 2) {
         auto* src = static_cast<void* const*>(addr);
         auto* dst = static_cast<void**>(outBuf);
         dst[0] = g_heap ? g_heap->load(src[0]) : src[0];
@@ -919,7 +940,12 @@ void rawReadSlot(const void* addr, void* outBuf, uint32_t size, int isRef) {
 }
 
 void rawWriteSlot(void* addr, const void* inBuf, uint32_t size, int isRef) {
-    if (isRef == 2) {
+    if (isRef == 3) {
+        auto* dst = reinterpret_cast<void**>(static_cast<char*>(addr)+16);
+        void* ref = *reinterpret_cast<void* const*>(static_cast<const char*>(inBuf)+16);
+        if (g_heap) g_heap->store(*dst,ref); else *dst = ref;
+        std::memcpy(addr,inBuf,16);
+    } else if (isRef == 2) {
         auto* dst = static_cast<void**>(addr);
         auto* src = static_cast<void* const*>(inBuf);
         if (g_heap) g_heap->store(dst[0], src[0]);
@@ -1204,7 +1230,7 @@ bool appendIfRoom(void* arr, const unsigned char* value, uint32_t elemSize, int 
 void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                  const CmSrcLoc* loc) {
     if (!g_heap) fatal("allocation outside a running program");
-    alignas(8) unsigned char value[16] = {0};
+    alignas(8) unsigned char value[24] = {0};
     std::memcpy(value, inBuf, elemSize > sizeof(value) ? sizeof(value) : elemSize);
     // 快路径：没有原子域活动且容量足够；标量直接在语言栈写入，引用经一次写屏障写入。
     if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
@@ -1221,7 +1247,7 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
     onSystem([&] {
         rs.add(arr);
         void* ref = nullptr;
-        if (isRef != 0) std::memcpy(&ref, value, sizeof(void*));
+        if (isRef != 0) std::memcpy(&ref, value + (isRef == 3 ? 16 : 0), sizeof(void*));
         rs.add(ref);
         rs.add(nullptr);
     });
@@ -1241,7 +1267,7 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
             }
             if (isRef != 0) {
                 void* ref = rs.get(1);
-                std::memcpy(value, &ref, sizeof(void*));
+                std::memcpy(value + (isRef == 3 ? 16 : 0), &ref, sizeof(void*));
             }
             char* dst = static_cast<char*>(a->data) + static_cast<uint64_t>(a->length) * elemSize;
             rawWriteSlot(dst, value, elemSize, isRef);
@@ -2163,15 +2189,18 @@ void* cm_atomic_load_path(void** slotAddr, const CmSrcLoc* loc) {
 }
 
 void cm_atomic_target_scalar(void* slotAddr, uint32_t size) {
-    uint64_t bits = 0;
     size_t shard = atomicShardOf(reinterpret_cast<uintptr_t>(slotAddr));
     onSystem([&] {
-        {
-            std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
-            bits = readScalarBits(slotAddr, size);
-        }
-        if (TaskCtx* t = currentTask()) {
-            if (t->atomicRegion) {
+        TaskCtx* t = currentTask();
+        if (t && t->atomicRegion) {
+            auto* reg = t->atomicRegion.get();
+            std::array<uint64_t, 3> bits;
+            {
+                std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
+                bits = readAtomicBits(slotAddr, size);
+                if (size == sizeof(CmVar)) reg->pin(reinterpret_cast<void*>(bits[2]));
+            }
+            {
                 t->atomicRegion->preValues.push_back({slotAddr, size, bits});
                 t->atomicRegion->targets.push_back(reinterpret_cast<AtomicDomain::Target>(slotAddr));
             }
@@ -2284,7 +2313,7 @@ int cm_atomic_enter(const CmSrcLoc* loc) {
         };
         const auto scalarValuesMatch = [reg] {
             for (const auto& pv : reg->preValues) {
-                if (readScalarBits(pv.slotAddr, pv.size) != pv.preBits) return false;
+                if (readAtomicBits(pv.slotAddr, pv.size) != pv.preBits) return false;
             }
             return true;
         };
@@ -2305,7 +2334,8 @@ int cm_atomic_enter(const CmSrcLoc* loc) {
                 for (auto& pv : reg->preValues) {
                     const size_t shard = atomicShardOf(reinterpret_cast<uintptr_t>(pv.slotAddr));
                     std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
-                    pv.preBits = readScalarBits(pv.slotAddr, pv.size);
+                    pv.preBits = readAtomicBits(pv.slotAddr, pv.size);
+                    if (pv.size == sizeof(CmVar)) reg->pin(reinterpret_cast<void*>(pv.preBits[2]));
                 }
                 if (!g_atomicDomain.acquire(me, reg->targets))
                     throw std::logic_error("atomic retry lost its reserved position");

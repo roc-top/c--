@@ -487,7 +487,7 @@ file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/objfmt")
 foreach(_target linux-x64 windows-x64 macos-x64 linux-arm64 windows-arm64 macos-arm64)
     cminus_target_flags(_tflags ${_target})
     string(REPLACE ";" " " _tflags_str "${_tflags}")
-    foreach(_prog switch gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
+    foreach(_prog array_literals atomic_var var switch gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
         set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-${_target}.o)
         add_test(NAME objfmt_${_prog}_${_target} COMMAND ${CMAKE_COMMAND}
             -DCMINUS_RUN_ONE=1
@@ -566,7 +566,7 @@ if(CMINUS_UNICORN_PYTHON)
     execute_process(COMMAND "${CMINUS_UNICORN_PYTHON}" -c "import unicorn"
                     RESULT_VARIABLE _uc_rc OUTPUT_QUIET ERROR_QUIET)
     if(_uc_rc EQUAL 0)
-        foreach(_prog switch arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
+        foreach(_prog array_literals atomic_var var switch arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
             set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-emu-arm64.o)
             add_test(NAME arm64emu_${_prog} COMMAND ${CMAKE_COMMAND}
                 -DCMINUS_RUN_ONE=1

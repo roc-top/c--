@@ -49,6 +49,14 @@ typedef struct CmStr {
     int64_t length;
 } CmStr;
 
+// var ABI: fixed GC reference lane; inactive lanes are always zero.
+typedef struct CmVar { uint64_t tag; uint64_t payload; void* ref; } CmVar;
+enum {
+    CM_VAR_NULL = 0, CM_VAR_BOOL, CM_VAR_CHAR, CM_VAR_WCHAR,
+    CM_VAR_I8, CM_VAR_U8, CM_VAR_I16, CM_VAR_U16, CM_VAR_I32, CM_VAR_U32,
+    CM_VAR_I64, CM_VAR_U64, CM_VAR_F32, CM_VAR_F64, CM_VAR_STRING
+};
+
 // 运行时错误种类，同时是 cm_panic 的 kind。
 enum {
     CM_ERR_BOUNDS = 1,       // 数组下标越界
@@ -58,6 +66,7 @@ enum {
     CM_ERR_BAD_CAST = 5,     // 向下转换失败
     CM_ERR_NEGATIVE_SIZE = 6, // 负数组长度
     CM_ERR_BAD_CONVERSION = 7, // 浮点数转整数超出目标范围(含 NaN 与无穷大)
+    CM_ERR_VAR_TYPE = 9,       // var 严格类型断言失败
     CM_ERR_BAD_SCALAR = 8      // 整数转 wchar 的值不是 Unicode 标量
 };
 
@@ -111,7 +120,7 @@ void* cm_array_dup(void* array, uint64_t elemSize, const CmTypeDesc* elem, const
 void* cm_array_concat(void* left, void* right, uint64_t elemSize, const CmTypeDesc* elem, const CmTypeDesc* arr);
 
 // 追加 value 到数组末尾，容量不足时翻倍扩容(容量 0 从 32 起)。value 指向 elemSize 字节的槽；
-// isRef: 0=标量 1=引用 2=字符串。扩容保留数组对象身份，只替换其中的 data。失败时设置待处理异常。
+// isRef: 0=标量 1=引用 2=字符串 3=var(第三槽为引用)。扩容保留数组对象身份，只替换其中的 data。失败时设置待处理异常。
 void cm_array_append(void* array, const void* value, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                      const CmSrcLoc* loc);
 // 返回 [lo, hi) 的新数组(端点截到 [0, length])。
@@ -201,6 +210,7 @@ void cm_canceller_cancel(void* canceller, const CmSrcLoc* loc);
 void cm_atomic_begin(void);
 void* cm_atomic_check_obj(void* obj, const CmSrcLoc* loc);
 void* cm_atomic_load_path(void** slotAddr, const CmSrcLoc* loc);
+// size: 1/2/4/8 for scalar, 24 for var (all lanes revalidated; reference pinned).
 void cm_atomic_target_scalar(void* slotAddr, uint32_t size);
 void cm_atomic_target_array(void* arr, const CmSrcLoc* loc);
 void cm_atomic_target_array_slot(void** slotAddr, const CmSrcLoc* loc);
@@ -208,7 +218,7 @@ void cm_atomic_target_array_slot(void** slotAddr, const CmSrcLoc* loc);
 int cm_atomic_enter(const CmSrcLoc* loc);
 void cm_atomic_leave(void);
 
-// isRef: 0=标量(1/2/4/8 字节), 1=引用(8 字节), 2=字符串(16 字节 {data, len})。
+// isRef: 0=标量(1/2/4/8 字节), 1=引用(8 字节), 2=字符串(16 字节 {data, len}), 3=var(24 字节，引用在偏移 16)。
 void cm_shared_read(const void* addr, void* outBuf, uint32_t size, int isRef);
 void cm_shared_write(void* addr, const void* inBuf, uint32_t size, int isRef, const CmSrcLoc* loc);
 int64_t cm_shared_array_len(void* arr, int isCap, const CmSrcLoc* loc);

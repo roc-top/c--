@@ -61,7 +61,7 @@ public class TcpStream {
         if (count < 0) {
             throw new RuntimeError("readExactly: count 不能为负数");
         }
-        char out[] = {};
+        char out[] = [];
         while (out.length < count) {
             char chunk[] = __net_tcp_read(this.handle, count - out.length);
             if (chunk.length == 0) {
@@ -170,7 +170,7 @@ public class BufferedReader {
     public int64 end;
 
     public BufferedReader(TcpStream source) {
-        char empty[] = {};
+        char empty[] = [];
         this.stream = source;
         this.buffer = empty;
         this.start = 0;
@@ -188,7 +188,7 @@ public class BufferedReader {
         if (this.end == this.buffer.length) {
             int64 size = this.buffer.length * 2;
             if (size < 4096) { size = 4096; }
-            char grown[] = {};
+            char grown[] = [];
             int64 i = 0;
             while (i < size) {
                 if (i < remaining) { grown[] = this.buffer[i]; }

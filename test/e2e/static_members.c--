@@ -5,7 +5,7 @@ class Counter {
     public static int next = start + 1;
     public static string log = "log:";
     public static double scale = 0.5;
-    public static int table[3] = {4, 5, 6};
+    public static int table[3] = [4, 5, 6];
     public static Counter shared;
     public int id;
     public static int bump(int n) {

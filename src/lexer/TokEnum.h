@@ -31,9 +31,11 @@ enum class TokEnum {
     OR_OR,                           // ||
     BACK_SLASH,                      // \
 
+    IS, NULL_VALUE,
     IDENTIFIER,                      // 标识符
 
     type_char,                       // char 类型
+    type_var,
     type_wchar,                      // wchar 类型
     type_bool,                       // bool 类型
     type_void,                       // void 类型

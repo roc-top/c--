@@ -72,7 +72,7 @@ int main() {
     show(new P(small));
     show(new P("txt"));
     show(new P(1, 2));
-    int arr[] = {4, 5, 6};
+    int arr[] = [4, 5, 6];
     show(new P(arr));
     Base b = new Base();
     b.tag = 11;
@@ -85,7 +85,7 @@ int main() {
     show(new P(asBase));
     println("" ~ a.limit ~ " " ~ P::shared ~ " " ~ a.other);
 
-    int nums[] = {1, 5, 20};
+    int nums[] = [1, 5, 20];
     println("" ~ sign(-5) ~ sign(0) ~ sign(9) ~ " " ~ firstBig(nums) ~ " " ~ loopForever(1) ~ " " ~ guarded(4) ~ " " ~ guarded(-4) ~ " " ~ thrower(2));
     try { thrower(0); println("no"); } catch (RuntimeError e) { println("caught " ~ e.message); }
     return 0;

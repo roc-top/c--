@@ -134,7 +134,7 @@ char[] makeResponse(string status, string contentType, char body[], bool close) 
 char[] makeLargeBody() {
     string unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     char one[] = encodeUTF8(unit);
-    char body[] = {};
+    char body[] = [];
     while (body.length < 16384) {
         body = body ~ one;
     }
@@ -242,7 +242,7 @@ void serve(TcpStream conn, Shared s) {
             }
 
             // 读取（并按需回显）请求体
-            char body[] = {};
+            char body[] = [];
             if (bodyLength > 0) {
                 body = reader.readExactly(bodyLength);
             }

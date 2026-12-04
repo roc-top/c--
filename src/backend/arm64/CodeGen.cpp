@@ -157,13 +157,14 @@ private:
         }
     }
 
-    void epilogue(Reg a, Reg b) {
+    void epilogue(Reg a, Reg b, Reg c) {
         if (hasRefs_) {
             a_.load(MemKind::X64, 0, SP, frame_ - handleTop_, ADDR);
             a_.blSym("cm_frame_pop");
         }
         if (a != NoReg) ld(0, a);
         if (b != NoReg) ld(1, b);
+        if (c != NoReg) ld(2, c);
         a_.addImm(SP, FP, 0);
         a_.ldpPost(FP, LR, SP, 16);
         a_.ret();
@@ -245,6 +246,7 @@ private:
             else st(in.dst, 0);
         }
         if (in.dst2 != NoReg) st(in.dst2, 1);
+        if (in.dst3 != NoReg) st(in.dst3, 2);
     }
 
     static MemKind loadKind(uint8_t size, bool isSigned) {
@@ -405,7 +407,7 @@ private:
                 genCall(in);
                 break;
             case Op::Ret:
-                epilogue(in.a, in.b);
+                epilogue(in.a, in.b, in.c);
                 break;
             case Op::Jmp:
                 if (in.target0 != nextBlock) a_.b(labels_[static_cast<size_t>(in.target0)]);

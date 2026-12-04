@@ -278,6 +278,15 @@ ExprNode* Parser::parseBinOp(int minPrec) {
         if (prec < minPrec) break;
         advance();
 
+        if (op->tokenType == TokEnum::IS) {
+            Token* target = current;
+            if (target->tokenType != TokEnum::NULL_VALUE &&
+                !(target->tokenType >= TokEnum::type_char && target->tokenType < TokEnum::type_end))
+                throw ParseException(lexer,current,"is 后需要标量类型、string 或 null");
+            advance();
+            left = new TypeTestExpr(left,target);
+            continue;
+        }
         ExprNode* right = parseBinOp(prec + 1);
         left = new BinaryExpr(op, left, right);
     }
@@ -306,6 +315,7 @@ ExprNode* Parser::parsePrimary() {
     }
 
     switch (t->tokenType) {
+        case TokEnum::NULL_VALUE: advance(); return new LiteralExpr(t);
         case TokEnum::CHAR:
         case TokEnum::WCHAR:
         case TokEnum::NUM_INT:
@@ -355,17 +365,19 @@ ExprNode* Parser::parsePrimary() {
             consume(TokEnum::R_PAREN, "未找到匹配的 ')' 符号");
             return parsePostfix(expr);
         }
-        case TokEnum::L_CURLY: { // 处理 {1,2} 形式的初始化列表
+        case TokEnum::L_BRACKET: { // 数组字面量：[1, 2]、[]、[[1], [2]]
             std::vector<ExprNode*> elements;
             advance();
-            while (!match(TokEnum::R_CURLY)) {
+            while (!match(TokEnum::R_BRACKET)) {
                 elements.push_back(parseTernary(0));
                 if (!match(TokEnum::COMMA)) break;
                 advance();
             }
-            consume(TokEnum::R_CURLY, "未找到匹配的 '}' 符号");
+            consume(TokEnum::R_BRACKET, "数组字面量需要匹配的 ']' 符号");
             return new ArrayLiteralExpr(elements);
         }
+        case TokEnum::L_CURLY:
+            throw ParseException(lexer,t,"表达式中的数组字面量请使用 [...]，不再支持 {...}");
     }
     throw ParseException(lexer, current, "无法处理的token " + current->toString());
 }

@@ -87,6 +87,18 @@ public:
     ~VariableExpr();
 };
 
+class TypeTestExpr : public ExprNode {
+public:
+    ExprNode* value;
+    Token* target;
+    TypeTestExpr(ExprNode* v, Token* t) : value(v), target(t) {}
+    ~TypeTestExpr() { delete value; }
+    std::string toString() const override;
+    std::string toJsonString(int indent = 0) const override;
+    Type inferType(Parser*, BlockExprNode*) const override;
+    bool semanticAnalysis(Parser*, BlockExprNode*) const override;
+};
+
 // 二元运算表达式（如 a + b）
 class BinaryExpr : public ExprNode {
 public:

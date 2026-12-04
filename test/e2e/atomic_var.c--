@@ -1,0 +1,73 @@
+import @std.task;
+import @std.exception;
+var total = 0;
+class Box {
+    public var value;
+    public static var shared = 0;
+}
+class Holder { public Box box; }
+void check(bool ok) { if (!ok) { throw new RuntimeError("atomic var assertion failed"); } }
+void increment(Box box) {
+    for (int i = 0; i < 100; i++) {
+        atomic(total, box.value, Box::shared) {
+            total = (int)total + 1;
+            box.value = (int)box.value + 1;
+            Box::shared = (int)Box::shared + 1;
+        }
+    }
+}
+void writeType(Box box) {
+    for (int i = 0; i < 100; i++) {
+        string text = "value" ~ i;
+        atomic(box.value) { box.value = text; }
+        atomic(box.value) { box.value = i; }
+    }
+}
+void readType(Box box) {
+    for (int i = 0; i < 250; i++) {
+        var snapshot = box.value;
+        bool ok = snapshot is int || snapshot is string;
+        check(ok);
+        if (snapshot is string) { string text = (string)snapshot; check(text.length >= 5); }
+        else { int n = (int)snapshot; check(n >= 0); }
+    }
+}
+void hold(Box box) {
+    atomic(box.value) {
+        box.value = 1;
+        while (true) { box.value = (int)box.value + 1; }
+    }
+}
+void cancelSoon(Canceller canceller) { sleep(20); canceller.cancel(); }
+int main() {
+    var local = 1;
+    atomic(local) { local = "local"; }
+    check((string)local == "local");
+    Box box = new Box(); box.value = 0;
+    Box alias = box;
+    await {
+        go increment(box); go increment(box); go increment(box); go increment(box);
+    }
+    check((int)total == 400 && (int)box.value == 400 && (int)Box::shared == 400);
+    println("multi-target counters ok");
+    atomic(box.value, alias.value) { box.value = null; }
+    check(box.value is null);
+    Holder holder = new Holder(); holder.box = box;
+    string heapText = "heap" ~ 42;
+    atomic(holder.box.value) { holder.box.value = heapText; }
+    check((string)box.value == "heap42");
+    try { atomic(box.value) { box.value = true; int wrong = (int)box.value; } }
+    catch (RuntimeError e) {}
+    atomic(box.value) { box.value = 0; }
+    await { go writeType(box); go readType(box); go readType(box); }
+    println("type changes aliases and exception cleanup ok");
+    Canceller canceller = new Canceller();
+    bool cancelled = false;
+    try { await(canceller) { go hold(box); go cancelSoon(canceller); } }
+    catch (CancelledError e) { cancelled = true; }
+    check(cancelled);
+    atomic(box.value) { box.value = "released"; }
+    check((string)box.value == "released");
+    println("cancellation cleanup ok");
+    return 0;
+}

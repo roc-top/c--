@@ -1,0 +1,2 @@
+public var importedVar(var value) { return value; }
+public var importedDefault;

@@ -1,0 +1,37 @@
+void check(bool ok) { if (!ok) { throw new RuntimeError("array literal assertion failed"); } }
+class Example {
+    public int items[] = [1, 2, 3];
+    public static int table[][] = [[4, 5], [6]];
+}
+int main() {
+    int empty[] = [];
+    int rows[][] = [[], []];
+    check(empty.length == 0 && rows.length == 2 && rows[0].length == 0 && rows[1].length == 0);
+    rows[0][] = 7;
+    check(rows[0][0] == 7 && rows[1].length == 0);
+    int matrix[][] = [[1, 2], [3, 4],];
+    check(matrix.length == 2 && matrix[1][1] == 4);
+    matrix[0] = [8, 9];
+    matrix[1][0:2] = [6, 7];
+    check(matrix[0][1] == 9 && matrix[1][1] == 7);
+    var mixed[] = [1, "hello", true];
+    check(mixed[0] is int && (string)mixed[1] == "hello" && (bool)mixed[2]);
+    var reserved[8];
+    check(reserved.length == 0 && reserved.capacity == 8);
+    reserved[7] = "last";
+    check(reserved.length == 8 && reserved[0] is null && (string)reserved[7] == "last");
+    var grown[2] = [1, "two", true];
+    check(grown.length == 3 && grown.capacity == 4);
+    grown[] = 4; grown[] = "five";
+    check(grown.length == 5 && grown.capacity == 8 && (string)grown[4] == "five");
+    char punctuation[] = ['{', '}', '[', ']', ','];
+    check(punctuation[0] == '{' && punctuation[2] == '[');
+    string text[] = ["{not an array}", "[text]"];
+    check(text[0] == "{not an array}" && text[1] == "[text]");
+    Example obj = new Example();
+    check(obj.items[2] == 3 && Example::table[1][0] == 6);
+    int capacity[2] = [10, 20, 30];
+    check(capacity.length == 3 && capacity.capacity >= 3);
+    println("square array literals ok");
+    return 0;
+}

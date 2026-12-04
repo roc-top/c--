@@ -128,6 +128,9 @@ struct Annotator {
             record(x, x->inferType(p, b));
             auto it = p->classTable.find(x->constructorName->value);
             x->cls = it == p->classTable.end() ? nullptr : it->second;
+        } else if (auto x = dynamic_cast<TypeTestExpr*>(e)) {
+            expr(x->value,b);
+            record(x,x->inferType(p,b));
         } else if (auto x = dynamic_cast<TypeCastExpr*>(e)) {
             expr(x->expr, b);
             record(x, x->inferType(p, b));

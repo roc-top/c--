@@ -1,0 +1,3 @@
+class Box { public int n; public var v; }
+var accept(bool b) { return b; }
+int main() { Box b = new Box(); atomic(b.n) { bool ok = (b = new Box()).v is int; } return 0; }

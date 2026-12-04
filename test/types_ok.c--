@@ -17,7 +17,7 @@ int main() {
     char a = 'A';
     wchar w = '中';
     string s = "甲" ~ 1 ~ true ~ w;
-    int arr[3] = {1, 2, 3};
+    int arr[3] = [1, 2, 3];
     int x = arr[0];
     int len = arr.length;
     string t = s;

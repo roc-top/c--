@@ -14,9 +14,9 @@ class Config {
     public bool on = true;
     public int plain;
     public int table[4];
-    public int seeded[3] = {1, 2, 3};
-    public string words[2] = {"x", "y"};
-    public int grid[2][3] = {{1, 2, 3}, {4, 5, 6}};
+    public int seeded[3] = [1, 2, 3];
+    public string words[2] = ["x", "y"];
+    public int grid[2][3] = [[1, 2, 3], [4, 5, 6]];
 }
 class Child : Config {
     public int extra = 100;

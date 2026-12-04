@@ -38,9 +38,9 @@ int main() {
     println("counter " ~ r ~ " " ~ Counter::sharedTotal);
 
     // 数组目标与块内局部数组
-    int nums[3] = {1, 2, 3};
+    int nums[3] = [1, 2, 3];
     atomic (nums, c.arr) {
-        int scratch[2] = {10, 20};
+        int scratch[2] = [10, 20];
         nums[0] = scratch[0] + nums[2];
         c.arr[1] = scratch[1] + nums[0];
     }

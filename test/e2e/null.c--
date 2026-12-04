@@ -1,0 +1,17 @@
+class Box { public var value; public Box next; }
+Box nothing() { return null; }
+var empty() { return null; }
+int main() {
+    var v = null;
+    println("var " ~ (v is null) ~ (v == null) ~ (null == v));
+    v = 0; println("zero " ~ (v == null));
+    v = ""; println("string " ~ (v != null));
+    Box b = null; println("object " ~ (b == null) ~ (b is null));
+    b = new Box(); println("live " ~ (b != null) ~ (b is null));
+    b.value = null; b.next = null;
+    println("fields " ~ (b.value == null) ~ (b.next == null));
+    int items[] = null; println("array " ~ (items == null));
+    println("returns " ~ (nothing() == null) ~ (empty() is null));
+    string s; println("empty string " ~ (s == ""));
+    return 0;
+}

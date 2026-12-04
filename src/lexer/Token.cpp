@@ -35,6 +35,7 @@ void Token::setBinOpPrecedence(){
     binOpPrecedence[TokEnum::SH_R] = weight; // >>
 
     weight--;
+    binOpPrecedence[TokEnum::IS] = weight - 1;
     // 关系运算符
     binOpPrecedence[TokEnum::LT]     = weight; // <
     binOpPrecedence[TokEnum::GT]     = weight; // >
@@ -147,6 +148,9 @@ const char* tokenName(TokEnum t) {
         case TokEnum::AND_AND:      return "AND_AND";
         case TokEnum::OR_OR:        return "OR_OR";
         case TokEnum::BACK_SLASH:   return "BACK_SLASH";
+        case TokEnum::IS: return "IS";
+        case TokEnum::NULL_VALUE: return "NULL";
+        case TokEnum::type_var: return "VAR";
         case TokEnum::IDENTIFIER:   return "IDENTIFIER";
         case TokEnum::type_char:    return "type_char";
         case TokEnum::type_wchar:   return "type_wchar";

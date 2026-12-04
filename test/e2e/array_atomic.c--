@@ -24,11 +24,11 @@ int main() {
     println("len " ~ shared.length ~ " cap " ~ shared.capacity ~ " sum " ~ sum);
 
     // atomic 内的元素写入、追加扩容与切片赋值
-    int q[4] = {1, 2};
+    int q[4] = [1, 2];
     atomic (q) {
         q[3] = 9;
         q[] = 5;
-        q[1:3] = {7, 8};
+        q[1:3] = [7, 8];
     }
     println("q " ~ q.length ~ " " ~ q.capacity ~ " " ~ q[0] ~ q[1] ~ q[2] ~ q[3] ~ q[4]);
 

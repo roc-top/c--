@@ -1,0 +1,1 @@
+int main() { bool b = null; return 0; }

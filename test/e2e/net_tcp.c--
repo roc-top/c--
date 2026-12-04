@@ -15,7 +15,7 @@ void echoOnce(TcpListener server) {
 void echoClient(int64 port) {
     TcpStream client = TcpStream::connect("127.0.0.1", port);
     client.writeAll(encodeUTF8("hello"));
-    char storage[] = {'!', '!', '!', '!', '!', '!', '!'};
+    char storage[] = ['!', '!', '!', '!', '!', '!', '!'];
     int64 received = 0;
     while (received < 5) {
         int64 n = client.readInto(storage, 1 + received, 5 - received);

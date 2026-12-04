@@ -13,12 +13,12 @@ class Sub : Box {
 int[] ident(int values[]) { return values; }
 int[][] ident2(int values[][]) { return values; }
 int main() {
-    int a[] = {1, 2, 3};
+    int a[] = [1, 2, 3];
     int b[] = a;
-    int c[2][2] = {{1, 2}, {3, 4}};
+    int c[2][2] = [[1, 2], [3, 4]];
     int d[][] = c;
     b[] = 4;
-    a[0:2] = {7, 8};
+    a[0:2] = [7, 8];
     int e[] = a[1:];
     uint64 n = a.length + a.capacity;
     int f[] = ident(a);

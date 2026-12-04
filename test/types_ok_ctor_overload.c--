@@ -1,2 +1,2 @@
 class P { public P() { } public P(int a) { } public P(string s) { } public P(int a, int b) { } public P(int a[]) { } }
-int main() { int x[] = {1}; P a = new P(); P b = new P(1); P c = new P("s"); P d = new P(1, 2); P e = new P(x); return 0; }
+int main() { int x[] = [1]; P a = new P(); P b = new P(1); P c = new P("s"); P d = new P(1, 2); P e = new P(x); return 0; }

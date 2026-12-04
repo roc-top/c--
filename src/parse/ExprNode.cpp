@@ -275,7 +275,7 @@ std::string ArrayLiteralExpr::toString() const {
         elemStr += elem->toString() + ", ";
     }
     if (!elements.empty()) elemStr = elemStr.substr(0, elemStr.size() - 2);
-    return "ArrayLiteral{" + elemStr + "}";
+    return "ArrayLiteral[" + elemStr + "]";
 }
 ArrayLiteralExpr::~ArrayLiteralExpr() {
     for (auto elem : elements) {
@@ -857,4 +857,9 @@ std::string SwitchStatement::toJsonString(int indent) const {
         s += "],\"body\":" + c.body->toJsonString(indent) + "}";
     }
     return s + "]}";
+}
+
+std::string TypeTestExpr::toString() const { return value->toString() + " is " + target->value; }
+std::string TypeTestExpr::toJsonString(int indent) const {
+    return "{\"type\":\"TypeTest\",\"target\":\"" + target->value + "\",\"value\":" + value->toJsonString(indent) + "}";
 }

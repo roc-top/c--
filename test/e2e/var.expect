@@ -1,0 +1,4 @@
+0
+scalar types and strict assertions ok
+inline arrays and GC ok
+fields calls tasks and atomic arrays ok

@@ -1,0 +1,80 @@
+import modules.var_values;
+var global = "global";
+class VarBox {
+    public var value;
+    public int after = 7;
+    public static var shared = "static";
+    public var echo(var x) { return x; }
+}
+class VarChild : VarBox {
+    public var echo(var x) { return x; }
+}
+void check(bool ok) { if (!ok) { throw new RuntimeError("var assertion failed"); } }
+var identity(var value) { return value; }
+var fourth(var a, var b, var c, var d) { return d; }
+var item(int n) { return "item" ~ n; }
+int strictInt(var value) { return (int)value; }
+int main() {
+    check(importedDefault is null);
+    check((string)importedVar("module") == "module");
+    var a = 'A'; var b = (int8)65; var c = 65;
+    check(a is char && !(a is int8));
+    check(b is int8 && !(b is char));
+    check(c is int && !(c is int8));
+    check((char)a == 'A' && (int8)b == 65 && (int)c == 65);
+    var nil; check(nil is null); nil = null; check(nil is null);
+    var copy = c; c = "changed"; check(copy is int && (int)copy == 65);
+    const var frozen = 7; frozen = "ignored"; check(frozen is int && (int)frozen == 7);
+    var i8 = (int8)-128; check(i8 is int8 && (int8)i8 == -128);
+    var u8 = (uint8)255; check(u8 is uint8 && (uint8)u8 == 255);
+    var i16 = (int16)-32768; check(i16 is int16 && (int16)i16 == -32768);
+    var u16 = (uint16)65535; check(u16 is uint16 && (uint16)u16 == 65535);
+    var u32 = (uint)4294967295; check(u32 is uint && (uint)u32 == 4294967295);
+    var i64 = -9223372036854775808; check(i64 is int64 && (int64)i64 == -9223372036854775808);
+    var u64 = 18446744073709551615; check(u64 is uint64 && (uint64)u64 == 18446744073709551615);
+    var wide = '中'; check(wide is wchar && (wchar)wide == '中');
+    var flag = true; check(flag is bool && (bool)flag);
+    var f32 = (float)1.5; check(f32 is float && !(f32 is double) && (float)f32 == 1.5);
+    var f64 = 2.25; check(f64 is double && (double)f64 == 2.25);
+    string empty; var emptyValue = empty; check(emptyValue is string && !(emptyValue is null));
+    var text = "a\u0000中"; check(text is string && (string)identity(text) == "a\u0000中");
+    check((string)fourth(1, 2, 3, "four") == "four");
+    int caught = 0;
+    try { strictInt("18"); } catch (RuntimeError e) { caught++; }
+    try { int n = (int)i8; } catch (RuntimeError e) { caught++; }
+    try { string s = (string)nil; } catch (RuntimeError e) { caught++; }
+    check(caught == 3);
+    println("scalar types and strict assertions ok");
+
+    var values[] = [1, "two", true, (float)1.5, 2.25];
+    int i = 0;
+    while (i < 20000) { values[] = item(i); i++; }
+    check(values.length == 20005 && (string)values[20004] == "item19999");
+    check((int)values[0] == 1 && (string)values[1] == "two" && (bool)values[2]);
+    check(values[30000] is null);
+    var duplicated[] = values.dup(); var joined[] = duplicated ~ values;
+    check(joined.length == 40010 && (string)joined[20006] == "two");
+    var slice[] = values[1:3]; check((string)slice[0] == "two");
+    int count = 0;
+    for (var value : values) { if (value is string) { count++; } }
+    check(count == 20001);
+    var chosen = true ? identity(42) : 0; check(chosen is int && (int)chosen == 42);
+    println("inline arrays and GC ok");
+
+    VarBox box = new VarChild(); box.value = values[1];
+    check(box.after == 7 && (string)box.echo(box.value) == "two");
+    check((string)global == "global" && (string)VarBox::shared == "static");
+    var result; var other;
+    await { result = go identity(text); other = go item(42); }
+    check((string)result == "a\u0000中" && (string)other == "item42");
+    atomic(values) { values[0] = "locked"; values[] = 99; }
+    check((string)values[0] == "locked" && (int)values[20005] == 99);
+    global = item(901); VarBox::shared = item(902); box.value = item(903);
+    i = 0;
+    while (i < 10000) { var garbage = item(i); i++; }
+    check((string)global == "item901" && (string)VarBox::shared == "item902" && (string)box.value == "item903");
+    box.value = 18; global = 19; VarBox::shared = 20;
+    check(box.value is int && (int)global == 19 && (int)VarBox::shared == 20);
+    println("fields calls tasks and atomic arrays ok");
+    return 0;
+}

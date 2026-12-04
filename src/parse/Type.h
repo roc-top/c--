@@ -38,6 +38,9 @@ struct Type {
     static Type fromLiteral(Token* token);
 
     std::string toString() const;
+    bool isNull() const;
+    bool isVar() const;
+    bool canBoxVar() const;
     bool isNone() const;
     bool isVoid() const;
     bool isBool() const;

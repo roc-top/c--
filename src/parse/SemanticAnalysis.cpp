@@ -19,6 +19,7 @@ static void require(Parser* p, Token* token, bool ok, const std::string& message
 }
 
 static Token* exprToken(ExprNode* expr) {
+    if (auto x = dynamic_cast<TypeTestExpr*>(expr)) return x->target;
     if (auto x = dynamic_cast<LiteralExpr*>(expr)) return x->token;
     if (auto x = dynamic_cast<VariableExpr*>(expr)) return x->token;
     if (auto x = dynamic_cast<BinaryExpr*>(expr)) return x->opToken;
@@ -495,6 +496,7 @@ static bool usesUnreadyMember(Parser* p, BlockExprNode* scope, ObjectDeclaration
         for (ExprNode* a : x->arguments) if (usesUnreadyMember(p, scope, cls, a)) return true;
         return false;
     }
+    if (auto x = dynamic_cast<TypeTestExpr*>(e)) return usesUnreadyMember(p,scope,cls,x->value);
     if (auto x = dynamic_cast<TypeCastExpr*>(e)) return usesUnreadyMember(p, scope, cls, x->expr);
     if (auto x = dynamic_cast<AwaitExpr*>(e)) return usesUnreadyMember(p, scope, cls, x->call);
     return false;
@@ -670,6 +672,16 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
         (void)computed;
         return leftType;
     }
+
+    if (leftType.isNull() || rightType.isNull()) {
+        Type other = leftType.isNull() ? rightType : leftType;
+        require(p,opToken,(op == TokEnum::EQ || op == TokEnum::NOT_EQ) &&
+                (other.isNull() || other.isVar() || other.isClass() || other.isArray()),
+                "null 只能与 var 或引用类型进行相等比较");
+        return Type::boolean();
+    }
+    require(p,opToken,!leftType.isVar() && !rightType.isVar(),
+            "var 运算前必须显式断言为静态类型");
 
     if (op == TokEnum::TILDE) {
         if (leftType.isArray() || rightType.isArray()) {
@@ -1202,7 +1214,14 @@ Type TypeCastExpr::inferType(Parser* p, BlockExprNode* b) const {
         throw ParseException(p->lexer, typeToken, "未声明的类型 " + dst.name);
     }
     Type src = expr->inferType(p, b);
-    if (dst == src) {
+    if (dst == src) { return dst; }
+    if (src.isNull()) {
+        require(p,typeToken,dst.isVar() || dst.isClass(),"null 只能转换为 var 或引用类型");
+        return dst;
+    }
+    if (dst.isVar() || src.isVar()) {
+        require(p,typeToken,(dst.isVar() && src.canBoxVar()) || (src.isVar() && dst.canBoxVar()),
+                "var 当前仅支持标量和 string 的包装与严格断言");
         return dst;
     }
     if (dst.isInteger() && src.isFloat()) {
@@ -1562,6 +1581,7 @@ void checkNoReceiverRead(Parser* p, BlockExprNode* b, ExprNode* e, const std::se
         for (auto* arg : n->arguments) checkNoReceiverRead(p, b, arg, receivers);
         return;
     }
+    if (auto* tt = dynamic_cast<TypeTestExpr*>(e)) { checkNoReceiverRead(p,b,tt->value,receivers); return; }
     if (auto* tc = dynamic_cast<TypeCastExpr*>(e)) {
         checkNoReceiverRead(p, b, tc->expr, receivers);
         return;
@@ -1577,7 +1597,7 @@ void checkNoReceiverRead(Parser* p, BlockExprNode* b, ExprNode* e, const std::se
 // ---------------------------------------------------------------------------
 
 bool isAtomicScalarType(const Type& t) {
-    return t.dimensions == 0 && (t.isNumeric() || t.isBool() || t.isWchar());
+    return t.dimensions == 0 && (t.isNumeric() || t.isBool() || t.isWchar() || t.isVar());
 }
 
 // 校验纯路径：只允许变量(含 this)与真实字段链(实例字段或类静态字段)，不允许下标、调用或只读属性。
@@ -1742,6 +1762,7 @@ void checkAtomicExpr(Parser* p, BlockExprNode* b, ExprNode* e, const std::set<st
         for (auto* el : al->elements) checkAtomicExpr(p, b, el, lockedPaths);
         return;
     }
+    if (auto* tt = dynamic_cast<TypeTestExpr*>(e)) { checkAtomicExpr(p,b,tt->value,lockedPaths); return; }
     if (auto* tc = dynamic_cast<TypeCastExpr*>(e)) {
         checkAtomicExpr(p, b, tc->expr, lockedPaths);
         return;
@@ -2093,4 +2114,18 @@ bool SwitchStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         exhaustive = cursor > hi;
     }
     return true;
+}
+
+Type TypeTestExpr::inferType(Parser* p, BlockExprNode* b) const {
+    Type source = value->inferType(p,b);
+    require(p,target,source.isVar() || (target->tokenType == TokEnum::NULL_VALUE &&
+            (source.isNull() || source.isClass() || source.isArray())),
+            "is 的左侧必须是 var；引用类型仅支持 is null");
+    Type t = Type::fromToken(target);
+    require(p,target,target->tokenType == TokEnum::NULL_VALUE || t.canBoxVar(),
+            "is 仅支持标量、string 或 null");
+    return Type::boolean();
+}
+bool TypeTestExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
+    inferType(p,b); return true;
 }

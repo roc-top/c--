@@ -58,6 +58,8 @@ Type Type::primitive(TokEnum kind, int dimensions) {
     t.kind = kind;
     t.dimensions = dimensions;
     switch (kind) {
+        case TokEnum::NULL_VALUE: t.name = "null"; break;
+        case TokEnum::type_var: t.name = "var"; break;
         case TokEnum::type_char:   t.name = "char"; break;
         case TokEnum::type_wchar:  t.name = "wchar"; break;
         case TokEnum::type_bool:   t.name = "bool"; break;
@@ -123,6 +125,8 @@ Type Type::fromLiteral(Token* token) {
         return none();
     }
     switch (token->tokenType) {
+        case TokEnum::NULL_VALUE:
+            return primitive(TokEnum::NULL_VALUE);
         case TokEnum::CHAR:
             return character();
         case TokEnum::WCHAR:
@@ -160,6 +164,10 @@ std::string Type::toString() const {
     }
     return s;
 }
+
+bool Type::isNull() const { return kind == TokEnum::NULL_VALUE && dimensions == 0; }
+bool Type::isVar() const { return kind == TokEnum::type_var && dimensions == 0; }
+bool Type::canBoxVar() const { return isNumeric() || isWchar() || isString(); }
 
 bool Type::isNone() const { return kind == TokEnum::RESERVED && name.empty(); }
 bool Type::isVoid() const { return kind == TokEnum::type_void && dimensions == 0; }
@@ -350,6 +358,8 @@ bool assignable(Parser* p, const Type& dst, const Type& src) {
     if (dst == src) {
         return true;
     }
+    if (src.isNull()) return dst.isVar() || dst.isClass() || dst.isArray();
+    if (dst.isVar() && src.canBoxVar()) return true;
     if (dst.isArray() || src.isArray()) {
         return dst == src;
     }

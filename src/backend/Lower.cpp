@@ -30,6 +30,7 @@ namespace {
 struct Val {
     Reg a = NoReg;   // 标量值，或字符串的数据指针
     Reg b = NoReg;   // 字符串的字节长度
+    Reg c = NoReg;   // var: 固定 GC 引用槽
 };
 
 struct ClassLayout {
@@ -88,6 +89,7 @@ bool extOf(const Type& t, ExtKind& kind) {
 }
 
 uint32_t elementSize(const Type& t) {
+    if (t.isVar()) return 24;
     if (isStr(t)) return 16;
     if (isRefType(t)) return 8;
     if (t.isWchar()) return 4;
@@ -348,8 +350,9 @@ private:
         if (auto x = dynamic_cast<ArrayLiteralExpr*>(e)) return scanList(x->elements);
         if (auto x = dynamic_cast<NewExpr*>(e))
             return scanList(x->arguments) | initThrows(x->cls) | (x->ctor && isThrowing(x->ctor));
+        if (auto x = dynamic_cast<TypeTestExpr*>(e)) return scan(x->value);
         if (auto x = dynamic_cast<TypeCastExpr*>(e)) {
-            if (x->semType.isClass()) return true;
+            if (x->semType.isClass() || (x->expr->semType.isVar() && !x->semType.isVar())) return true;
             return scan(x->expr);
         }
         return false;
@@ -577,6 +580,7 @@ private:
     void movVal(const Val& dst, const Val& src) {
         mov(dst.a, src.a);
         if (dst.b != NoReg) mov(dst.b, src.b);
+        if (dst.c != NoReg) mov(dst.c, src.c);
     }
 
     Reg ext(Reg a, ExtKind kind) {
@@ -736,6 +740,7 @@ private:
 
     // 数组元素存储的扫描描述符；标量元素返回空串。
     std::string elementDesc(const Type& elem) {
+        if (elem.isVar()) return descSym("cm$desc$var", {false,false,true});
         if (isStr(elem)) return descSym("cm$desc$str", {true, false});
         if (isRefType(elem)) return descSym("cm$desc$ref", {true});
         return "";
@@ -768,11 +773,12 @@ private:
             auto v = dynamic_cast<VarDeclarator*>(member);
             if (!v || v->isStatic) continue;
             Type t = v->semType;
-            int width = isStr(t) ? 2 : 1;
+            int width = t.isVar() ? 3 : isStr(t) ? 2 : 1;
             L->fields.push_back(std::make_pair(v, L->words));
             L->words += width;
             L->refWords.push_back(isStr(t) || isRefType(t));
             if (width == 2) L->refWords.push_back(false);
+            if (width == 3) { L->refWords.push_back(false); L->refWords.push_back(true); }
         }
         ClassLayout* raw = L.get();
         layouts_[cls] = std::move(L);
@@ -831,14 +837,17 @@ private:
     // ------------------------------------------------------------------
     Val newVal(const Type& t) {
         Val v;
-        if (isStr(t)) { v.a = newReg(VT::Ref); v.b = newReg(VT::Int); }
+        if (t.isVar()) { v.a = newReg(VT::Int); v.b = newReg(VT::Int); v.c = newReg(VT::Ref); }
+        else if (isStr(t)) { v.a = newReg(VT::Ref); v.b = newReg(VT::Int); }
         else v.a = newReg(vtOf(t));
         return v;
     }
 
     Val zeroVal(const Type& t) {
         Val v = newVal(t);
-        if (isStr(t)) {
+        if (t.isVar()) {
+            mov(v.a,constInt(0)); mov(v.b,constInt(0)); mov(v.c,constInt(0,VT::Ref));
+        } else if (isStr(t)) {
             Inst& i1 = add(Op::Const); i1.dst = v.a; i1.imm = 0;
             Inst& i2 = add(Op::Const); i2.dst = v.b; i2.imm = 0;
         } else if (t.isFloat()) {
@@ -884,8 +893,46 @@ private:
         start(okB);
     }
 
+    static int varTag(const Type& t) {
+        switch (t.kind) {
+            case TokEnum::type_bool: return CM_VAR_BOOL;
+            case TokEnum::type_char: return CM_VAR_CHAR;
+            case TokEnum::type_wchar: return CM_VAR_WCHAR;
+            case TokEnum::type_int8: return CM_VAR_I8;
+            case TokEnum::type_uint8: return CM_VAR_U8;
+            case TokEnum::type_int16: return CM_VAR_I16;
+            case TokEnum::type_uint16: return CM_VAR_U16;
+            case TokEnum::type_int: return CM_VAR_I32;
+            case TokEnum::type_uint: return CM_VAR_U32;
+            case TokEnum::type_int64: return CM_VAR_I64;
+            case TokEnum::type_uint64: return CM_VAR_U64;
+            case TokEnum::type_float: return CM_VAR_F32;
+            case TokEnum::type_double: return CM_VAR_F64;
+            case TokEnum::type_string: return CM_VAR_STRING;
+            default: return CM_VAR_NULL;
+        }
+    }
+
     Val convert(const Val& v, const Type& from, const Type& to, Token* at = nullptr) {
         if (from == to) return v;
+        if (from.isNull()) return zeroVal(to);
+        if (to.isVar()) {
+            Val out = zeroVal(to);
+            mov(out.a,constInt(varTag(from)));
+            if (from.isString()) { mov(out.b,v.b); mov(out.c,v.a); }
+            else if (from.kind == TokEnum::type_float) mov(out.b,ext(v.a,ExtKind::Z32));
+            else mov(out.b,v.a);
+            return out;
+        }
+        if (from.isVar()) {
+            int ok = newBlock(), bad = newBlock();
+            br(cmp(Cond::Eq,v.a,constInt(varTag(to))),ok,bad);
+            start(bad); panic(CM_ERR_VAR_TYPE,at); start(ok);
+            Val out = newVal(to);
+            if (to.isString()) { mov(out.a,v.c); mov(out.b,v.b); }
+            else mov(out.a,v.b);
+            return out;
+        }
         if (isStr(to) || isStr(from)) return v;   // 语义分析已保证兼容
         if (to.isBool() && !from.isBool() && from.isNumeric()) {
             Val r;
@@ -1063,7 +1110,11 @@ private:
     // ------------------------------------------------------------------
     Val memLoad(Reg base, int64_t off, const Type& t, bool elementMode) {
         Val v;
-        if (isStr(t)) {
+        if (t.isVar()) {
+            v.a = load(base,off,VT::Int,8,false);
+            v.b = load(base,off+8,VT::Int,8,false);
+            v.c = loadRef(base,off+16);
+        } else if (isStr(t)) {
             v.a = loadRef(base, off);
             v.b = load(base, off + 8, VT::Int, 8, true);
         } else if (isRefType(t)) {
@@ -1080,7 +1131,9 @@ private:
     }
 
     void memStore(Reg base, int64_t off, const Val& v, const Type& t, bool elementMode) {
-        if (isStr(t)) {
+        if (t.isVar()) {
+            storeRef(base,off+16,v.c); store(base,off,v.a,8); store(base,off+8,v.b,8);
+        } else if (isStr(t)) {
             storeRef(base, off, v.a);
             store(base, off + 8, v.b, 8);
         } else if (isRefType(t)) {
@@ -1186,12 +1239,14 @@ private:
     }
 
     static int sharedRefKind(const Type& t) {
+        if (t.isVar()) return 3;
         if (isStr(t)) return 2;
         if (isRefType(t)) return 1;
         return 0;
     }
 
     static uint32_t sharedSlotSize(const Type& t, bool elementMode) {
+        if (t.isVar()) return 24;
         if (isStr(t)) return 16;
         if (isRefType(t)) return 8;
         if (t.isFloat()) return vtOf(t) == VT::F32 ? 4 : 8;
@@ -1210,7 +1265,11 @@ private:
 
     Val loadBufVal(Reg bufAddr, const Type& t, bool elementMode) {
         Val v;
-        if (isStr(t)) {
+        if (t.isVar()) {
+            v.a = load(bufAddr,0,VT::Int,8,false);
+            v.b = load(bufAddr,8,VT::Int,8,false);
+            v.c = load(bufAddr,16,VT::Ref,8,false);
+        } else if (isStr(t)) {
             v.a = load(bufAddr, 0, VT::Ref, 8, false);
             v.b = load(bufAddr, 8, VT::Int, 8, true);
         } else if (isRefType(t)) {
@@ -1227,7 +1286,9 @@ private:
     }
 
     void storeBufVal(Reg bufAddr, const Val& v, const Type& t, bool elementMode) {
-        if (isStr(t)) {
+        if (t.isVar()) {
+            store(bufAddr,0,v.a,8); store(bufAddr,8,v.b,8); store(bufAddr,16,v.c,8);
+        } else if (isStr(t)) {
             store(bufAddr, 0, v.a, 8);
             store(bufAddr, 8, v.b, 8);
         } else if (isRefType(t)) {
@@ -1352,7 +1413,7 @@ private:
             item.name = sym;
             item.writable = true;
             item.align = 8;
-            item.bytes.assign(isStr(d->semType) ? 16 : 8, 0);
+            item.bytes.assign(d->semType.isVar() ? 24 : isStr(d->semType) ? 16 : 8, 0);
             item.exported = true;
             addData(item);
         }
@@ -1367,7 +1428,7 @@ private:
             item.name = sym;
             item.writable = true;
             item.align = 8;
-            item.bytes.assign(isStr(d->semType) ? 16 : 8, 0);
+            item.bytes.assign(d->semType.isVar() ? 24 : isStr(d->semType) ? 16 : 8, 0);
             item.exported = true;
             addData(item);
         }
@@ -1378,6 +1439,10 @@ private:
     // 表达式
     // ------------------------------------------------------------------
     Val lowerExpr(ExprNode* e) {
+        if (auto x = dynamic_cast<TypeTestExpr*>(e)) {
+            Val v = lowerExpr(x->value);
+            return {cmp(Cond::Eq,v.a,constInt(x->target->tokenType == TokEnum::NULL_VALUE ? CM_VAR_NULL : varTag(Type::fromToken(x->target))))};
+        }
         if (auto x = dynamic_cast<LiteralExpr*>(e)) return lowerLiteral(x);
         if (auto x = dynamic_cast<VariableExpr*>(e)) return lowerVariable(x);
         if (auto x = dynamic_cast<BinaryExpr*>(e)) return lowerBinary(x);
@@ -1410,6 +1475,7 @@ private:
         const Type& type = x->semType;
         Val v;
         switch (t->tokenType) {
+            case TokEnum::NULL_VALUE: return zeroVal(type);
             case TokEnum::STR_STRING: {
                 v.a = symAddr(stringSym(t->value), VT::Ref);
                 v.b = constInt(static_cast<int64_t>(t->value.size()));
@@ -1952,7 +2018,8 @@ private:
     // ---- 调用 ---------------------------------------------------------
     void appendArgs(std::vector<Reg>& out, const Val& v, const Type& t) {
         out.push_back(v.a);
-        if (isStr(t)) out.push_back(v.b);
+        if (isStr(t) || t.isVar()) out.push_back(v.b);
+        if (t.isVar()) out.push_back(v.c);
     }
 
     // 求值调用的接收者与实参，得到按语言约定展开的寄存器序列。
@@ -2054,6 +2121,7 @@ private:
             Inst& ref = fn_.blocks[cur_].insts.back();
             ref.dst = v.a;
             ref.dst2 = v.b;
+            ref.dst3 = v.c;
         }
         if (isThrowing(fnDecl)) {
             Token* at = c->parenToken;
@@ -2396,7 +2464,8 @@ private:
     static std::vector<VT> retVTs(const Type& ret) {
         std::vector<VT> out;
         if (ret.isVoid()) return out;
-        if (isStr(ret)) { out.push_back(VT::Ref); out.push_back(VT::Int); }
+        if (ret.isVar()) { out = {VT::Int,VT::Int,VT::Ref}; }
+        else if (isStr(ret)) { out.push_back(VT::Ref); out.push_back(VT::Int); }
         else out.push_back(vtOf(ret));
         return out;
     }
@@ -2481,6 +2550,7 @@ private:
         if (l.rets.empty()) return v;
         v.a = loadWord(l.obj, 8 * static_cast<int64_t>(l.resultWord), l.rets[0]);
         if (l.rets.size() > 1) v.b = loadWord(l.obj, 8 * static_cast<int64_t>(l.resultWord + 1), l.rets[1]);
+        if (l.rets.size() > 2) v.c = loadWord(l.obj, 8 * static_cast<int64_t>(l.resultWord + 2), l.rets[2]);
         return v;
     }
 
@@ -2552,6 +2622,7 @@ private:
                 raw.a = loadWord(slots[i].objReg, 8 * static_cast<int64_t>(slots[i].resultWord), slots[i].rets[0]);
                 if (slots[i].rets.size() > 1)
                     raw.b = loadWord(slots[i].objReg, 8 * static_cast<int64_t>(slots[i].resultWord + 1), slots[i].rets[1]);
+                if (slots[i].rets.size() > 2) raw.c = loadWord(slots[i].objReg,8 * static_cast<int64_t>(slots[i].resultWord+2),slots[i].rets[2]);
                 Val conv = convert(raw, slots[i].retType, entry.target->semType, entry.targetToken);
                 movVal(slots[i].converted, conv);
             }
@@ -2750,6 +2821,7 @@ private:
         call.args = args;
         if (results.size() > 0) call.dst = results[0];
         if (results.size() > 1) call.dst2 = results[1];
+        if (results.size() > 2) call.dst3 = results[2];
         for (size_t i = 0; i < results.size(); ++i)
             storeWord(obj, 8 * static_cast<int64_t>(spec.args.size() + i), results[i]);
         add(Op::Ret);
@@ -2902,6 +2974,7 @@ private:
             Inst& inst = add(Op::Ret);
             inst.a = v.a;
             inst.b = v.b;
+            inst.c = v.c;
         } else {
             exitScopes(0);
             add(Op::Ret);
@@ -2937,10 +3010,12 @@ private:
             }
             cur_ = b.id;
             // 缺少 return 的非 void 函数返回零；先生成零值，再放 Ret。
-            Reg z0 = NoReg, z1 = NoReg;
+            Reg z0 = NoReg, z1 = NoReg, z2 = NoReg;
             if (!fn_.returns.empty()) z0 = constInt(0, fn_.returns[0]);
             if (fn_.returns.size() > 1) z1 = constInt(0, fn_.returns[1]);
+            if (fn_.returns.size() > 2) z2 = constInt(0,fn_.returns[2]);
             Inst& r = add(Op::Ret);
+            r.c = z2;
             r.a = z0;
             r.b = z1;
         }
@@ -2958,7 +3033,8 @@ private:
         for (size_t pi = 0; pi < d->paramOrder.size(); ++pi) {
             Type t = d->paramType(pi);
             Val v;
-            if (isStr(t)) { v.a = fn_.newReg(VT::Ref); v.b = fn_.newReg(VT::Int); }
+            if (t.isVar()) { v.a=fn_.newReg(VT::Int); v.b=fn_.newReg(VT::Int); v.c=fn_.newReg(VT::Ref); }
+            else if (isStr(t)) { v.a = fn_.newReg(VT::Ref); v.b = fn_.newReg(VT::Int); }
             else v.a = fn_.newReg(vtOf(t));
             params_.push_back(v);
         }
@@ -2966,7 +3042,8 @@ private:
         if (d->isConstructor) emitCtorPrelude(d);
         Type ret = d->resultType();
         if (!ret.isVoid()) {
-            if (isStr(ret)) { fn_.returns.push_back(VT::Ref); fn_.returns.push_back(VT::Int); }
+            if (ret.isVar()) fn_.returns = {VT::Int,VT::Int,VT::Ref};
+            else if (isStr(ret)) { fn_.returns.push_back(VT::Ref); fn_.returns.push_back(VT::Int); }
             else fn_.returns.push_back(vtOf(ret));
         }
         lowerStatements(d->body, true);
@@ -2977,8 +3054,9 @@ private:
     void initStorage(VarDeclarator* d, const std::string& sym) {
         Type t = d->semType;
         loc(d->name);
-        if (isStr(t) || isRefType(t)) {
+        if (t.isVar() || isStr(t) || isRefType(t)) {
             Reg addr = symAddr(sym);
+            if (t.isVar()) addr = addImm(addr,16);
             callRt("cm_root_register", {addr});
         }
         if (!d->initExpr && d->dimensions.empty()) return;
@@ -3127,19 +3205,23 @@ private:
         args.push_back(self);
         for (size_t pi = 0; pi < fnDecl->paramOrder.size(); ++pi) {
             Type t = fnDecl->paramType(pi);
-            if (isStr(t)) { args.push_back(fn_.newReg(VT::Ref)); args.push_back(fn_.newReg(VT::Int)); }
+            if (t.isVar()) { args.push_back(fn_.newReg(VT::Int)); args.push_back(fn_.newReg(VT::Int)); args.push_back(fn_.newReg(VT::Ref)); }
+            else if (isStr(t)) { args.push_back(fn_.newReg(VT::Ref)); args.push_back(fn_.newReg(VT::Int)); }
             else args.push_back(fn_.newReg(vtOf(t)));
         }
         fn_.paramCount = static_cast<int>(fn_.regTypes.size());
         Type ret = fnDecl->resultType();
         if (!ret.isVoid()) {
-            if (isStr(ret)) { fn_.returns.push_back(VT::Ref); fn_.returns.push_back(VT::Int); }
+            if (ret.isVar()) fn_.returns = {VT::Int,VT::Int,VT::Ref};
+            else if (isStr(ret)) { fn_.returns.push_back(VT::Ref); fn_.returns.push_back(VT::Int); }
             else fn_.returns.push_back(vtOf(ret));
         }
         auto forward = [&](FunctionDeclaration* target) {
             Reg r0 = fn_.returns.size() > 0 ? newReg(fn_.returns[0]) : NoReg;
             Reg r1 = fn_.returns.size() > 1 ? newReg(fn_.returns[1]) : NoReg;
+            Reg r2 = fn_.returns.size() > 2 ? newReg(fn_.returns[2]) : NoReg;
             Inst& call = add(Op::Call);
+            call.dst3 = r2;
             call.callKind = CallKind::Language;
             call.sym = symbolOf(target);
             call.args = args;
@@ -3148,6 +3230,7 @@ private:
             Inst& done = add(Op::Ret);
             done.a = r0;
             done.b = r1;
+            done.c = r2;
         };
         Reg info = load(self, 0, VT::Int, 8, false);
         for (auto& entry : dispatch_[fnDecl]) {

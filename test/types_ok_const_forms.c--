@@ -4,4 +4,4 @@ const public int c = b + 1;
 private const int d = 4;
 const private int e = 5;
 class C { public const int n = 1; static public const int s = 2; const static public int t = 3; const int hidden = 4; }
-int main() { const int x = a + b; const string s = "s"; const int arr[] = {1, 2}; int y = x; y += 1; return y == 4 ? 0 : 1; }
+int main() { const int x = a + b; const string s = "s"; const int arr[] = [1, 2]; int y = x; y += 1; return y == 4 ? 0 : 1; }

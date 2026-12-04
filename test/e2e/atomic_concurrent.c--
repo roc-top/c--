@@ -2,7 +2,7 @@ import @std.task;
 import @std.exception;
 
 int gCounter = 0;
-int gArr[2] = {0, 0};
+int gArr[2] = [0, 0];
 int gReady = 0;
 
 class Pair {

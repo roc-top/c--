@@ -5,6 +5,7 @@
 //   堆写入走 cm_store_ref。必须以 -O0 -fno-omit-frame-pointer 编译，
 //   保证局部变量按 rbp 相对寻址，栈被复制后仍有效。
 #include "runtime_cabi.h"
+static_assert(sizeof(CmVar) == 24, "var must occupy three machine words");
 
 #include <cerrno>
 #include <cstdint>
@@ -36,6 +37,49 @@ const uint8_t kTwoRefs[] = {0x03};
 const uint8_t kFourRefs[] = {0x0f};
 
 const CmSrcLoc kThrowLoc = {"cabi_test.cpp", 1, 1, "cm_main"};
+
+// var admission must compare every lane, and keep the old reference alive until retry.
+void testAtomicVarSnapshot() {
+    cm_stack_check(512);
+    struct {
+        void* path;
+        CmVar value;
+        CmStr scratch;
+    } f = {nullptr, {}, {nullptr, 0}};
+    const uint8_t roots[] = {0x19}; // path, value.ref, scratch.data
+    void* frame = cm_frame_push(reinterpret_cast<uintptr_t>(&f), 6, roots);
+    f.path = cm_alloc(sizeof(Node), &kNode);
+    for (int lane = 0; lane < 2; ++lane) {
+        f.value = {CM_VAR_I32, 1, nullptr};
+        cm_atomic_begin();
+        CHECK(cm_atomic_load_path(&f.path, &kThrowLoc) == f.path);
+        cm_atomic_target_scalar(&f.value, sizeof(CmVar));
+        CmVar changed = lane == 0 ? CmVar{CM_VAR_I64, 1, nullptr} : CmVar{CM_VAR_I32, 2, nullptr};
+        cm_shared_write(&f.value, &changed, sizeof(CmVar), 3, &kThrowLoc);
+        CHECK(cm_atomic_enter(&kThrowLoc) == 0);
+    }
+    cm_str_from_i64(&f.scratch, 12345);
+    f.value = {CM_VAR_STRING, 5, const_cast<uint8_t*>(f.scratch.data)};
+    f.scratch = {nullptr, 0};
+    const uint8_t* old = static_cast<const uint8_t*>(f.value.ref); // deliberately not a frame root
+    cm_atomic_begin();
+    CHECK(cm_atomic_load_path(&f.path, &kThrowLoc) == f.path);
+    cm_atomic_target_scalar(&f.value, sizeof(CmVar));
+    cm_str_from_i64(&f.scratch, 67890);
+    CmVar changed = {CM_VAR_STRING, 5, const_cast<uint8_t*>(f.scratch.data)};
+    cm_shared_write(&f.value, &changed, sizeof(CmVar), 3, &kThrowLoc);
+    f.scratch = {nullptr, 0};
+    cm_gc_collect(); // old is retained only by the admission snapshot
+    CHECK(cm_str_eq(old, 5, reinterpret_cast<const uint8_t*>("12345"), 5));
+    CHECK(cm_atomic_enter(&kThrowLoc) == 0); // same tag and length; only reference changed
+    cm_atomic_begin();
+    cm_atomic_target_scalar(&f.value, sizeof(CmVar));
+    CmVar scalar = {CM_VAR_I32, 9, nullptr};
+    cm_shared_write(&f.value, &scalar, sizeof(CmVar), 3, &kThrowLoc);
+    CHECK(cm_atomic_enter(&kThrowLoc) == 1); // direct-slot retry keeps its queue position
+    cm_atomic_leave();
+    cm_frame_pop(frame);
+}
 
 // 单链表 + 频繁 GC：只有帧内被标记的槽能保住节点。
 int64_t buildAndSum(int n) {
@@ -277,6 +321,7 @@ void testIoCancel() {
 extern "C" int cm_main(void) {
     CHECK(buildAndSum(2000) == 1999000);
     CHECK(deep(4000) == 8002000);
+    testAtomicVarSnapshot();
     testTasks();
     testExceptions();
     testStrings();

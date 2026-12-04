@@ -34,7 +34,7 @@ int main() {
     println("area " ~ s2.area(2) ~ " " ~ a.area(2));
     println(a.describe("a:") ~ " " ~ b.describe("b:") ~ " " ~ c.describe("c:") ~ " " ~ d.describe("d:"));
     println("twice " ~ a.twice() ~ " " ~ c.twice() ~ " " ~ d.twice());
-    Shape list[3] = {a, b, d};
+    Shape list[3] = [a, b, d];
     int n = 0;
     for (Shape s : list) {
         n += s.sides();

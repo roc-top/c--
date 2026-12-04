@@ -917,6 +917,9 @@ static const std::map<std::string, TokEnum> keywords = {
     {"break",     TokEnum::BREAK},
 
     {"char",      TokEnum::type_char},
+    {"var", TokEnum::type_var},
+    {"is", TokEnum::IS},
+    {"null", TokEnum::NULL_VALUE},
     {"wchar",     TokEnum::type_wchar},
     {"bool",      TokEnum::type_bool},
     {"void",      TokEnum::type_void},

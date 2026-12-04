@@ -1,0 +1,3 @@
+class Box { public int n; public var v; }
+var accept(bool b) { return b; }
+int main() { var x = true; if (x) {} return 0; }

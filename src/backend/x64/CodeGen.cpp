@@ -195,13 +195,14 @@ private:
         }
     }
 
-    void epilogue(Reg a, Reg b) {
+    void epilogue(Reg a, Reg b, Reg c) {
         if (hasRefs_) {
             a_.movRM(abi_.args[0], mem(RBP, -handleTop_));
             callC("cm_frame_pop");
         }
         if (a != NoReg) ld(RAX, a);
         if (b != NoReg) ld(RDX, b);
+        if (c != NoReg) ld(RCX, c);
         a_.leave();
         a_.ret();
     }
@@ -318,6 +319,7 @@ private:
             else st(in.dst, RAX);
         }
         if (in.dst2 != NoReg) st(in.dst2, RDX);
+        if (in.dst3 != NoReg) st(in.dst3, RCX);
     }
 
     void gen(const ir::Inst& in, int nextBlock) {
@@ -497,7 +499,7 @@ private:
                 genCall(in);
                 break;
             case Op::Ret:
-                epilogue(in.a, in.b);
+                epilogue(in.a, in.b, in.c);
                 break;
             case Op::Jmp:
                 if (in.target0 != nextBlock) a_.jmp(labels_[static_cast<size_t>(in.target0)]);
