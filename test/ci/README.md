@@ -1,7 +1,7 @@
 # ARM64 三端手动极限冒烟
 
 GitHub Actions → ARM64 extreme smoke → Run workflow，选择包含最新代码和此
-workflow 的分支。只允许手动触发，不设定时、push 或 PR 触发。
+workflow 的分支；platform 可选 all 或单独 linux/macos/windows。只允许手动触发，不设定时、push 或 PR 触发。
 默认运行时重复 100 次、每组压力样本 100 万任务；可调整到 1–1000 次、1–100 万任务。
 
 三端独立运行：Linux Ubuntu 24.04 ARM64 / GCC，macOS 15 ARM64 / Apple Clang，
@@ -24,7 +24,7 @@ Windows 11 ARM64 / MSYS2 CLANGARM64。Windows 使用原生 ARM64 Clang/MinGW ABI
 - replay-failures.sh：在对应源码根目录的 ci-results/ 下还原 artifact 后执行。
 - dumps/：Linux/macOS core、Windows WER 完整转储（仅在操作系统实际生成时存在）。
 
-最多五个失败 CTest 命令还会通过可用的 GDB/LLDB 自动重跑，收集线程栈和寄存器。
+最多五个失败 CTest 命令（优先全量回归的首次失败）及失败的独立压力探针还会通过可用的 GDB/LLDB 自动重跑，收集线程栈和寄存器。
 调试器重跑改变时序；没有生成 dump 或调试器受系统限制，不表示原始崩溃不存在。
 日志明确保留原始失败；调试重跑通过不会掩盖它。超时会终止进程树。
 

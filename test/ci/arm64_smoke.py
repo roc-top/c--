@@ -69,6 +69,19 @@ def main():
             print((OUT / (name + '.log')).read_text(errors='replace')[-16000:], flush=True)
         return status == 0
 
+    def debug(name, command, cwd=ROOT, extra=None):
+        debugger = shutil.which('gdb') or shutil.which('lldb')
+        if not debugger:
+            (OUT / 'debugger-unavailable.txt').write_text('Install gdb or lldb; see replay-failures.sh')
+            return
+        if pathlib.Path(debugger).stem == 'gdb':
+            prefix = [debugger, '--batch', '-ex', 'set pagination off', '-ex', 'run',
+                '-ex', 'thread apply all bt full', '-ex', 'info registers', '--args']
+        else:
+            prefix = [debugger, '--batch', '-o', 'run', '-k', 'thread backtrace all',
+                '-k', 'register read', '--']
+        run('debug-' + name, prefix + command, 180, extra=extra, cwd=cwd)
+
     run('compiler-version', [os.getenv('CXX', 'c++'), '--version'])
     run('cmake-version', ['cmake', '--version'])
     run('git-revision', ['git', 'rev-parse', 'HEAD'])
@@ -101,20 +114,14 @@ def main():
             names = set()
             for path in OUT.glob('*failed-tests.txt'):
                 names.update(line.split(':', 1)[1] for line in path.read_text().splitlines() if ':' in line)
-            debugger = shutil.which('gdb') or shutil.which('lldb')
-            for test in [t for t in inventory['tests'] if t['name'] in names][:5]:
-                if not debugger:
-                    (OUT / 'debugger-unavailable.txt').write_text('Install gdb or lldb; see replay-failures.sh')
-                    break
-                if pathlib.Path(debugger).stem == 'gdb':
-                    command = [debugger, '--batch', '-ex', 'set pagination off', '-ex', 'run',
-                        '-ex', 'thread apply all bt full', '-ex', 'info registers', '--args'] + test['command']
-                else:
-                    command = [debugger, '--batch', '-o', 'run', '-k', 'thread backtrace all',
-                        '-k', 'register read', '--'] + test['command']
+            primary_file = OUT / 'failed-tests.txt'
+            primary = set(line.split(':', 1)[1] for line in primary_file.read_text().splitlines() if ':' in line) if primary_file.exists() else set()
+            selected = sorted([t for t in inventory['tests'] if t['name'] in names], key=lambda t: t['name'] not in primary)
+            for test in selected[:5]:
                 properties = {p['name']: p['value'] for p in test.get('properties', [])}
-                run('debug-' + test['name'], command, 180,
-                    cwd=properties.get('WORKING_DIRECTORY', str(BUILD)))
+                extra = dict(v.split('=', 1) for v in properties.get('ENVIRONMENT', []) if '=' in v)
+                debug(test['name'], test['command'], extra=extra,
+                      cwd=properties.get('WORKING_DIRECTORY', str(BUILD)))
         except (ValueError, KeyError, OSError) as error:
             (OUT / 'debugger-error.txt').write_text(str(error))
         cxx = os.getenv('CXX', 'c++')
@@ -130,7 +137,8 @@ def main():
                     for workers in (1, 2, 4, 8):
                         run(f'scaling-{workers}', [exe, workers, args.tasks], 120)
                 else:
-                    run(source, [exe], 180)
+                    if not run(source, [exe], 180):
+                        debug(source, [str(exe)])
         for growth, budget in [('0', '65536'), ('100', '1024'), ('100000', '0')]:
             run(f'gc-config-{growth}-{budget}', [BUILD / ('runtime_cases' + suffix), 'gc_graph'],
                 extra={'CMINUS_GC_GROWTH': growth, 'CMINUS_GC_BUDGET': budget})
