@@ -3,6 +3,11 @@ name: ARM64 extreme smoke
 on:
   workflow_dispatch:
     inputs:
+      platform:
+        description: Platform to test
+        type: choice
+        options: [all, linux, macos, windows]
+        default: all
       repeat:
         description: Runtime repetitions (1-1000)
         default: '100'
@@ -21,26 +26,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            runner: ubuntu-24.04-arm
-            shell: bash
-            cxx: g++
-          - os: macos
-            runner: macos-15
-            shell: bash
-            cxx: clang++
-          - os: windows
-            runner: windows-11-arm
-            shell: 'msys2 {0}'
-            cxx: clang++
-    runs-on: ${{ matrix.runner }}
+        os: ${{ fromJSON(inputs.platform == 'windows' && '["windows"]' || inputs.platform == 'linux' && '["linux"]' || inputs.platform == 'macos' && '["macos"]' || '["linux","macos","windows"]') }}
+    runs-on: ${{ matrix.os == 'windows' && 'windows-11-arm' || matrix.os == 'macos' && 'macos-15' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 120
     defaults:
       run:
-        shell: ${{ matrix.shell }}
+        shell: ${{ matrix.os == 'windows' && 'msys2 {0}' || 'bash' }}
     env:
-      CXX: ${{ matrix.cxx }}
+      CXX: ${{ matrix.os == 'linux' && 'g++' || 'clang++' }}
       SMOKE_REPEAT: ${{ inputs.repeat }}
       SMOKE_TASKS: ${{ inputs.tasks }}
       PYTHONUNBUFFERED: '1'
