@@ -1,0 +1,94 @@
+// Exercise tagged roots in registers, fields, arrays and task captures together.
+var completed = 0;
+class PressureBox {
+    public int before = 123;
+    public var value = 0;
+    public int after = 456;
+}
+void ensure(bool ok) {
+    if (!ok) { throw new RuntimeError("var pressure assertion failed"); }
+}
+var echo(var a, var b, var c, var d, var e, var f) { return f; }
+var recurse(int depth, var root) {
+    var local = "recursive heap string longer than fourteen bytes: " ~ depth;
+    if (depth == 0) { return root; }
+    var result = recurse(depth - 1, root);
+    ensure((string)local == "recursive heap string longer than fourteen bytes: " ~ depth);
+    return result;
+}
+void writer(PressureBox box, int seed) {
+    for (int i = 0; i < 2000; i++) {
+        string text = "concurrent heap string with seed: " ~ seed ~ ":" ~ i;
+        atomic(box.value) { box.value = text; }
+        atomic(box.value) { box.value = i; }
+        atomic(box.value) { box.value = null; }
+    }
+    atomic(completed) { completed = (int)completed + 1; }
+}
+void reader(PressureBox box) {
+    for (int i = 0; i < 6000; i++) {
+        var snapshot = box.value;
+        ensure(snapshot is string || snapshot is int || snapshot is null);
+        if (snapshot is string) { ensure(((string)snapshot).length > 14); }
+        if (snapshot is int) { ensure((int)snapshot >= 0 && (int)snapshot < 2000); }
+    }
+}
+int main() {
+    string bytes = "0123456789abcdefghijklmnopqrstuvwxyz";
+    for (int n = 0; n <= 32; n++) {
+        string piece = bytes[0:n];
+        var value = piece;
+        ensure(value is string && (string)value == piece);
+        value = 18446744073709551615;
+        ensure(value is uint64 && (uint64)value == 18446744073709551615);
+        value = "a\u0000中";
+        ensure((string)value == "a\u0000中");
+    }
+    var minimum = -9223372036854775808;
+    var maximum = 18446744073709551615;
+    var character = 'A';
+    var integerByte = (int8)65;
+    ensure((int64)minimum == -9223372036854775808);
+    ensure((uint64)maximum == 18446744073709551615);
+    ensure(character is char && !(character is int8) && integerByte is int8);
+    int caught = 0;
+    try { int bad = (int)integerByte; } catch (RuntimeError e) { caught++; }
+    try { string bad = (string)maximum; } catch (RuntimeError e) { caught++; }
+    ensure(caught == 2);
+    var values[1] = [];
+    for (int round = 0; round < 4; round++) {
+        for (int i = 0; i < 25000; i++) {
+            values[] = "array heap string longer than fourteen bytes: " ~ i;
+        }
+        var alias[] = values;
+        var copy[] = values.dup();
+        ensure((string)copy[24999] == "array heap string longer than fourteen bytes: 24999");
+        atomic(values) { values[0] = maximum; }
+        ensure(alias[0] is uint64 && copy[0] is string);
+        var middle[] = values[12500:12510];
+        ensure(middle.length == 10 && (string)middle[0] == "array heap string longer than fourteen bytes: 12500");
+        values = [];
+    }
+    ensure(values.length == 0 && values[999999] is null);
+    var root = "retained root across stack growth and task return";
+    ensure((string)recurse(192, root) == (string)root);
+    for (int i = 0; i < 300; i++) {
+        var a; var b; var c; var d;
+        await {
+            a = go echo(minimum, maximum, character, integerByte, "short", root);
+            b = go echo(maximum, character, integerByte, "short", root, minimum);
+            c = go echo(character, integerByte, "short", root, minimum, maximum);
+            d = go recurse(8, root);
+        }
+        ensure((string)a == (string)root && (string)d == (string)root);
+        ensure((int64)b == -9223372036854775808 && (uint64)c == 18446744073709551615);
+    }
+    PressureBox box = new PressureBox();
+    await {
+        go writer(box, 0); go writer(box, 1);
+        go reader(box); go reader(box);
+    }
+    ensure((int)completed == 2 && box.before == 123 && box.after == 456);
+    println("var boundary GC tasks and atomic pressure ok");
+    return 0;
+}

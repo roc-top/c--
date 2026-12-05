@@ -659,11 +659,7 @@ private:
 
     // 带一个输出 CmStr 的运行时调用：out 指针是紧接着的 SlotAddr。
     Val callRtStr(const std::string& sym, std::vector<Reg> args) {
-        int slot = fn_.newSlot(16);
-        Reg addr = newReg(VT::Int);
-        Inst& sa = add(Op::SlotAddr);
-        sa.dst = addr;
-        sa.imm = slot;
+        Reg addr = allocStackBuf(16);
         args.insert(args.begin(), addr);
         callRt(sym, args);
         Val v;
@@ -1300,7 +1296,10 @@ private:
 
     Reg allocStackBuf(uint32_t bytes) {
         int slot = fn_.newSlot(bytes < 8 ? 8 : bytes);
-        Reg addr = newReg(VT::Int);
+        // Runtime-call stack checks can move this frame after SlotAddr.
+        // Publish the address as a pointer so stack relocation updates it;
+        // the heap scanner ignores pointers into language stacks.
+        Reg addr = newReg(VT::Ref);
         Inst& sa = add(Op::SlotAddr);
         sa.dst = addr;
         sa.imm = slot;
