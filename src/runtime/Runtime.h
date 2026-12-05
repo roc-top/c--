@@ -1,5 +1,4 @@
 #pragma once
-#include "VarSlot.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -30,34 +29,19 @@
 #if defined(__x86_64__)
 #include <sys/ucontext.h>
 #endif
-#elif defined(__linux__) && defined(__x86_64__)
-#include <ucontext.h>
-#endif
-#if defined(_WIN32)
-#include <timeapi.h>
-#endif
-#if defined(_WIN32) && defined(__x86_64__)
-#include <winternl.h>
 #endif
 
 #include "EventPoller.h"
 
-// ARM64 栈桥接中的 blr 对编译器不可见，调用点需显式声明 LR 和 SIMD clobber。
 // 线程局部状态通过不透明的访问器读取。任务可能在任一挂起点之后
 // 在另一个 OS 线程上恢复，因此编译器不得复用调用前算出的线程局部地址。
 // noinline 加上汇编屏障，使每次调用都重新读取。
 #define CM_OPAQUE_TLS __attribute__((noinline))
 #define CM_TLS_FENCE() asm volatile("" ::: "memory")
-// Linux AAPCS64 的 x18 可被普通 C++ 调用改写；Apple/Windows 保留它。
-#if defined(__aarch64__) && defined(__linux__)
-#define CM_ARM64_PLATFORM_CLOBBER "x18",
-#else
-#define CM_ARM64_PLATFORM_CLOBBER
-#endif
 
 namespace runtime {
 
-// 每个调度工作线程共用一条 OS 栈（也就是 g0 栈），而不是每个语言任务各占一条。
+// One shared OS/g0 stack per scheduling worker, never one per language task.
 class G0Thread {
     pthread_t thread_{};
     bool joined_ = true;
@@ -512,7 +496,6 @@ private:
     };
     PageMap pages_;
     std::map<void**, size_t> roots_;
-    std::map<value::Value*, size_t> valueRoots_;
     StackScanner* stackScanners_ = nullptr;
     std::vector<Hdr*> work_;
     // 每个 P 拥有一个屏障缓冲区，由其自身的互斥锁保护。回收时加锁
@@ -992,7 +975,6 @@ private:
         mutex_.lock();
         flushLocked();
         for (auto& root : roots_) shade(*root.first);
-        for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         if (!stacks) return;
         scanStacksLocked();
         if (work_.empty()) enterSweep();
@@ -1256,45 +1238,6 @@ public:
         }
         Hold hold(*this);
         flushBufferLocked(batch);
-    }
-    // Tagged values share the pointer write barrier's mutator admission.
-    // Pair locks are released before recording barriers or taking the heap lock.
-    void registerValueRoot(value::Value* slot) {
-        Hold hold(*this);
-        ++valueRoots_[slot];
-        shade(value::SlotAccess::load(slot).reference());
-    }
-    value::Value loadValue(const value::Value* slot) const {
-        return value::SlotAccess::load(slot);
-    }
-    void storeValue(value::Value* slot, value::Value next) {
-        auto& flag = currentMutatorFlag()->n;
-        flag.exchange(1, std::memory_order_seq_cst);
-        try {
-            if (gate_.load(std::memory_order_seq_cst) != 0 && !bufferedBarrierReady()) {
-                flag.store(0, std::memory_order_release);
-                Hold hold(*this);
-                auto previous = value::SlotAccess::exchange(slot,next);
-                if (phase_ == Phase::Mark) {
-                    shade(previous.reference()); shade(next.reference()); barrierWrites_ += 2;
-                }
-                return;
-            }
-            auto previous = value::SlotAccess::exchange(slot,next);
-            if (gate_.load(std::memory_order_seq_cst) != 0) {
-                if (bufferedBarrierReady()) recordBarrier(previous.reference(),next.reference());
-                else {
-                    Hold hold(*this);
-                    if (phase_ == Phase::Mark) {
-                        shade(previous.reference()); shade(next.reference()); barrierWrites_ += 2;
-                    }
-                }
-            }
-        } catch (...) {
-            flag.store(0, std::memory_order_release);
-            throw;
-        }
-        flag.store(0, std::memory_order_release);
     }
     void store(void*& slot, void* value) {
         auto& flag = currentMutatorFlag()->n;
@@ -1701,9 +1644,8 @@ struct StackPool {
         delete span;
     }
     void reclaimLocked(int order) {
-        // 多个线程并行补充空闲块时，可能只是零散地让出了一些空闲槽位，
-        // 手里并没有一整块全空的 span。没有可回收对象时（emptySpans 为空）
-        // 就别再挨个扫描所有存活 span，那只是白费力气。
+        // Parallel refills can leave free slots but no fully empty span.
+        // Do not scan every live span when reclamation is impossible.
         while (freeBytes[order] > kStackCacheBytes && emptySpans[order]) {
             StackSpan* victim = nullptr;
             for (StackSpan* span = spans[order]; span; span = span->next) {
@@ -1789,19 +1731,6 @@ struct StackFrame {
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
-    uint8_t* valueBits() const { return (fromInline & 2) ? bits + (nbits+7)/8 : nullptr; }
-    bool valuebit(uint32_t i) const {
-        auto* values = valueBits();
-        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
-    }
-    void* valueReference(uint32_t i) const {
-        // Register slots descend in memory: payload precedes metadata.
-        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
-        value::Value v;
-        std::memcpy(&v.meta,reinterpret_cast<const void*>(address),8);
-        std::memcpy(&v.payload,reinterpret_cast<const void*>(address-8),8);
-        return v.reference();
-    }
 };
 
 // Go 风格的栈映射：第 i 位置 1 表示 base+i*PtrSize 处的字保存指针。
@@ -1810,7 +1739,6 @@ struct StackMap {
     uintptr_t base = 0;
     uint32_t nbits = 0;
     const uint8_t* bits = nullptr;
-    const uint8_t* values = nullptr;
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
@@ -1931,7 +1859,7 @@ extern "C" void runtime_stack_grow(StackThread* thread) {
     thread->grow(thread);
     if (thread->failed) {
         thread->growFailed = true;
-        thread->failed = nullptr; // 在 g0 上清掉原生错误对象，只留“增长失败”这个标记。
+        thread->failed = nullptr; // Release native error storage on g0.
     }
     captureSystemStackLimit(*thread);
 }
@@ -1956,30 +1884,9 @@ extern "C" StackThread* runtime_current_stack_thread() {
     "movq %%rax, %%gs:0x10\n" \
     "movq 32(" blockReg "), %%rax\n" \
     "movq %%rax, %%gs:0x1478\n"
-#elif defined(_WIN32) && defined(__aarch64__)
-// Windows ARM64 的 TEB 基址固定在 x18（平台保留寄存器，只读使用）。
-// StackBase/StackLimit 偏移与 Win64 一致；DeallocationStack 同为 0x1478，
-// 与 platform::kTebDeallocationStack 保持同步。
-#define CM_WIN_TEB_APPLY_SYS_ARM64(baseReg, limitReg, deallocReg) \
-    "str " baseReg ", [x18, #0x8]\n" \
-    "str " limitReg ", [x18, #0x10]\n" \
-    "str " deallocReg ", [x18, #0x1478]\n"
-#define CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64(blockReg) \
-    "ldr x3, [" blockReg ", #8]\n" \
-    "ldr x4, [" blockReg "]\n" \
-    "ldr x5, [" blockReg ", #32]\n" \
-    "str x3, [x18, #0x8]\n" \
-    "str x4, [x18, #0x10]\n" \
-    "str x5, [x18, #0x1478]\n"
 #endif
 
-// POSIX 栈搬迁须向调用方暴露 clobber。Win64 的 RtlCaptureContext
-// 具有 returns_twice 语义，GCC 禁止强制内联，保持原有调用方式。
-#if defined(_WIN32)
 inline bool stackSwitchGrow() {
-#else
-__attribute__((always_inline)) inline bool stackSwitchGrow() {
-#endif
     StackThread* thread = &stackThread();
     void (*fn)(StackThread*) = runtime_stack_grow;
 #if defined(__x86_64__) && defined(_WIN32)
@@ -2057,22 +1964,8 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc");
     useLanguageStackBounds(*thread);
 #elif defined(__aarch64__)
-#if defined(_WIN32)
-    // TEB 边界在切到目标栈之后再写：提前写会让仍运行在语言栈上的代码
-    // 看到系统边界，UCRT/_chkstk 会按错误边界探测。
-    rememberOsStackBounds(*thread);
-    void* sysBase = thread->systemStackBase;
-    void* sysLimit = thread->systemStackLimit;
-    void* sysDealloc = thread->systemStackDealloc;
-#else
     useSystemStackBounds(*thread);
-#endif
     asm volatile(
-#if defined(_WIN32)
-        "ldr x3, %[sysBase]\n"
-        "ldr x4, %[sysLimit]\n"
-        "ldr x5, %[sysDealloc]\n"
-#endif
         "ldr x0, %[thread]\n"
         "ldr x1, %[fn]\n"
         "mov x2, sp\n"
@@ -2081,20 +1974,11 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         "ldr x2, [x0, #48]\n"
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
-#if defined(_WIN32)
-        CM_WIN_TEB_APPLY_SYS_ARM64("x3", "x4", "x5")
-#endif
         "stp x0, x30, [sp, #-16]!\n"
         "blr x1\n"
         "ldp x0, x30, [sp], #16\n"
         "ldr x2, [x0, #16]\n"
         "mov sp, x2\n"
-#if defined(_WIN32)
-        "ldr x6, [x0, %[stackOff]]\n"
-        "cbz x6, 9f\n"
-        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
-        "9:\n"
-#endif
         "ldr x2, [x0, #32]\n"
         "cmp x29, x2\n"
         "b.lo 1f\n"
@@ -2105,15 +1989,10 @@ __attribute__((always_inline)) inline bool stackSwitchGrow() {
         "add x29, x29, x2\n"
         "1:\n"
         :
-        : [thread] "m"(thread), [fn] "m"(fn), [stackOff] "i"(offsetof(StackThread, stack))
-#if defined(_WIN32)
-        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
-#endif
+        : [thread] "m"(thread), [fn] "m"(fn)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", CM_ARM64_PLATFORM_CLOBBER "x30",
-          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
+          "x24", "x25", "x26", "x27", "x28", "memory", "cc");
     useLanguageStackBounds(*thread);
 #else
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
@@ -2219,21 +2098,11 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
     useSystemStackBounds(*thread);
 #elif defined(__aarch64__)
     useLanguageStackBounds(*thread);
-#if defined(_WIN32)
-    void* sysBase = thread->systemStackBase;
-    void* sysLimit = thread->systemStackLimit;
-    void* sysDealloc = thread->systemStackDealloc;
-#endif
     asm volatile(
         "ldr x9, %[sp]\n"
         "ldr x10, %[fn]\n"
         "ldr x11, %[arg]\n"
         "ldr x12, %[thread]\n"
-#if defined(_WIN32)
-        "ldr x22, %[sysBase]\n"
-        "ldr x23, %[sysLimit]\n"
-        "ldr x24, %[sysDealloc]\n"
-#endif
         "stp x29, x30, [sp, #-16]!\n"
         "stp x19, x20, [sp, #-16]!\n"
         "stp x21, x22, [sp, #-16]!\n"
@@ -2243,19 +2112,9 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         "mov x19, sp\n"
         "str x19, [x12, #48]\n"
         "mov sp, x9\n"
-#if defined(_WIN32)
-        "bic sp, sp, #15\n"
-        "ldr x6, [x12, %[stackOff]]\n"
-        "cbz x6, 9f\n"
-        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
-        "9:\n"
-#endif
         "mov x0, x11\n"
         "blr x10\n"
         "mov sp, x19\n"
-#if defined(_WIN32)
-        CM_WIN_TEB_APPLY_SYS_ARM64("x22", "x23", "x24")
-#endif
         "ldp x27, x28, [sp], #16\n"
         "ldp x25, x26, [sp], #16\n"
         "ldp x23, x24, [sp], #16\n"
@@ -2263,15 +2122,9 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
         "ldp x19, x20, [sp], #16\n"
         "ldp x29, x30, [sp], #16\n"
         :
-        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread), [stackOff] "i"(offsetof(StackThread, stack))
-#if defined(_WIN32)
-        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
-#endif
+        : [sp] "m"(sp), [fn] "m"(fn), [arg] "m"(arg), [thread] "m"(thread)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", CM_ARM64_PLATFORM_CLOBBER "x30",
-          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", "memory", "cc");
     useSystemStackBounds(*thread);
 #else
     (void)sp; (void)fn; (void)arg;
@@ -2380,43 +2233,22 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
           "r12", "r13", "r14", "r15", "memory", "cc");
 #elif defined(__aarch64__)
-#if defined(_WIN32)
-    rememberOsStackBounds(*thread);
-    void* sysBase = thread->systemStackBase;
-    void* sysLimit = thread->systemStackLimit;
-    void* sysDealloc = thread->systemStackDealloc;
-#endif
-    // Windows ARM64 与 Win64 同样在切换到位后写 TEB：先系统栈、回到语言栈后再写语言边界。
     asm volatile(
         "ldr x19, %[thread]\n"
         "ldr x20, %[fn]\n"
-        "ldr x21, %[getter]\n"
         "ldr x0, %[arg]\n"
-#if defined(_WIN32)
-        "ldr x3, %[sysBase]\n"
-        "ldr x4, %[sysLimit]\n"
-        "ldr x5, %[sysDealloc]\n"
-#endif
         "mov x2, sp\n"
         "str x2, [x19, #56]\n"
         "str x29, [x19, #8]\n"
         "ldr x2, [x19, #48]\n"
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
-#if defined(_WIN32)
-        CM_WIN_TEB_APPLY_SYS_ARM64("x3", "x4", "x5")
-#endif
         "blr x20\n"
-        "blr x21\n"
+        "ldr x2, %[getter]\n"
+        "blr x2\n"
         "mov x19, x0\n"
         "ldr x2, [x19, #56]\n"
         "mov sp, x2\n"
-#if defined(_WIN32)
-        "ldr x6, [x19, %[stackOff]]\n"
-        "cbz x6, 9f\n"
-        CM_WIN_TEB_APPLY_LANG_FROM_STACK_ARM64("x6")
-        "9:\n"
-#endif
         "ldr x2, [x19, #32]\n"
         "cmp x29, x2\n"
         "b.lo 1f\n"
@@ -2427,15 +2259,9 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         "add x29, x29, x2\n"
         "1:\n"
         :
-        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter), [stackOff] "i"(offsetof(StackThread, stack))
-#if defined(_WIN32)
-        , [sysBase] "m"(sysBase), [sysLimit] "m"(sysLimit), [sysDealloc] "m"(sysDealloc)
-#endif
+        : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", CM_ARM64_PLATFORM_CLOBBER "x30",
-          "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "memory", "cc");
 #else
     thread->onLanguage = 1;
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
@@ -2544,39 +2370,6 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "popq %rbp\n\t"
         "ret\n\t");
 }
-#elif defined(__aarch64__) && defined(__linux__)
-// 使用文件级汇编，确保 GCC/Clang 都不会插入序言；弱符号允许多个翻译单元包含此头。
-void stackSwap(uintptr_t* save, uintptr_t dest) __asm__("cm_stack_swap_arm64");
-__asm__(".text\n"
-        ".balign 16\n"
-        ".weak cm_stack_swap_arm64\n"
-        ".type cm_stack_swap_arm64, %function\n"
-        "cm_stack_swap_arm64:\n"
-        "stp x29, x30, [sp, #-16]!\n\t"
-        "stp x27, x28, [sp, #-16]!\n\t"
-        "stp x25, x26, [sp, #-16]!\n\t"
-        "stp x23, x24, [sp, #-16]!\n\t"
-        "stp x21, x22, [sp, #-16]!\n\t"
-        "stp x19, x20, [sp, #-16]!\n\t"
-        "stp d15, d14, [sp, #-16]!\n\t"
-        "stp d13, d12, [sp, #-16]!\n\t"
-        "stp d11, d10, [sp, #-16]!\n\t"
-        "stp d9, d8, [sp, #-16]!\n\t"
-        "mov x2, sp\n\t"
-        "str x2, [x0]\n\t"
-        "mov sp, x1\n\t"
-        "ldp d9, d8, [sp], #16\n\t"
-        "ldp d11, d10, [sp], #16\n\t"
-        "ldp d13, d12, [sp], #16\n\t"
-        "ldp d15, d14, [sp], #16\n\t"
-        "ldp x19, x20, [sp], #16\n\t"
-        "ldp x21, x22, [sp], #16\n\t"
-        "ldp x23, x24, [sp], #16\n\t"
-        "ldp x25, x26, [sp], #16\n\t"
-        "ldp x27, x28, [sp], #16\n\t"
-        "ldp x29, x30, [sp], #16\n\t"
-        "ret\n\t"
-        ".size cm_stack_swap_arm64, .-cm_stack_swap_arm64\n");
 #elif defined(__aarch64__)
 __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
     __asm__ __volatile__(
@@ -2607,9 +2400,8 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
 }
 #endif
 
-// “确认信号”和“发起调度请求”是两件事。如果信号打断的 PC 不在安全点，
-// 只能用先让它继续执行、稍后重试的办法处理；重试时绝不能把尚未完成的
-// 调度请求给清掉。
+// Signal acknowledgement is separate from the scheduling request. An unsafe
+// interrupted PC must be retried without clearing the outstanding request.
 CM_OPAQUE_TLS inline std::atomic<bool>*& preemptSignalPending() {
     CM_TLS_FENCE();
     static thread_local std::atomic<bool>* pending = nullptr;
@@ -2617,81 +2409,7 @@ CM_OPAQUE_TLS inline std::atomic<bool>*& preemptSignalPending() {
 }
 using AsyncPreemptSite = CmAsyncPreemptSite;
 
-// 异步抢占：信号送达后把认证区间内的 PC 改写到跳板。Unix 走信号，Windows 走 SuspendThread。
-#if defined(__x86_64__) && (defined(__APPLE__) || defined(__linux__))
-#define CM_ASYNC_PREEMPT 1
-#else
-#define CM_ASYNC_PREEMPT 0
-#endif
-#if defined(_WIN32) && defined(__x86_64__) && !defined(CM_WIN_NO_ASYNC_PREEMPT)
-#define CM_ASYNC_PREEMPT_WIN 1
-#else
-#define CM_ASYNC_PREEMPT_WIN 0
-#endif
-
-// 认证区间表的有序二分：返回覆盖 pc 的表项，无覆盖返回 nullptr。
-inline const AsyncPreemptSite* findAsyncPreemptSite(const AsyncPreemptSite* sites, size_t count,
-                                                    uintptr_t pc) {
-    size_t low = 0, high = count;
-    while (low < high) {
-        const size_t mid = low + (high - low) / 2;
-        if (sites[mid].end <= pc) low = mid + 1;
-        else high = mid;
-    }
-    if (low == count || pc < sites[low].begin) return nullptr;
-    return &sites[low];
-}
-
-#if CM_ASYNC_PREEMPT_WIN
-// 监视线程冻结目标后观察到的全部门控。纯函数，测试直接构造视图验证拒绝路径。
-struct WinPreemptView {
-    uint64_t sliceGeneration;
-    uint64_t requestedGeneration;
-    bool inLanguage;
-    uintptr_t pc;
-    uintptr_t sp;
-    uintptr_t stackBase;   // 目标线程 TEB.StackBase（高地址）
-    uintptr_t stackLimit;  // 目标线程 TEB.StackLimit（低地址，语言栈即块 lo）
-};
-
-// 通过返回落地地址；0 表示拒绝（保留请求，下个 tick 重试）。
-// 栈余量语义与 Unix 处理器一致：sp >= lo + kStackGuard + 4KB 且 16 字节对齐。
-inline uintptr_t classifyWindowsPreempt(const AsyncPreemptSite* sites, size_t count,
-                                        const WinPreemptView& view) {
-    if (!view.inLanguage) return 0;
-    if (view.sliceGeneration == 0 || view.sliceGeneration != view.requestedGeneration) return 0;
-    const AsyncPreemptSite* site = findAsyncPreemptSite(sites, count, view.pc);
-    if (!site) return 0;
-    if (!view.stackLimit || view.stackBase <= view.stackLimit) return 0;
-    if (view.sp < view.stackLimit + kStackGuard + 4096) return 0;
-    if (view.sp >= view.stackBase) return 0;
-    if ((view.sp & 15) != 0) return 0;
-    return site->landing;
-}
-
-// 目标已挂起：读其 TEB 的公开 NT_TIB 边界。StackBase/StackLimit 由每次切栈同步维护，
-// 冻结窗口内稳定；无法查询（受保护进程等）时返回 false，本 tick 放弃。
-inline bool winThreadStackBounds(HANDLE thread, uintptr_t* base, uintptr_t* limit) {
-    struct WinThreadBasicInfo {
-        LONG ExitStatus;
-        void* TebBaseAddress;
-        CLIENT_ID ClientId;
-        ULONG_PTR AffinityMask;
-        LONG Priority;
-        LONG BasePriority;
-    } info{};
-    ULONG returned = 0;
-    if (NtQueryInformationThread(thread, ThreadBasicInformation, &info, sizeof(info), &returned) < 0)
-        return false;
-    auto* teb = static_cast<unsigned char*>(info.TebBaseAddress);
-    if (!teb) return false;
-    *base = *reinterpret_cast<const uintptr_t*>(teb + 0x8);
-    *limit = *reinterpret_cast<const uintptr_t*>(teb + 0x10);
-    return true;
-}
-#endif
-
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
 struct AsyncPreemptWorker {
     const AsyncPreemptSite* sites;
     size_t count;
@@ -2706,82 +2424,53 @@ CM_OPAQUE_TLS inline const AsyncPreemptWorker*& asyncPreemptWorker() {
     return worker;
 }
 
-// 从内核上下文读写被中断的 PC 与 SP。Darwin 的 mcontext 是一级指针，
-// Linux(glibc/musl) 的 gregs 是内嵌数组。
-inline uintptr_t asyncContextPc(void* context) {
-    auto* uc = static_cast<ucontext_t*>(context);
-#if defined(__APPLE__)
-    return static_cast<uintptr_t>(uc->uc_mcontext->__ss.__rip);
-#else
-    return static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
-#endif
-}
-inline uintptr_t asyncContextSp(void* context) {
-    auto* uc = static_cast<ucontext_t*>(context);
-#if defined(__APPLE__)
-    return static_cast<uintptr_t>(uc->uc_mcontext->__ss.__rsp);
-#else
-    return static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
-#endif
-}
-inline void setAsyncContextPc(void* context, uintptr_t pc) {
-    auto* uc = static_cast<ucontext_t*>(context);
-#if defined(__APPLE__)
-    uc->uc_mcontext->__ss.__rip = pc;
-#else
-    uc->uc_mcontext.gregs[REG_RIP] = pc;
-#endif
-}
-
 inline void redirectAsyncPreempt(void* context) {
     const auto* worker = asyncPreemptWorker();
     if (!context || !worker || !worker->inLanguage->load(std::memory_order_relaxed)) return;
     if (worker->generation->load(std::memory_order_relaxed) !=
         worker->request->load(std::memory_order_acquire)) return;
 
-    const uintptr_t pc = asyncContextPc(context);
-    const AsyncPreemptSite* site = findAsyncPreemptSite(worker->sites, worker->count, pc);
-    if (!site) return;
+    auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
+    size_t low = 0, high = worker->count;
+    while (low < high) {
+        const size_t mid = low + (high - low) / 2;
+        if (worker->sites[mid].end <= state.__rip) low = mid + 1;
+        else high = mid;
+    }
+    if (low == worker->count || state.__rip < worker->sites[low].begin) return;
 
-    const uintptr_t sp = asyncContextSp(context);
     const auto& thread = stackThread();
     if (!thread.onLanguage || thread.hostActive || !thread.stack || !thread.systemSp ||
-        sp > thread.stack->hi || sp < thread.stack->guard ||
-        sp - thread.stack->guard < 4096 ||
-        (sp & 15) != 0)
+        state.__rsp > thread.stack->hi || state.__rsp < thread.stack->guard ||
+        state.__rsp - thread.stack->guard < 4096 ||
+        (state.__rsp & 15) != 0)
         return;
-    setAsyncContextPc(context, site->landing);
+    state.__rip = worker->sites[low].landing;
 }
 #endif
 
-#if CM_ASYNC_PREEMPT
-// Darwin 的 TLS 要到第一次访问时才懒分配。SIGURG 发给整个进程时，
-// 非工作线程的宿主线程也可能收到信号，所以信号处理器要先查登记表、
-// 确认这是自己登记过的调度工作线程，之后才去读它的 TLS。
-// 同样的登记表在 Linux 上也把未登记的宿主线程挡在信号处理器之外。
+#if defined(__APPLE__) && defined(__x86_64__)
+// Darwin lazily allocates TLS on first access. A process-directed SIGURG
+// can reach a host thread, so identify registered workers before reading TLS.
 class PreemptSignalThreads {
     enum : size_t { capacity = 1024 };
-    static std::atomic<uintptr_t>* table() {
-        static std::atomic<uintptr_t> slots[capacity]{};
+    static std::atomic<pthread_t>* table() {
+        static std::atomic<pthread_t> slots[capacity]{};
         return slots;
     }
-    // pthread_t 在 Darwin/musl 是指针，在 glibc 是整数；统一按字宽保存。
-    static uintptr_t idOf(pthread_t thread) {
-        return reinterpret_cast<uintptr_t>(thread);
-    }
     static size_t first(pthread_t thread) {
-        const auto address = idOf(thread);
+        const auto address = reinterpret_cast<uintptr_t>(thread);
         return ((address >> 12) ^ (address >> 22)) % capacity;
     }
 public:
     struct Registration {
-        std::atomic<uintptr_t>* slot = nullptr;
+        std::atomic<pthread_t>* slot = nullptr;
         bool enable() {
             const auto thread = pthread_self();
             for (size_t i = 0; i < capacity; ++i) {
                 auto& candidate = table()[(first(thread) + i) % capacity];
-                uintptr_t empty = 0;
-                if (candidate.compare_exchange_strong(empty, idOf(thread), std::memory_order_release)) {
+                pthread_t empty = nullptr;
+                if (candidate.compare_exchange_strong(empty, thread, std::memory_order_release)) {
                     slot = &candidate;
                     return true;
                 }
@@ -2789,7 +2478,7 @@ public:
             return false;
         }
         ~Registration() {
-            if (slot) slot->store(0, std::memory_order_release);
+            if (slot) slot->store(nullptr, std::memory_order_release);
         }
         Registration() = default;
         Registration(const Registration&) = delete;
@@ -2800,7 +2489,7 @@ public:
         static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "signal dispatch requires lock-free pointers");
         const auto thread = pthread_self();
         for (size_t i = 0; i < capacity; ++i) {
-            if (table()[(first(thread) + i) % capacity].load(std::memory_order_acquire) == idOf(thread))
+            if (table()[(first(thread) + i) % capacity].load(std::memory_order_acquire) == thread)
                 return true;
         }
         return false;
@@ -2811,11 +2500,11 @@ public:
 #if !defined(_WIN32)
 inline void preemptSignal(int, siginfo_t*, void* context) {
     static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal acknowledgement must be lock-free");
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
     if (!PreemptSignalThreads::containsCurrentThread()) return;
 #endif
     if (std::atomic<bool>* pending = preemptSignalPending()) {
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
         redirectAsyncPreempt(context);
 #else
         (void)context;
@@ -2825,7 +2514,7 @@ inline void preemptSignal(int, siginfo_t*, void* context) {
 }
 #endif
 
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
 inline bool installPreemptSignal() {
     static const bool installed = [] {
         struct sigaction previous{};
@@ -2841,55 +2530,6 @@ inline bool installPreemptSignal() {
     return installed;
 }
 #endif
-
-// 临时诊断：CMINUS_NET_TRACE=1 时打印网络收割与挂起链路。
-inline bool netTraceEnabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("CMINUS_NET_TRACE");
-        return v && v[0] && v[0] != '0';
-    }();
-    return on;
-}
-
-// 临时诊断：CMINUS_NET_MILE=1 时把链路里程碑写入命名共享内存（无 I/O，不改变时序）。
-// 外部进程通过共享内存名 Local\cminus_net_mile 读取：前 64 字节 ushort 日志头
-// （LONG 计数在偏移 0），其后的槽位为 {code, pad, a, b, c}。
-struct NetMileEntry {
-    unsigned code;
-    unsigned pad;
-    uintptr_t a;
-    uintptr_t b;
-    uintptr_t c;
-};
-inline void netMile(unsigned code, uintptr_t a = 0, uintptr_t b = 0, uintptr_t c = 0) {
-#if defined(_WIN32)
-    static volatile LONG* counter = nullptr;
-    static NetMileEntry* entries = nullptr;
-    static const unsigned kCap = 8192;
-    struct Init {
-        volatile LONG*& counter;
-        NetMileEntry*& entries;
-        unsigned cap;
-        Init(volatile LONG*& c, NetMileEntry*& e, unsigned cap_) : counter(c), entries(e), cap(cap_) {
-            const char* v = std::getenv("CMINUS_NET_MILE");
-            if (!v || !v[0] || v[0] == '0') return;
-            size_t bytes = 64 + static_cast<size_t>(cap) * sizeof(NetMileEntry);
-            HANDLE h = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                            static_cast<DWORD>(bytes), "Local\\cminus_net_mile");
-            if (!h) return;
-            void* view = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
-            if (!view) return;
-            counter = static_cast<volatile LONG*>(view);
-            entries = reinterpret_cast<NetMileEntry*>(static_cast<char*>(view) + 64);
-        }
-    };
-    static Init init(counter, entries, kCap);
-    if (!counter) return;
-    LONG idx = ::InterlockedIncrement(counter);
-    if (idx >= 1 && static_cast<unsigned>(idx) <= kCap)
-        entries[idx - 1] = NetMileEntry{code, 0, a, b, c};
-#endif
-}
 
 // G/M/P 调度器。语言续体只在其 M 持有 P 时运行。
 // 本地运行队列、全局队列与半队列窃取共同分担工作。
@@ -3071,8 +2711,8 @@ public:
         if (!thread.scheduler) return;
         static_cast<Scheduler*>(thread.scheduler)->popFrame(frame);
     }
-    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
-    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
+    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits);
+    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits);
     static void unpublishFrameFast(StackFrame* frame);
     static void unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame);
     static ResumeStatus sleep(std::chrono::milliseconds delay) {
@@ -3226,9 +2866,7 @@ public:
     // 每个已发布的帧映射以及 map 本身都会被改写。只有被标记为指针、
     // 且其值位于旧栈范围内的字才会移动。
     // 保存的帧指针是已知的槽位。
-    // AAPCS64 间接传递较大的 StackMap；普通调用可能缓存旧栈参数区地址。
-    // 内联使搬迁桥接的 clobber 对调用方可见，避免复用旧参数区。
-    __attribute__((always_inline)) static inline bool growStack(size_t frameBytes, StackMap map = {}) {
+    static bool growStack(size_t frameBytes, StackMap map = {}) {
         StackThread& thread = stackThread();
         if (!thread.stack || !thread.systemSp || !thread.grow || !thread.onLanguage)
             return false;
@@ -3413,12 +3051,6 @@ private:
         std::atomic<bool> signalReady{false};
         std::atomic<bool> inLanguage{false};
         std::atomic<int64_t> sliceDeadlineNs{0};
-#if CM_ASYNC_PREEMPT_WIN
-        // DuplicateHandle(GetCurrentThread()) 得到的真句柄；pthread_t 在 MinGW 下不可用于系统调用。
-        std::atomic<void*> osThreadHandle{nullptr};
-        std::atomic<uint32_t> osThreadId{0};
-        std::atomic<bool> preemptInFlight{false}; // 防御性去重：monitor 单线程本不会重入
-#endif
     };
     mutable std::mutex mutex_;
     std::mutex liveMutex_;
@@ -3460,10 +3092,6 @@ private:
     size_t asyncSiteCount_ = 0;
     const bool cooperativePreemption_;
     std::atomic<bool> monitorStop_{false};
-    std::chrono::microseconds monitorInterval_{2000};
-#if defined(_WIN32)
-    std::atomic<bool> timerPeriodRaised_{false};
-#endif
     std::mutex hostMu_;
     HostBlock* hostFree_ = nullptr;
     std::vector<HostBlock*> hostAll_;
@@ -3552,11 +3180,6 @@ private:
         p->idle = false; return p;
     }
     bool queuedWork() { return hasWork(); }
-    void handoffNativeReturn(Machine* self) {
-        if (!self->p || !nativeReturnPending_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!nativeWaiters_.empty()) releaseP(self);
-    }
     void releaseP(Machine* self) {
         if (!self->p) return;
         Processor* released = self->p;
@@ -3566,9 +3189,9 @@ private:
         if (heap_) heap_->unbindBarrier();
         self->p = nullptr;
         if (!nativeWaiters_.empty()) {
-            // 接手的 M 正拿着 mutex_ 在 changed_ 上等着这个 P。
-            // 这里故意不把 P 放进空闲列表，防止别的 M 在原生调用者
-            // 恢复运行之前抢先把它拿走，导致交接落空。
+            // The recipient is waiting on changed_ under mutex_. Keeping
+            // this P out of the idle list prevents a searching M from
+            // taking the handoff before the native caller can run.
             auto* recipient = nativeWaiters_.front();
             nativeWaiters_.erase(nativeWaiters_.begin());
             recipient->p = released;
@@ -3689,11 +3312,6 @@ private:
             netpollWaiter_ = self;
             netpollDeadlineNs_.store(earliestNs, std::memory_order_seq_cst);
             sleepers_.fetch_add(1, std::memory_order_acq_rel);
-            netMile(1, static_cast<uintptr_t>(timeoutMs));
-            if (netTraceEnabled()) {
-                std::fprintf(stderr, "[net] park->netpoll timeoutMs=%d\n", timeoutMs);
-                std::fflush(stderr);
-            }
             lock.unlock();
             Task* batch[256];
             size_t count = 0;
@@ -3704,11 +3322,6 @@ private:
             sleepers_.fetch_sub(1, std::memory_order_acq_rel);
             netpollWaiter_ = nullptr;
             netpollDeadlineNs_.store(0, std::memory_order_relaxed);
-            netMile(2, count);
-            if (netTraceEnabled()) {
-                std::fprintf(stderr, "[net] park<-netpoll woken=%zu\n", count);
-                std::fflush(stderr);
-            }
             pumpTimers();
             pumpAllPollTimersLocked();
             for (size_t i = 0; i < count; ++i) {
@@ -3721,7 +3334,6 @@ private:
         self->notified = false;
         self->parked = true;
         sleepers_.fetch_add(1, std::memory_order_acq_rel);
-        netMile(10);
         // releaseP 可能已经把 self->p 置空。任何收件箱（包括该 P 的）
         // 仍须让该机器保持清醒。
         if (!self->pinned.empty() || readyWorkLocked() || shouldExit()) {
@@ -3964,9 +3576,8 @@ private:
             if (handle->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
                 if (auto* worker = here()) {
                     if (worker->p) {
-                        // 资源刚被释放，尽快把它交给正在等待的任务：
-                        // 当前线程有 P 就放进本地队列；
-                        // 来自外部的通知则仍然走全局队列。
+                        // Hand a released resource to its waiter promptly.
+                        // External notifications still use the global queue.
                         wakeLocal(worker, handle.get());
                         return;
                     }
@@ -4248,13 +3859,6 @@ private:
         void* batch[32];
         size_t count = 0;
         for (uint32_t i = 0; i < frame->nbits; ++i) {
-            if (frame->valuebit(i)) {
-                if (void* ref = frame->valueReference(i)) {
-                    batch[count++] = ref;
-                    if (count == 32) { heap_->shadeStackBatch(batch,count); count = 0; }
-                }
-                continue;
-            }
             if (!frame->ptrbit(i)) continue;
             uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
             if (addr % sizeof(uintptr_t)) continue;
@@ -4277,12 +3881,12 @@ private:
         StackThread& thread = stackThread();
         auto* task = static_cast<Task*>(thread.task);
         StackFrame* frame = nullptr;
-        if (task && map.nbits <= (map.values ? kInlineFrameBits / 2 : kInlineFrameBits) && task->inlineFrameTop < Task::kInlineFrameCap) {
+        if (task && map.nbits <= kInlineFrameBits && task->inlineFrameTop < Task::kInlineFrameCap) {
             frame = &task->inlineFrames[task->inlineFrameTop++];
             frame->fromInline = 1;
             frame->bits = frame->inlineBits;
         } else {
-            void* mem = std::malloc(sizeof(StackFrame) + nbytes * (map.values ? 2 : 1));
+            void* mem = std::malloc(sizeof(StackFrame) + nbytes);
             if (!mem) throw std::bad_alloc();
             frame = static_cast<StackFrame*>(mem);
             frame->fromInline = 0;
@@ -4292,8 +3896,6 @@ private:
         frame->nbits = map.nbits;
         frame->parent = nullptr;
         std::memcpy(frame->bits, map.bits, nbytes);
-        frame->fromInline = (frame->fromInline & 1) | (map.values ? 2 : 0);
-        if (map.values) std::memcpy(frame->valueBits(),map.values,nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         if (task) task->stackFrames.store(frame, std::memory_order_release);
@@ -4310,7 +3912,7 @@ private:
         auto* task = static_cast<Task*>(thread.task);
         if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
         if (heap_ && heap_->stackScanRequested()) shadeFrame(frame);
-        if (frame->fromInline & 1) {
+        if (frame->fromInline) {
             if (task) {
                 if (!thread.frames) task->inlineFrameTop = 0;
                 else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
@@ -4331,10 +3933,6 @@ private:
             if (!task) continue;
             for (StackFrame* frame = task->stackFrames.load(std::memory_order_acquire); frame; frame = frame->parent) {
                 for (uint32_t i = 0; i < frame->nbits; ++i) {
-                    if (frame->valuebit(i)) {
-                        if (void* ref = frame->valueReference(i)) visit(visitCtx,ref);
-                        continue;
-                    }
                     if (!frame->ptrbit(i)) continue;
                     uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
                     if (addr % sizeof(uintptr_t)) continue;
@@ -4358,8 +3956,8 @@ private:
     }
     static void armSlice(Machine* machine) {
         if (!machine || !machine->owner) return;
-        // 时间片按“实际流逝的时间”来算，而不是数监控线程醒了几次：
-        // 即使监控线程自己被延迟，计算密集的任务也不该因此多蹭到几个完整时间片。
+        // Measure elapsed time, not monitor wakeups: a delayed monitor must
+        // not grant a CPU-bound task several additional full time slices.
         machine->sliceDeadlineNs.store(steadyNs() + 10000000LL, std::memory_order_release);
         machine->sliceGeneration.fetch_add(1, std::memory_order_release);
     }
@@ -4431,9 +4029,6 @@ private:
         StackThread& entered = stackThread();
         auto* task = static_cast<Task*>(entered.task);
         auto* machine = static_cast<Machine*>(entered.machine);
-        auto* scheduler = static_cast<Scheduler*>(entered.scheduler);
-        ExecutionGate* leaseGate = scheduler ? &scheduler->executionGate() : nullptr;
-        if (leaseGate) leaseGate->lock_shared();
         entered.onLanguage = 1;
         entered.hostActive = 0;
         if (machine) {
@@ -4443,9 +4038,8 @@ private:
         useLanguageStackBounds(entered);
         bool entryFailed = false;
         if (task) {
-            // 生成代码会在每个栈帧进入时自行检查空间是否够用；
-            // 原生调用者则通过 langBytes 明确报出自己需要的帧空间。
-            // 两条路径都不会额外预留栈展开（unwind）用的空间。
+            // Generated code checks each frame. Native callers explicitly
+            // request their frame capacity; neither path reserves unwind room.
             size_t reserve = task->langBytes;
             if (!reserve || ensureLanguage(reserve)) {
                 if (task->langFn) task->langFn(task->langArg);
@@ -4455,14 +4049,12 @@ private:
         StackThread& thread = stackThread();
         task = static_cast<Task*>(thread.task);
         machine = static_cast<Machine*>(thread.machine);
-        // 栈增长后，语言栈上不能再留下任何还被引用的局部 Action，
-        // 因为栈可能被整体搬走。收尾统一通过堆上稳定的 task 对象完成，
-        // g0 会从它身上读结果。
+        // No addressable local Action may survive (or be hoisted across) growth.
+        // Finish through the stable task object; g0 consumes its fields.
         if (task) task->parkedAction.kind = entryFailed ? Action::Failed : Action::Done;
         thread.yieldKind = 2;
         thread.onLanguage = 0;
         if (machine) machine->inLanguage.store(false, std::memory_order_release);
-        if (leaseGate) leaseGate->unlock_shared();
 #if defined(__x86_64__) || defined(__aarch64__)
         useOsStackBounds(thread);
         if (machine) stackSwap(&task->hostSp, machine->g0Sp);
@@ -4575,13 +4167,6 @@ public:
         pd->reset(this, fd, ev, oneshot);
         if (poller_.events) {
             int err = poller_.events->add(fd, ev, pd);
-            netMile(7, static_cast<uintptr_t>(fd), static_cast<uintptr_t>(ev), static_cast<uintptr_t>(err));
-            if (netTraceEnabled()) {
-                std::fprintf(stderr, "[net] openPoll fd=%d ev=%04x oneshot=%d err=%d pd=%p\n",
-                             fd, static_cast<unsigned>(ev), oneshot ? 1 : 0, err,
-                             static_cast<void*>(pd));
-                std::fflush(stderr);
-            }
             if (err != 0) {
                 if (errOut) *errOut = err;
                 pd->closing.store(true, std::memory_order_release);
@@ -4838,20 +4423,6 @@ private:
         PollEvent events[128];
         size_t evCap = std::min<size_t>(128, outCap / 2 > 0 ? outCap / 2 : 1);
         int n = poller_.events->poll(timeoutMs, events, evCap);
-        netMile(9, static_cast<uintptr_t>(n), static_cast<uintptr_t>(timeoutMs),
-                n > 0 ? ((static_cast<uintptr_t>(static_cast<unsigned>(events[0].revents)) << 16) |
-                         (reinterpret_cast<uintptr_t>(events[0].token) & 0xffff))
-                      : 0);
-        if (netTraceEnabled()) {
-            std::fprintf(stderr, "[net] harvest timeout=%d n=%d\n", timeoutMs, n);
-            for (int i = 0; i < n; ++i)
-                std::fprintf(stderr, "[net]   ev pd=%p rev=%04x events=%04x rg=%zx wg=%zx\n",
-                             events[i].token, static_cast<unsigned>(events[i].revents),
-                             static_cast<unsigned>(static_cast<PollDesc*>(events[i].token)->events),
-                             static_cast<size_t>(static_cast<PollDesc*>(events[i].token)->rg.load()),
-                             static_cast<size_t>(static_cast<PollDesc*>(events[i].token)->wg.load()));
-            std::fflush(stderr);
-        }
         size_t woken = 0;
         for (int i = 0; i < n; ++i) {
             auto* pd = static_cast<PollDesc*>(events[i].token);
@@ -4864,8 +4435,8 @@ private:
             Task* wTask = nullptr;
             if (rReady) rTask = netpollUnblock(pd, pd->rg, pd->rGen, failed, true, true);
             if (wReady) wTask = netpollUnblock(pd, pd->wg, pd->wGen, failed, true, true);
-            if (rTask && woken < outCap) { netMile(8, 1, reinterpret_cast<uintptr_t>(pd) & 0xfffff); out[woken++] = rTask; }
-            if (wTask && wTask != rTask && woken < outCap) { netMile(8, 2, reinterpret_cast<uintptr_t>(pd) & 0xfffff); out[woken++] = wTask; }
+            if (rTask && woken < outCap) out[woken++] = rTask;
+            if (wTask && wTask != rTask && woken < outCap) out[woken++] = wTask;
         }
         // 双代隔离回收：上一轮隔离的 PollDesc 已确认不再出现在任何进行中的内核收割批次中，归还空闲池。
         PollDesc* freshRetired = pollRetire_.exchange(nullptr, std::memory_order_acq_rel);
@@ -4902,57 +4473,9 @@ private:
         return first;
     }
 
-#if CM_ASYNC_PREEMPT_WIN
-    // SuspendThread 传输：挂起目标 M，确认它停在可安全重定向的位置后把 Rip 改写到认证区段的落地垫。
-    // 目标随后经落地垫进入 suspendQuiet(Preempted) 重新入队，寄存器与 SP 均不变。
-    // 校验全部基于挂起后的真实上下文（TEB 栈界 + 公开 NT_TIB 偏移），
-    // 语言栈与系统栈区域不相交，错挂了的陈旧视图最多导致误拒，不会误改。
-    void winPreemptMachine(Machine& machine) {
-        HANDLE handle = static_cast<HANDLE>(machine.osThreadHandle.load(std::memory_order_acquire));
-        if (!handle || !asyncSiteCount_) return;
-        if (machine.preemptInFlight.exchange(true, std::memory_order_acq_rel)) return;
-        struct ReleaseFlag {
-            std::atomic<bool>& flag;
-            ~ReleaseFlag() { flag.store(false, std::memory_order_release); }
-        } releaseFlag{machine.preemptInFlight};
-
-        // 若其他挂起者（如调试器）持有线程，previous 会非零；GetThreadContext 仍返回挂起态上下文，
-        // 本轮重定向会推迟到对方恢复后由落地垫处理，与本协议一致。
-        if (::SuspendThread(handle) == static_cast<DWORD>(-1)) return;
-        struct ResumeOnce {
-            HANDLE handle;
-            ~ResumeOnce() { ::ResumeThread(handle); }
-        } resumeOnce{handle};
-
-        CONTEXT context{};
-        context.ContextFlags = CONTEXT_CONTROL | CONTEXT_EXCEPTION_REQUEST;
-        if (!::GetThreadContext(handle, &context)) return;
-        // 内核异常分发进行中的上下文不可改写：异常状态必须可见且没有活动的异常或服务调用。
-        if (!(context.ContextFlags & CONTEXT_EXCEPTION_REPORTING)) return;
-        if (context.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE)) return;
-
-        uintptr_t stackBase = 0, stackLimit = 0;
-        if (!winThreadStackBounds(handle, &stackBase, &stackLimit)) return;
-
-        const WinPreemptView view{
-            machine.sliceGeneration.load(std::memory_order_acquire),
-            machine.requestedGeneration.load(std::memory_order_acquire),
-            machine.inLanguage.load(std::memory_order_acquire),
-            static_cast<uintptr_t>(context.Rip),
-            static_cast<uintptr_t>(context.Rsp),
-            stackBase,
-            stackLimit};
-        const uintptr_t landing = classifyWindowsPreempt(asyncSites_, asyncSiteCount_, view);
-        if (!landing) return;
-        context.Rip = static_cast<DWORD64>(landing);
-        context.ContextFlags = CONTEXT_CONTROL;
-        ::SetThreadContext(handle, &context);
-    }
-#endif
-
     void monitorLoop() {
         while (!monitorStop_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(monitorInterval_);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
             if (monitorStop_.load(std::memory_order_acquire)) break;
             const int64_t now = nowSteadyNs();
             std::lock_guard<std::mutex> lock(mutex_);
@@ -4961,13 +4484,10 @@ private:
                 const auto generation = machine.sliceGeneration.load(std::memory_order_acquire);
                 const int64_t deadline = machine.sliceDeadlineNs.load(std::memory_order_acquire);
                 if (!deadline || now < deadline) continue;
-                // 监控线程采样时，工作线程可能已经开始了新的时间片。
-                // 把采样到的代号（generation）一起发布出去：工作线程发现
-                // 请求的代号和自己当前的对不上，就知道这是过期请求，不会因此让出时间片。
+                // A worker can start a new slice while the monitor is sampling.
+                // Publish the sampled generation so a stale request cannot yield it.
                 machine.requestedGeneration.store(generation, std::memory_order_release);
-#if CM_ASYNC_PREEMPT_WIN
-                winPreemptMachine(machine);
-#elif !defined(_WIN32)
+#if !defined(_WIN32)
                 if (machine.signalReady.load(std::memory_order_acquire) && machine.thread.joinable() &&
                     !machine.signalPending.exchange(true, std::memory_order_acq_rel)) {
                     int error = pthread_kill(static_cast<pthread_t>(machine.thread.native_handle()), SIGURG);
@@ -5056,16 +4576,6 @@ private:
             if (deadlineNs < netpollDeadlineNs_.load(std::memory_order_acquire) && poller_.events)
                 poller_.events->breakWait();
         }
-        netMile(3, reinterpret_cast<uintptr_t>(task) & 0xfffff, reinterpret_cast<uintptr_t>(pd) & 0xfffff,
-                (static_cast<uintptr_t>(rArmed ? 1 : 0) << 8) | (static_cast<uintptr_t>(wArmed ? 1 : 0) << 16) |
-                    static_cast<uintptr_t>(ev));
-        if (netTraceEnabled()) {
-            std::fprintf(stderr, "[net] arm task=%p pd=%p ev=%04x rArmed=%d wArmed=%d deadlineNs=%lld\n",
-                         static_cast<void*>(task), static_cast<void*>(pd),
-                         static_cast<unsigned>(ev), rArmed ? 1 : 0, wArmed ? 1 : 0,
-                         static_cast<long long>(deadlineNs));
-            std::fflush(stderr);
-        }
     }
 
     void suspendPoll(Machine* self, Task* task, const Action& action) {
@@ -5118,13 +4628,6 @@ private:
     }
     // 从 g0 切到语言栈。resume 为真时回到挂起的语言帧，否则从栈顶进入生成代码。
     void driveLanguage(Machine* self, Task* task, bool resume, Action& action, std::exception_ptr& error, bool& yielded) {
-#if defined(_WIN32)
-        // A suspended language stack retains the Windows host/TEB context.
-        // Bind only when entering that stack. Pinning plain continuations (in
-        // particular FIFO stackful admission requests) can strand the head on
-        // a machine without a P while other machines keep retrying its tail.
-        task->boundMachine.store(self, std::memory_order_release);
-#endif
         if (!task->stack) task->stack = takeStack(self);
         bindStack(self, task);
         armSlice(self);
@@ -5177,6 +4680,16 @@ private:
     }
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+#if defined(_WIN32)
+        // Win64：钉在首次执行的 M，避免多 M 迁移弄乱宿主栈/TEB。
+        if (!owner) {
+            void* expected = nullptr;
+            if (task->boundMachine.compare_exchange_strong(expected, self, std::memory_order_acq_rel))
+                owner = self;
+            else
+                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+        }
+#endif
         if (owner && owner != self) {
             std::lock_guard<std::mutex> lock(mutex_);
             owner->pinned.push_back(task);owner->pinnedCount.fetch_add(1,std::memory_order_release);
@@ -5258,9 +4771,6 @@ private:
                 changed_.wait(lock);
             }
         }
-        // 任务边界：原生调用返回时直接移交当前 P，后续就绪任务不能继续
-        // 占用它并让等待 leaveNative 的 M 一直拿不到执行资格。
-        handoffNativeReturn(self);
         if (!error && !task->cancelledNow() && action.kind == Action::Await &&
             (!action.dependency || action.dependency->owner != this || action.dependency.get() == task))
             error = std::make_exception_ptr(std::invalid_argument("invalid await dependency"));
@@ -5271,8 +4781,8 @@ private:
         else if (action.kind == Action::Poll) suspendPoll(self, task, action);
         else if (action.kind == Action::Park) suspendPark(task, std::move(action.registerWake));
         else if (action.kind == Action::Preempted) {
-            // 被抢占的任务直接排到全局队列末尾。这样工作线程在再次取到它之前，
-            // 会先看看定时器等其它任务来源，不会马上又跑回同一个任务。
+            // Let the worker inspect timers and other sources before it
+            // pulls this task again. A preempted G goes to the global tail.
             std::lock_guard<std::mutex> lock(mutex_);
             enqueueGlobal(task);
         } else requeueReady(self, task);
@@ -5319,44 +4829,12 @@ private:
 #endif
     void run(Machine* self) {
 #if defined(_WIN32)
-        // DeallocationStack 是 TEB 的未文档化偏移（0x1478），切栈与 chkstk 依赖它。
-        // 若系统改变了布局，继续运行会写坏 TEB 并让异常分发崩溃在更远处；
-        // 启动时用公开 API 交叉验证，不符立即终止并给出明确原因。
-        {
-            void* base = nullptr;
-            void* limit = nullptr;
-            void* dealloc = nullptr;
-            platform::tibStackBounds(&base, &limit, &dealloc);
-            MEMORY_BASIC_INFORMATION info{};
-            if (!dealloc || !limit || ::VirtualQuery(limit, &info, sizeof(info)) == 0 ||
-                info.AllocationBase != dealloc) {
-                std::fprintf(stderr,
-                             "运行时启动失败: TEB 布局校验未通过（DeallocationStack@0x%lx 与栈分配基址不一致）。\n"
-                             "  原因: 当前系统/模拟层与已知的 Win10/11 x64 TEB 布局不符，切换语言栈会破坏异常分发。\n"
-                             "  处理: 在受支持的 Windows 10/11 x64 上运行。\n",
-                             static_cast<unsigned long>(platform::kTebDeallocationStack));
-                std::abort();
-            }
-        }
         prepareSystemStack();
 #endif
         tls() = self;
-#if CM_ASYNC_PREEMPT_WIN
-        // MinGW 的 pthread_t 不是 HANDLE：用 DuplicateHandle 拿到可供 SuspendThread 使用的真句柄。
-        {
-            HANDLE process = ::GetCurrentProcess();
-            HANDLE dup = nullptr;
-            if (::DuplicateHandle(process, ::GetCurrentThread(), process, &dup,
-                                  THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
-                                      THREAD_QUERY_INFORMATION,
-                                  FALSE, 0))
-                self->osThreadHandle.store(dup, std::memory_order_release);
-            self->osThreadId.store(::GetCurrentThreadId(), std::memory_order_release);
-        }
-#endif
 #if !defined(_WIN32)
         AltSignalStack altSignalStack(signalInstalled_);
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
         PreemptSignalThreads::Registration signalRegistration;
         const AsyncPreemptWorker asyncWorker{
             asyncSites_, asyncSiteCount_, &self->sliceGeneration, &self->requestedGeneration,
@@ -5368,7 +4846,7 @@ private:
             pthread_sigmask(SIG_SETMASK, nullptr, &inheritedMask) == 0 &&
             sigismember(&inheritedMask, SIGURG) == 0) {
             preemptSignalPending() = &self->signalPending;
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
             if (signalRegistration.enable())
                 self->signalReady.store(true, std::memory_order_release);
 #endif
@@ -5377,7 +4855,10 @@ private:
         // 离开循环时解除本线程的 P 绑定，使之后的存储无法记录到 P 缓冲区。
         struct Unbind { Scheduler* owner; ~Unbind() { if (owner->heap_) owner->heap_->unbindBarrier(); } } unbind{this};
         for (;;) {
-            handoffNativeReturn(self);
+            if (self->p && nativeReturnPending_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!nativeWaiters_.empty()) releaseP(self);
+            }
             if (!self->p) {
                 std::unique_lock<std::mutex> lock(mutex_);
                 self->p = acquireP();
@@ -5460,7 +4941,7 @@ private:
         tls() = nullptr;
         self->signalReady.store(false, std::memory_order_release);
         preemptSignalPending() = nullptr;
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
         asyncPreemptWorker() = nullptr;
 #endif
     }
@@ -5476,20 +4957,9 @@ public:
         processors_.resize(n);
         maxM_ = std::max(n * 2, n + 4);
         nativeWaiters_.reserve(maxM_);
-        if (const char* intervalUs = std::getenv("CM_PREEMPT_INTERVAL_US")) {
-            long long us = std::strtoll(intervalUs, nullptr, 10);
-            if (us < 200) us = 200;
-            if (us > 100000) us = 100000;
-            monitorInterval_ = std::chrono::microseconds(us);
-        }
         try {
-#if defined(_WIN32)
-            // 默认计时器精度是 15.6ms，Sleep/poll 的亚毫秒等待和 slice 判定都会被拖慢。
-            if (::timeBeginPeriod(1) == TIMERR_NOERROR)
-                timerPeriodRaised_.store(true, std::memory_order_release);
-#endif
             poller_.events.reset(new EventPoller());
-#if CM_ASYNC_PREEMPT
+#if defined(__APPLE__) && defined(__x86_64__)
             if (asyncSiteCount_) signalInstalled_ = installPreemptSignal();
 #endif
             for (size_t i = 0; i < n; ++i) {
@@ -5761,35 +5231,55 @@ public:
             sealed_.store(true, std::memory_order_release);
             notifyWaiters();
         }
-        // Queued 任务已经由队列或正在取任务的工作线程持有，不能再次入队。
-        // 保留快照的强引用直到所有执行者离开 execute，避免队列中的裸指针提前失效。
-        // Running 的析构在 busy_ 归零时持有 mutex_ 通知，因此谓词检查与等待
-        // 不会丢失最后一次完成通知，也不会靠忙循环争抢工作线程需要的锁。
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            changed_.wait(lock, [&] {
-                if (busy_.load(std::memory_order_acquire) != 0) return false;
-                for (const auto& task : alive) {
-                    if (task->state.load(std::memory_order_acquire) != Task::Completed) return false;
+        // 工作线程会一直运行，直到所有存活任务完成。取消期间离开队列的任务
+        // 会被重新发布；第二个副本会在运行状态竞争中失败，
+        // 因此不会重复清理。
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                while (busy_.load(std::memory_order_acquire) != 0) changed_.wait(lock);
+            }
+            alive.clear();
+            { std::lock_guard<std::mutex> live(liveMutex_); drainRetired(); alive = live_; }
+            std::vector<Handle> pending;
+            for (auto& task : alive) {
+                if (!task) continue;
+                task->cancelled.store(true, std::memory_order_seq_cst);
+                if (task->state.load(std::memory_order_acquire) != Task::Completed) pending.push_back(task);
+            }
+            if (pending.empty()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (busy_.load(std::memory_order_acquire) != 0) continue;
+                release_.store(true, std::memory_order_release);
+                notifyWaiters();
+                break;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& task : pending) {
+                    unsigned state = task->state.load(std::memory_order_seq_cst);
+                    if (state == Task::Completed || state == Task::Running) continue;
+                    if (state == Task::Waiting) {
+                        for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
+                            timers_.erase(it); break;
+                        }
+                        detachTaskPoll(task.get());
+                        unsigned waiting = Task::Waiting;
+                        if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
+                            global_.push_back(task.get());
+                            globalSize_.fetch_add(1, std::memory_order_release);
+                        }
+                    } else if (state == Task::Queued) {
+                        global_.push_back(task.get());
+                        globalSize_.fetch_add(1, std::memory_order_release);
+                    }
                 }
-                return true;
-            });
-            release_.store(true, std::memory_order_release);
-            notifyWaiters();
+                notifyWaiters();
+            }
         }
         monitorStop_.store(true, std::memory_order_release);
         if (monitor_.joinable()) monitor_.join();
         for (auto& worker : machines_) if (worker.thread.joinable()) worker.thread.join();
-#if CM_ASYNC_PREEMPT_WIN
-        // 监视线程已停止且工作线程已回收，此后不会再有 SuspendThread 使用这些句柄。
-        for (auto& worker : machines_) {
-            HANDLE handle = static_cast<HANDLE>(worker.osThreadHandle.exchange(nullptr, std::memory_order_acq_rel));
-            if (handle) ::CloseHandle(handle);
-        }
-#endif
-#if defined(_WIN32)
-        if (timerPeriodRaised_.exchange(false, std::memory_order_acq_rel)) ::timeEndPeriod(1);
-#endif
     }
 };
 
@@ -5821,18 +5311,18 @@ inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
     Action action{Action::Park}; action.registerWake = std::forward<RegisterFn>(reg);
     return suspendQuiet(std::move(action));
 }
-__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
+__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     StackFrame* frame = nullptr;
-    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits, values}); });
+    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits}); });
     return frame;
 }
-inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
+inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     if (!nbits || !bits) return nullptr;
     StackThread& thread = stackThread();
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return nullptr;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && nbits <= (values ? kInlineFrameBits / 2 : kInlineFrameBits) &&
+    if (thread.onLanguage && task && nbits <= kInlineFrameBits &&
         task->inlineFrameTop < Task::kInlineFrameCap &&
         (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
         StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
@@ -5842,14 +5332,12 @@ inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, c
         frame->bits = frame->inlineBits;
         size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
         std::memcpy(frame->inlineBits, bits, nbytes);
-        frame->fromInline |= values ? 2 : 0;
-        if (values) std::memcpy(frame->valueBits(),values,nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         task->stackFrames.store(frame, std::memory_order_release);
         return frame;
     }
-    return publishFrameSlow(scheduler, base, nbits, bits, values);
+    return publishFrameSlow(scheduler, base, nbits, bits);
 }
 __attribute__((noinline)) inline void Scheduler::unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame) {
     systemCall([&] { scheduler->popFrame(frame); });
@@ -5860,7 +5348,7 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && (frame->fromInline & 1) &&
+    if (thread.onLanguage && task && frame->fromInline &&
         thread.frames == frame &&
         (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
         thread.frames = frame->parent;

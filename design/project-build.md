@@ -75,14 +75,14 @@
 
 | 选项 | 说明 |
 | --- | --- |
-| `--type=cli\|obj` | 构建类型，默认 `cli` |
+| `--type=obj\|static\|shared\|cli\|app` | 产物类型，默认 `cli`；组合规则见 [构建目标设计](build-targets.md) |
 | `--check` | 只做前端检查，不生成产物 |
 | `-o 路径` | 输出路径，相对项目根 |
-| `--platform=windows\|linux\|macos` | 目标系统，默认宿主 |
-| `--arch=x86_64\|arm64` | 目标架构，默认宿主 |
+| `--platform=macos\|linux\|windows\|android\|ios\|ios-simulator\|web` | 运行平台，默认宿主 |
+| `--arch=x86_64\|arm64` | 原生架构；宿主构建默认宿主架构，跨平台原生目标显式指定，Web 省略 |
 | `--link=文件` | 额外的目标文件或静态库，可重复，相对项目根 |
 
-预留选项在加载配置时报“尚未实现”：`--platform=android|ios|ipados`、`--arch=riscv64`、`--type=desktop|app|web`。
+平台、架构、产物类型及 Web 后端的规则以 [构建目标设计](build-targets.md) 为准。`desktop` 归入 `app`，`web` 归入平台；`ipados` 不单列编译平台。`riscv64` 不在本轮架构范围内。
 
 约束：
 

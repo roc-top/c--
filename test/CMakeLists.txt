@@ -419,13 +419,6 @@ target_compile_definitions(c-- PRIVATE CMINUS_STD_DIR="${CMINUS_ROOT}/std")
 
 enable_testing()
 
-add_executable(var_value_test "${CMINUS_ROOT}/test/var_value_test.cpp")
-add_test(NAME var_value_encoding COMMAND var_value_test)
-set_tests_properties(var_value_encoding PROPERTIES LABELS "runtime")
-add_executable(var_gc_test "${CMINUS_ROOT}/test/var_gc_test.cpp")
-add_test(NAME var_gc_publication COMMAND var_gc_test)
-set_tests_properties(var_gc_publication PROPERTIES LABELS "runtime")
-
 # AArch64 编码器与 clang 汇编器逐字对照(期望值见 arm64_asm_ref.s)。
 add_executable(arm64_asm_test "${CMINUS_ROOT}/test/arm64_asm_test.cpp" "${CMINUS_ROOT}/src/backend/arm64/Asm.cpp")
 add_test(NAME arm64_asm COMMAND arm64_asm_test)
@@ -485,7 +478,7 @@ function(cminus_add_e2e_test e2e_file)
             -P "${CMINUS_ROOT}/test/CMakeLists.txt")
         set_tests_properties(${_test} PROPERTIES TIMEOUT 60 LABELS "e2e")
         if(_variant STREQUAL "single")
-            set_tests_properties(${_test} PROPERTIES ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_GC_GROWTH=0")
+            set_tests_properties(${_test} PROPERTIES ENVIRONMENT "CMINUS_PROCS=1;CMINUS_GC_GROWTH=0")
         endif()
     endforeach()
 endfunction()
@@ -494,7 +487,7 @@ file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/objfmt")
 foreach(_target linux-x64 windows-x64 macos-x64 linux-arm64 windows-arm64 macos-arm64)
     cminus_target_flags(_tflags ${_target})
     string(REPLACE ";" " " _tflags_str "${_tflags}")
-    foreach(_prog array_literals atomic_var var var_compact switch gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
+    foreach(_prog gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
         set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-${_target}.o)
         add_test(NAME objfmt_${_prog}_${_target} COMMAND ${CMAKE_COMMAND}
             -DCMINUS_RUN_ONE=1
@@ -537,10 +530,6 @@ set(_cli_cases
     "cfg_args_reserved|build|尚未实现|test/project_bad/args_reserved"
     "cfg_args_output_value|build|中有非选项的词: other.c--|test/project_bad/args_output_value"
     "cfg_type_desktop|build|--type=desktop 尚未实现|test/project_bad/type_desktop")
-if(WIN32)
-    # build 子命令未在 Windows 实现；依赖它的用例注册了也只会失败。
-    list(FILTER _cli_cases EXCLUDE REGEX "^(cli_build_|cfg_)")
-endif()
 foreach(_case IN LISTS _cli_cases)
     string(REPLACE "|" ";" _parts "${_case}")
     list(GET _parts 0 _name)
@@ -573,7 +562,7 @@ if(CMINUS_UNICORN_PYTHON)
     execute_process(COMMAND "${CMINUS_UNICORN_PYTHON}" -c "import unicorn"
                     RESULT_VARIABLE _uc_rc OUTPUT_QUIET ERROR_QUIET)
     if(_uc_rc EQUAL 0)
-        foreach(_prog array_literals atomic_var var var_compact switch arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
+        foreach(_prog arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
             set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-emu-arm64.o)
             add_test(NAME arm64emu_${_prog} COMMAND ${CMAKE_COMMAND}
                 -DCMINUS_RUN_ONE=1
@@ -601,9 +590,6 @@ endforeach()
 # 项目根是最近一层含 config.json 的祖先目录：入口在 app/ 下，仍能 import 项目根下的 lib.util。
 cminus_add_e2e_test("${CMINUS_ROOT}/test/project_root/app/project_root.c--")
 
-# Windows 上 build 子命令尚未实现（src/build/Project.cpp），syslink 测试依赖
-# sh 假链接器与冒号分隔 PATH；这三项仅 POSIX 注册。
-if(NOT WIN32)
 # c-- build：依赖包快照、cminus.lock、对象缓存与 check 目标。
 add_test(NAME build_project COMMAND ${CMAKE_COMMAND}
     -DCMINUS_RUN_BUILD=1
@@ -632,7 +618,6 @@ add_test(NAME link_system_driver COMMAND ${CMAKE_COMMAND}
     -DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/link_system
     -P "${CMINUS_ROOT}/test/CMakeLists.txt")
 set_tests_properties(link_system_driver PROPERTIES TIMEOUT 120 LABELS "build")
-endif()
 
 file(WRITE "${CMAKE_BINARY_DIR}/run_tests.in" [=[
 #!/bin/sh
@@ -651,7 +636,7 @@ file(CHMOD "${CMAKE_BINARY_DIR}/run_tests.sh"
 
 add_custom_target(check
     COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --test-dir "${CMAKE_BINARY_DIR}"
-    DEPENDS c-- var_value_test var_gc_test
+    DEPENDS c--
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     COMMENT "运行 C-- 前端测试"
     VERBATIM
@@ -664,7 +649,6 @@ message(STATUS "  运行测试:   cmake --build ${CMAKE_BINARY_DIR} --target che
 message(STATUS "              或 ${CMAKE_BINARY_DIR}/run_tests.sh")
 
 find_package(Threads REQUIRED)
-target_link_libraries(var_gc_test PRIVATE Threads::Threads)
 add_executable(runtime_test "${CMINUS_ROOT}/test/runtime_test.cpp")
 target_link_libraries(runtime_test PRIVATE Threads::Threads)
 add_test(NAME runtime COMMAND runtime_test)
@@ -682,7 +666,7 @@ target_link_libraries(runtime_cases PRIVATE Threads::Threads)
 add_dependencies(check runtime_cases)
 foreach(_case gc_graph gc_barrier gc_buffer gc_zero timer await_race
         cancel_cleanup foreign_handle cross_scheduler shutdown group_failure
-        cleanup_errors atomic_fairness stackful_nested await_cancel_boundary heap_detach invalid_await blocking_handoff native_return_under_load native_return_continuous_ready compute_checkpoint language_slice_fairness atomic_watch_boundary language_parallel stackful_capacity_queue)
+        cleanup_errors atomic_fairness stackful_nested await_cancel_boundary heap_detach invalid_await blocking_handoff native_return_under_load compute_checkpoint language_slice_fairness atomic_watch_boundary language_parallel stackful_capacity_queue)
     add_test(NAME runtime_${_case} COMMAND runtime_cases ${_case})
     set_tests_properties(runtime_${_case} PROPERTIES TIMEOUT 5 LABELS runtime)
 endforeach()
@@ -698,21 +682,21 @@ target_link_libraries(stack_large_regression PRIVATE Threads::Threads)
 target_compile_options(stack_large_regression PRIVATE -O2 -fno-omit-frame-pointer)
 # 栈搬迁会改写保存的 rbp（帧指针链），与 cminus_rt 一致，测试目标也必须保留帧指针；
 # 否则 gcc -O2 会把 rbp 当作通用寄存器，搬迁时其中的普通栈地址被错误地再次平移。
-foreach(_target runtime_test runtime_cases runtime_bench var_gc_test)
+foreach(_target runtime_test runtime_cases runtime_bench)
     target_compile_options(${_target} PRIVATE -fno-omit-frame-pointer)
 endforeach()
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
+    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
         target_compile_options(${_target} PRIVATE -fno-stack-check)
     endforeach()
 endif()
 if(WIN32)
-    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
-        target_link_libraries(${_target} PRIVATE ws2_32 winmm ntdll)
+    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
+        target_link_libraries(${_target} PRIVATE ws2_32)
         target_sources(${_target} PRIVATE "${CMINUS_ROOT}/src/runtime/chkstk_win.cpp")
     endforeach()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
+        foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
             target_compile_options(${_target} PRIVATE -fno-stack-check -fno-stack-protector)
         endforeach()
     endif()
@@ -781,33 +765,15 @@ endforeach()
 
 add_dependencies(check error_flow_compiler)
 
-set(_preempt_testable FALSE)
 if(UNIX)
-    set(_preempt_testable TRUE)
-elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-    # Windows 的异步抢占传输（SuspendThread + Rip 重写）仅在 x64 提供。
-    set(_preempt_testable TRUE)
-endif()
-if(_preempt_testable)
     add_executable(preempt_signal_test "${CMINUS_ROOT}/test/preempt_signal_test.cpp")
     target_link_libraries(preempt_signal_test PRIVATE Threads::Threads)
-    if(WIN32)
-        target_link_libraries(preempt_signal_test PRIVATE ws2_32 winmm ntdll)
-    endif()
     target_compile_options(preempt_signal_test PRIVATE -UNDEBUG)
     add_dependencies(check preempt_signal_test)
     add_test(NAME runtime_preempt_signal COMMAND preempt_signal_test)
     set_tests_properties(runtime_preempt_signal PROPERTIES TIMEOUT 5 LABELS runtime)
-    # 异步抢占已覆盖 macOS、Linux 与 Windows 的 x64。
-    set(_preempt_async_x64 FALSE)
-    if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32) AND
-       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-        set(_preempt_async_x64 TRUE)
-    endif()
-    if(_preempt_async_x64)
-        if(APPLE)
-            target_compile_options(preempt_signal_test PRIVATE -fno-stack-check)
-        endif()
+    if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        target_compile_options(preempt_signal_test PRIVATE -fno-stack-check)
         add_test(NAME runtime_async_preemption COMMAND preempt_signal_test async)
         set_tests_properties(runtime_async_preemption PROPERTIES TIMEOUT 10 LABELS runtime)
         add_test(NAME runtime_async_preemption_generated COMMAND ${CMAKE_COMMAND}
