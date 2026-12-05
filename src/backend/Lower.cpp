@@ -7,6 +7,7 @@
 // 对象与数组是引用，对象 word 0 是类描述，数组是 {data, length, capacity}。
 #include "Lower.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <map>
