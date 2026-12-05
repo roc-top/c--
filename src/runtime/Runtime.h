@@ -2335,10 +2335,12 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
           "r12", "r13", "r14", "r15", "memory", "cc");
 #elif defined(__aarch64__)
+    useSystemStackBounds(*thread);
     asm volatile(
         "ldr x19, %[thread]\n"
         "ldr x20, %[fn]\n"
         "ldr x0, %[arg]\n"
+        "ldr x21, %[getter]\n"
         "mov x2, sp\n"
         "str x2, [x19, #56]\n"
         "str x29, [x19, #8]\n"
@@ -2346,8 +2348,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         "bic x2, x2, #15\n"
         "mov sp, x2\n"
         "blr x20\n"
-        "ldr x2, %[getter]\n"
-        "blr x2\n"
+        "blr x21\n"
         "mov x19, x0\n"
         "ldr x2, [x19, #56]\n"
         "mov sp, x2\n"
@@ -2363,7 +2364,7 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         :
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "memory", "cc");
+          "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "memory", "cc");
 #else
     thread->onLanguage = 1;
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
@@ -2473,7 +2474,8 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "ret\n\t");
 }
 #elif defined(__aarch64__)
-__attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
+#if defined(__clang__)
+__attribute__((naked, noinline)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
     __asm__ __volatile__(
         "stp x29, x30, [sp, #-16]!\n\t"
         "stp x27, x28, [sp, #-16]!\n\t"
@@ -2504,8 +2506,66 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "ldp x25, x26, [sp], #16\n\t"
         "ldp x27, x28, [sp], #16\n\t"
         "ldp x29, x30, [sp], #16\n\t"
-        "ret\n\t");
+        "ret\n\t"
+    );
 }
+#else
+// GCC AArch64 ignores naked and may inline basic asm with hard-coded x0/x1.
+// A real assembly entry keeps the ABI independent of compiler prologues and
+// parameter register allocation. Weak linkage preserves the header-only API.
+extern "C" void cm_stack_swap_arm64(uintptr_t* save, uintptr_t dest);
+#if defined(__APPLE__)
+#define CM_STACK_SWAP_SYMBOL "_cm_stack_swap_arm64"
+#define CM_STACK_SWAP_HEADER ".globl " CM_STACK_SWAP_SYMBOL "\n.weak_definition " CM_STACK_SWAP_SYMBOL "\n"
+#define CM_STACK_SWAP_FOOTER ""
+#elif defined(_WIN32)
+#define CM_STACK_SWAP_SYMBOL "cm_stack_swap_arm64"
+#define CM_STACK_SWAP_HEADER ".def " CM_STACK_SWAP_SYMBOL "; .scl 2; .type 32; .endef\n.weak " CM_STACK_SWAP_SYMBOL "\n"
+#define CM_STACK_SWAP_FOOTER ""
+#else
+#define CM_STACK_SWAP_SYMBOL "cm_stack_swap_arm64"
+#define CM_STACK_SWAP_HEADER ".weak " CM_STACK_SWAP_SYMBOL "\n.type " CM_STACK_SWAP_SYMBOL ", %function\n"
+#define CM_STACK_SWAP_FOOTER ".size " CM_STACK_SWAP_SYMBOL ", .-" CM_STACK_SWAP_SYMBOL "\n"
+#endif
+asm(".text\n.p2align 2\n" CM_STACK_SWAP_HEADER CM_STACK_SWAP_SYMBOL ":\n"
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "ret\n\t"
+    CM_STACK_SWAP_FOOTER);
+#undef CM_STACK_SWAP_SYMBOL
+#undef CM_STACK_SWAP_HEADER
+#undef CM_STACK_SWAP_FOOTER
+inline void stackSwap(uintptr_t* save, uintptr_t dest) { cm_stack_swap_arm64(save, dest); }
+
+#endif
+
 #endif
 
 // Signal acknowledgement is separate from the scheduling request. An unsafe
@@ -4319,6 +4379,10 @@ private:
         task->savedFp = thread.fp;
         task->savedHost = thread.hostActive;
         task->savedOnLanguage = thread.onLanguage;
+#if defined(_WIN32)
+        // A suspended C++ language/host frame must resume on its original M.
+        task->boundMachine.store(machine, std::memory_order_release);
+#endif
         task->parkedAction = std::move(action);
         thread.yieldKind = 1;
         thread.failed = nullptr;
@@ -4964,16 +5028,6 @@ private:
     }
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
-#if defined(_WIN32)
-        // Win64：钉在首次执行的 M，避免多 M 迁移弄乱宿主栈/TEB。
-        if (!owner) {
-            void* expected = nullptr;
-            if (task->boundMachine.compare_exchange_strong(expected, self, std::memory_order_acq_rel))
-                owner = self;
-            else
-                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
-        }
-#endif
         if (owner && owner != self) {
             std::lock_guard<std::mutex> lock(mutex_);
             owner->pinned.push_back(task);owner->pinnedCount.fetch_add(1,std::memory_order_release);
@@ -5015,6 +5069,12 @@ private:
                     bool resumeLang = resumeParked && task->savedOnLanguage && task->stack;
                     bool freshLang = task->langFn && !task->langDone;
                     if (resumeLang || freshLang) {
+#if defined(_WIN32)
+                        // Only a live language/host stack needs Windows thread affinity.
+                        // Pinning native continuations can strand capacity waiters on an
+                        // M which has handed its P to another blocked continuation.
+                        task->boundMachine.store(self, std::memory_order_release);
+#endif
                         driveLanguage(self, task, resumeLang, action, error, yielded);
                         if (yielded) break;
                         if (!error) task->boundMachine = nullptr;

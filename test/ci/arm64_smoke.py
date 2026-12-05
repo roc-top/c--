@@ -18,6 +18,10 @@ OUT = ROOT / 'ci-results'
 
 
 def main():
+    # Hosted Windows consoles may use a legacy code page; CI logs are UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repeat', type=int, default=int(os.getenv('SMOKE_REPEAT', '100')))
     parser.add_argument('--tasks', type=int, default=int(os.getenv('SMOKE_TASKS', '1000000')))
@@ -69,7 +73,7 @@ def main():
         (OUT / 'summary.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
         print(f'{name}: {status}', flush=True)
         if status != 0:
-            print((OUT / (name + '.log')).read_text(errors='replace')[-16000:], flush=True)
+            print((OUT / (name + '.log')).read_text(encoding='utf-8', errors='replace')[-16000:], flush=True)
         return status == 0
 
     def debug(name, command, cwd=ROOT, extra=None):

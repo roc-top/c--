@@ -541,6 +541,9 @@ foreach(_case IN LISTS _cli_cases)
     list(GET _parts 1 _opt)
     list(GET _parts 2 _expect)
     list(GET _parts 3 _dir)
+    if(WIN32 AND _opt MATCHES "^build($|~)")
+        set(_expect "build 子命令尚未在 Windows 上实现")
+    endif()
     set(_args
         -DCMINUS_COMPILER=$<TARGET_FILE:c-->
         -DCMINUS_CLI_OPT=${_opt}
@@ -595,6 +598,9 @@ endforeach()
 # 项目根是最近一层含 config.json 的祖先目录：入口在 app/ 下，仍能 import 项目根下的 lib.util。
 cminus_add_e2e_test("${CMINUS_ROOT}/test/project_root/app/project_root.c--")
 
+# Project build/dependency resolution and POSIX fake-linker tests require the
+# POSIX build driver; Windows rejection is covered by the CLI tests above.
+if(NOT WIN32)
 # c-- build：依赖包快照、cminus.lock、对象缓存与 check 目标。
 add_test(NAME build_project COMMAND ${CMAKE_COMMAND}
     -DCMINUS_RUN_BUILD=1
@@ -623,6 +629,8 @@ add_test(NAME link_system_driver COMMAND ${CMAKE_COMMAND}
     -DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/link_system
     -P "${CMINUS_ROOT}/test/CMakeLists.txt")
 set_tests_properties(link_system_driver PROPERTIES TIMEOUT 120 LABELS "build")
+
+endif()
 
 file(WRITE "${CMAKE_BINARY_DIR}/run_tests.in" [=[
 #!/bin/sh

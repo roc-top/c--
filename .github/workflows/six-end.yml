@@ -84,10 +84,17 @@ jobs:
           $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps'
           New-Item -Path $key -Force | Out-Null
           New-ItemProperty -Path $key -Name DumpFolder -Value $folder -PropertyType ExpandString -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
       - name: Run full regression and extreme smoke
         run: |
-          ulimit -c unlimited || true
+          # Bound each crash dump so repeated failures cannot exhaust the runner.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # macOS cores include large reserved coroutine mappings; LLDB
+            # records failed probes without filling the hosted runner disk.
+            ulimit -c 0
+          else
+            ulimit -c 262144 || true
+          fi
           python3 test/ci/arm64_smoke.py --arch "$SMOKE_ARCH"
       - name: Upload logs and reproduction evidence
         if: always()
