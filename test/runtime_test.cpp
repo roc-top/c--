@@ -184,7 +184,10 @@ int main() {
      locals.token = oldMarker;
      locals.slot = reinterpret_cast<int*>(oldMarker);
      asm volatile("" :: "m"(locals), "m"(bits) : "memory");
-     runtime::StackMap map{oldBase, 3, bitp};
+     // map 对象本身不能放在会被搬迁的栈上：编译器会把它的地址缓存在被调用方
+     // 保存的寄存器里，扩容后仍从旧栈块读取搬迁前的旧副本。
+     static thread_local runtime::StackMap map;
+     map = runtime::StackMap{oldBase, 3, bitp};
      auto before = runtime::Scheduler::currentStack();
      size_t beforeBytes = before.bytes();
      uintptr_t beforeHi = before.hi;
