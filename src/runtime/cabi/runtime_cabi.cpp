@@ -1415,6 +1415,10 @@ int cm_rt_run(int (*entry)(void)) {
 }
 
 int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sites) {
+    return cm_rt_run_with_policy(entry, sites, 0);
+}
+
+int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, uint64_t asyncRequired) {
     int result = 0;
     try {
         size_t procs = std::thread::hardware_concurrency();
@@ -1433,6 +1437,8 @@ int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sit
         g_asyncPreempted.store(false, std::memory_order_relaxed);
 #endif
         Scheduler scheduler(procs ? procs : 1, sites, cooperativePreemption);
+        if (asyncRequired && !scheduler.asyncPreemptionAvailable())
+            throw std::runtime_error("asynchronous preemption unavailable; rebuild with --safepoints=poll");
         g_sched = &scheduler;
         scheduler.attach(heap);
         g_cancellers.clear();
@@ -1554,6 +1560,14 @@ void cm_stack_check(uint64_t frameBytes) {
         onSystem([&] { fatal("stack check failed"); });
 }
 
+void* cm_function_enter(uint64_t frameBytes) {
+    cm_stack_check(frameBytes);
+    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    PendingState& state = pending();
+    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
+    return cm_exc_pending();
+}
+
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     failIfCannotGrow(frameBytes);
     if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes), StackMap{base, nbits, bits}))
@@ -1577,14 +1591,25 @@ void cm_frame_pop(void* frame) {
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
 }
 
-// 只有站在编译器认证过的指令边界上，才会跳进这个函数。
-// 因此这里不需要做栈增长，也不需要调用任何语言函数，直接挂起即可；
-// 恢复后原样回到被打断的那个分支继续执行。
-void cm_async_preempt(void) {
+// 仅由认证的可重启区间进入，所需栈余量已在函数入口保留。
+// GC/调度在此处理；只有编译器允许展开且没有既有异常时才注入取消。
+// 返回非空时进入编译器选定的清理链，否则重新执行被打断的 IR 指令。
+void* cm_async_preempt(int deliverCancellation) {
 #ifdef CMINUS_RUNTIME_TESTING
     g_asyncPreempted.store(true, std::memory_order_relaxed);
 #endif
-    Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Preempted});
+    // Never redirect the ordinary exception dispatch that was already in flight.
+    const bool permitted = deliverCancellation && cm_exc_pending() == nullptr;
+    if (!Scheduler::safepointQuiet(true, permitted)) {
+        PendingState& state = pending();
+        if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
+    }
+    return permitted ? cm_exc_pending() : nullptr;
+}
+
+void* cm_poll_address(void) {
+    auto* task = static_cast<Scheduler::Task*>(runtime::stackThread().task);
+    return task ? static_cast<void*>(&task->pollEpoch) : static_cast<void*>(&cm_poll_epoch);
 }
 
 void cm_safepoint(void) {

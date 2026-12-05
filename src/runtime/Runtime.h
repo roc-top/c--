@@ -23,10 +23,14 @@
 #include <csignal>
 #include <ctime>
 #include "AsyncPreempt.h"
+#include "VarSlot.h"
+#if defined(__linux__)
+#include <ucontext.h>
+#endif
 #include "Platform.h"
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 #include <sys/ucontext.h>
 #endif
 #endif
@@ -39,7 +43,32 @@
 #define CM_OPAQUE_TLS __attribute__((noinline))
 #define CM_TLS_FENCE() asm volatile("" ::: "memory")
 
+// Read directly by generated Poll instructions (x64 MOV / arm64 LDAR).
+// Published after request state, acknowledged before servicing it: a request
+// racing with the slow path must remain visible at the next loop boundary.
+extern "C" {
+#if defined(_WIN32)
+__declspec(selectany) alignas(64) std::atomic<uint64_t> cm_poll_epoch{1};
+#else
+alignas(64) __attribute__((weak)) std::atomic<uint64_t> cm_poll_epoch{1};
+#endif
+}
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "poll epoch must be lock-free");
+
 namespace runtime {
+struct PollSubscriber {
+    void* context = nullptr;
+    void (*notify)(void*, const void*) = nullptr;
+    PollSubscriber* next = nullptr;
+};
+inline std::mutex& pollSubscribersMutex() { static std::mutex lock; return lock; }
+inline PollSubscriber*& pollSubscribers() { static PollSubscriber* head = nullptr; return head; }
+inline void publishPollRequest(const void* source = nullptr) {
+    cm_poll_epoch.fetch_add(1, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(pollSubscribersMutex());
+    for (auto* s = pollSubscribers(); s; s = s->next) s->notify(s->context, source);
+}
+
 
 // One shared OS/g0 stack per scheduling worker, never one per language task.
 class G0Thread {
@@ -75,6 +104,20 @@ public:
         joined_ = true;
     }
 };
+
+inline bool netTraceEnabled() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("CMINUS_NET_TRACE");
+        return setting && *setting && std::strcmp(setting, "0") != 0;
+    }();
+    return enabled;
+}
+inline void netMile(unsigned stage, uintptr_t a, uintptr_t b, uintptr_t c) {
+    if (netTraceEnabled())
+        std::fprintf(stderr, "[net] stage=%u a=%llu b=%llu c=%llu\n", stage,
+            static_cast<unsigned long long>(a), static_cast<unsigned long long>(b),
+            static_cast<unsigned long long>(c));
+}
 
 inline int64_t fastSteadyNs() {
 #if defined(__APPLE__)
@@ -178,7 +221,10 @@ class ExecutionGate {
         }
         return false;
     }
-    void publishStop(bool on) { stop_.store(on ? 1 : 0, std::memory_order_seq_cst); }
+    void publishStop(bool on) {
+        stop_.store(on ? 1 : 0, std::memory_order_seq_cst);
+        publishPollRequest(this);
+    }
     __attribute__((noinline)) void enterSharedSlow(Local& local, size_t addReads) {
         local.slot->active.store(0, std::memory_order_seq_cst);
         std::unique_lock<std::mutex> lock(mutex_);
@@ -496,6 +542,7 @@ private:
     };
     PageMap pages_;
     std::map<void**, size_t> roots_;
+    std::map<value::Value*, bool> valueRoots_;
     StackScanner* stackScanners_ = nullptr;
     std::vector<Hdr*> work_;
     // 每个 P 拥有一个屏障缓冲区，由其自身的互斥锁保护。回收时加锁
@@ -975,6 +1022,7 @@ private:
         mutex_.lock();
         flushLocked();
         for (auto& root : roots_) shade(*root.first);
+        for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         if (!stacks) return;
         scanStacksLocked();
         if (work_.empty()) enterSweep();
@@ -1192,7 +1240,10 @@ public:
             }
             if (!result) result = allocateUnlocked(effSize, std::move(scan));
             terminate = phase_ == Phase::Mark && work_.empty();
-            if (terminate) terminateWanted_.store(true, std::memory_order_release);
+            if (terminate) {
+                terminateWanted_.store(true, std::memory_order_release);
+                publishPollRequest(this);
+            }
         }
         if (terminate) tryTerminate();
         return result;
@@ -1204,7 +1255,10 @@ public:
             Hold hold(*this);
             writeUnlocked(nullptr, slot, allocateUnlocked(size, std::move(scan)));
             terminate = phase_ == Phase::Mark && work_.empty();
-            if (terminate) terminateWanted_.store(true, std::memory_order_release);
+            if (terminate) {
+                terminateWanted_.store(true, std::memory_order_release);
+                publishPollRequest(this);
+            }
         }
         if (terminate) tryTerminate();
     }
@@ -1289,6 +1343,26 @@ public:
     }
     void* load(void* const& slot) const {
         return __atomic_load_n(const_cast<void**>(&slot), __ATOMIC_ACQUIRE);
+    }
+    value::Value loadValue(const value::Value* slot) const {
+        return value::SlotAccess::load(slot);
+    }
+    void storeValue(value::Value* slot, value::Value next) {
+        Hold hold(*this);
+        value::Value old = value::SlotAccess::exchange(slot, next);
+        if (phase_ == Phase::Mark) {
+            shade(old.reference());
+            shade(next.reference());
+            barrierWrites_ += 2;
+        }
+    }
+    // Globals live for the heap lifetime; moving language-stack slots use frame maps.
+    void registerValueRoot(value::Value* slot) {
+        if (!slot || movableStackAddress(slot))
+            throw std::logic_error("value roots require stable native storage");
+        Hold hold(*this);
+        valueRoots_[slot] = true;
+        if (phase_ == Phase::Mark) shade(value::SlotAccess::load(slot).reference());
     }
     void begin() { Hold hold(*this); beginLocked(false); }
     // 发布栈时获取执行门闩，使扫描不会跟随
@@ -1421,8 +1495,9 @@ public:
         if (!terminating_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
         struct FlagGuard {
             std::atomic<bool>& flag;
-            ~FlagGuard() { flag.store(false, std::memory_order_release); }
-        } guard{terminating_};
+            Heap* heap;
+            ~FlagGuard() { flag.store(false, std::memory_order_release); publishPollRequest(heap); }
+        } guard{terminating_, this};
         if (!terminateWanted_.load(std::memory_order_acquire)) return;
         std::lock_guard<ExecutionGate> world(executionGate_);
         lockHeap();
@@ -1728,6 +1803,19 @@ struct StackFrame {
     uint32_t fromInline = 0;
     uint8_t* bits = nullptr;
     uint8_t inlineBits[32] = {};
+    uint8_t* values = nullptr;
+    uint8_t inlineValues[32] = {};
+    value::Value taggedValue(uint32_t i) const {
+        value::Value result;
+        if (i == 0 || i >= nbits) return result;
+        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        std::memcpy(&result.meta, reinterpret_cast<const void*>(address), 8);
+        std::memcpy(&result.payload, reinterpret_cast<const void*>(address - 8), 8);
+        return result;
+    }
+    bool valuebit(uint32_t i) const {
+        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
+    }
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
@@ -1739,6 +1827,18 @@ struct StackMap {
     uintptr_t base = 0;
     uint32_t nbits = 0;
     const uint8_t* bits = nullptr;
+    const uint8_t* values = nullptr;
+    value::Value taggedValue(uint32_t i) const {
+        value::Value result;
+        if (i == 0 || i >= nbits) return result;
+        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        std::memcpy(&result.meta, reinterpret_cast<const void*>(address), 8);
+        std::memcpy(&result.payload, reinterpret_cast<const void*>(address - 8), 8);
+        return result;
+    }
+    bool valuebit(uint32_t i) const {
+        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
+    }
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
@@ -1965,9 +2065,11 @@ inline bool stackSwitchGrow() {
     useLanguageStackBounds(*thread);
 #elif defined(__aarch64__)
     useSystemStackBounds(*thread);
+    // Fixed input/output registers avoid asking the allocator for memory
+    // operand base registers while every allocatable GPR is clobbered.
+    register StackThread* growThread asm("x0") = thread;
+    register void (*growFn)(StackThread*) asm("x1") = fn;
     asm volatile(
-        "ldr x0, %[thread]\n"
-        "ldr x1, %[fn]\n"
         "mov x2, sp\n"
         "str x2, [x0]\n"
         "str x29, [x0, #8]\n"
@@ -1988,9 +2090,9 @@ inline bool stackSwitchGrow() {
         "ldr x2, [x0, #24]\n"
         "add x29, x29, x2\n"
         "1:\n"
+        : "+r"(growThread), "+r"(growFn)
         :
-        : [thread] "m"(thread), [fn] "m"(fn)
-        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+        : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
           "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x20", "x21", "x22", "x23",
           "x24", "x25", "x26", "x27", "x28", "memory", "cc");
     useLanguageStackBounds(*thread);
@@ -2383,9 +2485,15 @@ __attribute__((naked)) inline void stackSwap(uintptr_t* save, uintptr_t dest) {
         "stp d13, d12, [sp, #-16]!\n\t"
         "stp d11, d10, [sp, #-16]!\n\t"
         "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
         "mov x2, sp\n\t"
         "str x2, [x0]\n\t"
         "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
         "ldp d9, d8, [sp], #16\n\t"
         "ldp d11, d10, [sp], #16\n\t"
         "ldp d13, d12, [sp], #16\n\t"
@@ -2409,7 +2517,7 @@ CM_OPAQUE_TLS inline std::atomic<bool>*& preemptSignalPending() {
 }
 using AsyncPreemptSite = CmAsyncPreemptSite;
 
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
 struct AsyncPreemptWorker {
     const AsyncPreemptSite* sites;
     size_t count;
@@ -2430,26 +2538,43 @@ inline void redirectAsyncPreempt(void* context) {
     if (worker->generation->load(std::memory_order_relaxed) !=
         worker->request->load(std::memory_order_acquire)) return;
 
+#if defined(__APPLE__)
     auto& state = static_cast<ucontext_t*>(context)->uc_mcontext->__ss;
+#if defined(__aarch64__)
+    auto& pc = state.__pc;
+    auto& sp = state.__sp;
+#else
+    auto& pc = state.__rip;
+    auto& sp = state.__rsp;
+#endif
+#elif defined(__aarch64__)
+    auto& state = static_cast<ucontext_t*>(context)->uc_mcontext;
+    auto& pc = state.pc;
+    auto& sp = state.sp;
+#else
+    auto& state = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+    auto& pc = state[REG_RIP];
+    auto& sp = state[REG_RSP];
+#endif
     size_t low = 0, high = worker->count;
     while (low < high) {
         const size_t mid = low + (high - low) / 2;
-        if (worker->sites[mid].end <= state.__rip) low = mid + 1;
+        if (worker->sites[mid].end <= pc) low = mid + 1;
         else high = mid;
     }
-    if (low == worker->count || state.__rip < worker->sites[low].begin) return;
+    if (low == worker->count || pc < worker->sites[low].begin) return;
 
     const auto& thread = stackThread();
     if (!thread.onLanguage || thread.hostActive || !thread.stack || !thread.systemSp ||
-        state.__rsp > thread.stack->hi || state.__rsp < thread.stack->guard ||
-        state.__rsp - thread.stack->guard < 4096 ||
-        (state.__rsp & 15) != 0)
+        sp > thread.stack->hi || sp < thread.stack->guard ||
+        sp - thread.stack->guard < CM_ASYNC_LANDING_MIN ||
+        (sp & 15) != 0)
         return;
-    state.__rip = worker->sites[low].landing;
+    pc = worker->sites[low].landing;
 }
 #endif
 
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
 // Darwin lazily allocates TLS on first access. A process-directed SIGURG
 // can reach a host thread, so identify registered workers before reading TLS.
 class PreemptSignalThreads {
@@ -2459,7 +2584,9 @@ class PreemptSignalThreads {
         return slots;
     }
     static size_t first(pthread_t thread) {
-        const auto address = reinterpret_cast<uintptr_t>(thread);
+        uintptr_t address = 0;
+        static_assert(sizeof(thread) <= sizeof(address), "pthread id must fit");
+        std::memcpy(&address, &thread, sizeof(thread));
         return ((address >> 12) ^ (address >> 22)) % capacity;
     }
 public:
@@ -2469,7 +2596,7 @@ public:
             const auto thread = pthread_self();
             for (size_t i = 0; i < capacity; ++i) {
                 auto& candidate = table()[(first(thread) + i) % capacity];
-                pthread_t empty = nullptr;
+                pthread_t empty{};
                 if (candidate.compare_exchange_strong(empty, thread, std::memory_order_release)) {
                     slot = &candidate;
                     return true;
@@ -2478,7 +2605,7 @@ public:
             return false;
         }
         ~Registration() {
-            if (slot) slot->store(nullptr, std::memory_order_release);
+            if (slot) slot->store(pthread_t{}, std::memory_order_release);
         }
         Registration() = default;
         Registration(const Registration&) = delete;
@@ -2500,11 +2627,11 @@ public:
 #if !defined(_WIN32)
 inline void preemptSignal(int, siginfo_t*, void* context) {
     static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal acknowledgement must be lock-free");
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
     if (!PreemptSignalThreads::containsCurrentThread()) return;
 #endif
     if (std::atomic<bool>* pending = preemptSignalPending()) {
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
         redirectAsyncPreempt(context);
 #else
         (void)context;
@@ -2514,20 +2641,39 @@ inline void preemptSignal(int, siginfo_t*, void* context) {
 }
 #endif
 
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
 inline bool installPreemptSignal() {
-    static const bool installed = [] {
-        struct sigaction previous{};
-        if (sigaction(SIGURG, nullptr, &previous) != 0 ||
-            previous.sa_handler != SIG_DFL)
-            return false;
-        struct sigaction action{};
-        action.sa_sigaction = preemptSignal;
-        sigemptyset(&action.sa_mask);
-        action.sa_flags = SA_RESTART | SA_ONSTACK | SA_SIGINFO;
-        return sigaction(SIGURG, &action, nullptr) == 0;
-    }();
-    return installed;
+    static std::mutex installMutex;
+    std::lock_guard<std::mutex> lock(installMutex);
+    struct sigaction previous{};
+    if (sigaction(SIGURG, nullptr, &previous) != 0) return false;
+    if ((previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction == preemptSignal) return true;
+    if (previous.sa_handler != SIG_DFL) return false;
+    struct sigaction action{};
+    action.sa_sigaction = preemptSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART | SA_ONSTACK | SA_SIGINFO;
+    return sigaction(SIGURG, &action, nullptr) == 0;
+}
+
+#endif
+
+#if CM_ASYNC_PREEMPT_WIN
+struct WinPreemptView {
+    uint64_t generation, request;
+    bool inLanguage;
+    uintptr_t pc, sp, stackBase, stackLimit;
+};
+inline uintptr_t classifyWindowsPreempt(const AsyncPreemptSite* sites, size_t count, const WinPreemptView& v) {
+    if (!v.inLanguage || !v.generation || v.generation != v.request ||
+        v.stackBase <= v.stackLimit || v.sp >= v.stackBase ||
+        v.sp < v.stackLimit || v.sp - v.stackLimit < kStackGuard + CM_ASYNC_LANDING_MIN || (v.sp & 15)) return 0;
+    size_t low = 0, high = count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (sites[mid].end <= v.pc) low = mid + 1; else high = mid;
+    }
+    return low < count && sites[low].begin <= v.pc ? sites[low].landing : 0;
 }
 #endif
 
@@ -2670,7 +2816,7 @@ public:
     }
     static bool waitPollQuiet(PollDesc* pd, short events, int64_t deadlineNs);
     static bool waitPollQuietFallback(PollDesc* pd, short events, int64_t deadlineNs);
-    static bool safepointQuiet();
+    static bool safepointQuiet(bool asynchronous = false, bool deliverCancellation = true);
     static void finishMarkOnSystem(Heap* heap);
     template <class RegisterFn>
     static bool parkQuiet(RegisterFn&& reg);
@@ -2690,8 +2836,10 @@ public:
             task->cancelShield.fetch_add(1, std::memory_order_acq_rel);
     }
     static void popCancelShield() {
-        if (auto* task = static_cast<Task*>(stackThread().task))
+        if (auto* task = static_cast<Task*>(stackThread().task)) {
             task->cancelShield.fetch_sub(1, std::memory_order_acq_rel);
+            if (task->cancelledNow()) task->owner->notifyTask(task);
+        }
     }
     static bool currentTaskCancelledNow() {
         auto* task = static_cast<Task*>(stackThread().task);
@@ -2711,8 +2859,8 @@ public:
         if (!thread.scheduler) return;
         static_cast<Scheduler*>(thread.scheduler)->popFrame(frame);
     }
-    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits);
-    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits);
+    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
+    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
     static void unpublishFrameFast(StackFrame* frame);
     static void unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame);
     static ResumeStatus sleep(std::chrono::milliseconds delay) {
@@ -2788,6 +2936,8 @@ public:
         enum State { Queued, Running, Waiting, Completed };
         std::atomic<bool> capacityPending{false};
         std::atomic<void*> boundMachine{nullptr};
+        std::atomic<uint64_t> pollEpoch{1};
+        void* executingMachine = nullptr; // protected by owner->interruptMutex_
         Task* inboxNext = nullptr;
         Scheduler* owner = nullptr;
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
@@ -2800,6 +2950,11 @@ public:
         std::atomic<bool> cancelled{false};
         std::atomic<unsigned> cancelShield{0};
         void* userContext = nullptr;
+        void requestCancel(std::memory_order order = std::memory_order_release) {
+            cancelled.store(true, order);
+            if (owner) owner->notifyTask(this);
+            else pollEpoch.fetch_add(1, std::memory_order_release);
+        }
         bool cancelledNow() const {
             return cancelled.load(std::memory_order_acquire) &&
                    cancelShield.load(std::memory_order_acquire) == 0;
@@ -3047,11 +3202,23 @@ private:
             return generation != 0 &&
                    requestedGeneration.load(std::memory_order_acquire) == generation;
         }
+        std::atomic<uint64_t> interruptGeneration{0};
+        Task* runningTask = nullptr; // interruptMutex_; never outlives execution
+        std::atomic<uintptr_t> languageBase{0}, languageLimit{0};
+#if defined(_WIN32)
+        HANDLE interruptThread = nullptr;
+        DWORD interruptThreadId = 0;
+        ~Machine() { if (interruptThread) CloseHandle(interruptThread); }
+#endif
         std::atomic<bool> signalPending{false};
         std::atomic<bool> signalReady{false};
         std::atomic<bool> inLanguage{false};
         std::atomic<int64_t> sliceDeadlineNs{0};
     };
+    // Leaf lock: never acquire scheduler/heap/gate locks or suspend the current task while held.
+    std::mutex interruptMutex_;
+    PollSubscriber pollSubscriber_;
+    std::atomic<Heap*> pollHeap_{nullptr};
     mutable std::mutex mutex_;
     std::mutex liveMutex_;
     std::condition_variable changed_;
@@ -3092,6 +3259,7 @@ private:
     size_t asyncSiteCount_ = 0;
     const bool cooperativePreemption_;
     std::atomic<bool> monitorStop_{false};
+    std::atomic<size_t> interruptSetupDone_{0};
     std::mutex hostMu_;
     HostBlock* hostFree_ = nullptr;
     std::vector<HostBlock*> hostAll_;
@@ -3205,11 +3373,19 @@ private:
     }
     void startMachine() {
         if (machines_.size() >= maxM_ || stopping_) return;
-        machines_.emplace_back();
-        auto& created = machines_.back();
-        created.owner = this;
-        try { created.thread.start([this, &created] { run(&created); }); }
-        catch (...) { machines_.pop_back(); throw; }
+        Machine* created = nullptr;
+        {
+            std::lock_guard<std::mutex> route(interruptMutex_);
+            machines_.emplace_back();
+            created = &machines_.back();
+            created->owner = this;
+        }
+        try { created->thread.start([this, created] { run(created); }); }
+        catch (...) {
+            std::lock_guard<std::mutex> route(interruptMutex_);
+            machines_.pop_back();
+            throw;
+        }
     }
     bool notifyParked() {
         for (auto& machine : machines_) {
@@ -3525,7 +3701,7 @@ private:
             // 唤醒我们，要么我们在发布 Waiting 之前就观察到取消。
             if (stopping_.load(std::memory_order_acquire) ||
                 task->cancelledNow()) {
-                task->cancelled.store(true, std::memory_order_release);
+                task->requestCancel(std::memory_order_release);
                 enqueueGlobal(task);
                 return;
             }
@@ -3544,7 +3720,7 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         ++task->waitGeneration;
         if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
-            task->cancelled.store(true, std::memory_order_release);
+            task->requestCancel(std::memory_order_release);
             enqueueGlobal(task);
             return;
         }
@@ -3561,7 +3737,7 @@ private:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
-                task->cancelled.store(true, std::memory_order_release);
+                task->requestCancel(std::memory_order_release);
                 enqueueGlobal(task);
                 return;
             }
@@ -3651,6 +3827,16 @@ private:
         thread.scheduler = this;
         thread.machine = machine;
         thread.task = task;
+        {
+            std::lock_guard<std::mutex> route(interruptMutex_);
+            machine->runningTask = task;
+            if (task->stack) {
+                machine->languageBase.store(task->stack->hi, std::memory_order_release);
+                machine->languageLimit.store(task->stack->lo, std::memory_order_release);
+            }
+            task->executingMachine = machine;
+            task->pollEpoch.fetch_add(1, std::memory_order_release);
+        }
         thread.frames = task->stackFrames.load(std::memory_order_acquire);
         thread.grow = &Scheduler::growCallback;
         thread.failed = nullptr;
@@ -3663,6 +3849,14 @@ private:
     }
     void unbindStack() {
         StackThread& thread = stackThread();
+        {
+            std::lock_guard<std::mutex> route(interruptMutex_);
+            auto* machine = static_cast<Machine*>(thread.machine);
+            if (machine && machine->runningTask) {
+                machine->runningTask->executingMachine = nullptr;
+                machine->runningTask = nullptr;
+            }
+        }
         thread.stack = nullptr;
         thread.task = nullptr;
         thread.frames = nullptr;
@@ -3676,11 +3870,17 @@ private:
     static void relocateWords(StackMap map, uintptr_t sp, uintptr_t oldHi, std::intptr_t delta) {
         auto live = [&](uintptr_t addr) { return addr >= sp && addr < oldHi; };
         for (uint32_t i = 0; i < map.nbits; ++i) {
-            if (!map.ptrbit(i)) continue;
+            if (!map.ptrbit(i) && !map.valuebit(i)) continue;
             uintptr_t addr = map.base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
             if (!live(addr) || addr + sizeof(uintptr_t) > oldHi) continue;
             uintptr_t value = 0;
-            std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+            if (map.valuebit(i)) {
+                if (i == 0 || addr - sizeof(uintptr_t) < sp) continue;
+                auto tagged = map.taggedValue(i);
+                if (!tagged.hasReference()) continue;
+                addr -= sizeof(uintptr_t);
+                value = tagged.payload;
+            } else std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
             if (!live(value)) continue;
             uintptr_t moved = static_cast<uintptr_t>(static_cast<std::intptr_t>(value) + delta);
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<std::intptr_t>(addr) + delta)),
@@ -3788,7 +3988,7 @@ private:
 #endif
             relocateWords(thread->map, sp, old->hi, delta);
             for (StackFrame* frame = thread->frames; frame; frame = frame->parent) {
-                StackMap map{frame->base, frame->nbits, frame->bits};
+                StackMap map{frame->base, frame->nbits, frame->bits, frame->values};
                 relocateWords(map, sp, old->hi, delta);
                 if (frame->base >= sp && frame->base < old->hi) frame->base = moved(frame->base);
             }
@@ -3859,11 +4059,13 @@ private:
         void* batch[32];
         size_t count = 0;
         for (uint32_t i = 0; i < frame->nbits; ++i) {
-            if (!frame->ptrbit(i)) continue;
+            if (!frame->ptrbit(i) && !frame->valuebit(i)) continue;
             uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
             if (addr % sizeof(uintptr_t)) continue;
             uintptr_t value = 0;
-            std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+            if (frame->valuebit(i)) {
+                value = reinterpret_cast<uintptr_t>(frame->taggedValue(i).reference());
+            } else std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
             if (!value) continue;
             batch[count++] = reinterpret_cast<void*>(value);
             if (count == 32) {
@@ -3885,17 +4087,21 @@ private:
             frame = &task->inlineFrames[task->inlineFrameTop++];
             frame->fromInline = 1;
             frame->bits = frame->inlineBits;
+            frame->values = frame->inlineValues;
         } else {
-            void* mem = std::malloc(sizeof(StackFrame) + nbytes);
+            void* mem = std::malloc(sizeof(StackFrame) + 2 * nbytes);
             if (!mem) throw std::bad_alloc();
             frame = static_cast<StackFrame*>(mem);
             frame->fromInline = 0;
             frame->bits = reinterpret_cast<uint8_t*>(frame + 1);
+            frame->values = frame->bits + nbytes;
         }
         frame->base = map.base;
         frame->nbits = map.nbits;
         frame->parent = nullptr;
         std::memcpy(frame->bits, map.bits, nbytes);
+        if (map.values) std::memcpy(frame->values, map.values, nbytes);
+        else std::memset(frame->values, 0, nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         if (task) task->stackFrames.store(frame, std::memory_order_release);
@@ -3933,11 +4139,13 @@ private:
             if (!task) continue;
             for (StackFrame* frame = task->stackFrames.load(std::memory_order_acquire); frame; frame = frame->parent) {
                 for (uint32_t i = 0; i < frame->nbits; ++i) {
-                    if (!frame->ptrbit(i)) continue;
+                    if (!frame->ptrbit(i) && !frame->valuebit(i)) continue;
                     uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
                     if (addr % sizeof(uintptr_t)) continue;
                     uintptr_t value = 0;
-                    std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
+                    if (frame->valuebit(i)) {
+                        value = reinterpret_cast<uintptr_t>(frame->taggedValue(i).reference());
+                    } else std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
                     if (value) visit(visitCtx, reinterpret_cast<void*>(value));
                 }
             }
@@ -3945,6 +4153,12 @@ private:
     }
     static void growCallback(StackThread* thread) {
         static_cast<Scheduler*>(thread->scheduler)->performGrow(thread);
+        if (auto* machine = static_cast<Machine*>(thread->machine)) {
+            if (thread->stack) {
+                machine->languageBase.store(thread->stack->hi, std::memory_order_release);
+                machine->languageLimit.store(thread->stack->lo, std::memory_order_release);
+            }
+        }
     }
     static int64_t steadyNs() {
         return fastSteadyNs();
@@ -3956,6 +4170,13 @@ private:
     }
     static void armSlice(Machine* machine) {
         if (!machine || !machine->owner) return;
+        std::lock_guard<std::mutex> route(machine->owner->interruptMutex_);
+        if (auto* task = machine->runningTask) {
+            if (task->stack) {
+                machine->languageBase.store(task->stack->hi, std::memory_order_release);
+                machine->languageLimit.store(task->stack->lo, std::memory_order_release);
+            }
+        }
         // Measure elapsed time, not monitor wakeups: a delayed monitor must
         // not grant a CPU-bound task several additional full time slices.
         machine->sliceDeadlineNs.store(steadyNs() + 10000000LL, std::memory_order_release);
@@ -4012,9 +4233,14 @@ private:
         slot[7] = reinterpret_cast<uintptr_t>(entry);
         return hi;
 #elif defined(__aarch64__)
-        hi -= 160;
-        std::memset(reinterpret_cast<void*>(hi), 0, 160);
-        reinterpret_cast<uintptr_t*>(hi)[19] = reinterpret_cast<uintptr_t>(entry);
+        hi -= 176;
+        std::memset(reinterpret_cast<void*>(hi), 0, 176);
+        uint64_t fpcr = 0, fpsr = 0;
+        asm volatile("mrs %0, fpcr" : "=r"(fpcr));
+        asm volatile("mrs %0, fpsr" : "=r"(fpsr));
+        reinterpret_cast<uint64_t*>(hi)[0] = fpcr;
+        reinterpret_cast<uint64_t*>(hi)[1] = fpsr;
+        reinterpret_cast<uintptr_t*>(hi)[21] = reinterpret_cast<uintptr_t>(entry);
         return hi;
 #else
         (void)entry;
@@ -4473,6 +4699,66 @@ private:
         return first;
     }
 
+    void interruptLocked(Machine& machine) {
+        if (!machine.inLanguage.load(std::memory_order_acquire)) return;
+        const auto generation = machine.sliceGeneration.load(std::memory_order_acquire);
+        if (!generation) return;
+        machine.interruptGeneration.store(generation, std::memory_order_release);
+#if CM_ASYNC_PREEMPT_WIN
+        if (!machine.interruptThread || machine.interruptThreadId == GetCurrentThreadId()) return;
+        const DWORD previousSuspends = SuspendThread(machine.interruptThread);
+        if (previousSuspends == DWORD(-1)) return;
+        if (previousSuspends != 0) {
+            // Another controller/debugger owns the freeze. Restore its count.
+            if (ResumeThread(machine.interruptThread) == DWORD(-1)) std::terminate();
+            return;
+        }
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(machine.interruptThread, &context)) {
+            const WinPreemptView view{generation, machine.interruptGeneration.load(std::memory_order_acquire),
+                machine.inLanguage.load(std::memory_order_acquire),
+#if defined(__aarch64__)
+                context.Pc, context.Sp,
+#else
+                context.Rip, context.Rsp,
+#endif
+                machine.languageBase.load(std::memory_order_acquire), machine.languageLimit.load(std::memory_order_acquire)};
+            if (uintptr_t pc = classifyWindowsPreempt(asyncSites_, asyncSiteCount_, view)) {
+#if defined(__aarch64__)
+                context.Pc = pc;
+#else
+                context.Rip = pc;
+#endif
+                SetThreadContext(machine.interruptThread, &context);
+            }
+        }
+        if (ResumeThread(machine.interruptThread) == DWORD(-1)) std::terminate();
+#elif CM_ASYNC_PREEMPT
+        if (machine.signalReady.load(std::memory_order_acquire) && machine.thread.joinable() &&
+            !machine.signalPending.exchange(true, std::memory_order_acq_rel)) {
+            int error = pthread_kill(machine.thread.native_handle(), SIGURG);
+            if (error) machine.signalPending.store(false, std::memory_order_release);
+        }
+#endif
+    }
+    void notifyTask(Task* task) {
+        task->pollEpoch.fetch_add(1, std::memory_order_release);
+        std::lock_guard<std::mutex> route(interruptMutex_);
+        auto* machine = static_cast<Machine*>(task->executingMachine);
+        if (machine && machine->runningTask == task) interruptLocked(*machine);
+    }
+    static void globalPollNotification(void* context, const void* source) {
+        auto* scheduler = static_cast<Scheduler*>(context);
+        auto* heap = scheduler->pollHeap_.load(std::memory_order_acquire);
+        if (source && source != heap && source != (heap ? &heap->executionGate() : &scheduler->unattachedGate_)) return;
+        std::lock_guard<std::mutex> route(scheduler->interruptMutex_);
+        for (auto& machine : scheduler->machines_) {
+            if (auto* task = machine.runningTask) task->pollEpoch.fetch_add(1, std::memory_order_release);
+            scheduler->interruptLocked(machine);
+        }
+    }
+
     void monitorLoop() {
         while (!monitorStop_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -4480,20 +4766,18 @@ private:
             const int64_t now = nowSteadyNs();
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& machine : machines_) {
+                std::lock_guard<std::mutex> route(interruptMutex_);
                 if (!machine.inLanguage.load(std::memory_order_acquire)) continue;
                 const auto generation = machine.sliceGeneration.load(std::memory_order_acquire);
                 const int64_t deadline = machine.sliceDeadlineNs.load(std::memory_order_acquire);
-                if (!deadline || now < deadline) continue;
-                // A worker can start a new slice while the monitor is sampling.
-                // Publish the sampled generation so a stale request cannot yield it.
-                machine.requestedGeneration.store(generation, std::memory_order_release);
-#if !defined(_WIN32)
-                if (machine.signalReady.load(std::memory_order_acquire) && machine.thread.joinable() &&
-                    !machine.signalPending.exchange(true, std::memory_order_acq_rel)) {
-                    int error = pthread_kill(static_cast<pthread_t>(machine.thread.native_handle()), SIGURG);
-                    if (error) machine.signalPending.store(false, std::memory_order_release);
-                }
-#endif
+                const bool expired = deadline && now >= deadline;
+                if (expired) machine.requestedGeneration.store(generation, std::memory_order_release);
+                auto* task = machine.runningTask;
+                const bool cancel = task && task->cancelledNow();
+                const bool global = executionGate().exclusivePending() || (heap_ && heap_->shouldFinishMark());
+                if (!expired && !cancel && !global) continue;
+                if (task) task->pollEpoch.fetch_add(1, std::memory_order_release);
+                interruptLocked(machine);
             }
         }
     }
@@ -4502,7 +4786,7 @@ private:
         if (!pd || pd->closing.load(std::memory_order_acquire) ||
             stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
             if (stopping_.load(std::memory_order_acquire) || task->cancelledNow())
-                task->cancelled.store(true, std::memory_order_release);
+                task->requestCancel(std::memory_order_release);
             wakeLocal(self, task);
             return;
         }
@@ -4563,7 +4847,7 @@ private:
             if (keepAlive->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
                 keepAlive->pollDesc.store(nullptr, std::memory_order_release);
                 if (stopping_.load(std::memory_order_acquire) || keepAlive->cancelledNow())
-                    keepAlive->cancelled.store(true, std::memory_order_release);
+                    keepAlive->requestCancel(std::memory_order_release);
                 dispatchReadyTask(self, task);
             }
             return;
@@ -4585,7 +4869,7 @@ private:
             return;
         }
         if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
-            task->cancelled.store(true, std::memory_order_release);
+            task->requestCancel(std::memory_order_release);
             wakeLocal(self, task);
             return;
         }
@@ -4832,26 +5116,37 @@ private:
         prepareSystemStack();
 #endif
         tls() = self;
+#if CM_ASYNC_PREEMPT_WIN
+        {
+            std::lock_guard<std::mutex> route(interruptMutex_);
+            self->interruptThreadId = GetCurrentThreadId();
+            if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                    &self->interruptThread, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, 0))
+                std::terminate();
+        }
+#endif
 #if !defined(_WIN32)
         AltSignalStack altSignalStack(signalInstalled_);
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
         PreemptSignalThreads::Registration signalRegistration;
         const AsyncPreemptWorker asyncWorker{
-            asyncSites_, asyncSiteCount_, &self->sliceGeneration, &self->requestedGeneration,
+            asyncSites_, asyncSiteCount_, &self->sliceGeneration, &self->interruptGeneration,
             &self->inLanguage};
         if (asyncSiteCount_) asyncPreemptWorker() = &asyncWorker;
 #endif
-        sigset_t inheritedMask;
+        sigset_t preemptMask;
+        sigemptyset(&preemptMask);
+        sigaddset(&preemptMask, SIGURG);
         if (signalInstalled_ && altSignalStack.mem &&
-            pthread_sigmask(SIG_SETMASK, nullptr, &inheritedMask) == 0 &&
-            sigismember(&inheritedMask, SIGURG) == 0) {
+            pthread_sigmask(SIG_UNBLOCK, &preemptMask, nullptr) == 0) {
             preemptSignalPending() = &self->signalPending;
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
             if (signalRegistration.enable())
                 self->signalReady.store(true, std::memory_order_release);
 #endif
         }
 #endif
+        interruptSetupDone_.fetch_add(1, std::memory_order_release);
         // 离开循环时解除本线程的 P 绑定，使之后的存储无法记录到 P 缓冲区。
         struct Unbind { Scheduler* owner; ~Unbind() { if (owner->heap_) owner->heap_->unbindBarrier(); } } unbind{this};
         for (;;) {
@@ -4941,7 +5236,7 @@ private:
         tls() = nullptr;
         self->signalReady.store(false, std::memory_order_release);
         preemptSignalPending() = nullptr;
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
         asyncPreemptWorker() = nullptr;
 #endif
     }
@@ -4959,7 +5254,7 @@ public:
         nativeWaiters_.reserve(maxM_);
         try {
             poller_.events.reset(new EventPoller());
-#if defined(__APPLE__) && defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
             if (asyncSiteCount_) signalInstalled_ = installPreemptSignal();
 #endif
             for (size_t i = 0; i < n; ++i) {
@@ -4969,10 +5264,22 @@ public:
                 m.p = &processors_[i];
                 m.thread.start([this, &m] { run(&m); });
             }
+            while (interruptSetupDone_.load(std::memory_order_acquire) < n) std::this_thread::yield();
             monitor_ = std::thread([this] { monitorLoop(); });
+            pollSubscriber_.context = this;
+            pollSubscriber_.notify = &Scheduler::globalPollNotification;
+            std::lock_guard<std::mutex> registry(pollSubscribersMutex());
+            pollSubscriber_.next = pollSubscribers();
+            pollSubscribers() = &pollSubscriber_;
         } catch (...) { stop(); throw; }
     }
     ~Scheduler() {
+        {
+            std::lock_guard<std::mutex> registry(pollSubscribersMutex());
+            auto** link = &pollSubscribers();
+            while (*link && *link != &pollSubscriber_) link = &(*link)->next;
+            if (*link) *link = pollSubscriber_.next;
+        }
         stop();
         if (heap_) {
             for (auto& p : processors_) {
@@ -4995,6 +5302,19 @@ public:
         pollQuarantine_ = nullptr;
         pollRetire_.store(nullptr, std::memory_order_relaxed);
     }
+    bool asyncPreemptionAvailable() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+#if CM_ASYNC_PREEMPT_WIN
+        return asyncSiteCount_ != 0;
+#elif CM_ASYNC_PREEMPT
+        if (!asyncSiteCount_ || !signalInstalled_) return false;
+        for (const auto& machine : machines_)
+            if (!machine.signalReady.load(std::memory_order_acquire)) return false;
+        return true;
+#else
+        return false;
+#endif
+    }
     void attach(Heap& heap) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (heap_ != &heap) {
@@ -5006,6 +5326,7 @@ public:
                 heap_->removeStackScanner(&stackScanner_);
             }
             heap_ = &heap;
+            pollHeap_.store(&heap, std::memory_order_release);
             stackScanner_.fn = &Scheduler::scanStackFrames;
             stackScanner_.ctx = this;
             stackScanner_.next = nullptr;
@@ -5147,7 +5468,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (!validate(task)) return ResumeStatus::InvalidContext;
         if (task->done.load(std::memory_order_acquire)) return ResumeStatus::Completed;
-        task->cancelled.store(true, std::memory_order_seq_cst);
+        task->requestCancel(std::memory_order_seq_cst);
         if (task->cancelShield.load(std::memory_order_seq_cst) == 0 &&
             task->state.load(std::memory_order_seq_cst) == Task::Waiting) {
             for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
@@ -5203,7 +5524,7 @@ public:
             while (!timers_.empty()) {
                 Task* task = timers_.begin()->second;
                 timers_.erase(timers_.begin());
-                task->cancelled.store(true, std::memory_order_release);
+                task->requestCancel(std::memory_order_release);
                 unsigned waiting = Task::Waiting;
                 if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
                     global_.push_back(task);
@@ -5216,7 +5537,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& task : alive) {
-                task->cancelled.store(true, std::memory_order_seq_cst);
+                task->requestCancel(std::memory_order_seq_cst);
                 if (task->state.load(std::memory_order_seq_cst) != Task::Waiting) continue;
                 for (auto it = timers_.begin(); it != timers_.end(); ++it) if (it->second == task.get()) {
                     timers_.erase(it); break;
@@ -5244,7 +5565,7 @@ public:
             std::vector<Handle> pending;
             for (auto& task : alive) {
                 if (!task) continue;
-                task->cancelled.store(true, std::memory_order_seq_cst);
+                task->requestCancel(std::memory_order_seq_cst);
                 if (task->state.load(std::memory_order_acquire) != Task::Completed) pending.push_back(task);
             }
             if (pending.empty()) {
@@ -5311,12 +5632,12 @@ inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
     Action action{Action::Park}; action.registerWake = std::forward<RegisterFn>(reg);
     return suspendQuiet(std::move(action));
 }
-__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
     StackFrame* frame = nullptr;
-    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits}); });
+    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits, values}); });
     return frame;
 }
-inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
     if (!nbits || !bits) return nullptr;
     StackThread& thread = stackThread();
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
@@ -5330,14 +5651,17 @@ inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, c
         frame->nbits = nbits;
         frame->fromInline = 1;
         frame->bits = frame->inlineBits;
+        frame->values = frame->inlineValues;
         size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
         std::memcpy(frame->inlineBits, bits, nbytes);
+        if (values) std::memcpy(frame->inlineValues, values, nbytes);
+        else std::memset(frame->inlineValues, 0, nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         task->stackFrames.store(frame, std::memory_order_release);
         return frame;
     }
-    return publishFrameSlow(scheduler, base, nbits, bits);
+    return publishFrameSlow(scheduler, base, nbits, bits, values);
 }
 __attribute__((noinline)) inline void Scheduler::unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame) {
     systemCall([&] { scheduler->popFrame(frame); });
@@ -5363,22 +5687,23 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
 __attribute__((noinline)) inline void Scheduler::finishMarkOnSystem(Heap* heap) {
     systemCall([heap] { heap->finishMark(); });
 }
-inline bool Scheduler::safepointQuiet() {
+inline bool Scheduler::safepointQuiet(bool asynchronous, bool deliverCancellation) {
     StackThread& thread = stackThread();
     if (thread.onLanguage && thread.scheduler) {
         auto* task = static_cast<Task*>(thread.task);
-        if (task && task->cancelledNow()) { recordResumeStatus(ResumeStatus::Cancelled); return false; }
+        if (deliverCancellation && task && task->cancelledNow()) { recordResumeStatus(ResumeStatus::Cancelled); return false; }
         auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
         if (scheduler->executionGate().exclusivePending())
             scheduler->executionGate().checkpoint();
         else if (scheduler->heap_ && scheduler->heap_->shouldFinishMark())
             finishMarkOnSystem(scheduler->heap_);
-        if (task && task->cancelledNow()) { recordResumeStatus(ResumeStatus::Cancelled); return false; }
+        if (deliverCancellation && task && task->cancelledNow()) { recordResumeStatus(ResumeStatus::Cancelled); return false; }
         auto* machine = static_cast<Machine*>(thread.machine);
         if (!machine) return true;
         // monitorLoop 发布到期时间片的代号，安全点无需读取时钟。
-        if (!scheduler->cooperativePreemption_ || !machine->preemptRequested()) return true;
-        return suspendQuiet(Action{Action::Preempted});
+        if ((!asynchronous && !scheduler->cooperativePreemption_) || !machine->preemptRequested()) return true;
+        bool completed = suspendQuiet(Action{Action::Preempted});
+        return !deliverCancellation || completed;
     }
     return !StackfulBody::active() || StackfulBody::checkpoint() == ResumeStatus::Completed;
 }
@@ -5400,8 +5725,14 @@ inline bool Scheduler::stackCheckLanguage(size_t frameBytes, StackMap map) {
     // 上面的挂起可能已在另一个 OS 线程上恢复。只按需扩栈，不在运行中缩栈（见 stackCheck）。
     StackThread& now = stackThread();
     uintptr_t sp = currentSp();
-    if (sp < now.stack->guard || frameBytes > sp - now.stack->guard)
-        return growStack(frameBytes, map);
+    if (sp < now.stack->guard || frameBytes > sp - now.stack->guard) {
+        if (!growStack(frameBytes, map)) return false;
+    }
+    StackThread& checked = stackThread();
+    if (auto* machine = static_cast<Machine*>(checked.machine)) {
+        machine->languageBase.store(checked.stack->hi, std::memory_order_release);
+        machine->languageLimit.store(checked.stack->lo, std::memory_order_release);
+    }
     return true;
 }
 inline void preemptPoint() { Scheduler::safepoint(); }

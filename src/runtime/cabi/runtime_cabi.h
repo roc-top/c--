@@ -79,6 +79,7 @@ enum {
 int cm_rt_run(int (*entry)(void));
 struct CmAsyncPreemptSite;
 int cm_rt_run_with_async_sites(int (*entry)(void), const struct CmAsyncPreemptSite* sites);
+int cm_rt_run_with_policy(int (*entry)(void), const struct CmAsyncPreemptSite* sites, uint64_t asyncRequired);
 
 // 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
 int cm_main(void);
@@ -93,6 +94,7 @@ void cm_exit(int status) __attribute__((noreturn));
 // 函数序言：保证当前语言栈还能容纳 frameBytes。必要时把栈复制到更大的块上。
 // base/nbits/bits 描述调用者此刻已存在的帧(没有则传 0)，增长时据此改写其中的栈内指针。
 void cm_stack_check(uint64_t frameBytes);
+void* cm_function_enter(uint64_t frameBytes);
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits);
 
 // GC：垃圾回收，自动查找并释放不再使用的对象。
@@ -109,6 +111,7 @@ void cm_frame_pop(void* frame);
 
 // 安全点：GC 停世界、抢占与取消响应都在这里发生。循环回边和长函数应插入。
 void cm_safepoint(void);
+void* cm_poll_address(void);
 
 // ---------------------------------------------------------------------------
 // 堆

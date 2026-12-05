@@ -8,6 +8,7 @@
 
 #include "Asm.h"
 #include "../Data.h"
+#include "../../runtime/AsyncPreempt.h"
 
 namespace backend {
 namespace x64 {
@@ -40,11 +41,6 @@ Abi abiFor(const obj::Target& target) {
     return abi;
 }
 
-struct AsyncSite {
-    uint32_t begin;
-    uint32_t end;
-    uint32_t landing;
-};
 
 class FnGen {
 public:
@@ -67,13 +63,13 @@ public:
         for (size_t i = 0; i < fn_.blocks.size(); ++i) {
             a_.bind(labels_[i]);
             for (const ir::Inst& in : fn_.blocks[i].insts) {
-                if (asyncSites_ && restartable(in.op)) {
+                if (asyncSites_ && in.asyncSafe && restartable(in.op)) {
                     const auto begin = static_cast<uint32_t>(a_.size());
                     const int resume = a_.newLabel();
                     a_.bind(resume);
                     gen(in, static_cast<int>(i) + 1);
                     const auto end = static_cast<uint32_t>(a_.size());
-                    if (begin != end) asyncRegions_.push_back({begin, end, resume});
+                    if (begin != end) asyncRegions_.push_back({begin, end, resume, in.asyncUnwind});
                 } else {
                     gen(in, static_cast<int>(i) + 1);
                 }
@@ -81,7 +77,12 @@ public:
         }
         for (const auto& region : asyncRegions_) {
             asyncSites_->push_back({region.begin, region.end, static_cast<uint32_t>(a_.size())});
+            a_.movRI(abi_.args[0], region.unwind >= 0 ? 1 : 0);
             callC("cm_async_preempt");
+            if (region.unwind >= 0) {
+                a_.testRR(RAX, RAX);
+                a_.jcc(CC_NE, labels_[static_cast<size_t>(region.unwind)]);
+            }
             a_.jmp(region.resume);
         }
         a_.resolveLabels();
@@ -96,6 +97,7 @@ private:
     struct RestartRegion {
         uint32_t begin, end;
         int resume;
+        int unwind;
     };
     std::vector<RestartRegion> asyncRegions_;
 
@@ -111,6 +113,9 @@ private:
             case Op::And: case Op::Or: case Op::Xor:
             case Op::Shl: case Op::AShr: case Op::LShr:
             case Op::Neg: case Op::Not: case Op::FNeg: case Op::Cmp: case Op::Ext:
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FCmp:
+            case Op::CvtSI2F: case Op::CvtUI2F: case Op::CvtF2SI: case Op::CvtF2F:
+            case Op::SymAddr: case Op::Load:
             case Op::Br: case Op::Jmp:
                 return true;
             default:
@@ -120,6 +125,7 @@ private:
 
     std::vector<int> labels_;
     std::vector<int32_t> slotTop_;
+    int32_t pollTop_ = 0, pollAddressTop_ = 0;
     int32_t handleTop_ = 0;
     int32_t frame_ = 0;
     bool hasRefs_ = false;
@@ -137,6 +143,10 @@ private:
         }
         running += 8;
         handleTop_ = running;
+        bool hasPoll = false;
+        for (const auto& block : fn_.blocks)
+            for (const auto& in : block.insts) hasPoll = hasPoll || in.op == Op::Poll;
+        if (hasPoll) { running += 8; pollTop_ = running; running += 8; pollAddressTop_ = running; }
         frame_ = (running + 15) & ~15;
         for (VT t : fn_.regTypes) if (t == VT::Ref || t == VT::VarMeta) hasRefs_ = true;
     }
@@ -153,9 +163,17 @@ private:
 
         // 栈检查：先保存参数寄存器，检查之后恢复。
         for (int r : abi_.args) a_.push(r);
-        a_.movRI(abi_.args[0], frame_ + 128);
-        callC("cm_stack_check");
+        a_.movRI(abi_.args[0], frame_ + CM_ASYNC_LANDING_RESERVE);
+        callC("cm_function_enter");
         for (size_t i = abi_.args.size(); i-- > 0;) a_.pop(abi_.args[i]);
+        const int body = a_.newLabel();
+        a_.testRR(RAX, RAX);
+        a_.jcc(CC_E, body);
+        a_.xorRR32(RAX, RAX);
+        a_.xorRR32(RDX, RDX);
+        a_.pop(RBP);
+        a_.ret();
+        a_.bind(body);
 
         a_.subRI32(RSP, frame_);
 
@@ -202,6 +220,10 @@ private:
             a_.movMR(mem(RBP, -handleTop_), RAX);
             bitsOut_.push_back(bits);
             if (tagged) bitsOut_.push_back(values);
+        }
+        if (pollTop_) {
+            callC("cm_poll_address");
+            a_.movMR(mem(RBP, -pollAddressTop_), RAX);
         }
     }
 
@@ -503,6 +525,15 @@ private:
                 a_.leaRM(RAX, mem(RBP, -slotTop_[static_cast<size_t>(in.imm)]));
                 st(in.dst, RAX);
                 break;
+            case Op::Poll:
+                a_.movRM(RCX, mem(RBP, -pollAddressTop_));
+                a_.movRM(RAX, mem(RCX, 0)); // aligned acquire load under x64 TSO
+                a_.cmpRM(RAX, mem(RBP, -pollTop_));
+                a_.movMR(mem(RBP, -pollTop_), RAX); // MOV preserves flags
+                a_.setcc(CC_NE, RAX);
+                a_.movzxR8(RAX, RAX);
+                st(in.dst, RAX);
+                break;
             case Op::Call:
                 genCall(in);
                 break;
@@ -560,21 +591,7 @@ obj::Object generate(const ir::Module& module, const obj::Target& target) {
 
     placeData(out, module, frameBits);
     if (asyncPreemptTarget(target)) {
-        while (out.data.bytes.size() % 8) out.data.bytes.push_back(0);
-        const auto table = static_cast<uint32_t>(out.data.bytes.size());
-        out.symbols.push_back({"cm_async_sites", true, obj::Sec::Data, table});
-        std::map<uint32_t, std::string> labels;
-        for (const auto& site : asyncSites) {
-            for (uint32_t offset : {site.begin, site.end, site.landing}) {
-                auto label = labels.emplace(offset, "cm$async$" + std::to_string(offset));
-                if (label.second)
-                    out.symbols.push_back({label.first->second, true, obj::Sec::Text, offset});
-                const auto field = static_cast<uint32_t>(out.data.bytes.size());
-                out.relocs.push_back({obj::Sec::Data, field, label.first->second, obj::RelocKind::Abs64, 0});
-                out.data.bytes.resize(field + 8, 0);
-            }
-        }
-        out.data.bytes.resize(out.data.bytes.size() + 24, 0);
+        placeAsyncSites(out, asyncSites);
     }
     return out;
 }

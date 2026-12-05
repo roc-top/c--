@@ -1,0 +1,29 @@
+import @std.time;
+// Tagged roots must survive stack growth, GC, and task suspension.
+void check(bool ok) {
+    if (!ok) { throw new RuntimeError("tagged stack root lost"); }
+}
+int descend(int depth) {
+    var held = "a heap string held across recursive stack growth: " ~ depth;
+    var inlineText = "abcdefghijklmn";
+    var scalar = 9223372036854775807;
+    int count = 1;
+    if (depth > 0) { count += descend(depth - 1); }
+    else {
+        string garbage[] = [];
+        for (int i = 0; i < 30000; i++) { garbage[] = "temporary allocation for collection " ~ i; }
+        sleep(2);
+        check(garbage.length == 30000);
+    }
+    check((string)held == "a heap string held across recursive stack growth: " ~ depth);
+    check((string)inlineText == "abcdefghijklmn");
+    check((int64)scalar == 9223372036854775807);
+    return count;
+}
+int main() {
+    int result = 0;
+    await { result = go descend(400); }
+    check(result == 401);
+    println("tagged stack poll ok");
+    return 0;
+}

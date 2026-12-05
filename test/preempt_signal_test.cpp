@@ -32,6 +32,24 @@ extern "C" void async_test_yield() {
 #define CM_LANDING_CALL "callq " CM_PREEMPT_SYM("async_test_yield") "\n"
 #endif
 
+#if defined(__aarch64__)
+asm(".text\n"
+    CM_PREEMPT_SYM("async_test_spin") ":\n"
+    "stp x29, x30, [sp, #-32]!\n"
+    "mov x29, sp\n"
+    "str x0, [sp, #16]\n"
+    CM_PREEMPT_SYM("async_test_site") ":\n"
+    "ldr x0, [sp, #16]\n"
+    "ldrb w1, [x0]\n"
+    "cbnz w1, 2f\n"
+    "b " CM_PREEMPT_SYM("async_test_site") "\n"
+    CM_PREEMPT_SYM("async_test_site_end") ":\n"
+    "2: ldp x29, x30, [sp], #32\n"
+    "ret\n"
+    CM_PREEMPT_SYM("async_test_landing") ":\n"
+    "bl " CM_PREEMPT_SYM("async_test_yield") "\n"
+    "b " CM_PREEMPT_SYM("async_test_site") "\n");
+#else
 // The loop has no calls or polls. Its sole live value is in a frame slot,
 // as with a generated branch boundary. The landing pad preserves the ABI.
 asm(
@@ -54,6 +72,7 @@ asm(
     CM_LANDING_CALL
     "jmp " CM_PREEMPT_SYM("async_test_site") "\n");
 #endif
+#endif
 
 #if CM_ASYNC_PREEMPT
 // Darwin 的 ucontext 通过指针引用 mcontext，Linux 的 gregs 是内嵌数组。
@@ -63,18 +82,30 @@ struct TestContext {
     using State = std::remove_reference<decltype(*context.uc_mcontext)>::type;
     State state{};
     TestContext() { context.uc_mcontext = &state; }
+#if defined(__aarch64__)
+    uintptr_t pc() const { return state.__ss.__pc; }
+    void pc(uintptr_t value) { state.__ss.__pc = value; }
+    void sp(uintptr_t value) { state.__ss.__sp = value; }
+#else
     uintptr_t pc() const { return static_cast<uintptr_t>(state.__ss.__rip); }
     void pc(uintptr_t value) { state.__ss.__rip = value; }
     void sp(uintptr_t value) { state.__ss.__rsp = value; }
+#endif
     void* contextPtr() { return &context; }
     void* statePtr() { return &state; }
 };
 #else
 struct TestContext {
     ucontext_t context{};
+#if defined(__aarch64__)
+    uintptr_t pc() const { return context.uc_mcontext.pc; }
+    void pc(uintptr_t value) { context.uc_mcontext.pc = value; }
+    void sp(uintptr_t value) { context.uc_mcontext.sp = value; }
+#else
     uintptr_t pc() const { return static_cast<uintptr_t>(context.uc_mcontext.gregs[REG_RIP]); }
     void pc(uintptr_t value) { context.uc_mcontext.gregs[REG_RIP] = value; }
     void sp(uintptr_t value) { context.uc_mcontext.gregs[REG_RSP] = value; }
+#endif
     void* contextPtr() { return &context; }
     void* statePtr() { return &context.uc_mcontext; }
 };

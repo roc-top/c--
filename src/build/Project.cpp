@@ -550,6 +550,8 @@ std::string hostOs() {
 // 编译选项集合：args 与直接编译的选项相同。路径选项保留原文，由调用方按规则解析。
 struct OptionSet {
     bool check = false;
+    bool asyncSafepoints = true;
+    bool pollSafepoints = true;
     std::string type;                 // 空表示未指定，默认 cli
     std::string platform;             // 空表示宿主
     std::string arch;                 // 空表示宿主
@@ -597,12 +599,17 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
             o.platform = valueOf("--platform=");
         } else if (a.rfind("--arch=", 0) == 0) {
             o.arch = valueOf("--arch=");
+        } else if (a.rfind("--safepoints=", 0) == 0) {
+            const auto mode = valueOf("--safepoints=");
+            if (mode != "async" && mode != "poll" && mode != "always") fail(where + " 的 --safepoints 仅支持 async、poll 或 always");
+            o.asyncSafepoints = mode == "async";
+            o.pollSafepoints = mode != "always";
         } else if (a.rfind("--link=", 0) == 0) {
             o.links.push_back(valueOf("--link="));
         } else if (backend::isReservedOption(a)) {
             fail(where + " 中的 " + a.substr(0, a.find('=')) + " 尚未实现" + note("该选项已预留，当前版本不能使用", "从 args 中去掉该选项"));
         } else {
-            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link", "检查拼写，或删除该选项"));
+            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link、--safepoints", "检查拼写，或删除该选项"));
         }
     }
     return o;
@@ -610,6 +617,8 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
 
 // 目标经过字段与 args 解析后的结果，构建时直接使用。
 struct ResolvedTarget {
+    bool asyncSafepoints = true;
+    bool pollSafepoints = true;
     std::string target;               // 内部目标名，如 linux-x64；空表示宿主
     std::string type;                 // cli 或 obj
     bool check = false;               // 只做前端检查，不写产物
@@ -642,6 +651,8 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
     }
     r.type = type;
     r.check = o.check;
+    r.pollSafepoints = o.pollSafepoints;
+    r.asyncSafepoints = o.asyncSafepoints;
     if (r.check) return r;
 
     for (const std::string& l : o.links) r.links.push_back(absolutePath(project.root, l));
@@ -793,7 +804,7 @@ BuildArgs parseBuildArgs(const std::vector<std::string>& args) {
         } else if (a == "--config") {
             fail("--config 需写成 --config=路径" + note("路径必须写在等号后面", "改写为 --config=路径"));
         } else if (a == "-o" || a == "--check" || a.rfind("--type", 0) == 0 || a.rfind("--platform", 0) == 0 ||
-                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0) {
+                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0 || a.rfind("--safepoints", 0) == 0) {
             fail("c-- build 不接受 " + a + note("build 只接受 --all、目标名与 --config=路径；编译选项写在目标的 args 中", "把该选项写到 config.json 中对应目标的 args 里"));
         } else {
             fail("build 不认识的选项: " + a + note("build 只接受 --all、目标名与 --config=路径", "检查拼写"));
@@ -822,6 +833,8 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     opts.output = output;
     opts.target = r.target;
     opts.links = r.links;
+    opts.pollSafepoints = r.pollSafepoints;
+    opts.asyncSafepoints = r.asyncSafepoints;
 
     CompileRequest request;
     request.entry = entryAbs;
@@ -842,7 +855,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
         h.update(compiler);
         h.update("\n");
         h.update(opts.target);
-        h.update("\n");
+        h.update(opts.asyncSafepoints ? "\nasync\n" : opts.pollSafepoints ? "\npoll\n" : "\nalways\n");
         h.update(t.entry);
         h.update("\n");
         h.update(hashDirectory(root, false));

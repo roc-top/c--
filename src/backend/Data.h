@@ -18,6 +18,9 @@ struct FrameBits {
     std::vector<uint8_t> bytes;
 };
 
+struct AsyncSite { uint32_t begin, end, landing; };
+void placeAsyncSites(obj::Object& out, const std::vector<AsyncSite>& sites);
+
 // 带重定位或可写的数据放可写数据节，其余放只读节。
 void placeData(obj::Object& out, const ir::Module& module, const std::vector<FrameBits>& frameBits);
 

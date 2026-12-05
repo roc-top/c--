@@ -134,6 +134,8 @@ void Asm::ldst(uint32_t scaledOp, uint32_t unscaledOp, int size, int rt, int bas
     emit(scaledOp | (static_cast<uint32_t>(scratch) << 5) | rt);
 }
 
+void Asm::loadAcquire(int rt, int base) { emit(0xC8DFFC00u | (uint32_t(base) << 5) | uint32_t(rt)); }
+
 void Asm::load(MemKind k, int rt, int base, int64_t offset, int scratch) {
     switch (k) {
         case MemKind::X64:  ldst(0xF9400000u, 0xF8400000u, 3, rt, base, offset, scratch); break;

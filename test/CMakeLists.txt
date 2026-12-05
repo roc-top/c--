@@ -223,8 +223,12 @@ if(CMINUS_RUN_E2E)
     get_filename_component(_dir "${CMINUS_SOURCE}" DIRECTORY)
     set(_exe "${CMINUS_WORKDIR}/${_name}")
     file(MAKE_DIRECTORY "${CMINUS_WORKDIR}")
+    set(_e2e_extra)
+    if(CMINUS_EXTRA_ARGS)
+        separate_arguments(_e2e_extra UNIX_COMMAND "${CMINUS_EXTRA_ARGS}")
+    endif()
     execute_process(
-        COMMAND "${CMINUS_COMPILER}" "${CMINUS_SOURCE}" -o "${_exe}"
+        COMMAND "${CMINUS_COMPILER}" "${CMINUS_SOURCE}" ${_e2e_extra} -o "${_exe}"
         RESULT_VARIABLE _crv OUTPUT_VARIABLE _cout ERROR_VARIABLE _cerr
     )
     if(NOT _crv EQUAL 0)
@@ -478,7 +482,7 @@ function(cminus_add_e2e_test e2e_file)
             -P "${CMINUS_ROOT}/test/CMakeLists.txt")
         set_tests_properties(${_test} PROPERTIES TIMEOUT 60 LABELS "e2e")
         if(_variant STREQUAL "single")
-            set_tests_properties(${_test} PROPERTIES ENVIRONMENT "CMINUS_PROCS=1;CMINUS_GC_GROWTH=0")
+            set_tests_properties(${_test} PROPERTIES ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_GC_GROWTH=0")
         endif()
     endforeach()
 endfunction()
@@ -504,6 +508,7 @@ endforeach()
 # 每项：名称|参数(多个用 ~ 分隔)|期望文本|目录
 #   目录为 "-" 时，参数后追加源文件 e2e/exceptions.c--；否则在该目录（相对测试根）中运行。
 set(_cli_cases
+    "cli_bad_safepoints|--safepoints=none|仅支持 async、poll 或 always|-"
     "cli_reserved_deep_optimize|--deep-optimize|尚未实现|-"
     "cli_reserved_platform_android|--platform=android|尚未实现|-"
     "cli_reserved_arch_riscv64|--arch=riscv64|尚未实现|-"
@@ -765,15 +770,17 @@ endforeach()
 
 add_dependencies(check error_flow_compiler)
 
-if(UNIX)
+if(UNIX OR WIN32)
     add_executable(preempt_signal_test "${CMINUS_ROOT}/test/preempt_signal_test.cpp")
     target_link_libraries(preempt_signal_test PRIVATE Threads::Threads)
     target_compile_options(preempt_signal_test PRIVATE -UNDEBUG)
     add_dependencies(check preempt_signal_test)
     add_test(NAME runtime_preempt_signal COMMAND preempt_signal_test)
     set_tests_properties(runtime_preempt_signal PROPERTIES TIMEOUT 5 LABELS runtime)
-    if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-        target_compile_options(preempt_signal_test PRIVATE -fno-stack-check)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|arm64|aarch64|ARM64)$")
+        if(APPLE)
+            target_compile_options(preempt_signal_test PRIVATE -fno-stack-check)
+        endif()
         add_test(NAME runtime_async_preemption COMMAND preempt_signal_test async)
         set_tests_properties(runtime_async_preemption PROPERTIES TIMEOUT 10 LABELS runtime)
         add_test(NAME runtime_async_preemption_generated COMMAND ${CMAKE_COMMAND}
@@ -786,3 +793,49 @@ if(UNIX)
             TIMEOUT 30 LABELS runtime ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_TEST_ASYNC_ONLY=1")
     endif()
 endif()
+
+# Keep compact-value GC and poll publication checks in the regular suite.
+foreach(_case var_value var_gc poll_request)
+    add_executable(${_case}_test "${CMINUS_ROOT}/test/${_case}_test.cpp")
+    target_link_libraries(${_case}_test PRIVATE Threads::Threads)
+    target_compile_options(${_case}_test PRIVATE -UNDEBUG)
+    add_test(NAME ${_case} COMMAND ${_case}_test)
+    set_tests_properties(${_case} PROPERTIES TIMEOUT 30 LABELS runtime)
+    add_dependencies(check ${_case}_test)
+endforeach()
+
+add_test(NAME e2e_canceller_always COMMAND ${CMAKE_COMMAND}
+    -DCMINUS_RUN_E2E=1 -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+    -DCMINUS_SOURCE=${CMINUS_ROOT}/test/e2e/canceller_timeout.c--
+    -DCMINUS_EXTRA_ARGS=--safepoints=always
+    -DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/always-artifacts
+    -P ${CMINUS_ROOT}/test/CMakeLists.txt)
+set_tests_properties(e2e_canceller_always PROPERTIES TIMEOUT 30 LABELS e2e
+    ENVIRONMENT "CMINUS_WORKERS=1")
+
+add_executable(async_codegen_test "${CMINUS_ROOT}/test/async_codegen_test.cpp"
+    "${CMINUS_ROOT}/src/backend/ir/IR.cpp" "${CMINUS_ROOT}/src/backend/Data.cpp"
+    "${CMINUS_ROOT}/src/backend/x64/Asm.cpp" "${CMINUS_ROOT}/src/backend/x64/CodeGen.cpp"
+    "${CMINUS_ROOT}/src/backend/arm64/Asm.cpp" "${CMINUS_ROOT}/src/backend/arm64/CodeGen.cpp")
+target_compile_options(async_codegen_test PRIVATE -UNDEBUG)
+add_test(NAME async_codegen COMMAND async_codegen_test)
+set_tests_properties(async_codegen PROPERTIES TIMEOUT 30 LABELS objfmt)
+add_dependencies(check async_codegen_test)
+
+# These header-only runtime tests enter movable language stacks too. Keep the
+# same frame-pointer and Windows stack-probe/link setup as runtime_cases.
+foreach(_target preempt_signal_test var_gc_test poll_request_test)
+    if(TARGET ${_target})
+        target_compile_options(${_target} PRIVATE -fno-omit-frame-pointer)
+        if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${_target} PRIVATE -fno-stack-check)
+        endif()
+        if(WIN32)
+            target_link_libraries(${_target} PRIVATE ws2_32)
+            target_sources(${_target} PRIVATE "${CMINUS_ROOT}/src/runtime/chkstk_win.cpp")
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                target_compile_options(${_target} PRIVATE -fno-stack-check -fno-stack-protector)
+            endif()
+        endif()
+    endif()
+endforeach()

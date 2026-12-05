@@ -7,6 +7,7 @@
 
 #include "Asm.h"
 #include "../Data.h"
+#include "../../runtime/AsyncPreempt.h"
 
 namespace backend {
 namespace arm64 {
@@ -26,8 +27,8 @@ const int kArgRegs = 8;
 
 class FnGen {
 public:
-    FnGen(Asm& a, const ir::Function& fn, std::vector<FrameBits>& bitsOut)
-        : a_(a), fn_(fn), bitsOut_(bitsOut) {}
+    FnGen(Asm& a, const ir::Function& fn, std::vector<FrameBits>& bitsOut, std::vector<AsyncSite>& sites)
+        : a_(a), fn_(fn), bitsOut_(bitsOut), asyncSites_(sites) {}
 
     void run(std::vector<obj::Symbol>& symbols) {
         layout();
@@ -43,7 +44,27 @@ public:
         prologue();
         for (size_t i = 0; i < fn_.blocks.size(); ++i) {
             a_.bind(labels_[i]);
-            for (const ir::Inst& in : fn_.blocks[i].insts) gen(in, static_cast<int>(i) + 1);
+            for (const ir::Inst& in : fn_.blocks[i].insts) {
+                const auto begin = static_cast<uint32_t>(a_.size());
+                const int resume = a_.newLabel();
+                a_.bind(resume);
+                gen(in, static_cast<int>(i) + 1);
+                const auto end = static_cast<uint32_t>(a_.size());
+                if (in.asyncSafe && restartable(in.op) && begin != end)
+                    regions_.push_back({begin, end, resume, in.asyncUnwind});
+            }
+        }
+        for (const auto& region : regions_) {
+            asyncSites_.push_back({region.begin, region.end, static_cast<uint32_t>(a_.size())});
+            a_.movImm(0, region.unwind >= 0 ? 1 : 0);
+            a_.blSym("cm_async_preempt");
+            if (region.unwind >= 0) {
+                const int noException = a_.newLabel();
+                a_.cbz(0, noException);
+                a_.b(labels_[static_cast<size_t>(region.unwind)]);
+                a_.bind(noException);
+            }
+            a_.b(region.resume);
         }
         a_.resolveLabels();
     }
@@ -53,8 +74,30 @@ private:
     const ir::Function& fn_;
     std::vector<FrameBits>& bitsOut_;
 
+    std::vector<AsyncSite>& asyncSites_;
+    struct Region { uint32_t begin, end; int resume, unwind; };
+    std::vector<Region> regions_;
+    static bool restartable(Op op) {
+        switch (op) {
+            case Op::Const: case Op::FConst: case Op::Mov:
+            case Op::Add: case Op::Sub: case Op::Mul:
+            case Op::SDiv: case Op::UDiv: case Op::SRem: case Op::URem:
+            case Op::And: case Op::Or: case Op::Xor:
+            case Op::Shl: case Op::AShr: case Op::LShr:
+            case Op::Neg: case Op::Not: case Op::FNeg: case Op::Cmp: case Op::Ext:
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FCmp:
+            case Op::CvtSI2F: case Op::CvtUI2F: case Op::CvtF2SI: case Op::CvtF2F:
+            case Op::SymAddr: case Op::Load:
+            case Op::Br: case Op::Jmp:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     std::vector<int> labels_;
     std::vector<int32_t> slotTop_;
+    int32_t pollTop_ = 0, pollAddressTop_ = 0;
     int32_t handleTop_ = 0;
     int32_t frame_ = 0;
     int32_t bias_ = 0;       // 调用期间为栈参数多减的 sp 字节数
@@ -106,6 +149,10 @@ private:
         }
         running += 8;
         handleTop_ = running;
+        bool hasPoll = false;
+        for (const auto& block : fn_.blocks)
+            for (const auto& in : block.insts) hasPoll = hasPoll || in.op == Op::Poll;
+        if (hasPoll) { running += 8; pollTop_ = running; running += 8; pollAddressTop_ = running; }
         frame_ = (running + 15) & ~15;
         for (VT t : fn_.regTypes) if (t == VT::Ref || t == VT::VarMeta) hasRefs_ = true;
     }
@@ -117,10 +164,18 @@ private:
         // 栈检查：参数寄存器先存起来，检查之后恢复。
         a_.subImm(SP, SP, 64);
         for (int i = 0; i < kArgRegs; i += 2) a_.stpOff(i, i + 1, SP, 8 * i);
-        a_.movImm(0, frame_ + 128);
-        a_.blSym("cm_stack_check");
+        a_.movImm(0, frame_ + CM_ASYNC_LANDING_RESERVE);
+        a_.blSym("cm_function_enter");
+        a_.movRR(8, 0);
         for (int i = 0; i < kArgRegs; i += 2) a_.ldpOff(i, i + 1, SP, 8 * i);
         a_.addImm(SP, SP, 64);
+        const int body = a_.newLabel();
+        a_.cbz(8, body);
+        a_.movImm(0, 0);
+        a_.movImm(1, 0);
+        a_.ldpPost(FP, LR, SP, 16);
+        a_.ret();
+        a_.bind(body);
 
         adjustSp(frame_, true);
 
@@ -164,6 +219,10 @@ private:
             a_.store(MemKind::X64, 0, SP, frame_ - handleTop_, ADDR);
             bitsOut_.push_back(bits);
             if (tagged) bitsOut_.push_back(values);
+        }
+        if (pollTop_) {
+            a_.blSym("cm_poll_address");
+            a_.store(MemKind::X64, 0, SP, frame_ - pollAddressTop_, ADDR);
         }
     }
 
@@ -411,6 +470,15 @@ private:
                 spAddr(T0, frame_ - slotTop_[static_cast<size_t>(in.imm)] + bias_);
                 st(in.dst, T0);
                 break;
+            case Op::Poll:
+                a_.load(MemKind::X64, T1, SP, frame_ - pollAddressTop_ + bias_, ADDR);
+                a_.loadAcquire(T0, T1);
+                a_.load(MemKind::X64, T1, SP, frame_ - pollTop_ + bias_, ADDR);
+                a_.store(MemKind::X64, T0, SP, frame_ - pollTop_ + bias_, ADDR);
+                a_.cmpRR(T0, T1);
+                a_.cset(T0, NE);
+                st(in.dst, T0);
+                break;
             case Op::Call:
                 genCall(in);
                 break;
@@ -453,9 +521,10 @@ obj::Object generate(const ir::Module& module, const obj::Target& target) {
     obj::Object out;
     Asm a;
     std::vector<FrameBits> frameBits;
+    std::vector<AsyncSite> asyncSites;
 
     for (const ir::Function& fn : module.functions) {
-        FnGen(a, fn, frameBits).run(out.symbols);
+        FnGen(a, fn, frameBits, asyncSites).run(out.symbols);
     }
     out.text.bytes = a.code;
     out.text.align = 16;
@@ -469,6 +538,7 @@ obj::Object generate(const ir::Module& module, const obj::Target& target) {
         out.relocs.push_back(rel);
     }
     placeData(out, module, frameBits);
+    placeAsyncSites(out, asyncSites);
     return out;
 }
 

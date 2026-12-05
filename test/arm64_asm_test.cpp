@@ -31,6 +31,10 @@ static const uint32_t kExpected[] = {
 };
 
 int main() {
+    Asm acquire;
+    acquire.loadAcquire(9, 10); // clang: ldar x9, [x10]
+    const std::vector<uint8_t> ldar = {0x49, 0xfd, 0xdf, 0xc8};
+    if (acquire.code != ldar) return 1;
     Asm a;
     a.movz(3, 0x1234);
     a.movz(3, 0x1234, 2);

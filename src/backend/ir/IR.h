@@ -52,6 +52,7 @@ enum class Op : uint8_t {
     StoreRef,   // 含义：cm_store_ref(a + imm, b)（写入引用字段）
     SlotAddr,   // dst = 栈槽 imm 的地址(只用于紧接着传给运行时函数)
     Call,       // 含义：[dst, dst2] = callee(args...)（调用，可有两个返回值）
+    Poll,       // dst = request epoch changed; acknowledge before entering slow path
     VarMove,    // pair copy; no certified preemption point inside the operation
     Ret,        // 含义：return a, b（返回）
     Jmp,        // 含义：goto target0（无条件跳转）
@@ -89,6 +90,8 @@ struct Inst {
     std::vector<Reg> args;
     int target0 = -1;
     int target1 = -1;
+    bool asyncSafe = true;    // false while runtime output has not yet been published to GC roots
+    int asyncUnwind = -1;      // certified async cancellation destination; -1 means scheduling only
     int line = 0, col = 0;      // 源码位置，用于诊断
 };
 
@@ -136,6 +139,7 @@ struct DataItem {
 };
 
 struct Module {
+    bool asyncRequired = false;
     std::vector<Function> functions;
     std::vector<DataItem> data;
 

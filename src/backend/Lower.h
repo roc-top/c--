@@ -23,7 +23,7 @@ public:
 };
 
 // 前置条件：Helper::semanticAnalysis() 与 Helper::annotate() 已完成。
-ir::Module lowerProgram();
+ir::Module lowerProgram(bool pollSafepoints = true, bool asyncSafepoints = false);
 
 } // 结束 backend 命名空间
 

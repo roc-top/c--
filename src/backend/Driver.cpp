@@ -432,7 +432,7 @@ int compile(const Options& options) {
         bool cached = options.objectCacheHit && !options.objectCache.empty() &&
                       readFileBytes(options.objectCache, bytes) && !bytes.empty();
         if (!cached) {
-            ir::Module module = lowerProgram();
+            ir::Module module = lowerProgram(options.pollSafepoints, options.asyncSafepoints);
             std::string problem = ir::verify(module);
             if (!problem.empty()) {
                 std::cerr << "内部错误: IR 校验失败: " << problem << "\n";

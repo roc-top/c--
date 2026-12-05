@@ -23,6 +23,8 @@ struct Options {
     // 整程序目标文件缓存：非空时写入该路径；objectCacheHit 为真且文件可读时直接使用缓存，跳过降级与代码生成。
     std::string objectCache;
     bool objectCacheHit = false;
+    bool asyncSafepoints = true; // native async mode, with portable Poll fallback
+    bool pollSafepoints = true; // false keeps unconditional checks for comparison
 };
 
 // 由 --platform 与 --arch 合成内部目标名（如 linux-x64）。两者都为空时 target 留空，表示宿主。

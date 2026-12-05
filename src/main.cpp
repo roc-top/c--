@@ -83,6 +83,7 @@ static int reservedOption(const std::string& name) {
 static std::string usageHint(const std::string& arg) {
     if (arg == "--link") return "--link 需写成 --link=文件";
     if (arg == "--platform") return "--platform 需写成 --platform=平台";
+    if (arg == "--safepoints") return "--safepoints 需写成 --safepoints=async|poll|always";
     if (arg == "--arch") return "--arch 需写成 --arch=架构";
     return "";
 }
@@ -94,6 +95,7 @@ static void printUsage(std::ostream& out) {
         << "\n"
         << "选项：\n"
         << "  --type=cli|obj         构建类型：cli 生成可执行文件（默认），obj 只生成目标文件 .o\n"
+        << "  --safepoints=async|poll|always 安全点：异步抢占（默认）、轻量轮询或每轮检查\n"
         << "  --check                只做前端检查（语法、语义），不生成产物\n"
         << "  -o 路径                指定输出路径，默认与源文件同名（obj 时为 .o）\n"
         << "  --platform=平台        目标系统：macos、linux、windows；默认宿主系统\n"
@@ -214,6 +216,14 @@ int main(int argc, char* argv[]){
                 return 1;
             }
             type = value;
+        } else if (arg.rfind("--safepoints=", 0) == 0) {
+            std::string mode = arg.substr(sizeof("--safepoints=") - 1);
+            if (mode != "async" && mode != "poll" && mode != "always") {
+                std::cerr << "错误: --safepoints 仅支持 async、poll 或 always\n";
+                return 1;
+            }
+            options.asyncSafepoints = mode == "async";
+            options.pollSafepoints = mode != "always";
         } else if (arg == "--check") {
             checkOnly = true;
         } else if (arg == "-o" && i + 1 < argc) {

@@ -1,0 +1,21 @@
+import @std.task;
+import @std.exception { CancelledError };
+
+int touched = 0;
+void touch() { touched++; }
+void worker(Canceller c) {
+    defer { println("clean"); }
+    c.cancel();
+    // No loop: function entry must observe cancellation before the side effect.
+    touch();
+}
+int main() {
+    Canceller c = new Canceller();
+    try {
+        await (c) { go worker(c); }
+    } catch (CancelledError error) {
+        println("cancelled");
+    }
+    println("touched " ~ touched);
+    return 0;
+}

@@ -93,11 +93,21 @@ class Emu:
         stub_next = STUB_BASE
         uc.mem_map(STUB_BASE, PAGE * 4, UC_PROT_ALL)
         self.stub_names = {}
+        # Poll reads a data symbol, not a callable runtime stub. Single-threaded
+        # emulation has no request producers: epoch 1 exercises first poll slow
+        # path and subsequent unchanged-epoch fast paths.
+        poll_address = STUB_BASE + PAGE * 4
+        uc.mem_map(poll_address, PAGE, UC_PROT_ALL)
+        self.poll_address = poll_address
+        uc.mem_write(poll_address, struct.pack('<Q', 1))
         for i, sym in enumerate(elf.symbols):
             if i == 0:
                 continue
             if sym['shndx'] == 0:
                 if not sym['name']:
+                    continue
+                if sym['name'] == 'cm_poll_epoch':
+                    sym_addr[i] = poll_address
                     continue
                 self.stub_names[stub_next] = sym['name']
                 sym_addr[i] = stub_next
@@ -189,7 +199,7 @@ class Emu:
             pass
         ret = 0
         sx = lambda v: v - (1 << 64) if v >= (1 << 63) else v
-        if name in ('cm_stack_check', 'cm_safepoint', 'cm_frame_pop', 'cm_print_nl', 'cm_exc_caught',
+        if name in ('cm_function_enter', 'cm_stack_check', 'cm_safepoint', 'cm_frame_pop', 'cm_print_nl', 'cm_exc_caught',
                     'cm_task_join_implicit'):
             if name == 'cm_print_nl':
                 self.out += b'\n'
@@ -205,6 +215,8 @@ class Emu:
             cleanup_exc = self.pending
             saved_exc = self.defer_stack.pop() if self.defer_stack else 0
             self.pending = saved_exc if saved_exc else cleanup_exc
+        elif name == 'cm_poll_address':
+            ret = self.poll_address
         elif name == 'cm_frame_push':
             ret = 0
         elif name == 'cm_exc_pending':

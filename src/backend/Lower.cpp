@@ -121,6 +121,17 @@ uint32_t decodeFirstCodepoint(const std::string& s) {
 
 class Lowerer {
 public:
+    bool pollSafepoints = true;
+    bool asyncSafepoints = false;
+    bool recordingAsync_ = false;
+    int asyncSuppression_ = 0;
+    int asyncAtomicDepth_ = 0;
+    struct AsyncSuppress {
+        int& depth; bool active = true;
+        explicit AsyncSuppress(int& d) : depth(d) { ++depth; }
+        void release() { if (active) { --depth; active = false; } }
+        ~AsyncSuppress() { release(); }
+    };
     Module mod;
 
     void run() {
@@ -471,6 +482,9 @@ private:
         in.op = op;
         in.line = line_;
         in.col = col_;
+        in.asyncSafe = asyncAtomicDepth_ == 0;
+        if (asyncSafepoints && recordingAsync_ && !asyncSuppression_)
+            in.asyncUnwind = unwindAt(scopes_.size());
         fn_.blocks[cur_].insts.push_back(in);
         return fn_.blocks[cur_].insts.back();
     }
@@ -1308,6 +1322,9 @@ private:
     }
 
     Val loadBufVal(Reg bufAddr, const Type& t, bool elementMode) {
+        // Native output buffers are not frame-map roots. Publish the complete
+        // value before allowing GC or scheduling at a generated instruction.
+        AsyncSuppress atomic(asyncAtomicDepth_);
         Val v;
         if (t.isVar()) {
             v = newVal(t);
@@ -2194,6 +2211,11 @@ private:
     // 语句
     // ------------------------------------------------------------------
     void lowerStmt(ExprNode* s) {
+        struct Record {
+            bool& flag; bool previous;
+            explicit Record(bool& f) : flag(f), previous(f) { flag = true; }
+            ~Record() { flag = previous; }
+        } record(recordingAsync_);
         if (auto x = dynamic_cast<ExpressionStatement*>(s)) {
             lowerExpr(x->expr);
         } else if (auto x = dynamic_cast<VarDeclarator*>(s)) {
@@ -2246,6 +2268,7 @@ private:
             if (!x->isBreak()) while (target != loops_.rend() && target->cont < 0) ++target;
             if (target == loops_.rend()) fail(x->token,"continue 没有外层循环");
             LoopRec lp = *target;
+            AsyncSuppress suppress(asyncSuppression_);
             exitScopes(lp.depth);
             jmp(x->isBreak() ? lp.brk : lp.cont);
             start(newBlock());
@@ -2276,8 +2299,21 @@ private:
     }
 
     void safepoint() {
+        if (asyncSafepoints) return;
+        if (!pollSafepoints) {
+            callRt("cm_safepoint", {});
+            checkPending();
+            return;
+        }
+        Reg requested = newReg(VT::Int);
+        add(Op::Poll).dst = requested;
+        int slow = newBlock(), done = newBlock();
+        br(requested, slow, done);
+        start(slow);
         callRt("cm_safepoint", {});
         checkPending();
+        jmp(done);
+        start(done);
     }
 
     void lowerBlock(BlockStatement* b) {
@@ -2364,6 +2400,7 @@ private:
     }
 
     void emitEntryImplicitJoin(size_t idx, bool checkAfter) {
+        AsyncSuppress suppress(asyncSuppression_);
         Reg claimed = scopes_[idx].auxReg;
         int doJoin = newBlock(), done = newBlock();
         br(ext(claimed, ExtKind::S32), doJoin, done);
@@ -2378,6 +2415,7 @@ private:
     // 运行 scopes_[idx] 中已登记的 defer(按登记的相反顺序)。
     // 每条 defer 在 cm_defer_enter / cm_defer_leave 保护区内执行，自身抛出的异常被拦截并按优先级合并。
     void emitScopeDefers(size_t idx, bool checkAfter) {
+        AsyncSuppress suppress(asyncSuppression_);
         std::vector<Scope> tail;
         for (size_t i = idx + 1; i < scopes_.size(); ++i) tail.push_back(std::move(scopes_[i]));
         scopes_.resize(idx + 1);
@@ -2431,6 +2469,7 @@ private:
 
     // 异常展开入口：执行本层清理并将待处理异常交给外层。
     void emitUnwindBlock(size_t idx) {
+        AsyncSuppress suppress(asyncSuppression_);
         if (scopes_[idx].unwindBlock < 0) return;
         int saveCur = cur_;
         cur_ = scopes_[idx].unwindBlock;
@@ -2605,6 +2644,7 @@ private:
     }
 
     void lowerAwaitGroup(AwaitGroupStatement* x) {
+        AsyncSuppress setup(asyncSuppression_);
         loc(x->token);
         Reg cancReg = x->canceller ? lowerExpr(x->canceller).a : constInt(1);
         loc(x->token);
@@ -2616,6 +2656,7 @@ private:
         gsc.auxReg = group;
         scopes_.push_back(gsc);
         size_t groupScopeIdx = scopes_.size() - 1;
+        setup.release();
 
         struct EntrySlot {
             Reg objReg = NoReg;
@@ -2679,6 +2720,7 @@ private:
             start(commitB);
         }
 
+        AsyncSuppress commit(asyncSuppression_);
         emitUnwindBlock(groupScopeIdx);
         scopes_.pop_back();
 
@@ -2832,6 +2874,7 @@ private:
     }
 
     void lowerAtomic(AtomicStatement* x) {
+        AsyncSuppress setup(asyncSuppression_);
         loc(x->token);
         int retryB = newBlock(), bodyB = newBlock();
         jmp(retryB);
@@ -2850,7 +2893,9 @@ private:
         asc.kind = ScopeKind::Atomic;
         scopes_.push_back(asc);
         size_t atomicIdx = scopes_.size() - 1;
+        setup.release();
         lowerBlock(x->body);
+        AsyncSuppress teardown(asyncSuppression_);
         callRt("cm_atomic_leave", {});
         emitUnwindBlock(atomicIdx);
         scopes_.pop_back();
@@ -3021,6 +3066,7 @@ private:
                 Val copy = newVal(ret);
                 movVal(copy, v);
                 v = copy;
+                AsyncSuppress suppress(asyncSuppression_);
                 exitScopes(0);
             }
             Inst& inst = add(Op::Ret);
@@ -3335,8 +3381,11 @@ private:
 
 } // 结束匿名命名空间
 
-ir::Module lowerProgram() {
+ir::Module lowerProgram(bool pollSafepoints, bool asyncSafepoints) {
     Lowerer lowerer;
+    lowerer.pollSafepoints = pollSafepoints;
+    lowerer.asyncSafepoints = asyncSafepoints;
+    lowerer.mod.asyncRequired = asyncSafepoints;
     lowerer.run();
     return std::move(lowerer.mod);
 }

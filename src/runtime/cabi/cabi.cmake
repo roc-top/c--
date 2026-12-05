@@ -11,6 +11,7 @@ function(cminus_add_rt_library root)
     set(_cminus_rt_sources
         "${root}/src/runtime/cabi/runtime_cabi.cpp"
         "${root}/src/runtime/cabi/runtime_main.cpp"
+        "${root}/src/runtime/cabi/runtime_async_defaults.cpp"
     )
     if(WIN32)
         list(APPEND _cminus_rt_sources "${root}/src/runtime/chkstk_win.cpp")

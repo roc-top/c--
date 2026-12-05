@@ -82,6 +82,7 @@ static const char* opName(Op op) {
         case Op::LoadRef: return "loadref";
         case Op::StoreRef: return "storeref";
         case Op::SlotAddr: return "slotaddr";
+        case Op::Poll: return "poll";
         case Op::Call: return "call";
         case Op::VarMove: return "varmov";
         case Op::Ret: return "ret";
@@ -146,6 +147,7 @@ static std::string printInst(const Inst& in) {
             os << " " << reg(in.a) << ", " << reg(in.b);
             break;
     }
+    if (in.asyncUnwind >= 0) os << " async-unwind=bb" << in.asyncUnwind;
     return os.str();
 }
 
@@ -200,6 +202,7 @@ std::string verify(const Module& m) {
                 const bool last = i + 1 == b.insts.size();
                 if (term != last)
                     return fn.name + ": bb" + std::to_string(b.id) + (term ? " 终结指令不在块尾" : " 缺少终结指令");
+                if (in.asyncUnwind < -1 || in.asyncUnwind >= blocks) return fn.name + ": 异步展开目标无效";
                 if (badReg(in.dst) || badReg(in.dst2) || badReg(in.a) || badReg(in.b) || badReg(in.callee))
                     return fn.name + ": bb" + std::to_string(b.id) + " 寄存器编号越界";
                 for (Reg r : in.args) if (badReg(r)) return fn.name + ": 调用实参寄存器越界";

@@ -1,4 +1,5 @@
 #include "Data.h"
+#include <map>
 
 namespace backend {
 
@@ -36,12 +37,31 @@ void placeData(obj::Object& out, const ir::Module& module, const std::vector<Fra
         // 保证节非空时也有一个字节，避免零长度符号紧挨着下一项。
         if (bytes.empty()) s.bytes.push_back(0);
     };
+    place("cm_async_required", 8, false, {static_cast<uint8_t>(module.asyncRequired), 0, 0, 0, 0, 0, 0, 0}, {});
     for (const ir::DataItem& d : module.data) {
         place(d.name, d.align, d.writable, d.bytes, d.relocs);
     }
     for (const FrameBits& f : frameBits) {
         place(f.symbol, 1, false, f.bytes, {});
     }
+}
+
+void placeAsyncSites(obj::Object& out, const std::vector<AsyncSite>& sites) {
+        while (out.data.bytes.size() % 8) out.data.bytes.push_back(0);
+        const auto table = static_cast<uint32_t>(out.data.bytes.size());
+        out.symbols.push_back({"cm_async_sites", true, obj::Sec::Data, table});
+        std::map<uint32_t, std::string> labels;
+        for (const auto& site : sites) {
+            for (uint32_t offset : {site.begin, site.end, site.landing}) {
+                auto label = labels.emplace(offset, "cm$async$" + std::to_string(offset));
+                if (label.second)
+                    out.symbols.push_back({label.first->second, true, obj::Sec::Text, offset});
+                const auto field = static_cast<uint32_t>(out.data.bytes.size());
+                out.relocs.push_back({obj::Sec::Data, field, label.first->second, obj::RelocKind::Abs64, 0});
+                out.data.bytes.resize(field + 8, 0);
+            }
+        }
+        out.data.bytes.resize(out.data.bytes.size() + 24, 0);
 }
 
 } // 结束 backend 命名空间

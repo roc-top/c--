@@ -78,6 +78,7 @@ public:
     void csel(int rd, int rn, int rm, int cond);
 
     // 访存。offset 可为任意值，必要时借 scratch 寄存器生成地址。
+    void loadAcquire(int rt, int base); // LDAR Xt, [Xn]
     void load(MemKind k, int rt, int base, int64_t offset, int scratch);
     void store(MemKind k, int rt, int base, int64_t offset, int scratch);
     void loadF(bool isDouble, int vt, int base, int64_t offset, int scratch);
