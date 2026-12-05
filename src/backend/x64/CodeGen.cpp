@@ -138,7 +138,7 @@ private:
         running += 8;
         handleTop_ = running;
         frame_ = (running + 15) & ~15;
-        for (VT t : fn_.regTypes) if (t == VT::Ref) hasRefs_ = true;
+        for (VT t : fn_.regTypes) if (t == VT::Ref || t == VT::VarMeta) hasRefs_ = true;
     }
 
     void callC(const std::string& sym) {
@@ -178,31 +178,40 @@ private:
 
         if (hasRefs_) {
             int nwords = frame_ / 8;
+            bool tagged = false;
+            FrameBits values;
+            values.symbol = "cm$fv$" + fn_.name;
+            values.bytes.assign(static_cast<size_t>((nwords+7)/8),0);
             FrameBits bits;
             bits.symbol = "cm$fb$" + fn_.name;
             bits.bytes.assign(static_cast<size_t>((nwords + 7) / 8), 0);
             for (size_t i = 0; i < fn_.regTypes.size(); ++i) {
-                if (fn_.regTypes[i] != VT::Ref) continue;
                 int idx = nwords - static_cast<int>(i) - 1;
+                if (fn_.regTypes[i] == VT::VarMeta) {
+                    tagged = true;
+                    values.bytes[static_cast<size_t>(idx/8)] |= static_cast<uint8_t>(1u << (idx%8));
+                }
+                if (fn_.regTypes[i] != VT::Ref) continue;
                 bits.bytes[static_cast<size_t>(idx / 8)] |= static_cast<uint8_t>(1u << (idx % 8));
             }
             a_.movRR(abi_.args[0], RSP);
             a_.movRI(abi_.args[1], nwords);
             a_.leaRip(abi_.args[2], bits.symbol);
-            callC("cm_frame_push");
+            if (tagged) a_.leaRip(abi_.args[3],values.symbol);
+            callC(tagged ? "cm_frame_push_values" : "cm_frame_push");
             a_.movMR(mem(RBP, -handleTop_), RAX);
             bitsOut_.push_back(bits);
+            if (tagged) bitsOut_.push_back(values);
         }
     }
 
-    void epilogue(Reg a, Reg b, Reg c) {
+    void epilogue(Reg a, Reg b) {
         if (hasRefs_) {
             a_.movRM(abi_.args[0], mem(RBP, -handleTop_));
             callC("cm_frame_pop");
         }
         if (a != NoReg) ld(RAX, a);
         if (b != NoReg) ld(RDX, b);
-        if (c != NoReg) ld(RCX, c);
         a_.leave();
         a_.ret();
     }
@@ -319,7 +328,6 @@ private:
             else st(in.dst, RAX);
         }
         if (in.dst2 != NoReg) st(in.dst2, RDX);
-        if (in.dst3 != NoReg) st(in.dst3, RCX);
     }
 
     void gen(const ir::Inst& in, int nextBlock) {
@@ -498,8 +506,12 @@ private:
             case Op::Call:
                 genCall(in);
                 break;
+            case Op::VarMove:
+                ld(RAX,in.a); ld(RDX,in.b);
+                st(in.dst,RAX); st(in.dst2,RDX);
+                break;
             case Op::Ret:
-                epilogue(in.a, in.b, in.c);
+                epilogue(in.a, in.b);
                 break;
             case Op::Jmp:
                 if (in.target0 != nextBlock) a_.jmp(labels_[static_cast<size_t>(in.target0)]);

@@ -5,7 +5,7 @@
 //   堆写入走 cm_store_ref。必须以 -O0 -fno-omit-frame-pointer 编译，
 //   保证局部变量按 rbp 相对寻址，栈被复制后仍有效。
 #include "runtime_cabi.h"
-static_assert(sizeof(CmVar) == 24, "var must occupy three machine words");
+static_assert(sizeof(CmVar) == 16, "var must occupy two machine words");
 
 #include <cerrno>
 #include <cstdint>
@@ -41,42 +41,43 @@ const CmSrcLoc kThrowLoc = {"cabi_test.cpp", 1, 1, "cm_main"};
 // var admission must compare every lane, and keep the old reference alive until retry.
 void testAtomicVarSnapshot() {
     cm_stack_check(512);
-    struct {
-        void* path;
-        CmVar value;
-        CmStr scratch;
-    } f = {nullptr, {}, {nullptr, 0}};
-    const uint8_t roots[] = {0x19}; // path, value.ref, scratch.data
-    void* frame = cm_frame_push(reinterpret_cast<uintptr_t>(&f), 6, roots);
-    f.path = cm_alloc(sizeof(Node), &kNode);
-    for (int lane = 0; lane < 2; ++lane) {
-        f.value = {CM_VAR_I32, 1, nullptr};
+    struct { void* path; CmVar* value; CmStr scratch; } f = {nullptr,nullptr,{nullptr,0}};
+    const uint8_t roots[] = {0x07};
+    void* frame = cm_frame_push(reinterpret_cast<uintptr_t>(&f),4,roots);
+    static const uint8_t valueBits[] = {0,1};
+    static const CmTypeDesc valueDesc = {2,1,valueBits};
+    f.path = cm_alloc(sizeof(Node),&kNode);
+    f.value = static_cast<CmVar*>(cm_alloc(sizeof(CmVar),&valueDesc));
+    for (int lane=0;lane<2;++lane) {
+        cm_var_store(f.value,CM_VAR_I32,1);
         cm_atomic_begin();
-        CHECK(cm_atomic_load_path(&f.path, &kThrowLoc) == f.path);
-        cm_atomic_target_scalar(&f.value, sizeof(CmVar));
-        CmVar changed = lane == 0 ? CmVar{CM_VAR_I64, 1, nullptr} : CmVar{CM_VAR_I32, 2, nullptr};
-        cm_shared_write(&f.value, &changed, sizeof(CmVar), 3, &kThrowLoc);
+        CHECK(cm_atomic_load_path(&f.path,&kThrowLoc) == f.path);
+        cm_atomic_target_scalar(f.value,sizeof(CmVar));
+        cm_var_store(f.value,lane == 0 ? CM_VAR_I64 : CM_VAR_I32,lane == 0 ? 1 : 2);
         CHECK(cm_atomic_enter(&kThrowLoc) == 0);
     }
-    cm_str_from_i64(&f.scratch, 12345);
-    f.value = {CM_VAR_STRING, 5, const_cast<uint8_t*>(f.scratch.data)};
-    f.scratch = {nullptr, 0};
-    const uint8_t* old = static_cast<const uint8_t*>(f.value.ref); // deliberately not a frame root
+    CmVar boxed{};
+    const auto* oldText = reinterpret_cast<const uint8_t*>("old long string 12345");
+    cm_var_box_string(&boxed,oldText,21);
+    f.scratch.data = reinterpret_cast<const uint8_t*>(boxed.payload);
+    cm_var_store(f.value,boxed.tag,boxed.payload);
+    f.scratch = {nullptr,0};
+    CmVar old{}; cm_var_load(&old,f.value);
     cm_atomic_begin();
-    CHECK(cm_atomic_load_path(&f.path, &kThrowLoc) == f.path);
-    cm_atomic_target_scalar(&f.value, sizeof(CmVar));
-    cm_str_from_i64(&f.scratch, 67890);
-    CmVar changed = {CM_VAR_STRING, 5, const_cast<uint8_t*>(f.scratch.data)};
-    cm_shared_write(&f.value, &changed, sizeof(CmVar), 3, &kThrowLoc);
-    f.scratch = {nullptr, 0};
-    cm_gc_collect(); // old is retained only by the admission snapshot
-    CHECK(cm_str_eq(old, 5, reinterpret_cast<const uint8_t*>("12345"), 5));
-    CHECK(cm_atomic_enter(&kThrowLoc) == 0); // same tag and length; only reference changed
+    CHECK(cm_atomic_load_path(&f.path,&kThrowLoc) == f.path);
+    cm_atomic_target_scalar(f.value,sizeof(CmVar));
+    cm_var_box_string(&boxed,reinterpret_cast<const uint8_t*>("new long string 67890"),21);
+    f.scratch.data = reinterpret_cast<const uint8_t*>(boxed.payload);
+    cm_var_store(f.value,boxed.tag,boxed.payload);
+    f.scratch = {nullptr,0};
+    cm_gc_collect();
+    cm_var_unbox_string(&f.scratch,old.tag,old.payload,&kThrowLoc);
+    CHECK(cm_str_eq(f.scratch.data,f.scratch.length,oldText,21));
+    CHECK(cm_atomic_enter(&kThrowLoc) == 0);
     cm_atomic_begin();
-    cm_atomic_target_scalar(&f.value, sizeof(CmVar));
-    CmVar scalar = {CM_VAR_I32, 9, nullptr};
-    cm_shared_write(&f.value, &scalar, sizeof(CmVar), 3, &kThrowLoc);
-    CHECK(cm_atomic_enter(&kThrowLoc) == 1); // direct-slot retry keeps its queue position
+    cm_atomic_target_scalar(f.value,sizeof(CmVar));
+    cm_var_store(f.value,CM_VAR_I32,9);
+    CHECK(cm_atomic_enter(&kThrowLoc) == 1);
     cm_atomic_leave();
     cm_frame_pop(frame);
 }

@@ -1,0 +1,27 @@
+var global;
+class CompactHolder { public var value; public int after = 19; }
+void check(bool ok) { if (!ok) { throw new RuntimeError("compact var assertion failed"); } }
+var make(int n) { return "a heap string longer than fourteen bytes: " ~ n; }
+var pass(var value) { return value; }
+int main() {
+    global = make(1);
+    CompactHolder holder = new CompactHolder(); holder.value = make(2);
+    var values[] = [];
+    for (int i=0;i<50000;i++) { values[] = make(i); }
+    check((string)global == "a heap string longer than fourteen bytes: 1");
+    check((string)holder.value == "a heap string longer than fourteen bytes: 2" && holder.after == 19);
+    check((string)values[49999] == "a heap string longer than fourteen bytes: 49999");
+    var copy[] = values.dup();
+    check((string)copy[23456] == "a heap string longer than fourteen bytes: 23456");
+    var result; await { result = go pass(holder.value); }
+    check((string)result == (string)holder.value);
+    var shortText = "abcdefghijklmn";
+    check(shortText is string && (string)shortText == "abcdefghijklmn");
+    var longLiteral = "abcdefghijklmno";
+    check(longLiteral is string && (string)longLiteral == "abcdefghijklmno");
+    var embedded = "a\u0000中";
+    check((string)embedded == "a\u0000中");
+    shortText = 7; check(shortText is int);
+    println("compact values GC and task roots ok");
+    return 0;
+}

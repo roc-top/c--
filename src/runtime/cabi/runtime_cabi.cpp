@@ -130,7 +130,13 @@ inline bool bitSet(const uint8_t* bits, uint32_t i) { return (bits[i >> 3] >> (i
 
 void visitWords(void* payload, const CmTypeDesc* desc, const std::function<void(void*)>& visit) {
     auto* words = static_cast<void**>(payload);
+    const uint8_t* values = (desc->reserved & 1) ? desc->bits + (desc->nbits+7)/8 : nullptr;
     for (uint32_t i = 0; i < desc->nbits; ++i) {
+        if (values && bitSet(values,i)) {
+            auto v = runtime::value::SlotAccess::load(reinterpret_cast<runtime::value::Value*>(words+i));
+            if (void* ref = v.reference()) visit(ref);
+            ++i; continue;
+        }
         if (!bitSet(desc->bits, i)) continue;
         void* value = __atomic_load_n(&words[i], __ATOMIC_RELAXED);
         if (value) visit(value);
@@ -259,7 +265,7 @@ struct AtomicPathStep {
 struct AtomicScalarPre {
     void* slotAddr = nullptr;
     uint32_t size = 0;
-    std::array<uint64_t, 3> preBits{};
+    std::array<uint64_t, 2> preBits{};
 };
 
 struct AtomicRegion {
@@ -908,13 +914,11 @@ uint64_t readScalarBits(const void* addr, uint32_t size) {
 
 // Called on g0 while the scalar's shard is held, or after exclusive admission.
 // var keeps the reference in a fixed third lane, independent of the type tag.
-std::array<uint64_t, 3> readAtomicBits(const void* addr, uint32_t size) {
-    std::array<uint64_t, 3> bits{};
+std::array<uint64_t, 2> readAtomicBits(const void* addr, uint32_t size) {
+    std::array<uint64_t, 2> bits{};
     if (size == sizeof(CmVar)) {
-        std::memcpy(bits.data(), addr, 16);
-        void* ref = *reinterpret_cast<void* const*>(static_cast<const char*>(addr) + 16);
-        if (g_heap) ref = g_heap->load(ref);
-        bits[2] = reinterpret_cast<uintptr_t>(ref);
+        runtime::value::Value value = runtime::value::SlotAccess::load(static_cast<const runtime::value::Value*>(addr));
+        bits[0] = value.meta; bits[1] = value.payload;
     } else {
         bits[0] = readScalarBits(addr, size);
     }
@@ -923,9 +927,8 @@ std::array<uint64_t, 3> readAtomicBits(const void* addr, uint32_t size) {
 
 void rawReadSlot(const void* addr, void* outBuf, uint32_t size, int isRef) {
     if (isRef == 3) {
-        std::memcpy(outBuf,addr,16);
-        auto* src = reinterpret_cast<void* const*>(static_cast<const char*>(addr)+16);
-        *reinterpret_cast<void**>(static_cast<char*>(outBuf)+16) = g_heap ? g_heap->load(*src) : *src;
+        auto value = runtime::value::SlotAccess::load(static_cast<const runtime::value::Value*>(addr));
+        std::memcpy(outBuf,&value,sizeof(value));
     } else if (isRef == 2) {
         auto* src = static_cast<void* const*>(addr);
         auto* dst = static_cast<void**>(outBuf);
@@ -941,10 +944,10 @@ void rawReadSlot(const void* addr, void* outBuf, uint32_t size, int isRef) {
 
 void rawWriteSlot(void* addr, const void* inBuf, uint32_t size, int isRef) {
     if (isRef == 3) {
-        auto* dst = reinterpret_cast<void**>(static_cast<char*>(addr)+16);
-        void* ref = *reinterpret_cast<void* const*>(static_cast<const char*>(inBuf)+16);
-        if (g_heap) g_heap->store(*dst,ref); else *dst = ref;
-        std::memcpy(addr,inBuf,16);
+        runtime::value::Value value;
+        std::memcpy(&value,inBuf,sizeof(value));
+        if (g_heap) g_heap->storeValue(static_cast<runtime::value::Value*>(addr),value);
+        else runtime::value::SlotAccess::publish(static_cast<runtime::value::Value*>(addr),value);
     } else if (isRef == 2) {
         auto* dst = static_cast<void**>(addr);
         auto* src = static_cast<void* const*>(inBuf);
@@ -1009,6 +1012,11 @@ void copyElements(char* dst, const char* src, uint64_t elemSize, uint64_t count,
     uint64_t words = elemSize / sizeof(void*);
     for (uint64_t i = 0; i < count; ++i) {
         for (uint64_t w = 0; w < words; ++w) {
+            if ((elem->reserved & 1) && w < elem->nbits && bitSet(elem->bits+(elem->nbits+7)/8,static_cast<uint32_t>(w))) {
+                auto value = g_heap->loadValue(reinterpret_cast<const runtime::value::Value*>(src+i*elemSize+w*8));
+                g_heap->storeValue(reinterpret_cast<runtime::value::Value*>(dst+i*elemSize+w*8),value);
+                ++w; continue;
+            }
             auto* to = reinterpret_cast<void**>(dst + i * elemSize + w * sizeof(void*));
             auto* from = reinterpret_cast<void* const*>(src + i * elemSize + w * sizeof(void*));
             if (w < elem->nbits && bitSet(elem->bits, static_cast<uint32_t>(w)))
@@ -1230,7 +1238,7 @@ bool appendIfRoom(void* arr, const unsigned char* value, uint32_t elemSize, int 
 void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                  const CmSrcLoc* loc) {
     if (!g_heap) fatal("allocation outside a running program");
-    alignas(8) unsigned char value[24] = {0};
+    alignas(8) unsigned char value[16] = {0};
     std::memcpy(value, inBuf, elemSize > sizeof(value) ? sizeof(value) : elemSize);
     // 快路径：没有原子域活动且容量足够；标量直接在语言栈写入，引用经一次写屏障写入。
     if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
@@ -1247,7 +1255,8 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
     onSystem([&] {
         rs.add(arr);
         void* ref = nullptr;
-        if (isRef != 0) std::memcpy(&ref, value + (isRef == 3 ? 16 : 0), sizeof(void*));
+        if (isRef == 3) { runtime::value::Value v; std::memcpy(&v,value,16); ref = v.reference(); }
+        else if (isRef != 0) std::memcpy(&ref,value,sizeof(void*));
         rs.add(ref);
         rs.add(nullptr);
     });
@@ -1267,7 +1276,10 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
             }
             if (isRef != 0) {
                 void* ref = rs.get(1);
-                std::memcpy(value + (isRef == 3 ? 16 : 0), &ref, sizeof(void*));
+                if (isRef == 3) {
+                    runtime::value::Value v; std::memcpy(&v,value,16);
+                    if (v.hasReference()) std::memcpy(value+8,&ref,sizeof(void*));
+                } else std::memcpy(value,&ref,sizeof(void*));
             }
             char* dst = static_cast<char*>(a->data) + static_cast<uint64_t>(a->length) * elemSize;
             rawWriteSlot(dst, value, elemSize, isRef);
@@ -1552,6 +1564,12 @@ void* cm_frame_push(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     auto* frame = Scheduler::publishFrameFast(base, nbits, bits);
     if (!frame && nbits && bits)
         onSystem([] { fatal("cannot publish GC frame"); });
+    return frame;
+}
+
+void* cm_frame_push_values(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
+    auto* frame = Scheduler::publishFrameFast(base,nbits,bits,values);
+    if (!frame && nbits && bits) onSystem([] { fatal("cannot publish tagged GC frame"); });
     return frame;
 }
 
@@ -2194,11 +2212,11 @@ void cm_atomic_target_scalar(void* slotAddr, uint32_t size) {
         TaskCtx* t = currentTask();
         if (t && t->atomicRegion) {
             auto* reg = t->atomicRegion.get();
-            std::array<uint64_t, 3> bits;
+            std::array<uint64_t, 2> bits;
             {
                 std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
                 bits = readAtomicBits(slotAddr, size);
-                if (size == sizeof(CmVar)) reg->pin(reinterpret_cast<void*>(bits[2]));
+                if (size == sizeof(CmVar)) reg->pin(runtime::value::Value{bits[0],bits[1]}.reference());
             }
             {
                 t->atomicRegion->preValues.push_back({slotAddr, size, bits});
@@ -2335,7 +2353,7 @@ int cm_atomic_enter(const CmSrcLoc* loc) {
                     const size_t shard = atomicShardOf(reinterpret_cast<uintptr_t>(pv.slotAddr));
                     std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
                     pv.preBits = readAtomicBits(pv.slotAddr, pv.size);
-                    if (pv.size == sizeof(CmVar)) reg->pin(reinterpret_cast<void*>(pv.preBits[2]));
+                    if (pv.size == sizeof(CmVar)) reg->pin(runtime::value::Value{pv.preBits[0],pv.preBits[1]}.reference());
                 }
                 if (!g_atomicDomain.acquire(me, reg->targets))
                     throw std::logic_error("atomic retry lost its reserved position");
@@ -2438,6 +2456,48 @@ void cm_shared_array_write(void* arr, int64_t index, const void* inBuf, uint32_t
         if (index >= a->length) a->length = index + 1;
     });
     if (ok && oob) cm_panic(CM_ERR_BOUNDS, loc);
+}
+
+void cm_var_root_register(CmVar* slot) {
+    onSystem([&] { g_heap->registerValueRoot(reinterpret_cast<runtime::value::Value*>(slot)); });
+}
+void cm_var_load(CmVar* out, const CmVar* slot) {
+    runCoordinated(reinterpret_cast<uintptr_t>(slot),[&] { rawReadSlot(slot,out,sizeof(CmVar),3); });
+}
+void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload) {
+    CmVar value{tag,payload};
+    cm_shared_write(slot,&value,sizeof(CmVar),3,nullptr);
+}
+void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
+    onSystem([&] {
+        runtime::value::Value value;
+        if (length <= 14) value = runtime::value::Value::shortString(data,static_cast<size_t>(length));
+        else {
+            static const uint8_t refs[] = {1};
+            static const CmTypeDesc descriptor{2,0,refs};
+            void* object = cm_alloc(sizeof(CmStr),&descriptor);
+            if (pending().hasRealError()) return;
+            auto* text = static_cast<CmStr*>(object);
+            cm_store_ref(reinterpret_cast<void**>(const_cast<uint8_t**>(&text->data)),const_cast<uint8_t*>(data));
+            text->length = length;
+            value = runtime::value::Value::reference(runtime::value::Kind::String,object);
+        }
+        std::memcpy(out,&value,sizeof(value));
+    });
+}
+void cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
+    onSystem([&] {
+    runtime::value::Value value{tag,payload};
+    if (value.kind() != runtime::value::Kind::String) { cm_panic(CM_ERR_VAR_TYPE,loc); return; }
+    if (value.hasReference()) {
+        auto* text = static_cast<const CmStr*>(value.reference());
+        *out = *text;
+    } else {
+        uint8_t bytes[14];
+        size_t length = value.copyShortString(bytes);
+        cm_str_dup(out,bytes,static_cast<int64_t>(length));
+    }
+    });
 }
 
 // ---------------------------------------------------------------------------

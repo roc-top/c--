@@ -1,4 +1,5 @@
 #pragma once
+#include "VarSlot.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -511,6 +512,7 @@ private:
     };
     PageMap pages_;
     std::map<void**, size_t> roots_;
+    std::map<value::Value*, size_t> valueRoots_;
     StackScanner* stackScanners_ = nullptr;
     std::vector<Hdr*> work_;
     // 每个 P 拥有一个屏障缓冲区，由其自身的互斥锁保护。回收时加锁
@@ -990,6 +992,7 @@ private:
         mutex_.lock();
         flushLocked();
         for (auto& root : roots_) shade(*root.first);
+        for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         if (!stacks) return;
         scanStacksLocked();
         if (work_.empty()) enterSweep();
@@ -1253,6 +1256,45 @@ public:
         }
         Hold hold(*this);
         flushBufferLocked(batch);
+    }
+    // Tagged values share the pointer write barrier's mutator admission.
+    // Pair locks are released before recording barriers or taking the heap lock.
+    void registerValueRoot(value::Value* slot) {
+        Hold hold(*this);
+        ++valueRoots_[slot];
+        shade(value::SlotAccess::load(slot).reference());
+    }
+    value::Value loadValue(const value::Value* slot) const {
+        return value::SlotAccess::load(slot);
+    }
+    void storeValue(value::Value* slot, value::Value next) {
+        auto& flag = currentMutatorFlag()->n;
+        flag.exchange(1, std::memory_order_seq_cst);
+        try {
+            if (gate_.load(std::memory_order_seq_cst) != 0 && !bufferedBarrierReady()) {
+                flag.store(0, std::memory_order_release);
+                Hold hold(*this);
+                auto previous = value::SlotAccess::exchange(slot,next);
+                if (phase_ == Phase::Mark) {
+                    shade(previous.reference()); shade(next.reference()); barrierWrites_ += 2;
+                }
+                return;
+            }
+            auto previous = value::SlotAccess::exchange(slot,next);
+            if (gate_.load(std::memory_order_seq_cst) != 0) {
+                if (bufferedBarrierReady()) recordBarrier(previous.reference(),next.reference());
+                else {
+                    Hold hold(*this);
+                    if (phase_ == Phase::Mark) {
+                        shade(previous.reference()); shade(next.reference()); barrierWrites_ += 2;
+                    }
+                }
+            }
+        } catch (...) {
+            flag.store(0, std::memory_order_release);
+            throw;
+        }
+        flag.store(0, std::memory_order_release);
     }
     void store(void*& slot, void* value) {
         auto& flag = currentMutatorFlag()->n;
@@ -1747,6 +1789,19 @@ struct StackFrame {
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
+    uint8_t* valueBits() const { return (fromInline & 2) ? bits + (nbits+7)/8 : nullptr; }
+    bool valuebit(uint32_t i) const {
+        auto* values = valueBits();
+        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
+    }
+    void* valueReference(uint32_t i) const {
+        // Register slots descend in memory: payload precedes metadata.
+        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        value::Value v;
+        std::memcpy(&v.meta,reinterpret_cast<const void*>(address),8);
+        std::memcpy(&v.payload,reinterpret_cast<const void*>(address-8),8);
+        return v.reference();
+    }
 };
 
 // Go 风格的栈映射：第 i 位置 1 表示 base+i*PtrSize 处的字保存指针。
@@ -1755,6 +1810,7 @@ struct StackMap {
     uintptr_t base = 0;
     uint32_t nbits = 0;
     const uint8_t* bits = nullptr;
+    const uint8_t* values = nullptr;
     bool ptrbit(uint32_t i) const {
         return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
     }
@@ -3015,8 +3071,8 @@ public:
         if (!thread.scheduler) return;
         static_cast<Scheduler*>(thread.scheduler)->popFrame(frame);
     }
-    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits);
-    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits);
+    static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
+    static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
     static void unpublishFrameFast(StackFrame* frame);
     static void unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame);
     static ResumeStatus sleep(std::chrono::milliseconds delay) {
@@ -4192,6 +4248,13 @@ private:
         void* batch[32];
         size_t count = 0;
         for (uint32_t i = 0; i < frame->nbits; ++i) {
+            if (frame->valuebit(i)) {
+                if (void* ref = frame->valueReference(i)) {
+                    batch[count++] = ref;
+                    if (count == 32) { heap_->shadeStackBatch(batch,count); count = 0; }
+                }
+                continue;
+            }
             if (!frame->ptrbit(i)) continue;
             uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
             if (addr % sizeof(uintptr_t)) continue;
@@ -4214,12 +4277,12 @@ private:
         StackThread& thread = stackThread();
         auto* task = static_cast<Task*>(thread.task);
         StackFrame* frame = nullptr;
-        if (task && map.nbits <= kInlineFrameBits && task->inlineFrameTop < Task::kInlineFrameCap) {
+        if (task && map.nbits <= (map.values ? kInlineFrameBits / 2 : kInlineFrameBits) && task->inlineFrameTop < Task::kInlineFrameCap) {
             frame = &task->inlineFrames[task->inlineFrameTop++];
             frame->fromInline = 1;
             frame->bits = frame->inlineBits;
         } else {
-            void* mem = std::malloc(sizeof(StackFrame) + nbytes);
+            void* mem = std::malloc(sizeof(StackFrame) + nbytes * (map.values ? 2 : 1));
             if (!mem) throw std::bad_alloc();
             frame = static_cast<StackFrame*>(mem);
             frame->fromInline = 0;
@@ -4229,6 +4292,8 @@ private:
         frame->nbits = map.nbits;
         frame->parent = nullptr;
         std::memcpy(frame->bits, map.bits, nbytes);
+        frame->fromInline = (frame->fromInline & 1) | (map.values ? 2 : 0);
+        if (map.values) std::memcpy(frame->valueBits(),map.values,nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         if (task) task->stackFrames.store(frame, std::memory_order_release);
@@ -4245,7 +4310,7 @@ private:
         auto* task = static_cast<Task*>(thread.task);
         if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
         if (heap_ && heap_->stackScanRequested()) shadeFrame(frame);
-        if (frame->fromInline) {
+        if (frame->fromInline & 1) {
             if (task) {
                 if (!thread.frames) task->inlineFrameTop = 0;
                 else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
@@ -4266,6 +4331,10 @@ private:
             if (!task) continue;
             for (StackFrame* frame = task->stackFrames.load(std::memory_order_acquire); frame; frame = frame->parent) {
                 for (uint32_t i = 0; i < frame->nbits; ++i) {
+                    if (frame->valuebit(i)) {
+                        if (void* ref = frame->valueReference(i)) visit(visitCtx,ref);
+                        continue;
+                    }
                     if (!frame->ptrbit(i)) continue;
                     uintptr_t addr = frame->base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
                     if (addr % sizeof(uintptr_t)) continue;
@@ -5752,18 +5821,18 @@ inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
     Action action{Action::Park}; action.registerWake = std::forward<RegisterFn>(reg);
     return suspendQuiet(std::move(action));
 }
-__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+__attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
     StackFrame* frame = nullptr;
-    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits}); });
+    systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits, values}); });
     return frame;
 }
-inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
+inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
     if (!nbits || !bits) return nullptr;
     StackThread& thread = stackThread();
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return nullptr;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && nbits <= kInlineFrameBits &&
+    if (thread.onLanguage && task && nbits <= (values ? kInlineFrameBits / 2 : kInlineFrameBits) &&
         task->inlineFrameTop < Task::kInlineFrameCap &&
         (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
         StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
@@ -5773,12 +5842,14 @@ inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, c
         frame->bits = frame->inlineBits;
         size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
         std::memcpy(frame->inlineBits, bits, nbytes);
+        frame->fromInline |= values ? 2 : 0;
+        if (values) std::memcpy(frame->valueBits(),values,nbytes);
         frame->parent = thread.frames;
         thread.frames = frame;
         task->stackFrames.store(frame, std::memory_order_release);
         return frame;
     }
-    return publishFrameSlow(scheduler, base, nbits, bits);
+    return publishFrameSlow(scheduler, base, nbits, bits, values);
 }
 __attribute__((noinline)) inline void Scheduler::unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame) {
     systemCall([&] { scheduler->popFrame(frame); });
@@ -5789,7 +5860,7 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && frame->fromInline &&
+    if (thread.onLanguage && task && (frame->fromInline & 1) &&
         thread.frames == frame &&
         (!scheduler->heap_ || !scheduler->heap_->stackScanRequested())) {
         thread.frames = frame->parent;

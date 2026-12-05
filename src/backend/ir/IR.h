@@ -22,7 +22,7 @@
 namespace backend {
 namespace ir {
 
-enum class VT : uint8_t { Int, F32, F64, Ref };
+enum class VT : uint8_t { Int, F32, F64, Ref, VarMeta };
 const char* vtName(VT t);
 
 typedef int Reg;           // 虚拟寄存器编号，-1 表示没有
@@ -52,7 +52,8 @@ enum class Op : uint8_t {
     StoreRef,   // 含义：cm_store_ref(a + imm, b)（写入引用字段）
     SlotAddr,   // dst = 栈槽 imm 的地址(只用于紧接着传给运行时函数)
     Call,       // 含义：[dst, dst2] = callee(args...)（调用，可有两个返回值）
-    Ret,        // 含义：return a, b, c（返回）
+    VarMove,    // pair copy; no certified preemption point inside the operation
+    Ret,        // 含义：return a, b（返回）
     Jmp,        // 含义：goto target0（无条件跳转）
     Br,         // 含义：if (a != 0) goto target0 else goto target1（条件跳转）
     Trap        // 不可达
@@ -74,8 +75,6 @@ struct Inst {
     VT type = VT::Int;          // 结果类型(浮点运算和转换用)
     VT srcType = VT::Int;       // 转换的源类型
     Reg dst = NoReg;
-    Reg dst3 = NoReg;
-    Reg c = NoReg;
     Reg dst2 = NoReg;           // 两槽返回的第二个结果
     Reg a = NoReg;
     Reg b = NoReg;
@@ -107,7 +106,7 @@ struct Function {
     std::string display;        // 源码层名称，用于调试和异常诊断
     std::vector<VT> regTypes;   // 下标即虚拟寄存器编号
     int paramCount = 0;         // 虚拟寄存器 0..paramCount-1 是形参
-    std::vector<VT> returns;    // 0 至 3 个返回槽
+    std::vector<VT> returns;    // 0 至 2 个返回槽
     std::vector<Block> blocks;  // blocks[0] 是入口
     std::vector<StackSlot> slots;
     bool exported = true;

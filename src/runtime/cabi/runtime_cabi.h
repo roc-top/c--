@@ -49,12 +49,12 @@ typedef struct CmStr {
     int64_t length;
 } CmStr;
 
-// var ABI: fixed GC reference lane; inactive lanes are always zero.
-typedef struct CmVar { uint64_t tag; uint64_t payload; void* ref; } CmVar;
+// var ABI: 16 bytes; tag encodes language kind, representation and auxiliary bits.
+typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 enum {
     CM_VAR_NULL = 0, CM_VAR_BOOL, CM_VAR_CHAR, CM_VAR_WCHAR,
     CM_VAR_I8, CM_VAR_U8, CM_VAR_I16, CM_VAR_U16, CM_VAR_I32, CM_VAR_U32,
-    CM_VAR_I64, CM_VAR_U64, CM_VAR_F32, CM_VAR_F64, CM_VAR_STRING
+    CM_VAR_I64, CM_VAR_U64, CM_VAR_F32, CM_VAR_F64, CM_VAR_STRING, CM_VAR_OBJECT, CM_VAR_ARRAY
 };
 
 // 运行时错误种类，同时是 cm_panic 的 kind。
@@ -99,6 +99,12 @@ void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const ui
 // 发布一个帧：位图标记的字在 GC 时是精确根，栈增长时会被改写。
 // 返回的句柄交给 cm_frame_pop。nbits 为 0 时返回 NULL，cm_frame_pop(NULL) 是空操作。
 void* cm_frame_push(uintptr_t base, uint32_t nbits, const uint8_t* bits);
+void* cm_frame_push_values(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values);
+void cm_var_root_register(CmVar* slot);
+void cm_var_load(CmVar* out, const CmVar* slot);
+void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload);
+void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length);
+void cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc);
 void cm_frame_pop(void* frame);
 
 // 安全点：GC 停世界、抢占与取消响应都在这里发生。循环回边和长函数应插入。
@@ -120,7 +126,7 @@ void* cm_array_dup(void* array, uint64_t elemSize, const CmTypeDesc* elem, const
 void* cm_array_concat(void* left, void* right, uint64_t elemSize, const CmTypeDesc* elem, const CmTypeDesc* arr);
 
 // 追加 value 到数组末尾，容量不足时翻倍扩容(容量 0 从 32 起)。value 指向 elemSize 字节的槽；
-// isRef: 0=标量 1=引用 2=字符串 3=var(第三槽为引用)。扩容保留数组对象身份，只替换其中的 data。失败时设置待处理异常。
+// isRef: 0=标量 1=引用 2=字符串 3=var(带类型的两槽值)。扩容保留数组对象身份，只替换其中的 data。失败时设置待处理异常。
 void cm_array_append(void* array, const void* value, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                      const CmSrcLoc* loc);
 // 返回 [lo, hi) 的新数组(端点截到 [0, length])。
@@ -210,7 +216,7 @@ void cm_canceller_cancel(void* canceller, const CmSrcLoc* loc);
 void cm_atomic_begin(void);
 void* cm_atomic_check_obj(void* obj, const CmSrcLoc* loc);
 void* cm_atomic_load_path(void** slotAddr, const CmSrcLoc* loc);
-// size: 1/2/4/8 for scalar, 24 for var (all lanes revalidated; reference pinned).
+// size: 1/2/4/8 for scalar, 16 for var (both lanes revalidated; tagged reference pinned).
 void cm_atomic_target_scalar(void* slotAddr, uint32_t size);
 void cm_atomic_target_array(void* arr, const CmSrcLoc* loc);
 void cm_atomic_target_array_slot(void** slotAddr, const CmSrcLoc* loc);
@@ -218,7 +224,7 @@ void cm_atomic_target_array_slot(void** slotAddr, const CmSrcLoc* loc);
 int cm_atomic_enter(const CmSrcLoc* loc);
 void cm_atomic_leave(void);
 
-// isRef: 0=标量(1/2/4/8 字节), 1=引用(8 字节), 2=字符串(16 字节 {data, len}), 3=var(24 字节，引用在偏移 16)。
+// isRef: 0=标量(1/2/4/8 字节), 1=引用(8 字节), 2=字符串(16 字节 {data, len}), 3=var(16 字节，载荷按标记识别引用)。
 void cm_shared_read(const void* addr, void* outBuf, uint32_t size, int isRef);
 void cm_shared_write(void* addr, const void* inBuf, uint32_t size, int isRef, const CmSrcLoc* loc);
 int64_t cm_shared_array_len(void* arr, int isCap, const CmSrcLoc* loc);

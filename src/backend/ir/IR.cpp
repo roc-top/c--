@@ -11,6 +11,7 @@ const char* vtName(VT t) {
         case VT::F32: return "f32";
         case VT::F64: return "f64";
         case VT::Ref: return "ref";
+        case VT::VarMeta: return "varmeta";
     }
     return "?";
 }
@@ -82,6 +83,7 @@ static const char* opName(Op op) {
         case Op::StoreRef: return "storeref";
         case Op::SlotAddr: return "slotaddr";
         case Op::Call: return "call";
+        case Op::VarMove: return "varmov";
         case Op::Ret: return "ret";
         case Op::Jmp: return "jmp";
         case Op::Br: return "br";
@@ -99,7 +101,6 @@ static std::string printInst(const Inst& in) {
     if (in.dst != NoReg) {
         os << reg(in.dst);
         if (in.dst2 != NoReg) os << ", " << reg(in.dst2);
-        if (in.dst3 != NoReg) os << ", " << reg(in.dst3);
         os << " = ";
     }
     os << opName(in.op);
@@ -134,7 +135,6 @@ static std::string printInst(const Inst& in) {
         case Op::Ret:
             if (in.a != NoReg) os << " " << reg(in.a);
             if (in.b != NoReg) os << ", " << reg(in.b);
-            if (in.c != NoReg) os << ", " << reg(in.c);
             break;
         case Op::Jmp: os << " bb" << in.target0; break;
         case Op::Br: os << " " << reg(in.a) << ", bb" << in.target0 << ", bb" << in.target1; break;
@@ -200,7 +200,7 @@ std::string verify(const Module& m) {
                 const bool last = i + 1 == b.insts.size();
                 if (term != last)
                     return fn.name + ": bb" + std::to_string(b.id) + (term ? " 终结指令不在块尾" : " 缺少终结指令");
-                if (badReg(in.dst) || badReg(in.dst2) || badReg(in.dst3) || badReg(in.c) || badReg(in.a) || badReg(in.b) || badReg(in.callee))
+                if (badReg(in.dst) || badReg(in.dst2) || badReg(in.a) || badReg(in.b) || badReg(in.callee))
                     return fn.name + ": bb" + std::to_string(b.id) + " 寄存器编号越界";
                 for (Reg r : in.args) if (badReg(r)) return fn.name + ": 调用实参寄存器越界";
                 if (in.op == Op::Jmp && (in.target0 < 0 || in.target0 >= blocks)) return fn.name + ": 跳转目标无效";

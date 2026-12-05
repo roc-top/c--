@@ -419,6 +419,13 @@ target_compile_definitions(c-- PRIVATE CMINUS_STD_DIR="${CMINUS_ROOT}/std")
 
 enable_testing()
 
+add_executable(var_value_test "${CMINUS_ROOT}/test/var_value_test.cpp")
+add_test(NAME var_value_encoding COMMAND var_value_test)
+set_tests_properties(var_value_encoding PROPERTIES LABELS "runtime")
+add_executable(var_gc_test "${CMINUS_ROOT}/test/var_gc_test.cpp")
+add_test(NAME var_gc_publication COMMAND var_gc_test)
+set_tests_properties(var_gc_publication PROPERTIES LABELS "runtime")
+
 # AArch64 编码器与 clang 汇编器逐字对照(期望值见 arm64_asm_ref.s)。
 add_executable(arm64_asm_test "${CMINUS_ROOT}/test/arm64_asm_test.cpp" "${CMINUS_ROOT}/src/backend/arm64/Asm.cpp")
 add_test(NAME arm64_asm COMMAND arm64_asm_test)
@@ -487,7 +494,7 @@ file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/objfmt")
 foreach(_target linux-x64 windows-x64 macos-x64 linux-arm64 windows-arm64 macos-arm64)
     cminus_target_flags(_tflags ${_target})
     string(REPLACE ";" " " _tflags_str "${_tflags}")
-    foreach(_prog array_literals atomic_var var switch gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
+    foreach(_prog array_literals atomic_var var var_compact switch gc_stack strings objects recursion float exceptions tasks io_file io_stdin io_tasks virtual_methods field_init static_members array_ops member_tasks constructor_method await_group canceller_timeout atomic_basic atomic_concurrent array_semantics array_atomic array_gc const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order text_utf8 ctor_base const_silent_write)
         set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-${_target}.o)
         add_test(NAME objfmt_${_prog}_${_target} COMMAND ${CMAKE_COMMAND}
             -DCMINUS_RUN_ONE=1
@@ -566,7 +573,7 @@ if(CMINUS_UNICORN_PYTHON)
     execute_process(COMMAND "${CMINUS_UNICORN_PYTHON}" -c "import unicorn"
                     RESULT_VARIABLE _uc_rc OUTPUT_QUIET ERROR_QUIET)
     if(_uc_rc EQUAL 0)
-        foreach(_prog array_literals atomic_var var switch arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
+        foreach(_prog array_literals atomic_var var var_compact switch arith recursion float arrays strings objects exit_code exceptions gc_stack virtual_methods field_init static_members array_ops constructor_method atomic_basic array_semantics const_ctor_return import_modules import_alias string_slice float_div_zero paren_postfix scope_order ctor_base const_silent_write wchar_range ufcs_receiver_once exc_location)
             set(_obj ${CMAKE_BINARY_DIR}/objfmt/${_prog}-emu-arm64.o)
             add_test(NAME arm64emu_${_prog} COMMAND ${CMAKE_COMMAND}
                 -DCMINUS_RUN_ONE=1
@@ -644,7 +651,7 @@ file(CHMOD "${CMAKE_BINARY_DIR}/run_tests.sh"
 
 add_custom_target(check
     COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --test-dir "${CMAKE_BINARY_DIR}"
-    DEPENDS c--
+    DEPENDS c-- var_value_test var_gc_test
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     COMMENT "运行 C-- 前端测试"
     VERBATIM
@@ -657,6 +664,7 @@ message(STATUS "  运行测试:   cmake --build ${CMAKE_BINARY_DIR} --target che
 message(STATUS "              或 ${CMAKE_BINARY_DIR}/run_tests.sh")
 
 find_package(Threads REQUIRED)
+target_link_libraries(var_gc_test PRIVATE Threads::Threads)
 add_executable(runtime_test "${CMINUS_ROOT}/test/runtime_test.cpp")
 target_link_libraries(runtime_test PRIVATE Threads::Threads)
 add_test(NAME runtime COMMAND runtime_test)
@@ -690,21 +698,21 @@ target_link_libraries(stack_large_regression PRIVATE Threads::Threads)
 target_compile_options(stack_large_regression PRIVATE -O2 -fno-omit-frame-pointer)
 # 栈搬迁会改写保存的 rbp（帧指针链），与 cminus_rt 一致，测试目标也必须保留帧指针；
 # 否则 gcc -O2 会把 rbp 当作通用寄存器，搬迁时其中的普通栈地址被错误地再次平移。
-foreach(_target runtime_test runtime_cases runtime_bench)
+foreach(_target runtime_test runtime_cases runtime_bench var_gc_test)
     target_compile_options(${_target} PRIVATE -fno-omit-frame-pointer)
 endforeach()
 if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
+    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
         target_compile_options(${_target} PRIVATE -fno-stack-check)
     endforeach()
 endif()
 if(WIN32)
-    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
+    foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
         target_link_libraries(${_target} PRIVATE ws2_32 winmm ntdll)
         target_sources(${_target} PRIVATE "${CMINUS_ROOT}/src/runtime/chkstk_win.cpp")
     endforeach()
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression)
+        foreach(_target runtime_test runtime_cases runtime_bench stack_large_regression var_gc_test)
             target_compile_options(${_target} PRIVATE -fno-stack-check -fno-stack-protector)
         endforeach()
     endif()

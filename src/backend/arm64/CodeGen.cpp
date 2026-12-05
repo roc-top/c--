@@ -107,7 +107,7 @@ private:
         running += 8;
         handleTop_ = running;
         frame_ = (running + 15) & ~15;
-        for (VT t : fn_.regTypes) if (t == VT::Ref) hasRefs_ = true;
+        for (VT t : fn_.regTypes) if (t == VT::Ref || t == VT::VarMeta) hasRefs_ = true;
     }
 
     void prologue() {
@@ -140,31 +140,40 @@ private:
 
         if (hasRefs_) {
             int nwords = frame_ / 8;
+            bool tagged = false;
+            FrameBits values;
+            values.symbol = "cm$fv$" + fn_.name;
+            values.bytes.assign(static_cast<size_t>((nwords+7)/8),0);
             FrameBits bits;
             bits.symbol = "cm$fb$" + fn_.name;
             bits.bytes.assign(static_cast<size_t>((nwords + 7) / 8), 0);
             for (size_t i = 0; i < fn_.regTypes.size(); ++i) {
-                if (fn_.regTypes[i] != VT::Ref) continue;
                 int idx = nwords - static_cast<int>(i) - 1;
+                if (fn_.regTypes[i] == VT::VarMeta) {
+                    tagged = true;
+                    values.bytes[static_cast<size_t>(idx/8)] |= static_cast<uint8_t>(1u << (idx%8));
+                }
+                if (fn_.regTypes[i] != VT::Ref) continue;
                 bits.bytes[static_cast<size_t>(idx / 8)] |= static_cast<uint8_t>(1u << (idx % 8));
             }
             a_.addImm(0, SP, 0);
             a_.movImm(1, nwords);
             a_.adrpAddSym(2, bits.symbol);
-            a_.blSym("cm_frame_push");
+            if (tagged) a_.adrpAddSym(3,values.symbol);
+            a_.blSym(tagged ? "cm_frame_push_values" : "cm_frame_push");
             a_.store(MemKind::X64, 0, SP, frame_ - handleTop_, ADDR);
             bitsOut_.push_back(bits);
+            if (tagged) bitsOut_.push_back(values);
         }
     }
 
-    void epilogue(Reg a, Reg b, Reg c) {
+    void epilogue(Reg a, Reg b) {
         if (hasRefs_) {
             a_.load(MemKind::X64, 0, SP, frame_ - handleTop_, ADDR);
             a_.blSym("cm_frame_pop");
         }
         if (a != NoReg) ld(0, a);
         if (b != NoReg) ld(1, b);
-        if (c != NoReg) ld(2, c);
         a_.addImm(SP, FP, 0);
         a_.ldpPost(FP, LR, SP, 16);
         a_.ret();
@@ -246,7 +255,6 @@ private:
             else st(in.dst, 0);
         }
         if (in.dst2 != NoReg) st(in.dst2, 1);
-        if (in.dst3 != NoReg) st(in.dst3, 2);
     }
 
     static MemKind loadKind(uint8_t size, bool isSigned) {
@@ -406,8 +414,10 @@ private:
             case Op::Call:
                 genCall(in);
                 break;
+            case Op::VarMove:
+                ld(T0,in.a); ld(T1,in.b); st(in.dst,T0); st(in.dst2,T1); break;
             case Op::Ret:
-                epilogue(in.a, in.b, in.c);
+                epilogue(in.a, in.b);
                 break;
             case Op::Jmp:
                 if (in.target0 != nextBlock) a_.b(labels_[static_cast<size_t>(in.target0)]);
