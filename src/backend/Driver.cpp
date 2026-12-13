@@ -1,8 +1,9 @@
 #include "Driver.h"
+#include "AArch64/AArch64TargetMachine.h"
 
 #include "../irgen/Generator.h"
 #include "../ir/Module.h"
-#include "X86/X86CallLowering.h"
+#include "Target/NativeABI.h"
 #include "SelectionDAG/SelectionDAG.h"
 #include "IRTranslator/IRTranslator.h"
 #include "CodeGen/CodeGenPassPipeline.h"
@@ -112,42 +113,43 @@ private:
     std::string product_;
 };
 
-// 原生产物目标族：macos / linux / windows（x86-64）。空 target 表示宿主。
 enum class NativeFamily { Unsupported, MacOS, Linux, Windows };
 
-NativeFamily nativeFamily(const std::string& target) {
-    if (target.empty() || target == "macos-host" ||
-        target == "host-x86_64" || target == "host-x64" || target == "host-host") {
-#if defined(__APPLE__)
-        return NativeFamily::MacOS;
-#elif defined(_WIN32)
-        return NativeFamily::Windows;
+#if defined(__aarch64__) || defined(_M_ARM64)
+constexpr bool hostArm64 = true;
 #else
-        return NativeFamily::Linux;
+constexpr bool hostArm64 = false;
 #endif
-    }
-    auto x64 = [](const std::string& t) {
-        return t.find("x86_64") != std::string::npos || t.find("x64") != std::string::npos ||
-               t.find("amd64") != std::string::npos || t.find("-host") != std::string::npos;
-    };
-    if (target.rfind("macos-", 0) == 0 && x64(target)) return NativeFamily::MacOS;
-    if (target.rfind("linux-", 0) == 0 && x64(target)) return NativeFamily::Linux;
-    if (target.rfind("windows-", 0) == 0 && x64(target)) return NativeFamily::Windows;
-    return NativeFamily::Unsupported;
+
+bool useArm64(const std::string& target) {
+    if (target.empty() || target.substr(target.find_last_of('-') + 1) == "host")
+        return hostArm64;
+    return target.substr(target.find_last_of('-') + 1) == "arm64";
+}
+
+NativeFamily nativeFamily(const std::string& target) {
+    auto dash = target.find('-');
+    const auto os = target.substr(0, dash);
+    const auto cpu = target.empty() ? "host" : target.substr(dash + 1);
+    if (cpu != "host" && cpu != "x86_64" && cpu != "x64" && cpu != "arm64")
+        return NativeFamily::Unsupported;
+    if (os == "macos") return NativeFamily::MacOS;
+    if (os == "linux") return NativeFamily::Linux;
+    if (os == "windows") return NativeFamily::Windows;
+    if (!os.empty() && os != "host") return NativeFamily::Unsupported;
+#if defined(__APPLE__)
+    return NativeFamily::MacOS;
+#elif defined(_WIN32)
+    return NativeFamily::Windows;
+#else
+    return NativeFamily::Linux;
+#endif
 }
 
 bool supportsNativeOutput(const std::string& target, bool objectOnly) {
-    const NativeFamily family = nativeFamily(target);
-    if (family == NativeFamily::Unsupported) return false;
-    // 目标文件：三端 x86-64 都能写出；可执行文件只在对应宿主上链接。
-    if (objectOnly) return true;
-#if defined(__APPLE__)
-    return family == NativeFamily::MacOS;
-#elif defined(_WIN32)
-    return family == NativeFamily::Windows;
-#else
-    return family == NativeFamily::Linux;
-#endif
+    const auto family = nativeFamily(target);
+    return family != NativeFamily::Unsupported &&
+        (objectOnly || (family == nativeFamily("") && useArm64(target) == useArm64("")));
 }
 
 const char* codegenTriple(NativeFamily family) {
@@ -219,11 +221,12 @@ bool composeTarget(const std::string& platform, const std::string& arch,
         error = "架构 riscv64 尚未实现";
         return false;
     }
-    if (!arch.empty() && arch != "x86_64" && arch != "x64" && arch != "x86" && arch != "i386") {
+    if (!arch.empty() && arch != "arm64" && arch != "aarch64" && arch != "x86_64" && arch != "x64" && arch != "x86" && arch != "i386") {
         error = "未知架构: " + arch;
         return false;
     }
-    if (platform.empty()) target = "host-" + arch;
+    if (arch == "aarch64") target = (platform.empty() ? "host" : platform) + std::string("-arm64");
+    else if (platform.empty()) target = "host-" + arch;
     else target = platform + "-" + (arch.empty() ? "host" : arch);
     return true;
 }
@@ -257,8 +260,8 @@ int compile(const Options& options) {
             }
             const bool emitNative = !stopAtFrame;
             if (emitNative && !supportsNativeOutput(options.target, wantObject)) {
-                std::cerr << "原生产物目前仅支持 macos/linux/windows 的 x86-64"
-                          << (wantObject ? " 目标文件" : "（可执行文件需在对应系统上链接）")
+                std::cerr << "原生产物目前仅支持 macos/linux/windows 的 x86-64 和 arm64"
+                          << (wantObject ? " 目标文件" : "（可执行文件需在对应系统和架构上链接）")
                           << "\n";
                 return 1;
             }
@@ -291,11 +294,11 @@ int compile(const Options& options) {
                     std::string error;
                     // mid-end deep：内联+化简；惯用法收指令在 SelectionDAG（setDeepOptimize）。
                     if (options.deepOptimize) runDeepOptimize(module);
-                    if (emitNative && !X86CallLowering::checkNativeABI(module, error))
+                    const bool arm = useArm64(options.target);
+                    if (emitNative && !checkNativeABI(module, error))
                         throw irgen::Error("", 0, 0, error);
-                    const std::string triple = emitNative
-                        ? codegenTriple(family)
-                        : (options.target.empty() ? "x86_64-unknown-unknown" : options.target);
+                    std::string triple = codegenTriple(family);
+                    if (arm) triple.replace(0, 6, "aarch64");
                     std::unique_ptr<TargetMachine> target(TargetRegistry::getTarget(triple));
                     if (!target)
                         throw irgen::Error("", 0, 0, "不支持的后端目标: " + triple);
@@ -305,6 +308,7 @@ int compile(const Options& options) {
                         if (!function->isDeclaration()) functions.push_back(function.get());
 
                     CodeGenPassPipeline codegenPipeline;
+                    codegenPipeline.setTarget(*target);
                     codegenPipeline.setDeepOptimize(options.deepOptimize);
                     if (!emitNative) {
                         for (auto* function : functions) {
@@ -329,7 +333,7 @@ int compile(const Options& options) {
                                 selectError = "后端 Pass 管线失败: " + selectError;
                                 return false;
                             }
-                            if (selector.select(fn, mc, selectError)) return true;
+                            if (arm ? aarch64::select(fn, mc, selectError) : selector.select(fn, mc, selectError)) return true;
                             selectError = "指令选择失败（" + fn.name() + "）: " + selectError;
                             return false;
                         }, module.globals().size(),
@@ -344,15 +348,15 @@ int compile(const Options& options) {
                     if (!stream) throw irgen::Error("", 0, 0, "无法打开目标文件: " + objectPath);
                     bool wrote = false;
                     if (family == NativeFamily::Linux) {
-                        ELFWriter writer;
+                        ELFWriter writer(arm);
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
                     } else if (family == NativeFamily::Windows) {
-                        COFFWriter writer;
+                        COFFWriter writer(arm);
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
                     } else {
-                        MachOWriter writer;
+                        MachOWriter writer(arm);
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
                     }
@@ -379,7 +383,7 @@ int compile(const Options& options) {
                 ? std::string("libcminus_rt.a")
                 : options.exeDir + "/libcminus_rt.a";
             linkInput.outputPath = staged->product();
-            linkInput.arch = "x86_64";
+            linkInput.arch = useArm64(options.target) ? "arm64" : "x86_64";
             linkInput.extraObjects = options.links;
 
             Linker linker;

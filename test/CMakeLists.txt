@@ -338,6 +338,7 @@ aux_source_directory("${CMINUS_ROOT}/src/backend/SelectionDAG" SELECTIONDAG_SRCS
 aux_source_directory("${CMINUS_ROOT}/src/backend/IRTranslator" IRTRANSLATOR_SRCS)
 aux_source_directory("${CMINUS_ROOT}/src/backend/Passes" PASSES_SRCS)
 aux_source_directory("${CMINUS_ROOT}/src/backend/X86" X86_SRCS)
+aux_source_directory("${CMINUS_ROOT}/src/backend/AArch64" ARM64_SRCS)
 aux_source_directory("${CMINUS_ROOT}/src/backend/MC" MC_SRCS)
 aux_source_directory("${CMINUS_ROOT}/src/build" BUILD_SRCS)
 aux_source_directory("${CMINUS_ROOT}/src/irgen" IRGEN_SRCS)
@@ -348,7 +349,7 @@ add_executable(c--
     ${LEXER_SRCS} ${PARSE_SRCS} ${EXCEPTION_SRCS}
     "${CMINUS_ROOT}/src/backend/Driver.cpp"
     ${TARGET_SRCS} ${CODEGEN_SRCS} ${SELECTIONDAG_SRCS} ${IRTRANSLATOR_SRCS}
-    ${PASSES_SRCS} ${X86_SRCS} ${MC_SRCS} ${BUILD_SRCS} ${IRGEN_SRCS} ${LIBIR_SRCS})
+    ${PASSES_SRCS} ${X86_SRCS} ${ARM64_SRCS} ${MC_SRCS} ${BUILD_SRCS} ${IRGEN_SRCS} ${LIBIR_SRCS})
 target_compile_definitions(c-- PRIVATE CMINUS_STD_DIR="${CMINUS_ROOT}/std")
 target_include_directories(c-- PRIVATE "${CMINUS_ROOT}/src")
 

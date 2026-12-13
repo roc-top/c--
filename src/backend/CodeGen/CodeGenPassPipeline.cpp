@@ -6,6 +6,7 @@
 #include "BlockLayout.h"
 #include "RegAllocGreedy.h"
 #include "../X86/X86CallLowering.h"
+#include "../AArch64/AArch64TargetMachine.h"
 #include "../X86/X86FrameLowering.h"
 #include "MachineFunction.h"
 #include "MachineIRPrinter.h"
@@ -333,13 +334,14 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     {
         sd::SelectionDAG dag;
         sd::SelectionDAGBuilder dagBuilder;
+        if (arm_) dagBuilder.setIntegerReturns(aarch64::X, aarch64::X + 1);
         dagBuilder.setDeepOptimize(deepOptimize_);
         IRTranslator translator;
         if (!dagBuilder.build(irFunction, dag, error) ||
             !translator.translate(dag, function, error)) return false;
     }
     if (!verifyMachineCFG(function, error)) return false;
-    markBranchOnlyCompares(function);
+    if (!arm_) markBranchOnlyCompares(function);
     PassManager passManager;
     attachDumpObserver(passManager);
 
@@ -358,14 +360,22 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     BlockLayout blockLayout;
     CheckMachineOperands checkAllocation(false);
     CheckMachineOperands checkFrame(true);
-    passManager.addMachineFunctionPass(&callLowering);
-    passManager.addMachineFunctionPass(&twoAddressLowering);
+    aarch64::CallLowering armCalls(darwin_);
+    aarch64::RegisterAllocation armRegisters;
+    aarch64::FrameLowering armFrames;
+    if (arm_) passManager.addMachineFunctionPass(&armCalls);
+    else {
+        passManager.addMachineFunctionPass(&callLowering);
+        passManager.addMachineFunctionPass(&twoAddressLowering);
+    }
     // 必须在寄存器分配之前：分配器要看到的是「栈地址只有一条指令的活跃区间」，
     // 否则它会把栈地址放进被调用者保存寄存器或溢出槽，跨调用存活。
     passManager.addMachineFunctionPass(&allocaFold);
-    passManager.addMachineFunctionPass(&registerAllocation);
+    if (arm_) passManager.addMachineFunctionPass(&armRegisters);
+    else passManager.addMachineFunctionPass(&registerAllocation);
     passManager.addMachineFunctionPass(&checkAllocation);
-    passManager.addMachineFunctionPass(&frameLowering);
+    if (arm_) passManager.addMachineFunctionPass(&armFrames);
+    else passManager.addMachineFunctionPass(&frameLowering);
     passManager.addMachineFunctionPass(&checkFrame);
     // 帧布局之后、指令选择之前：按 fallthrough 重排块，消冗余 jmp。
     passManager.addMachineFunctionPass(&blockLayout);

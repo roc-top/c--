@@ -1,0 +1,88 @@
+"""Build on a native runner, check object architectures, and exercise the linked runtime."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[2]
+build = root / 'build-arm64-smoke'
+logs = root / 'ci-results'
+exe = '.exe' if os.name == 'nt' else ''
+compiler = build / ('c--' + exe)
+
+
+def run(name, *cmd, timeout=600, expected=0):
+    print('::group::' + name, flush=True)
+    log = logs / (name + '.log')
+    with log.open('wb') as out:
+        result = subprocess.run(list(map(str, cmd)), cwd=root, stdout=out,
+                                stderr=subprocess.STDOUT, timeout=timeout)
+    text = log.read_text(encoding='utf-8', errors='replace')
+    print(text[-24000:] if result.returncode != expected else text[-600:])
+    print('::endgroup::', flush=True)
+    if result.returncode != expected:
+        raise RuntimeError(f'{name} exited {result.returncode}, expected {expected}')
+    return text
+
+
+def objects():
+    # Cross-emission must not depend on the host OS or CPU.
+    for osname, offset, arm, intel in [
+        ('macos', 4, b'\x0c\0\0\x01', b'\x07\0\0\x01'),
+        ('linux', 18, b'\xb7\0', b'\x3e\0'),
+        ('windows', 0, b'\x64\xaa', b'\x64\x86'),
+    ]:
+        for arch, signature in [('arm64', arm), ('x86_64', intel)]:
+            name = f'{osname}-{arch}'
+            path = logs / (name + '.o')
+            run(name, compiler, '--type=obj', '--platform=' + osname, '--arch=' + arch,
+                'test/e2e/stack_relocation.c--', '-o', path)
+            if not path.read_bytes()[offset:].startswith(signature):
+                raise RuntimeError(f'wrong machine type in {name}')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--arch', choices=['arm64', 'x64'], default='arm64')
+    args = parser.parse_args()
+    machine = platform.machine().lower()
+    supported = {'arm64': ('arm64', 'aarch64'), 'x64': ('x86_64', 'amd64', 'x64')}
+    if machine not in supported[args.arch]:
+        sys.exit(f'Expected native {args.arch}, got {machine}')
+    repeat = int(os.getenv('SMOKE_REPEAT') or 1)
+    tasks = int(os.getenv('SMOKE_TASKS') or 1000)
+    if not 1 <= repeat <= 1000 or not 1 <= tasks <= 1000000:
+        parser.error('invalid repeat or tasks')
+    logs.mkdir(exist_ok=True)
+    run('configure', 'cmake', '-S', 'test', '-B', build, '-G', 'Ninja',
+        '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON')
+    run('build', 'cmake', '--build', build, '--parallel', '3', timeout=1200)
+    objects()
+    ctest = ['ctest', '--test-dir', build, '--no-tests=error', '--output-on-failure', '-j', '3']
+    pattern = os.getenv('SMOKE_TEST_FILTER')
+    if pattern:
+        ctest.extend(['-R', pattern])
+    run('regression', *ctest, timeout=2400)
+    run('runtime-build', os.getenv('CXX') or 'c++', '-O2', '-std=c++17', '-pthread',
+        '-fno-omit-frame-pointer', '-fno-stack-check', 'test/runtime_test.cpp',
+        'test/runtime_async_stubs.cpp', 'src/runtime/cabi/runtime_async_entry.cpp',
+        'src/runtime/HeapTls.cpp', '-o', build / ('runtime-test' + exe),
+        *(['-lws2_32', '-lwinmm', '-lntdll'] if exe else []))
+    for i in range(repeat):
+        run(f'runtime-{i}', build / ('runtime-test' + exe), timeout=120)
+    sample = build / 'tasks.c--'
+    sample.write_text('int identity(int n) { return n; }\n'
+                      'int main() { for (int i=0; i<' + str(tasks) + '; i++) {'
+                      'int r=await identity(i); if (r!=i) { return 1; } } return 0; }\n')
+    run('stress-build', compiler, sample, '-o', build / ('stress' + exe))
+    run('stress', build / ('stress' + exe))
+    run('server-build', compiler, 'document/examples/http_server.c--',
+        '-o', build / ('server' + exe))
+    run('http', sys.executable, 'test/http/run.py', '--server', build / ('server' + exe),
+        '--port', '8080', '--out', logs / 'http', timeout=240)
+
+
+if __name__ == '__main__':
+    main()

@@ -240,6 +240,9 @@ std::string findMingwDriver() {
     if (const char* env = std::getenv("CMINUS_WINDOWS_CXX")) {
         if (env && *env) return env;
     }
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "clang++.exe";
+#else
     static const char* pathCandidates[] = {
         "C:\\msys64\\ucrt64\\bin\\g++.exe",
         "C:\\msys64\\mingw64\\bin\\g++.exe",
@@ -254,6 +257,7 @@ std::string findMingwDriver() {
         if (SearchPathA(nullptr, n, nullptr, MAX_PATH, buf, nullptr)) return buf;
     }
     return "g++.exe";
+#endif
 }
 #endif
 

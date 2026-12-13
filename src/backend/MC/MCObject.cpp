@@ -265,6 +265,25 @@ bool MCObjectBuilder::build(
             values.readOnly = true;
             frameGlobals.push_back(std::move(values));
         }
+        if (!fn.words.empty()) {
+            auto& code = sections_.front();
+            while (code.bytes.size() % 16) code.bytes.push_back(0);
+            if (code.bytes.size() + fn.words.size() * 4ull > INT32_MAX) {
+                error = "目标文件代码段超过重定位范围";
+                return false;
+            }
+            const auto base = static_cast<uint32_t>(code.bytes.size());
+            symbols_.push_back(MCSymbol{fn.name, 1, base, true, true});
+            for (auto word : fn.words)
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    code.bytes.push_back(static_cast<uint8_t>(word >> shift));
+            for (auto& r : fn.relocations) {
+                r.section = 1;
+                r.offset += base;
+                code.relocations.push_back(std::move(r));
+            }
+            continue;
+        }
         peepholeFunction(fn);
         // 分支放松：反复尝试短跳，直到布局稳定（短跳变短可能让更多跳可达）。
         for (unsigned round = 0; round < 8; ++round) {

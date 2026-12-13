@@ -45,7 +45,7 @@ namespace {
 
 template <typename Sink>
 bool writeObject(const std::vector<MCSection>& sections,
-                 const std::vector<MCSymbol>& symbols, Sink emit, std::string& error) {
+                 const std::vector<MCSymbol>& symbols, Sink emit, std::string& error, bool arm_) {
     std::vector<uint8_t> out;
     error.clear();
 
@@ -149,8 +149,8 @@ bool writeObject(const std::vector<MCSection>& sections,
 
     // ---- 写头部 ----
     putU32(out, kMHMagic64);
-    putU32(out, MachOWriter::kCpuTypeX86_64);
-    putU32(out, MachOWriter::kCpuSubtypeX86_64All);
+    putU32(out, arm_ ? 0x0100000c : MachOWriter::kCpuTypeX86_64);
+    putU32(out, arm_ ? 0 : MachOWriter::kCpuSubtypeX86_64All);
     putU32(out, kMHObject);
     putU32(out, ncmds);
     putU32(out, sizeofcmds);
@@ -313,7 +313,7 @@ bool MachOWriter::write(const std::vector<MCSection>& sections,
     return writeObject(sections, symbols, [&](const uint8_t* bytes, size_t size) {
         out.insert(out.end(), bytes, bytes + size);
         return true;
-    }, error);
+    }, error, arm_);
 }
 
 bool MachOWriter::write(const std::vector<MCSection>& sections,
@@ -322,7 +322,7 @@ bool MachOWriter::write(const std::vector<MCSection>& sections,
     return writeObject(sections, symbols, [&](const uint8_t* bytes, size_t size) {
         return static_cast<bool>(out.write(reinterpret_cast<const char*>(bytes),
                                            static_cast<std::streamsize>(size)));
-    }, error);
+    }, error, arm_);
 }
 
 } // namespace backend

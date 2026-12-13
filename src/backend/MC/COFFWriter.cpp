@@ -134,7 +134,7 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
         putU8(symBytes, 0);
     }
 
-    putU16(out, IMAGE_FILE_MACHINE_AMD64);
+    putU16(out, arm_ ? 0xaa64 : IMAGE_FILE_MACHINE_AMD64);
     putU16(out, 3);
     putU32(out, 0);
     putU32(out, symOff);
@@ -165,7 +165,16 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
             putU32(out, it->second);
             const uint16_t type = (r.pcRelative || r.type == 1 || r.type == 2 || r.length == 2)
                 ? IMAGE_REL_AMD64_REL32 : IMAGE_REL_AMD64_ADDR64;
-            putU16(out, type);
+            if (arm_) {
+                // ADDR64, BRANCH26, PAGEBASE_REL21, PAGEOFFSET_12A
+                switch (r.type) {
+                    case 0: putU16(out, 14); break;
+                    case 2: putU16(out, 3); break;
+                    case 3: putU16(out, 4); break;
+                    case 4: putU16(out, 6); break;
+                    default: error = "COFF: 不支持的 ARM64 重定位"; return false;
+                }
+            } else putU16(out, type);
         }
     }
     out.insert(out.end(), symBytes.begin(), symBytes.end());
