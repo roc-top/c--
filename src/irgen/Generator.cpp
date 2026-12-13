@@ -1276,7 +1276,7 @@ private:
             : cf64(0.0);
         lir::Value* threshold = nullptr;
         if (floatTy == f32Ty()) {
-            float bound = std::ldexpf(1.0f, static_cast<int>(targetBits));
+            float bound = std::ldexp(1.0f, static_cast<int>(targetBits));
             uint32_t bits = 0;
             std::memcpy(&bits, &bound, sizeof(bits));
             threshold = ctx_.getFpBits(f32Ty(), bits);

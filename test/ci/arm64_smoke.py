@@ -6,6 +6,11 @@ import platform
 import subprocess
 import sys
 
+# 日志里含中文；Windows 控制台默认 cp1252，直接 print 会 UnicodeEncodeError
+# 并以退出码 1 结束，把真正的构建/测试失败盖掉。
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+
 root = Path(__file__).resolve().parents[2]
 build = root / 'build-arm64-smoke'
 logs = root / 'ci-results'
