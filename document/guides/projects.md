@@ -1,10 +1,12 @@
 # 模块、依赖与项目构建
 
-[文档中心](../README.md) · [发行与平台说明](../../README.md) · [依赖规范](../../design/package.md) · [项目配置设计](../../design/project-build.md)
+[文档中心](../README.md) · [发行与平台说明](../../README.md) · [import 语法](../language/02-functions-modules.md) · [包与 Hub 实现](../impl/package.md) · [项目配置设计](../impl/project-build.md)
+
+`c-- build`、`config.json` 与项目依赖目前只在 macOS/Linux 上实现。Windows 编译器的 `build` 子命令会直接报“build 子命令尚未在 Windows 上实现”，直接编译也不会加载目标依赖；请在其他平台构建项目，或改用直接编译加 `--link`。
 
 ## 项目根与导入
 
-入口向上最近的 config.json 定义项目根；没有配置时入口目录为根。build 从当前目录向上找配置。tools/report.c-- 的 import common.math 仍对应项目根 common/math.c--，不在 tools 下另找。
+入口向上最近的 config.json 定义项目根；没有配置时入口目录为根。build 从当前目录向上找配置。无论入口位于哪个子目录，import common.math 都对应项目根下的 common/math.c--。
 
 import common.math; 引入公开成员；as math 建立限定别名；{add,square as squared} 选择或改名；{...,square as squared} 展开其余公开成员。private 不可导入，导入不自动重新导出依赖，循环导入拒绝。同一模块别名不复制状态。
 
@@ -22,7 +24,7 @@ import common.math; 引入公开成员；as math 建立限定别名；{add,squar
       }
     },
     "report": {
-      "entry": "tools/report.c--",
+      "entry": "report.c--",
       "args": "--type=obj -o build/obj/report.o"
     }
   }
@@ -39,7 +41,7 @@ import common.math; 引入公开成员；as math 建立限定别名；{add,squar
 
 严格 JSON，不写注释、尾逗号或重复键。其他字段（例如 `output`、`platform`、`link`、`type`、`check`）会报未知字段。
 
-`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj`、`--check`、`-o 路径`、`--platform=windows|linux|macos`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
+`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj`、`--check`、`--safepoints=poll|always`、`-o 路径`、`--platform=windows|linux|macos`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
 
 ```sh
 c-- build app

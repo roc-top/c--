@@ -1,0 +1,8 @@
+// EXPECT: oob=0
+import @std.io;
+int main() {
+    int a[3] = [1,2,3];
+    int i = 10;
+    println("oob=" ~ a[i]);
+    return 0;
+}

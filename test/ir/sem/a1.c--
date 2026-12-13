@@ -1,0 +1,11 @@
+// EXPECT: t=6
+import @std.io;
+int main() {
+  int total = 0;
+  for (int i = 0; i < 3; i++) {
+    int t = i * 2;
+    total = total + t;
+  }
+  println("t=" ~ total);
+  return 0;
+}

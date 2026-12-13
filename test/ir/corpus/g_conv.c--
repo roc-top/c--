@@ -1,0 +1,11 @@
+int main() {
+    int i = 65;
+    char c = (char)i;
+    double d = (double)i;
+    int back = (int)d;
+    int64 w = 300;
+    int t = (int)w;
+    bool b = (bool)i;
+    wchar wc = (wchar)65;
+    return back;
+}

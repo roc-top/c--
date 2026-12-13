@@ -1,0 +1,4 @@
+// EXPECT: q=7
+import @std.io;
+class P { public int v; public P(int x) { v = x; } public P with(int x) { return new P(x); } }
+int main() { P p = new P(1); P q = p.with(7); println("q=" ~ q.v); return 0; }

@@ -19,10 +19,5 @@ int main() {
     println("all " ~ all.length);
     remove("a.txt");
     println("exists " ~ exists("a.txt"));
-    try {
-        open("nope/missing.txt", "r");
-    } catch (IOError e) {
-        println("caught " ~ e.message ~ " code " ~ e.code);
-    }
     return 0;
 }

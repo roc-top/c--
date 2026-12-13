@@ -3,7 +3,7 @@
   "targets": {
     "app": {
       "entry": "app.c--",
-      "args": "--deep-optimize"
+      "args": "--platform=android"
     }
   }
 }

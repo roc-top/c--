@@ -1,0 +1,5 @@
+int main() { int a=1; int b=2; int c=3; int d=4;
+  int r = ((a + b) * (c - d)) / ((a * c) + (b * d)) % 7;
+  bool x = (a < b) && (c > d) || !(a == d);
+  return r + (x ? 1 : 0);
+}

@@ -1,0 +1,10 @@
+int main() {
+    uint acc = 4000000000;
+    for (uint i = 0; i < 40; i++) {
+        acc = acc + 123456789;
+        acc = acc * 3;
+        acc = acc - 7;
+        acc = acc ^ 0xDEADBEEF;
+    }
+    return (int)(acc % 256);
+}

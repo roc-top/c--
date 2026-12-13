@@ -1,0 +1,4 @@
+// EXPECT: -101
+import @std.io;
+int f(int n) { return n < 0 ? -1 : (n == 0 ? 0 : 1); }
+int main() { println(f(-5) ~ f(0) ~ f(5)); return 0; }

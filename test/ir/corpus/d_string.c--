@@ -1,0 +1,7 @@
+int main() {
+    string s = "hello";
+    string t = s ~ " world";
+    if (s == t) { return 1; }
+    if (s != "hi") { return 2; }
+    return 0;
+}

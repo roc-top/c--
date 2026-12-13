@@ -1,0 +1,4 @@
+// EXPECT: 10
+import @std.io;
+int all(bool b) { switch (b) { case true { return 1; } case false { return 0; } } }
+int main() { println(all(true) ~ all(false)); return 0; }

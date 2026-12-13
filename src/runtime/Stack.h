@@ -1,0 +1,411 @@
+#pragma once
+// 可搬迁的语言栈：地址空间预留、窗口提交/撤销提交、栈块复用、搬迁、
+// 栈帧与栈映射、线程本地栈上下文，以及语言栈/系统栈边界查询。
+#include "BlockPool.h"
+
+namespace runtime {
+// 连续的协程栈。
+//
+// 每块栈预留一段地址空间（reserved），只提交自栈顶起当前需要的一段窗口。
+// 需要更多空间时先尽量**原地**把窗口往下扩（不复制、地址不变）；扩到预留上限
+// 之后才**搬迁**：申请一块更大的栈、把用到的部分复制到新块顶部、沿 RBP 链修正
+// 帧指针，然后在新栈上继续执行（见 Scheduler::relocateStack）。
+//
+// 搬迁之所以可行，是因为生成代码保证「栈地址只活一条指令」：
+//   1. 局部变量的地址（alloca 的结果）在寄存器分配之前就被就地消解成
+//      [rbp+off] 或紧邻的 lea（见 AllocaAddressFold），不会跨调用存活；
+//   2. 局部变量的类型里没有指针，栈槽不可能存住另一个栈地址；
+//   3. 唯一会把栈地址交给别人的地方，是「把栈上缓冲传给运行时」的少数几处，
+//      它们只在调用期间有效，而搬迁只发生在生成代码的函数入口。
+// 因此搬迁只需要修正帧指针链，不需要帧位图。
+//
+// 低端 928 字节是软件保护区（序言检查之前的余量）。
+// 溢出靠序言里的比较，不给每块栈单独做 PROT_NONE 页。
+// 系统调用和调度留在线程自己的栈（g0）上。挂起只保存语言栈指针。
+// 语言栈要容纳大帧（如 sha256 压缩）+ stack_check/suspend 的 C++ 帧。
+// 过小会在 cm_stack_check→suspendQuiet 路径上 SIGBUS（写到护页/TEXT），
+// 因此起始值仍高于 suspend 路径的实测需求（约 1~2 KB）一个数量级。
+constexpr size_t kStackMin = size_t(1) << 14;  // 16 KiB
+constexpr size_t kStackGuard = 928;
+// 单块栈的**预留**上限，也是原地扩窗的上限。超过它就要搬迁。
+// 这个值同时决定了「运行时回调里（不能搬迁时）最多还能用多少栈」。
+constexpr size_t kStackWindow = size_t(1) << 18;
+// 增长路径自己（cm_function_enter → performGrow → 提交/复制）还要用的栈余量：
+// 检查必须保证它和即将进入的帧都放得下，否则 Windows 上会在提交过程中踩到
+// 尚未提交的页面。其他平台整段窗口都可写，多留一点没有代价。
+constexpr size_t kGrowReserve = 2048;
+// 单栈硬上限：只用来在耗尽内存之前给出干净的致命错误。
+constexpr size_t kStackMax = size_t(1) << 22;  // 4 MiB
+// 空闲栈块的缓存数量。每块只是一次地址空间预留，物理页在归还时已经还掉了。
+constexpr size_t kStackCacheBlocks = 8;
+
+inline size_t stackPage() {
+    static size_t page = 0;
+    if (!page) {
+        long value = sysconf(_SC_PAGESIZE);
+        page = value > 0 ? static_cast<size_t>(value) : 4096;
+    }
+    return page;
+}
+
+// 创建栈失败是不可恢复的。这里给出明确的致命错误并以 70 退出，
+// 与“stack overflow”等致命错误一致，而不是让 bad_alloc 在工作线程里变成 terminate/abort。
+[[noreturn]] inline void failStackCreate(const char* what) {
+    // 多个工作线程可能同时失败：只让第一个打印并退出，其余等待进程结束。
+    static std::atomic<bool> failing{false};
+    if (failing.exchange(true)) {
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    std::fflush(stdout);
+    std::fprintf(stderr,
+                 "fatal runtime error: cannot allocate a stack for %s (too many live tasks or "
+                 "out of memory; on Linux raise vm.max_map_count)\n", what);
+    std::fflush(stderr);
+    std::_Exit(70);
+}
+
+struct StackBlock {
+    uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
+    // 预留的地址空间字节数。窗口永远不超过它；超过就要搬迁。
+    size_t reserved = 0;
+    StackBlock* next = nullptr;
+};
+
+// 语言栈池。每块栈预留 mem..hi 的地址空间，可写窗口是栈顶的 bytes 字节
+// （lo..hi）；扩窗/收缩只移动 lo 与保护区，不复制内容；超过预留上限时
+// 搬迁到新块（由 Scheduler::relocateStack 完成，旧块经 retire 延迟归还）。
+struct StackPool {
+    std::mutex mu;
+    StackBlock* free_ = nullptr;
+    size_t freeBlocks_ = 0;
+    std::vector<StackBlock*> all;
+    // 已经被搬迁掉的旧块。搬迁那一刻还在这块栈上执行，所以不能当场释放；
+    // 由 drainRetired()（任务结束、或下一次搬迁）真正归还。
+    std::vector<StackBlock*> retired;
+
+    static size_t roundReserved(size_t bytes) {
+        size_t size = kStackWindow;
+        while (size < bytes) size *= 2;
+        return size;
+    }
+    // 把可写窗口设为栈顶的 bytes 字节。窗口锚在 hi 上：收缩时保留的是最靠上、
+    // 也就是仍然活着的那部分栈。
+    static void resizeWindow(StackBlock* block, size_t bytes) {
+        if (bytes > block->reserved) bytes = block->reserved;
+        if (bytes < kStackGuard) bytes = kStackGuard;
+        size_t oldBytes = static_cast<size_t>(block->hi - block->lo);
+        if (bytes > oldBytes &&
+            !runtime::platform::commitStackMemory(
+                reinterpret_cast<void*>(block->hi - bytes), bytes - oldBytes))
+            throw std::bad_alloc();
+        block->lo = block->hi - bytes;
+        block->guard = block->lo + kStackGuard;
+        if (bytes < oldBytes)
+            runtime::platform::decommitStackMemory(
+                reinterpret_cast<void*>(block->hi - oldBytes), oldBytes - bytes);
+    }
+    // 归还给池之前把窗口收回初始大小（任务结束、或者块要跨任务复用）。
+    static void normalize(StackBlock* block) {
+        if (!block) return;
+        size_t bytes = kStackMin < block->reserved ? kStackMin : block->reserved;
+        resizeWindow(block, bytes);
+        block->initial = bytes;
+    }
+    static StackBlock* create(size_t reserved) {
+        void* mem = runtime::platform::reserveStackMemory(reserved);
+        if (!mem) failStackCreate("a language stack");
+        StackBlock* block = nullptr;
+        try {
+            block = new StackBlock;
+        } catch (...) {
+            runtime::platform::releaseStackMemory(mem, reserved);
+            throw;
+        }
+        block->mem = reinterpret_cast<uintptr_t>(mem);
+        block->hi = block->mem + reserved;
+        block->lo = block->hi;  // 还没有提交任何窗口
+        block->guard = block->lo;
+        block->initial = 0;
+        block->reserved = reserved;
+        return block;
+    }
+    static void destroy(StackBlock* block) {
+        if (!block) return;
+        runtime::platform::releaseStackMemory(reinterpret_cast<void*>(block->mem), block->reserved);
+        delete block;
+    }
+    // 借出一块至少有 bytes 字节可写窗口的栈。预留按 2 的幂对齐，便于复用。
+    StackBlock* alloc(size_t bytes) {
+        if (bytes < kStackGuard * 2) bytes = kStackGuard * 2;
+        if (bytes > kStackMax) throw std::bad_alloc();
+        const size_t reserved = roundReserved(bytes);
+        StackBlock* block = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            StackBlock* previous = nullptr;
+            for (StackBlock* candidate = free_; candidate; candidate = candidate->next) {
+                if (candidate->reserved < reserved) { previous = candidate; continue; }
+                if (previous) previous->next = candidate->next;
+                else free_ = candidate->next;
+                candidate->next = nullptr;
+                --freeBlocks_;
+                block = candidate;
+                break;
+            }
+        }
+        if (!block) {
+            block = create(reserved);
+            std::lock_guard<std::mutex> lock(mu);
+            try { all.push_back(block); }
+            catch (...) {
+                destroy(block);
+                throw;
+            }
+        }
+        resizeWindow(block, bytes);
+        block->initial = bytes;
+        return block;
+    }
+    // 旧块退休：现在还在它上面执行，等下一次 drainRetired() 再归还。
+    void retire(StackBlock* block) {
+        if (!block) return;
+        std::lock_guard<std::mutex> lock(mu);
+        retired.push_back(block);
+    }
+    void drainRetired() {
+        std::vector<StackBlock*> pending;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (retired.empty()) return;
+            pending.swap(retired);
+        }
+        for (StackBlock* block : pending) release(block);
+    }
+    void release(StackBlock* block) {
+        if (!block) return;
+        // 任务结束时把运行期长出来的窗口还给系统：只改 lo/guard，页面随即丢弃。
+        normalize(block);
+        std::lock_guard<std::mutex> lock(mu);
+        block->next = free_;
+        free_ = block;
+        if (++freeBlocks_ <= kStackCacheBlocks) return;
+        // 缓存已满：把刚还回来的这块真正还给系统（它是最不常被复用的那块）。
+        free_ = block->next;
+        --freeBlocks_;
+        block->next = nullptr;
+        for (auto it = all.begin(); it != all.end(); ++it) {
+            if (*it == block) { all.erase(it); break; }
+        }
+        destroy(block);
+    }
+    // 保留量按预留的地址空间计；live 是已借出的栈，free 是缓存着的空栈。
+    struct Stats {
+        size_t spans = 0, reservedBytes = 0, liveBytes = 0, freeBytes = 0;
+    };
+    Stats stats() {
+        std::lock_guard<std::mutex> lock(mu);
+        Stats s;
+        s.spans = all.size();
+        for (StackBlock* block : all) s.reservedBytes += block->reserved;
+        for (StackBlock* block = free_; block; block = block->next) s.freeBytes += block->reserved;
+        s.liveBytes = s.reservedBytes > s.freeBytes ? s.reservedBytes - s.freeBytes : 0;
+        return s;
+    }
+    ~StackPool() {
+        for (StackBlock* block : all) destroy(block);
+    }
+};
+
+// 一个存活的语言帧。位图会被复制，这样帧所依托的栈块失效后仍然有效。
+// 其中 base 是字地址；第 i 位标记的是
+// 地址 base+i*sizeof(uintptr_t) 处的字。
+// 内联帧可容纳的最大字数（位图 32 字节）。超过则退回 malloc + systemCall 慢路径。
+constexpr uint32_t kInlineFrameBits = 256;
+struct StackFrame {
+    StackFrame* parent = nullptr;
+    uintptr_t base = 0;
+    uint32_t nbits = 0;
+    uint32_t fromInline = 0;
+    uint8_t* bits = nullptr;
+    uint8_t inlineBits[32] = {};
+    uint8_t* values = nullptr;
+    uint8_t inlineValues[32] = {};
+    // 本轮标记读过这一帧则为 publishedEpoch，否则不能开始清扫。
+    // 普通整数：慢路径用 malloc 得到帧，不跑构造函数。
+    uint64_t markEpoch = 0;
+    // values 位标在 meta 字：布局与堆上 CmVar / visitWords 一致为 {meta, payload}。
+    value::Value taggedValue(uint32_t i) const {
+        value::Value result;
+        if (i + 1 >= nbits) return result;
+        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        std::memcpy(&result.meta, reinterpret_cast<const void*>(address), 8);
+        std::memcpy(&result.payload, reinterpret_cast<const void*>(address + 8), 8);
+        return result;
+    }
+    bool valuebit(uint32_t i) const {
+        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
+    }
+    bool ptrbit(uint32_t i) const {
+        return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
+    }
+};
+
+// 栈映射：第 i 位置 1 表示 base+i*PtrSize 处的字保存指针。
+// 位在字节内按小端排列；values 位表示该字起是 {meta,payload} 的 var。
+struct StackMap {
+    uintptr_t base = 0;
+    uint32_t nbits = 0;
+    const uint8_t* bits = nullptr;
+    const uint8_t* values = nullptr;
+    value::Value taggedValue(uint32_t i) const {
+        value::Value result;
+        if (i + 1 >= nbits) return result;
+        uintptr_t address = base + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        std::memcpy(&result.meta, reinterpret_cast<const void*>(address), 8);
+        std::memcpy(&result.payload, reinterpret_cast<const void*>(address + 8), 8);
+        return result;
+    }
+    bool valuebit(uint32_t i) const {
+        return values && i < nbits && ((values[i / 8] >> (i % 8)) & 1);
+    }
+    bool ptrbit(uint32_t i) const {
+        return bits && i < nbits && ((bits[i / 8] >> (i % 8)) & 1);
+    }
+};
+
+// 栈切换按固定偏移读取的字段。sp/fp/systemSp/heldSp 放在最前面，
+// 使汇编不依赖该类型的其余部分。
+struct StackThread {
+    uintptr_t sp = 0, fp = 0;
+    void* systemSp = nullptr;
+    uintptr_t heldSp = 0;
+    StackBlock* stack = nullptr;
+    StackPool* pool = nullptr;
+    void* scheduler = nullptr;
+    void* machine = nullptr;
+    void* task = nullptr;
+    void (*grow)(StackThread*) = nullptr;
+    StackFrame* frames = nullptr;
+    size_t need = 0;
+    bool growFailed = false;
+    std::exception_ptr failed;
+    unsigned char onLanguage = 0;
+    unsigned char hostActive = 0;
+    unsigned char yieldKind = 0;
+    // ---- 栈搬迁（扩容复制）----
+    // 触发扩容的那次 cm_function_enter 的语言栈 sp（返回地址就在此处）
+    // 与生成代码的帧指针。由入口跳板写入，performGrow 读取。
+    uintptr_t growSp = 0;
+    uintptr_t growFp = 0;
+    uintptr_t growEntry = 0;
+    // 本任务最外层生成帧的「调用者帧指针」，RBP 链遍历走到它就停。
+    uintptr_t rootFp = 0;
+    // >0：语言栈上压着不可搬迁的 C++ 帧（运行时回调进了生成代码）。
+    unsigned pinned = 0;
+#if defined(_WIN32)
+    // g0/OS 线程栈边界（进入宿主栈之前保存）。
+    void* osStackBase = nullptr;
+    void* osStackLimit = nullptr;
+    void* osStackDealloc = nullptr;
+    // callOnStack 保存的“系统侧”栈（通常是宿主栈）边界，供 callOnSystem/grow 使用。
+    void* systemStackBase = nullptr;
+    void* systemStackLimit = nullptr;
+    void* systemStackDealloc = nullptr;
+#endif
+};
+
+struct HostBlock;
+#if defined(_WIN32)
+inline void rememberOsStackBounds(StackThread& thread) {
+    if (!thread.osStackBase)
+        runtime::platform::tibStackBounds(&thread.osStackBase, &thread.osStackLimit, &thread.osStackDealloc);
+    // Windows 会随着保护页的位置移动，为 g0 系统栈提交更多内存。最初缓存的
+    // StackLimit（栈边界）随后就会过时；恢复旧边界会让结构化异常处理机制 SEH 错误地拒绝有效栈帧。
+    MEMORY_BASIC_INFORMATION region{};
+    if (thread.osStackBase && VirtualQuery(static_cast<char*>(thread.osStackBase) - 1,
+                                          &region, sizeof(region)) &&
+        region.State == MEM_COMMIT && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        if (reinterpret_cast<uintptr_t>(region.BaseAddress) < reinterpret_cast<uintptr_t>(thread.osStackLimit))
+            thread.osStackLimit = region.BaseAddress;
+        if (thread.systemStackBase == thread.osStackBase)
+            thread.systemStackLimit = thread.osStackLimit;
+    }
+}
+inline void useOsStackBounds(StackThread& thread) {
+    rememberOsStackBounds(thread);
+    runtime::platform::setTibStackBounds(thread.osStackBase, thread.osStackLimit, thread.osStackDealloc);
+}
+inline void useSystemStackBounds(StackThread& thread) {
+    if (thread.systemStackBase)
+        runtime::platform::setTibStackBounds(thread.systemStackBase, thread.systemStackLimit, thread.systemStackDealloc);
+    else
+        useOsStackBounds(thread);
+}
+// base=hi, limit=最低可写地址 lo，dealloc=保留区起点 mem（含 PROT_NONE 护页）。
+inline void useStackBounds(uintptr_t hi, uintptr_t lo, uintptr_t mem) {
+    runtime::platform::setTibStackBounds(reinterpret_cast<void*>(hi), reinterpret_cast<void*>(lo),
+                                         reinterpret_cast<void*>(mem));
+}
+inline void useLanguageStackBounds(StackThread& thread) {
+    if (thread.stack)
+        useStackBounds(thread.stack->hi, thread.stack->lo, thread.stack->mem);
+}
+#else
+inline void rememberOsStackBounds(StackThread&) {}
+inline void useOsStackBounds(StackThread&) {}
+inline void useSystemStackBounds(StackThread&) {}
+inline void useLanguageStackBounds(StackThread&) {}
+#endif
+static_assert(offsetof(StackThread, sp) == 0, "stack switch sp");
+static_assert(offsetof(StackThread, fp) == 8, "stack switch fp");
+static_assert(offsetof(StackThread, systemSp) == 16, "stack switch systemSp");
+static_assert(offsetof(StackThread, heldSp) == 24, "stack switch heldSp");
+
+CM_OPAQUE_TLS inline StackThread& stackThread() {
+    CM_TLS_FENCE();
+    static thread_local StackThread tls;
+    return tls;
+}
+inline bool languageStackAddress(const void* address) {
+    auto* block = stackThread().stack;
+    auto value = reinterpret_cast<uintptr_t>(address);
+    return block && value >= block->lo && value < block->hi;
+}
+inline void captureSystemStackLimit(StackThread& thread) {
+#if defined(_WIN32)
+    void* base = nullptr;
+    void* limit = nullptr;
+    void* dealloc = nullptr;
+    runtime::platform::tibStackBounds(&base, &limit, &dealloc);
+    if (base == thread.systemStackBase) thread.systemStackLimit = limit;
+    if (base == thread.osStackBase &&
+        reinterpret_cast<uintptr_t>(limit) < reinterpret_cast<uintptr_t>(thread.osStackLimit))
+        thread.osStackLimit = limit;
+#else
+    (void)thread;
+#endif
+}
+extern "C" {
+void runtime_stack_grow(StackThread* thread);
+StackThread* runtime_current_stack_thread();
+// 搬迁之后回到生成代码：设置语言栈 sp/fp（arm64 另外用链接寄存器里的返回地址），
+// 然后 ret/br。调用它的 C++ 帧都在旧栈上，随旧栈一起作废。
+[[noreturn]] void cm_stack_relocated_return(void* sp, void* fp, void* entry);
+#if !defined(RUNTIME_SKIP_STACK_HELPERS)
+inline void runtime_stack_grow(StackThread* thread) {
+    thread->grow(thread);
+    if (thread->failed) {
+        thread->growFailed = true;
+        thread->failed = nullptr; // Release native error storage on g0.
+    }
+    captureSystemStackLimit(*thread);
+}
+// 由汇编在系统调用后调用；该系统调用可能已在另一个 OS 线程上恢复。
+inline StackThread* runtime_current_stack_thread() {
+    auto& thread = stackThread();
+    captureSystemStackLimit(thread);
+    return &thread;
+}
+#endif
+}
+}  // namespace runtime

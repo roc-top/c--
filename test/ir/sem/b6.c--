@@ -1,0 +1,7 @@
+// EXPECT: b=6 c=8 g=hi!
+import @std.io;
+int a = 2;
+int b = a * 3;
+int c = b + a;
+string greet = "hi" ~ "!";
+int main() { println("b=" ~ b ~ " c=" ~ c ~ " g=" ~ greet); return 0; }

@@ -14,10 +14,12 @@ c-- build [目标名...] [--all] [--config=路径]
 | 场景 | 命令 |
 | --- | --- |
 | 显示帮助 | `c--`、`c-- --help` 或 `c-- -h` |
-| 编译当前平台的可执行文件 | `c-- app.c--` |
+| 编译 macOS x86-64 可执行文件 | `c-- app.c--` |
+| 输出 LLVM IR | `c-- --emit-llvm app.c--` |
 | 指定输出 | `c-- app.c-- -o app` |
 | 只生成目标文件 | `c-- --type=obj app.c--` |
 | 只做前端检查 | `c-- --check app.c--` |
+| 生成带循环安全点的对照构建 | `c-- --safepoints=poll app.c--` |
 | 构建默认项目目标 | `c-- build` |
 | 构建全部项目目标 | `c-- build --all` |
 
@@ -29,36 +31,19 @@ c-- build [目标名...] [--all] [--config=路径]
 c-- app.c--
 ```
 
-默认构建类型为 `cli`，生成可执行文件。输出路径是源文件去掉扩展名；没有扩展名时追加 `.out`。Windows 可执行文件再追加 `.exe`。
+未指定 `--type` 时，直接编译默认链接可执行文件（等同 `--type=cli`）。输出 LLVM IR 文本需显式使用 `--emit-llvm`。
 
-| 宿主 | `c-- app.c--` 的默认产物 | 格式 |
-| --- | --- | --- |
-| macOS | `app` | Mach-O |
-| Linux | `app` | ELF |
-| Windows | `app.exe` | COFF/PE |
-
-Linux 与 Windows 目标当前标注为尚未实现，见 [目标系统与架构](#目标系统与架构)。
-
-编译后另行执行：
+目前原生后端支持 macOS x86-64。生成并运行可执行文件：
 
 ```sh
-./app       # macOS / Linux
-./app.exe   # Windows MSYS2
+c-- app.c-- -o app
+./app
 ```
 
-PowerShell 使用 `.\app.exe`。程序的返回码由其 `main` 决定，与编译器的返回码分别计算。
-
-使用 `-o` 指定完整输出名称，Windows 示例应显式带上 `.exe`：
+`-o` 指定完整输出路径。含空格的路径需要加引号：
 
 ```sh
-c-- app.c-- -o output/app
-c-- app.c-- -o output/app.exe
-```
-
-路径包含空格时加引号：
-
-```sh
-c-- "my project/app.c--" -o "output/my app.exe"
+c-- "my project/app.c--" -o "output/my app"
 ```
 
 `-o` 与 `--link` 的相对路径以当前工作目录为基准。链接或编译失败会保留已有输出；输出不能覆盖源码或链接输入文件。
@@ -67,7 +52,7 @@ c-- "my project/app.c--" -o "output/my app.exe"
 
 | 取值 | 产物 |
 | --- | --- |
-| `cli`（默认） | 可执行文件 |
+| `cli` | 可执行文件（默认；省略 `--type` 等同此项） |
 | `obj` | 目标文件 `.o`，跳过链接，不能直接运行 |
 
 ```sh
@@ -89,7 +74,6 @@ c-- --type=obj main.c-- mathx.c--    # 生成 main.o，内含两个文件
 
 ```sh
 c-- app.c-- --platform=macos --arch=x86_64 -o app
-c-- app.c-- --platform=linux --arch=x86_64 -o app
 ```
 
 | 参数 | 说明 |
@@ -97,11 +81,29 @@ c-- app.c-- --platform=linux --arch=x86_64 -o app
 | `--platform=macos\|linux\|windows` | 目标系统，默认宿主系统 |
 | `--arch=x86_64\|arm64` | 目标架构，默认宿主架构 |
 
+`--deep-optimize` 会跑值域分析和循环优化，并在默认优化之后把常量旋转、漏斗移位、字节交换、位域提取和 `a & ~b` 收成一条指令。值域和循环在大模块上要几十到上百秒，默认编译不做。过程间优化、向量化、PGO 和 LTO 仍未实现。
+
 以下选项已预留，调用时报“尚未实现”：`--platform=android`、`--platform=ios`、`--platform=ipados`、`--arch=riscv64`。
 
-x86_64 与 arm64 后端均已实现，ARM64 在三个桌面平台的原生构建已通过全量回归。选择目标不会自动下载工具链；完整链接需要匹配目标的运行时、系统库和可在当前宿主执行的链接器。缺少目标资源时，可使用 `--type=obj` 只生成目标文件。
+当前原生对象格式为 macOS x86-64 Mach-O。其他原生目标会明确报错。链接需要匹配目标的运行时、系统库和链接器；可使用 `--type=obj` 跳过链接。
 
 编译器宿主与目标程序的区别见 [源码构建指南](build-from-source.md#原生构建与交叉编译的区别)。
+
+## 调试信息
+
+默认输出 LLVM 调试元数据（`!dbg`），`--emit-llvm` 的产物可以被 `clang -x ir` 用 `-g` 关联回 C-- 源码行。生产发布如果不需要源码级定位，可以关掉以减小产物、缩短打印阶段：
+
+| 参数 | 行为 |
+| --- | --- |
+| 默认 | 输出调试元数据 |
+| `-g` | 强制输出（覆盖 `CM_NO_DEBUG_INFO`） |
+| `--no-debug-info` | 不输出调试元数据 |
+
+```sh
+c-- --emit-llvm app.c-- --no-debug-info   # 对照用的精简 IR
+```
+
+`--no-debug-info` 与集群调试、性能对照无关的部分不受影响；`c-- build` 中写进目标的 `args` 即可，不同目标可以分别设置。默认输出调试元数据的产物在 90 万条指令的模块上约是关闭时的 2.5 倍大小。
 
 ## 前端检查
 
@@ -114,7 +116,62 @@ x86_64 与 arm64 后端均已实现，ARM64 在三个桌面平台的原生构建
 c-- --check app.c--
 ```
 
-`--check` 不生成产物，因此与 `--type=obj` 不能合用，`-o` 与 `--link` 也不起作用。
+`--check` 不生成产物，因此与 `--type=obj` 不能合用，`-o` 不会生成文件，`--link` 会被拒绝。
+
+## 警告开关
+
+默认打开全部警告，不影响退出码。
+
+| 参数 | 行为 |
+| --- | --- |
+| `-w` | 关闭全部警告 |
+| `-Wall` | 打开全部警告（默认） |
+| `-W<类别>` | 打开某一类 |
+| `-Wno-<类别>` | 关闭某一类 |
+| `-Werror` | 警告按错误处理，计入失败退出码 |
+
+可用类别：
+
+| 类别 | 提示内容 |
+| --- | --- |
+| `unused-variable` | 局部变量声明后未使用 |
+| `unreachable-code` | 前一条语句已返回或跳转，后面的语句执行不到 |
+
+```sh
+c-- -Wno-unused-variable util.c--   # 关闭单类
+c-- -Werror app.c--                 # CI 里把警告当错误
+c-- -w app.c--                      # 全部关闭
+```
+
+类别名写错会直接报错并列出可用类别，不会静默失效——否则用户会以为警告已经关掉。
+
+`-Werror` 时警告计入失败，并和其它错误共用「最多显示 20 条」的上限：超出后只输出一行汇总。
+
+未使用变量与不可达代码的检查覆盖嵌套块，不只是函数顶层；落在不可达区域的声明只报不可达，不再重复报未使用。
+
+`c-- build` 不接受这些参数，写法与其它编译选项一致：写在 `config.json` 中目标的 `args` 里，不同目标可以用不同策略。
+
+```json
+{ "targets": {
+    "release": { "entry": "app/main.c--", "args": "-Werror" },
+    "legacy":  { "entry": "app/main.c--", "args": "-w" }
+} }
+```
+
+## 循环安全点
+
+默认构建只在函数入口让出并检查取消，循环回边不插检查；不含函数调用的长循环要到下一次调用或返回才会响应。
+
+| 取值 | 行为 |
+| --- | --- |
+| `--safepoints=poll` | 循环头读取代号，代号变化时才进入完整检查；用于观察循环内响应取消和让出的成本 |
+| `--safepoints=always` | 每轮执行完整检查，用于测量检查本身的上界成本 |
+
+```sh
+c-- --safepoints=poll app.c--
+```
+
+两种模式都是 opt-in 的对照构建，不是默认值；不同模式使用不同的模块缓存键，不会复用默认构建的目标文件。`c-- build` 中应写进目标的 `args`。实现细节见 [循环安全点设计](../impl/loop-poll.md)。
 
 ## 链接外部文件
 
@@ -126,7 +183,7 @@ c-- app.c-- --link=helper.o --link=libexample.a -o app
 
 ## 按项目配置构建
 
-`c-- build` 读取项目根目录的 `config.json`。配置格式、目标字段与 `args` 写法见 [项目指南](projects.md)。
+`c-- build` 读取项目根目录的 `config.json`。配置格式、目标字段与 `args` 写法见 [项目指南](projects.md)。该子命令目前只在 macOS/Linux 上实现；Windows 上会直接报“build 子命令尚未在 Windows 上实现”，请使用直接编译。
 
 ```sh
 c-- build                       # 构建 defaultTarget
@@ -138,7 +195,7 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 
 `build` 只接受三类参数：`--all`、目标名，以及 `--config=路径`。项目根仍由当前目录向上查找 `config.json` 确定，`--config` 只改变读取的配置文件。
 
-编译选项（`-o`、`--check`、`--type`、`--platform`、`--arch`、`--link`）不能直接传给 `build`，应写在目标的 `args` 中：
+编译选项（`-o`、`--check`、`--type`、`--platform`、`--arch`、`--link`、`--safepoints`）不能直接传给 `build`，应写在目标的 `args` 中：
 
 ```json
 "client": {
@@ -155,11 +212,17 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 | --- | --- | --- |
 | `CMINUS_HUB_ROOT` | `c-- build` | 依赖包的本地 Hub 目录。相对路径按当前目录解析；未设置时为 `$HOME/.cminus/hub`。 |
 | `CMINUS_CACHE_DIR` | `c-- build` | 模块目标文件缓存目录。未设置时为 `<项目根>/.cminus/native`。 |
-| `CMINUS_WORKERS` | 生成的程序 | 运行时工作线程数，1 到 256；超出范围的值忽略，默认等于 CPU 核心数。 |
-| `CMINUS_GC_GROWTH` | 生成的程序 | GC 目标堆的增长百分比，0 到 100000，默认 100；超出范围的值忽略，非数字按 0 处理。 |
-| `CMINUS_GC_BUDGET` | 生成的程序 | GC 字节预算，按十进制解析，`0` 表示不限制。超过预算只记入 GC 统计（`overBudget`），不会终止程序；设置后分配缓存的快路径关闭。 |
+| `CMINUS_CACHE_KEEP` | `c-- build` | 模块目标文件缓存的保留个数，默认 128；超出时按修改时间删除最旧的。只接受正整数，无效值会打印警告并使用默认值。 |
+| `CMINUS_LINK_TIMEOUT_MS` | 编译器 | 调用系统链接器的超时毫秒数，默认 600000（10 分钟），范围 1 到 86400000。超时后终止链接器并以退出码 124 报错；无效值会打印警告并使用默认值。 |
+| `CMINUS_WORKERS` | 生成的程序 | 运行时工作线程数，1 到 256，默认等于 CPU 核心数。无效或超范围的值会打印警告并使用默认并发度。 |
+| `CMINUS_GC_GROWTH` | 生成的程序 | GC 目标堆的增长百分比，0 到 100000，默认 100。无效值会打印警告并使用默认值。 |
+| `CMINUS_GC_BUDGET` | 生成的程序 | GC 字节预算，非负十进制整数，`0` 表示不限制。超过预算只记入 GC 统计（`overBudget`），不会终止程序；设置后分配缓存的快路径关闭。无效值会打印警告且不启用预算。 |
+| `CM_NO_DEBUG_INFO` | 编译器 | 设为任意非空值时关闭调试元数据，等价于 `--no-debug-info`；显式 `-g` 优先生效。 |
+| `CM_IR_TIME` | 编译器 | 设置后向标准错误输出前端/降级/打印各阶段耗时与进程峰值内存，用于定位性能问题。 |
+| `CM_IR_STATS` | 编译器 | 设置后输出模块统计（函数、基本块、指令、全局变量数量）。 |
+| `CM_CODEGEN_CHECK` | 编译器 | 旧后端对照路径：设为非空时走一遍后端 Pass 管线。`CM_CODEGEN_OBJ`、`CM_CODEGEN_STOP_AT_FRAME` 可进一步控制产物与阶段。仅用于诊断，不是稳定接口。 |
 
-`CMINUS_WORKERS`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET` 由生成的程序在启动时读取，不影响编译器本身。`CMINUS_HUB_ROOT` 与 `CMINUS_CACHE_DIR` 只在 `c-- build` 中生效。CMake 构建变量（如 `CMINUS_STD_DIR`）属于构建过程，不是运行时环境变量，不在此列。
+`CMINUS_WORKERS`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET` 由生成的程序在启动时读取，不影响编译器本身；三者都会校验取值，配置写错时向标准错误打印一行警告后使用默认值，而不是静默忽略。`CMINUS_HUB_ROOT` 与 `CMINUS_CACHE_DIR`、`CMINUS_CACHE_KEEP` 只在 `c-- build` 中生效。`CMINUS_LINK_TIMEOUT_MS`、`CM_NO_DEBUG_INFO`、`CM_IR_TIME`、`CM_IR_STATS`、`CM_CODEGEN_CHECK` 只影响编译器进程，其中后两者只写诊断输出、不改变产物。CMake 构建变量（如 `CMINUS_STD_DIR`、`CMINUS_WARNINGS`、`CMINUS_SANITIZE`）属于构建过程，不是运行时环境变量，不在此列。
 
 ## 其他选项与参数写法
 

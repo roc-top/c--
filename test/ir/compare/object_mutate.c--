@@ -1,0 +1,16 @@
+class Box {
+    public int lo;
+    public int hi;
+    public Box(int a, int b) { lo = a; hi = b; }
+    public void widen(int d) { lo = lo - d; hi = hi + d; }
+    public int span() { return hi - lo; }
+}
+int main() {
+    Box b = new Box(10, 20);
+    int s = 0;
+    for (int i = 0; i < 25; i++) {
+        b.widen(i % 4);
+        s = s + b.span();
+    }
+    return s % 256;
+}

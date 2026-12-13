@@ -1,0 +1,8 @@
+// EXPECT: left
+import @std.io;
+void left() { println("left"); }
+void right() { println("right"); }
+int main() {
+    true ? left() : right();
+    return 0;
+}

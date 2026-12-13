@@ -1,0 +1,15 @@
+bool hot(int x) { return x > 10; }
+bool cold(int x) { return x < -10; }
+int main() {
+    int s = 0;
+    for (int i = -30; i < 30; i++) {
+        bool a = hot(i);
+        bool b = cold(i);
+        bool c = a || b;
+        bool d = !a && !b;
+        if (c) { s = s + 1; }
+        if (d) { s = s - 1; }
+        if (a == b) { s = s + 2; }
+    }
+    return (s + 1000) % 256;
+}

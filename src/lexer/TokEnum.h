@@ -2,7 +2,9 @@
 #ifndef lexer__TokEnum_h
 #define lexer__TokEnum_h
 
-enum class TokEnum {
+#include <cstdint>
+
+enum class TokEnum : uint16_t {
     RESERVED = 200,
     L_PAREN,        R_PAREN,         // (    )
     L_BRACKET,      R_BRACKET,       // [    ]
@@ -29,7 +31,7 @@ enum class TokEnum {
     QUESTION,                        // ?
     AND_AND,                         // &&
     OR_OR,                           // ||
-    BACK_SLASH,                      // \
+    BACK_SLASH,                      // 反斜杠（注释里不能写行尾反斜杠，会把下一行拼进来）
 
     IS, NULL_VALUE,
     IDENTIFIER,                      // 标识符
@@ -64,6 +66,12 @@ enum class TokEnum {
     PUBLIC,                          // public 关键字
     PRIVATE,                         // private 关键字
     PROTECTED,                       // protected 关键字
+    // 「访问修饰符」的区间端点。Parser 用它判断「当前记号是不是 public/
+    // private/protected」，所以这几个必须连续排列 —— 在枚举中间插入新关键字
+    // 会让判断静默失效，这里用一个编译期断言钉住。
+    ACCESS_MODIFIER_BEGIN = PUBLIC,
+    ACCESS_MODIFIER_END = PROTECTED,
+
     STATIC,                          // static 关键字
     CONST,                           // const 关键字
     THIS,                            // this 关键字
@@ -96,7 +104,6 @@ enum class TokEnum {
 
     CHAR,                            // char 字面量
     WCHAR,                           // wchar 字面量
-    NUM_INT,                         // 整数
     NUM_DECIMAL,                     // 十进制
     NUM_BINARY,                      // 二进制
     NUM_OCTAL,                       // 八进制
@@ -106,6 +113,10 @@ enum class TokEnum {
     ARRAY,                           // 数组
     NUM_END,
 };
+
+// 优先级表和打包表都按 512 索引，种类总数必须留在这条界线内。
+static_assert(static_cast<unsigned>(TokEnum::NUM_END) < 512,
+              "TokEnum 超过 512，precOf/packMap 会越界");
 
 const char* tokenName(TokEnum t);
 

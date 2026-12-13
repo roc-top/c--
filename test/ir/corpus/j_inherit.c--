@@ -1,0 +1,18 @@
+class Animal {
+    public string name;
+    public Animal(string n) { name = n; }
+    public int legs() { return 4; }
+    public string describe() { return name ~ " has " ~ this.legs() ~ " legs"; }
+}
+
+class Bird : Animal {
+    public int wings;
+    public Bird(string n, int w) : Animal(n) { wings = w; }
+    public int legs() { return 2; }
+}
+
+int main() {
+    Bird b = new Bird("tweety", 2);
+    string s = b.describe();
+    return b.legs() + b.wings;
+}

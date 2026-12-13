@@ -1,0 +1,6 @@
+// EXPECT: 1
+import @std.io;
+int main() {
+    println((1 || 0 && 0) ? "1" : "0");
+    return 0;
+}

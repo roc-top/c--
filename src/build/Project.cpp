@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -16,7 +19,9 @@
 #ifndef _WIN32
 #include <climits>
 #include <dirent.h>
+#include <fcntl.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -135,12 +140,18 @@ bool readFile(const std::string& path, std::string& out) {
 }
 
 void writeFileAtomic(const std::string& path, const std::string& text) {
-    std::string temp = path + ".tmp";
+    // 固定的 .tmp 名字在并发构建下会互相截断：用 pid + 序号保证每次写入独占临时文件。
+    static unsigned long sequence = 0;
+    const std::string temp = path + ".tmp." + std::to_string(getpid()) + "." +
+                             std::to_string(sequence++);
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
         if (!f) fail("无法写入 " + path);
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!f) fail("无法写入 " + path);
+        if (!f) {
+            std::remove(temp.c_str());
+            fail("无法写入 " + path);
+        }
     }
     if (std::rename(temp.c_str(), path.c_str()) != 0) {
         std::remove(temp.c_str());
@@ -177,6 +188,49 @@ void removeTree(const std::string& path) {
     } else if (unlink(path.c_str()) != 0) {
         fail("无法删除文件: " + path);
     }
+}
+
+// 同一项目同一时间只允许一个构建写缓存、锁文件与快照。
+// 多目标构建由父进程持锁，子进程通过 CMINUS_BUILD_CHILD 跳过加锁。
+class BuildLock {
+public:
+    explicit BuildLock(const std::string& root) {
+        makeDirs(root + "/.cminus");
+        path_ = root + "/.cminus/build.lock";
+        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (fd_ < 0)
+            fail("无法打开项目构建锁: " + path_ +
+                 note("目录不可写或文件不可创建", "检查项目目录权限，或删除损坏的 .cminus/build.lock"));
+        int rc;
+        do {
+            rc = ::flock(fd_, LOCK_EX);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            ::close(fd_);
+            fd_ = -1;
+            fail("无法获取项目构建锁: " + path_ +
+                 note("另一个 c-- build 正在使用同一项目", "等待其结束后重试"));
+        }
+    }
+
+    BuildLock(const BuildLock&) = delete;
+    BuildLock& operator=(const BuildLock&) = delete;
+
+    ~BuildLock() {
+        if (fd_ < 0) return;
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+
+private:
+    std::string path_;
+    int fd_ = -1;
+};
+
+// 多目标构建会为每个目标拉起子进程；子进程不能重复加锁，否则自己把自己挡在外面。
+bool isBuildChild() {
+    const char* value = std::getenv("CMINUS_BUILD_CHILD");
+    return value && *value && std::strcmp(value, "0") != 0;
 }
 
 // 运行固定命令（不经过 shell），返回退出码。
@@ -251,29 +305,46 @@ std::string hashDirectory(const std::string& dir, bool strict) {
     return hashFiles(files);
 }
 
-std::string shaOfFile(const std::string& path) {
-    std::string bytes;
-    if (!readFile(path, bytes)) fail("无法读取: " + path);
-    return sha256Hex(bytes);
-}
-
 // 按内容摘要复制源码快照。快照目录已存在且摘要匹配时直接复用。
+// 复制先落到同目录的暂存目录，校验摘要后再整体替换：并发构建或中途失败
+// 不会让别的进程读到半成品快照。
 void ensureSnapshot(const std::string& source, const std::string& snapshot, const std::string& sha) {
     if (isDirectory(snapshot) && hashDirectory(snapshot, true) == sha) return;
-    removeTree(snapshot);
+    static unsigned long sequence = 0;
+    const std::string suffix = std::to_string(getpid()) + "." + std::to_string(sequence++);
+    const std::string staging = snapshot + ".staging." + suffix;
+    removeTree(staging);
+    makeDirs(staging);
+
     std::vector<SourceFile> files;
     collectSources(source, "", true, files);
     for (const SourceFile& f : files) {
         std::string content;
         if (!readFile(f.abs, content)) fail("无法读取: " + f.abs);
-        std::string dest = snapshot + "/" + f.rel;
+        std::string dest = staging + "/" + f.rel;
         makeDirs(parentPath(dest));
         std::ofstream out(dest, std::ios::binary | std::ios::trunc);
         if (!out) fail("无法写入: " + dest);
         out.write(content.data(), static_cast<std::streamsize>(content.size()));
         if (!out) fail("无法写入: " + dest);
     }
-    if (hashDirectory(snapshot, true) != sha) fail("依赖包内容在复制时发生了变化: " + source);
+    if (hashDirectory(staging, true) != sha) {
+        removeTree(staging);
+        fail("依赖包内容在复制时发生了变化: " + source);
+    }
+
+    if (isDirectory(snapshot)) {
+        const std::string stale = snapshot + ".stale." + suffix;
+        if (std::rename(snapshot.c_str(), stale.c_str()) == 0) removeTree(stale);
+        else removeTree(snapshot);
+    }
+    if (std::rename(staging.c_str(), snapshot.c_str()) != 0) {
+        // 另一进程可能刚好发布了同样的快照：摘要一致就复用它的结果。
+        const bool usable = isDirectory(snapshot) && hashDirectory(snapshot, true) == sha;
+        removeTree(staging);
+        if (usable) return;
+        fail("无法发布依赖包快照: " + snapshot);
+    }
 }
 
 // ---------- JSON 辅助 ----------
@@ -550,12 +621,19 @@ std::string hostOs() {
 // 编译选项集合：args 与直接编译的选项相同。路径选项保留原文，由调用方按规则解析。
 struct OptionSet {
     bool check = false;
+    bool loopSafepoints = true;
+    bool pollSafepoints = true;
+    bool deepOptimize = false;
+    int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string type;                 // 空表示未指定，默认 cli
     std::string platform;             // 空表示宿主
     std::string arch;                 // 空表示宿主
     bool hasOutput = false;
     std::string output;
     std::vector<std::string> links;
+    // -w / -Wall / -Werror / -W<类别>。原样保留，编译该目标时再生效，
+    // 这样不同目标可以用不同的警告策略。
+    std::vector<std::string> warningFlags;
 };
 
 // 按空白切分 args；每个词必须是以 - 开头的选项，源文件由 entry 指定。
@@ -597,12 +675,30 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
             o.platform = valueOf("--platform=");
         } else if (a.rfind("--arch=", 0) == 0) {
             o.arch = valueOf("--arch=");
+        } else if (a.rfind("--safepoints=", 0) == 0) {
+            const auto mode = valueOf("--safepoints=");
+            if (mode == "off" || mode == "none") {
+                o.loopSafepoints = false;
+            } else if (mode == "poll" || mode == "always") {
+                o.loopSafepoints = true;
+                o.pollSafepoints = mode == "poll";
+            } else {
+                fail(where + " 的 --safepoints 仅支持 poll、always 或 off");
+            }
         } else if (a.rfind("--link=", 0) == 0) {
             o.links.push_back(valueOf("--link="));
+        } else if (a == "--deep-optimize") {
+            o.deepOptimize = true;
+        } else if (a == "-g") {
+            o.debugInfo = 1;
+        } else if (a == "--no-debug-info") {
+            o.debugInfo = 0;
+        } else if (a == "-w" || a.rfind("-W", 0) == 0) {
+            o.warningFlags.push_back(a);
         } else if (backend::isReservedOption(a)) {
             fail(where + " 中的 " + a.substr(0, a.find('=')) + " 尚未实现" + note("该选项已预留，当前版本不能使用", "从 args 中去掉该选项"));
         } else {
-            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link", "检查拼写，或删除该选项"));
+            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link、--safepoints、--deep-optimize、-g、--no-debug-info、-w、-W<类别>", "检查拼写，或删除该选项"));
         }
     }
     return o;
@@ -610,11 +706,16 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
 
 // 目标经过字段与 args 解析后的结果，构建时直接使用。
 struct ResolvedTarget {
+    bool loopSafepoints = true;
+    bool pollSafepoints = true;
+    bool deepOptimize = false;
+    int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string target;               // 内部目标名，如 linux-x64；空表示宿主
     std::string type;                 // cli 或 obj
     bool check = false;               // 只做前端检查，不写产物
     std::string output;               // 绝对路径；check 时为空
     std::vector<std::string> links;   // 绝对路径
+    std::vector<std::string> warningFlags;   // -w / -Wall / -Werror / -W<类别>
 };
 
 ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) {
@@ -641,7 +742,12 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
         fail("目标 " + t.name + " 的 args 中 --link 与 --type=obj 不能同时使用" + note("--link 只用于链接可执行文件，--type=obj 不链接", "去掉 --link，或去掉 --type=obj"));
     }
     r.type = type;
+    r.warningFlags = o.warningFlags;
     r.check = o.check;
+    r.pollSafepoints = o.pollSafepoints;
+    r.loopSafepoints = o.loopSafepoints;
+    r.deepOptimize = o.deepOptimize;
+    r.debugInfo = o.debugInfo;
     if (r.check) return r;
 
     for (const std::string& l : o.links) r.links.push_back(absolutePath(project.root, l));
@@ -720,6 +826,44 @@ void saveBuildRecords(const std::string& root, const std::map<std::string, Build
     writeFileAtomic(root + "/.cminus/native/build.json", writeJson(doc));
 }
 
+// 模块缓存只增不减会让 CI 与长期开发机的 .cminus/native/modules 无限增长。
+// 按修改时间保留最近 keep 个目标文件，其余删除。keep=0 表示不回收。
+void pruneCache(const std::string& dir, size_t keep) {
+    if (keep == 0) return;
+    DIR* handle = opendir(dir.c_str());
+    if (!handle) return;
+    std::vector<std::pair<time_t, std::string>> entries;
+    while (struct dirent* entry = readdir(handle)) {
+        std::string name = entry->d_name;
+        if (name.size() <= 2 || name.compare(name.size() - 2, 2, ".o") != 0) continue;
+        std::string path = dir + "/" + name;
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+            entries.emplace_back(st.st_mtime, std::move(path));
+    }
+    closedir(handle);
+    if (entries.size() <= keep) return;
+    std::sort(entries.begin(), entries.end(),
+              [](const std::pair<time_t, std::string>& a, const std::pair<time_t, std::string>& b) {
+                  if (a.first != b.first) return a.first > b.first;
+                  return a.second > b.second;
+              });
+    for (size_t i = keep; i < entries.size(); ++i) std::remove(entries[i].second.c_str());
+}
+
+// CMINUS_CACHE_KEEP：模块缓存保留的目标文件数量，默认 128。
+size_t cacheKeepLimit() {
+    const char* setting = std::getenv("CMINUS_CACHE_KEEP");
+    if (setting && *setting) {
+        char* end = nullptr;
+        const long value = std::strtol(setting, &end, 10);
+        if (end && *end == '\0' && value > 0) return static_cast<size_t>(value);
+        std::cerr << "警告: CMINUS_CACHE_KEEP=" << setting
+                  << " 无效（要求正整数），使用默认值 128\n";
+    }
+    return 128;
+}
+
 // 编译器内容的摘要。argv0 不含路径分隔符时按 PATH 查找。找不到则返回空，此时不使用缓存。
 std::string compilerHash(const std::string& argv0) {
     std::string path = argv0;
@@ -793,7 +937,8 @@ BuildArgs parseBuildArgs(const std::vector<std::string>& args) {
         } else if (a == "--config") {
             fail("--config 需写成 --config=路径" + note("路径必须写在等号后面", "改写为 --config=路径"));
         } else if (a == "-o" || a == "--check" || a.rfind("--type", 0) == 0 || a.rfind("--platform", 0) == 0 ||
-                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0) {
+                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0 || a.rfind("--safepoints", 0) == 0 ||
+                   a == "-w" || a.rfind("-W", 0) == 0) {
             fail("c-- build 不接受 " + a + note("build 只接受 --all、目标名与 --config=路径；编译选项写在目标的 args 中", "把该选项写到 config.json 中对应目标的 args 里"));
         } else {
             fail("build 不认识的选项: " + a + note("build 只接受 --all、目标名与 --config=路径", "检查拼写"));
@@ -822,11 +967,17 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     opts.output = output;
     opts.target = r.target;
     opts.links = r.links;
+    opts.pollSafepoints = r.pollSafepoints;
+    opts.loopSafepoints = r.loopSafepoints;
+    opts.deepOptimize = r.deepOptimize;
+    opts.debugInfo = r.debugInfo < 0 ? irgen::DebugInfo::Default
+                   : (r.debugInfo == 0 ? irgen::DebugInfo::Off : irgen::DebugInfo::On);
 
     CompileRequest request;
     request.entry = entryAbs;
     request.projectRoot = root;
     request.options = opts;
+    request.warningFlags = r.warningFlags;
     for (const auto& entry : closure) request.packageRoots[entry.first] = entry.second.snapshotDir;
 
     if (checkOnly) return compileOne(request);
@@ -842,7 +993,10 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
         h.update(compiler);
         h.update("\n");
         h.update(opts.target);
-        h.update("\n");
+        h.update(!opts.loopSafepoints ? "\ncall\n" : opts.pollSafepoints ? "\npoll\n" : "\nalways\n");
+        if (opts.deepOptimize) h.update("deep-inline+bit-idiom-ror-rol\n");
+        h.update(opts.debugInfo == irgen::DebugInfo::Off ? "\nnodebug\n"
+               : opts.debugInfo == irgen::DebugInfo::On ? "\ndebug\n" : "\ndefault\n");
         h.update(t.entry);
         h.update("\n");
         h.update(hashDirectory(root, false));
@@ -891,6 +1045,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
         records[t.name] = r;
         saveBuildRecords(root, records);
     }
+    pruneCache(cacheDir + "/modules", cacheKeepLimit());
     return 0;
 }
 
@@ -912,7 +1067,7 @@ ProjectConfig loadProjectConfig(const std::string& root, bool isPackage, const s
     } catch (const std::runtime_error& e) {
         fail(path + ": " + e.what());
     }
-    if (doc.kind != JsonValue::Kind::Object) fail("config.json 顶层必须是对象" + note("config.json 的最外层必须是 JSON 对象 { ... }", "按 design/project-build.md 的格式重写"));
+    if (doc.kind != JsonValue::Kind::Object) fail("config.json 顶层必须是对象" + note("config.json 的最外层必须是 JSON 对象 { ... }", "按 document/impl/project-build.md 的格式重写"));
     for (const auto& member : doc.members) {
         if (member.first != "defaultTarget" && member.first != "targets") {
             fail("config.json 中有未知字段: " + member.first + note("顶层只允许 defaultTarget 和 targets", "删除多余字段或修正拼写"));
@@ -985,7 +1140,21 @@ std::map<std::string, Closure> resolveClosures(const ProjectConfig& project,
         resolveDependencies(r, deps, stack, closure);
         result[t->name] = closure;
     }
-    if (forBuild) writeLock(project.root, r.all);
+    if (forBuild) {
+        // 只解析了本次选中的目标：锁文件里其他目标的条目必须保留，
+        // 否则 `c-- build app` 会把 tool 等目标的依赖记录抹掉。
+        std::map<std::string, PackageInfo> merged = r.all;
+        for (const auto& entry : r.lock) {
+            if (merged.count(entry.first)) continue;
+            PackageInfo info;
+            info.name = entry.first;
+            info.version = entry.second.version;
+            info.source = entry.second.source;
+            info.sha256 = entry.second.sha256;
+            merged[entry.first] = info;
+        }
+        writeLock(project.root, merged);
+    }
     return result;
 }
 
@@ -1002,14 +1171,9 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
 
         std::vector<const TargetSpec*> selected = selectTargets(project, cli);
 
-        // 先校验所有目标的 args，错误不产生任何写入（包括锁文件）。
+        // 只解析选中目标的参数；未选中目标不参与本次构建。
         std::map<std::string, ResolvedTarget> resolved;
-        for (const TargetSpec& t : project.targets) resolved[t.name] = resolveTarget(project, t);
-
-        // 锁文件记录整个项目的全部目标，因此解析所有目标的依赖。
-        std::vector<const TargetSpec*> every;
-        for (const TargetSpec& t : project.targets) every.push_back(&t);
-        std::map<std::string, Closure> closures = resolveClosures(project, every, true);
+        for (const TargetSpec* t : selected) resolved[t->name] = resolveTarget(project, *t);
 
         // 同一次构建中目标输出不能冲突。
         std::set<std::string> outputs;
@@ -1018,15 +1182,30 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
             if (!r.check && !outputs.insert(r.output).second) fail("目标 " + t->name + " 的输出与其他目标相同: " + r.output + note("两个目标会写入同一个文件，后一个会覆盖前一个", "为其中一个目标在 args 中设置不同的 -o"));
         }
 
+        // 缓存、锁文件与源码快照都是项目级共享状态，整个构建期间独占。
+        // 多目标由父进程持锁并给子进程设置 CMINUS_BUILD_CHILD，避免自锁。
+        std::unique_ptr<BuildLock> buildLock;
+        if (!isBuildChild()) buildLock.reset(new BuildLock(root));
+
+        // 只为本次选中的目标解析依赖：无关目标的配置问题不应阻止本次构建。
+        std::map<std::string, Closure> closures = resolveClosures(project, selected, true);
+
         if (selected.size() > 1) {
             // 多目标：每个目标在独立进程中构建，互不共享编译器状态。
+            // 保持串行：并行子进程会各自重写 build.json，后写者覆盖先写者。
+            ::setenv("CMINUS_BUILD_CHILD", "1", 1);
+            int failure = 0;
             for (const TargetSpec* t : selected) {
                 std::vector<std::string> childArgs{argv0, "build", t->name};
                 if (!configFile.empty()) childArgs.push_back("--config=" + configFile);
-                int rc = runProcess(childArgs);
-                if (rc != 0) return rc;
+                const int rc = runProcess(childArgs);
+                if (rc != 0) {
+                    failure = rc;
+                    break;
+                }
             }
-            return 0;
+            ::unsetenv("CMINUS_BUILD_CHILD");
+            return failure;
         }
 
         const TargetSpec* t = selected[0];

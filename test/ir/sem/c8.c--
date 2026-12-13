@@ -1,0 +1,6 @@
+// EXPECT: x=5
+//   x2=9
+import @std.io;
+class A { public int x; public A(int v) { x = v; } }
+class B { public A a; public B(int v) { a = new A(v); } }
+int main() { B b = new B(5); println("x=" ~ b.a.x); b.a.x = 9; println("x2=" ~ b.a.x); return 0; }

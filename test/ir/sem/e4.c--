@@ -1,0 +1,47 @@
+// EXPECT: s=1560
+import @std.io;
+int main() {
+  int v0 = 0 * 2;
+  int v1 = 1 * 2;
+  int v2 = 2 * 2;
+  int v3 = 3 * 2;
+  int v4 = 4 * 2;
+  int v5 = 5 * 2;
+  int v6 = 6 * 2;
+  int v7 = 7 * 2;
+  int v8 = 8 * 2;
+  int v9 = 9 * 2;
+  int v10 = 10 * 2;
+  int v11 = 11 * 2;
+  int v12 = 12 * 2;
+  int v13 = 13 * 2;
+  int v14 = 14 * 2;
+  int v15 = 15 * 2;
+  int v16 = 16 * 2;
+  int v17 = 17 * 2;
+  int v18 = 18 * 2;
+  int v19 = 19 * 2;
+  int v20 = 20 * 2;
+  int v21 = 21 * 2;
+  int v22 = 22 * 2;
+  int v23 = 23 * 2;
+  int v24 = 24 * 2;
+  int v25 = 25 * 2;
+  int v26 = 26 * 2;
+  int v27 = 27 * 2;
+  int v28 = 28 * 2;
+  int v29 = 29 * 2;
+  int v30 = 30 * 2;
+  int v31 = 31 * 2;
+  int v32 = 32 * 2;
+  int v33 = 33 * 2;
+  int v34 = 34 * 2;
+  int v35 = 35 * 2;
+  int v36 = 36 * 2;
+  int v37 = 37 * 2;
+  int v38 = 38 * 2;
+  int v39 = 39 * 2;
+  int s = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39;
+  println("s=" ~ s);
+  return 0;
+}

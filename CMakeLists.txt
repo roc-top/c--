@@ -4,6 +4,15 @@ cmake_minimum_required(VERSION 3.29)
 project(c--)
 
 # ---------------------------------------------------------------------------
+# 构建类型。裸 `cmake -B build` 默认没有优化、assert 生效，
+# 和文档里的 Release 流程不一致；这里给出明确默认值。
+# ---------------------------------------------------------------------------
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    message(STATUS "未指定 CMAKE_BUILD_TYPE，使用 RelWithDebInfo（优化 + 调试信息）")
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "构建类型" FORCE)
+endif()
+
+# ---------------------------------------------------------------------------
 # 系统链接依赖检查。编译出的 c-- 生成可执行文件时调用系统链接器：
 #   macOS: xcrun（SDK 路径与版本）及 ld
 #   Linux: cc 及 ld（cc 再调用 ld，并链接 libstdc++、pthread 和 libm）
@@ -72,17 +81,52 @@ elseif(UNIX)
     message(STATUS "Linux 链接依赖: cc=${CMINUS_HOST_CC}, ld=${CMINUS_HOST_LD}")
 endif()
 
-set(CMAKE_CXX_STANDARD 14)
+# Windows MinGW needs C++17 (filesystem + if-init); other hosts stay on C++14.
+if(WIN32)
+    set(CMAKE_CXX_STANDARD 17)
+else()
+    set(CMAKE_CXX_STANDARD 14)
+endif()
 
 aux_source_directory(src/lexer LEXER_SRCS)
 aux_source_directory(src/parse PARSE_SRCS)
 aux_source_directory(src/exception EXCEPTION_SRCS)
-aux_source_directory(src/backend BACKEND_SRCS)
-aux_source_directory(src/backend/ir BACKEND_IR_SRCS)
-aux_source_directory(src/backend/x64 BACKEND_X64_SRCS)
-aux_source_directory(src/backend/arm64 BACKEND_ARM64_SRCS)
-aux_source_directory(src/backend/obj BACKEND_OBJ_SRCS)
+aux_source_directory(src/backend/Target TARGET_SRCS)
+aux_source_directory(src/backend/CodeGen CODEGEN_SRCS)
+aux_source_directory(src/backend/SelectionDAG SELECTIONDAG_SRCS)
+aux_source_directory(src/backend/IRTranslator IRTRANSLATOR_SRCS)
+aux_source_directory(src/backend/Passes PASSES_SRCS)
+aux_source_directory(src/backend/X86 X86_SRCS)
+aux_source_directory(src/backend/MC MC_SRCS)
+aux_source_directory(src/irgen IRGEN_SRCS)
 aux_source_directory(src/build BUILD_SRCS)
+
+# 新的 IR 层（src/ir）：自包含，产出的 .ll 由 LLVM 工具链校验。
+# irgen 把 AST 降级成这一层；src/backend 按 LLVM 骨架继续实现后端管线。
+add_subdirectory(src/ir)
+
+# ---------------------------------------------------------------------------
+# 质量门禁：
+#   CMINUS_WARNINGS=ON   给编译器全部源文件打开 -Wall -Wextra
+#   CMINUS_SANITIZE=...  address / thread / undefined（空表示关闭）
+# sanitizer 只作用于编译器本身：libcminus_rt.a 会被链接进用户程序，
+# 若一起插桩，链接生成产物时就会缺少 __asan_* 符号。
+# ---------------------------------------------------------------------------
+option(CMINUS_WARNINGS "为编译器源文件打开 -Wall -Wextra" ON)
+set(CMINUS_SANITIZE "" CACHE STRING "编译器 sanitizer：address/thread/undefined，空表示关闭")
+
+if(CMINUS_SANITIZE)
+    set(CMINUS_SANITIZE_FLAGS -fsanitize=${CMINUS_SANITIZE} -fno-omit-frame-pointer)
+endif()
+
+if(CMINUS_WARNINGS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    set_source_files_properties(
+        ${LEXER_SRCS} ${PARSE_SRCS} ${EXCEPTION_SRCS}
+        ${TARGET_SRCS} ${CODEGEN_SRCS} ${SELECTIONDAG_SRCS} ${IRTRANSLATOR_SRCS}
+        ${PASSES_SRCS} ${X86_SRCS} ${MC_SRCS} ${IRGEN_SRCS} ${BUILD_SRCS}
+        src/backend/Driver.cpp
+        PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
+endif()
 
 
 # 主项目可执行目标（c--）
@@ -93,17 +137,27 @@ add_executable(
     ${LEXER_SRCS}
     ${PARSE_SRCS}
     ${EXCEPTION_SRCS}
-    ${BACKEND_SRCS}
-    ${BACKEND_IR_SRCS}
-    ${BACKEND_X64_SRCS}
-    ${BACKEND_ARM64_SRCS}
-    ${BACKEND_OBJ_SRCS}
+    src/backend/Driver.cpp
+    ${TARGET_SRCS}
+    ${CODEGEN_SRCS}
+    ${SELECTIONDAG_SRCS}
+    ${IRTRANSLATOR_SRCS}
+    ${PASSES_SRCS}
+    ${X86_SRCS}
+    ${MC_SRCS}
+    ${IRGEN_SRCS}
     ${BUILD_SRCS}
 )
 
 
 # 标准库源码目录：开发构建里没有发行目录时，编译器回退到源码树里的 std/。
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CMINUS_STD_DIR="${CMAKE_CURRENT_SOURCE_DIR}/std")
+
+# sanitizer 只插桩编译器本身（见上方 CMINUS_SANITIZE 说明）。
+if(CMINUS_SANITIZE)
+    target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE ${CMINUS_SANITIZE_FLAGS})
+    target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -fsanitize=${CMINUS_SANITIZE})
+endif()
 
 # 运行时 C ABI 静态库 libcminus_rt.a:生成的目标文件与它链接。
 include("${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/cabi/cabi.cmake")
@@ -114,6 +168,7 @@ add_library(cminus_runtime INTERFACE)
 target_include_directories(cminus_runtime INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(cminus_runtime INTERFACE Threads::Threads)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE cminus_runtime)
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE cminus_ir)
 
 # Darwin 的原生栈检查假设使用 pthread 栈。可移动的语言栈
 # 改为使用显式帧检查和受保护的保护页。

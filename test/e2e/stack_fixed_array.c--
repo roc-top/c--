@@ -1,0 +1,20 @@
+int main() {
+    int buf[8];
+    for (int i = 0; i < 8; i++) {
+        buf[i] = i * 2;
+    }
+    int s;
+    for (int x : buf) {
+        s = s + x;
+    }
+    int sparse[8];
+    sparse[3] = 1;
+    if (sparse[0] != 0) { return 2; }
+    if (sparse[3] != 1) { return 3; }
+    if (sparse.length != 4) { return 4; }
+    if (buf.capacity != 8) { return 5; }
+    int lit[3] = [1, 2, 3];
+    if (lit.length != 3) { return 6; }
+    if (lit[1] != 2) { return 7; }
+    return s == 56 ? 0 : 1;
+}

@@ -1,0 +1,6 @@
+// EXPECT: sq=25
+import @std.io;
+int sq(int x) { return x * x; }
+int base = 5;
+int sqbase = sq(base);
+int main() { println("sq=" ~ sqbase); return 0; }

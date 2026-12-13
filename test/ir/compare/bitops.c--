@@ -1,0 +1,17 @@
+uint rotr(uint x, int n) {
+    uint mask = 31;
+    uint s = (uint)n & mask;
+    uint hi = x >> s;
+    uint lo = x << (32 - s);
+    if (s == 0) {
+        return x;
+    }
+    return hi | lo;
+}
+int main() {
+    uint v = 305419896;
+    for (int i = 0; i < 10; i++) {
+        v = rotr(v, i);
+    }
+    return (int)(v % 256);
+}

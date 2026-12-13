@@ -1,0 +1,62 @@
+// EXPECT: total=3 shared=40 base=100/200/3 inst=7/8
+// 静态字段与静态方法。
+//
+// 曾经的缺陷：静态方法里裸写静态字段名（`total = total + 1`）被当成实例字段，
+// 报「this 只能用在实例方法中」。静态字段在任何语境下都是全局变量，
+// 不需要 this。
+//
+// 这里覆盖：
+//   - 静态方法里读/写静态字段（裸名与 Class::field 两种写法）
+//   - 实例方法里访问静态字段
+//   - 静态字段跨实例共享
+//   - 静态字段出现在实例字段初始化器里
+//   - 静态方法不能访问实例字段（下面注释掉的那行是编译错误）
+int base = 100;
+
+class Counter {
+    public static int total = 0;
+    public static int shared = 10;
+    public int mine = 7;
+
+    public Counter(int m) { this.mine = m; }
+
+    public static int bump() {
+        // 裸名：必须是静态字段，不能要求 this
+        total = total + 1;
+        // 限定名
+        Counter::shared = Counter::shared + 10;
+        return total;
+    }
+
+    public int readStatic() { return total * 100 + shared; }
+
+    public static int twiceBase() { return base * 2; }
+}
+
+class Seeded {
+    public static int seed = 200;
+    // 静态字段出现在实例字段初始化器里
+    public int fromStatic = Counter::total + Seeded::seed;
+}
+
+int main() {
+    Counter a = new Counter(7);
+    Counter b = new Counter(8);
+    Counter::bump();
+    Counter::bump();
+    Counter::bump();
+    if (Counter::total != 3) { return 1; }
+    if (Counter::shared != 40) { return 2; }
+    if (a.mine != 7 || b.mine != 8) { return 3; }
+    // 实例方法读静态字段：total=3, shared=40 -> 340
+    if (a.readStatic() != 340) { return 4; }
+    if (Counter::twiceBase() != 200) { return 5; }
+    // total=3 + seed=200 = 203
+    Seeded s = new Seeded();
+    if (s.fromStatic != 203) { return 6; }
+    println("total=" ~ Counter::total
+            ~ " shared=" ~ Counter::shared
+            ~ " base=" ~ base ~ "/" ~ (base * 2) ~ "/" ~ Counter::total
+            ~ " inst=" ~ a.mine ~ "/" ~ b.mine);
+    return 0;
+}

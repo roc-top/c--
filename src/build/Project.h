@@ -1,5 +1,5 @@
 // 项目配置(config.json)、依赖解析、源码快照、cminus.lock 与 `c-- build` 子命令。
-// 规则见 design/project-build.md 与 design/package.md。Hub 网络下载不在范围内。
+// 规则见 document/impl/project-build.md 与 document/impl/package.md。Hub 网络下载不在范围内。
 #ifndef build__Project_h
 #define build__Project_h
 
@@ -50,6 +50,9 @@ struct CompileRequest {
     std::string projectRoot;                       // 项目根
     std::map<std::string, std::string> packageRoots;  // 依赖包名 -> 快照根目录
     backend::Options options;
+    // 该目标 args 里的警告开关（-w / -Wall / -Werror / -W<类别>），
+    // 由调用方在编译前应用，使不同目标可以用不同的警告策略。
+    std::vector<std::string> warningFlags;
 };
 
 using CompileFn = std::function<int(const CompileRequest&)>;

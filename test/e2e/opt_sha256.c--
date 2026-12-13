@@ -1,0 +1,130 @@
+// 默认优化回归：SHA-256 压缩热路径（空串与 "abc" 标准向量）。
+uint rotr(uint x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+uint ch(uint e, uint f, uint g) {
+    return (e & f) ^ ((~e) & g);
+}
+
+uint maj(uint a, uint b, uint c) {
+    return (a & b) ^ (a & c) ^ (b & c);
+}
+
+void compress(uint state[], uint w[]) {
+    uint a = state[0];
+    uint b = state[1];
+    uint c = state[2];
+    uint d = state[3];
+    uint e = state[4];
+    uint f = state[5];
+    uint g = state[6];
+    uint h = state[7];
+    uint k[64];
+    k[0] = 0x428a2f98; k[1] = 0x71374491; k[2] = 0xb5c0fbcf; k[3] = 0xe9b5dba5;
+    k[4] = 0x3956c25b; k[5] = 0x59f111f1; k[6] = 0x923f82a4; k[7] = 0xab1c5ed5;
+    k[8] = 0xd807aa98; k[9] = 0x12835b01; k[10] = 0x243185be; k[11] = 0x550c7dc3;
+    k[12] = 0x72be5d74; k[13] = 0x80deb1fe; k[14] = 0x9bdc06a7; k[15] = 0xc19bf174;
+    k[16] = 0xe49b69c1; k[17] = 0xefbe4786; k[18] = 0x0fc19dc6; k[19] = 0x240ca1cc;
+    k[20] = 0x2de92c6f; k[21] = 0x4a7484aa; k[22] = 0x5cb0a9dc; k[23] = 0x76f988da;
+    k[24] = 0x983e5152; k[25] = 0xa831c66d; k[26] = 0xb00327c8; k[27] = 0xbf597fc7;
+    k[28] = 0xc6e00bf3; k[29] = 0xd5a79147; k[30] = 0x06ca6351; k[31] = 0x14292967;
+    k[32] = 0x27b70a85; k[33] = 0x2e1b2138; k[34] = 0x4d2c6dfc; k[35] = 0x53380d13;
+    k[36] = 0x650a7354; k[37] = 0x766a0abb; k[38] = 0x81c2c92e; k[39] = 0x92722c85;
+    k[40] = 0xa2bfe8a1; k[41] = 0xa81a664b; k[42] = 0xc24b8b70; k[43] = 0xc76c51a3;
+    k[44] = 0xd192e819; k[45] = 0xd6990624; k[46] = 0xf40e3585; k[47] = 0x106aa070;
+    k[48] = 0x19a4c116; k[49] = 0x1e376c08; k[50] = 0x2748774c; k[51] = 0x34b0bcb5;
+    k[52] = 0x391c0cb3; k[53] = 0x4ed8aa4a; k[54] = 0x5b9cca4f; k[55] = 0x682e6ff3;
+    k[56] = 0x748f82ee; k[57] = 0x78a5636f; k[58] = 0x84c87814; k[59] = 0x8cc70208;
+    k[60] = 0x90befffa; k[61] = 0xa4506ceb; k[62] = 0xbef9a3f7; k[63] = 0xc67178f2;
+
+    for (int i = 16; i < 64; i++) {
+        uint s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    for (int i = 0; i < 64; i++) {
+        uint S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        uint t1 = h + S1 + ch(e, f, g) + k[i] + w[i];
+        uint S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        uint t2 = S0 + maj(a, b, c);
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    state[0] = state[0] + a;
+    state[1] = state[1] + b;
+    state[2] = state[2] + c;
+    state[3] = state[3] + d;
+    state[4] = state[4] + e;
+    state[5] = state[5] + f;
+    state[6] = state[6] + g;
+    state[7] = state[7] + h;
+}
+
+string hexWord(uint x) {
+    string hex = "0123456789abcdef";
+    string out = "";
+    int shift = 28;
+    while (shift >= 0) {
+        int idx = (int)((x >> shift) & 15);
+        out = out ~ hex[idx];
+        shift = shift - 4;
+    }
+    return out;
+}
+
+string digestHex(uint state[]) {
+    string out = "";
+    for (int i = 0; i < 8; i++) {
+        out = out ~ hexWord(state[i]);
+    }
+    return out;
+}
+
+string sha256Bytes(uint msg[], int len) {
+    uint state[8];
+    state[0] = 0x6a09e667;
+    state[1] = 0xbb67ae85;
+    state[2] = 0x3c6ef372;
+    state[3] = 0xa54ff53a;
+    state[4] = 0x510e527f;
+    state[5] = 0x9b05688c;
+    state[6] = 0x1f83d9ab;
+    state[7] = 0x5be0cd19;
+
+    uint block[64];
+    for (int i = 0; i < 64; i++) {
+        block[i] = 0;
+    }
+    for (int i = 0; i < len; i++) {
+        int wi = i / 4;
+        int sh = 24 - 8 * (i % 4);
+        block[wi] = block[wi] | (msg[i] << sh);
+    }
+    block[len / 4] = block[len / 4] | (0x80 << (24 - 8 * (len % 4)));
+    // 长度（比特）放最后两个字；本用例仅单块
+    uint bitLen = (uint)(len * 8);
+    block[15] = bitLen;
+
+    compress(state, block);
+    return digestHex(state);
+}
+
+int main() {
+    uint empty[1];
+    empty[0] = 0;
+    println(sha256Bytes(empty, 0));
+
+    uint abc[3];
+    abc[0] = 0x61;
+    abc[1] = 0x62;
+    abc[2] = 0x63;
+    println(sha256Bytes(abc, 3));
+    return 0;
+}

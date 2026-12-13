@@ -1,0 +1,7 @@
+// EXPECT: t=15 15
+import @std.io;
+class Counter {
+  public static int total = 0;
+  public static int add(int v) { Counter::total = Counter::total + v; return Counter::total; }
+}
+int main() { Counter::total = 10; int a = Counter::add(5); println("t=" ~ a ~ " " ~ Counter::total); return 0; }

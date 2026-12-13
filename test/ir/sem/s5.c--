@@ -1,0 +1,11 @@
+// EXPECT: a=-128 b=0 c=-32768 e=-2147483648
+import @std.io;
+int main() {
+  int8 a = 127; a = a + 1;
+  uint8 b = 255; b = b + 1;
+  int16 c = -32768;
+  int64 d = 2147483648;
+  int e = d;
+  println("a=" ~ a ~ " b=" ~ b ~ " c=" ~ c ~ " e=" ~ e);
+  return 0;
+}

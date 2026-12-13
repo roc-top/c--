@@ -1,0 +1,10 @@
+// is 只能用于有继承关系的类型：无关的两个类结果恒假，编译期直接拒绝。
+class A { public int x; }
+class B { public int y; }
+int main() {
+    A a = new A();
+    if (a is B) {
+        return 1;
+    }
+    return 0;
+}

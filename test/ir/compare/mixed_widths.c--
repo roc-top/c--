@@ -1,0 +1,13 @@
+int main() {
+    int8 a = 120;
+    int8 b = 20;
+    int16 c = a + b;
+    int d = c * 100;
+    int64 e = d;
+    e = e * 100000;
+    uint8 u = 250;
+    u = u + 10;
+    int16 back = (int16)e;
+    int8 narrow = (int8)back;
+    return (int)((e % 251) + u + narrow + 256) % 256;
+}

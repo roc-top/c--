@@ -1,0 +1,4 @@
+// EXPECT: a=0 s_len=0
+import @std.io;
+class P { public int a; public int b; public string s; public int arr[]; public P() { } }
+int main() { P p = new P(); println("a=" ~ p.a ~ " s_len=" ~ p.s.length); return 0; }

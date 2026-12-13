@@ -248,6 +248,7 @@ inline void edgeGcBarrierBuffer() {
         heap.store(*static_cast<void**>(box), child);
         heap.begin();
         heap.store(*static_cast<void**>(box), nullptr);
+        heap.flushThreadBarriers(); // 暂存合并进 P 缓冲后再观察
         EDGE_CHECK(buffer.size() == 2);
         EDGE_CHECK(buffer[0] == child);
         heap.collect();
@@ -272,7 +273,8 @@ inline void edgeGcBarrierBuffer() {
         heap.store(*static_cast<void**>(box), children[0]);
         heap.begin();
         for (int i = 1; i < 201; ++i) heap.store(*static_cast<void**>(box), children[i]);
-        // 记录了 400 个条目；达到 256 时排空一批。
+        heap.flushThreadBarriers();
+        // 记录了 400 个条目；达到 256 时排空一批（暂存满 512 前也可能先合并）。
         EDGE_CHECK(heap.stats().barrierWrites >= 256);
         EDGE_CHECK(buffer.size() < 256);
         heap.collect();
@@ -335,7 +337,8 @@ inline void edgeGcPerGParking() {
     });
     while (blockedEntered.load() == 0 || parkedReady.load() == 0) std::this_thread::yield();
     auto start = std::chrono::steady_clock::now();
-    heap.collect();
+    // 按帧协作：阻塞在原生调用里的 G 不拖住回收；睡觉的帧可代读。
+    scheduler.collect();
     auto elapsed = std::chrono::steady_clock::now() - start;
     EDGE_CHECK(elapsed < std::chrono::milliseconds(200));
     scheduler.cancel(parked);
@@ -354,7 +357,7 @@ inline void edgeGcPerGParking() {
     });
     while (spinning.load() == 0) std::this_thread::yield();
     start = std::chrono::steady_clock::now();
-    heap.collect();
+    scheduler.collect();
     elapsed = std::chrono::steady_clock::now() - start;
     EDGE_CHECK(elapsed < std::chrono::milliseconds(200));
     stop.store(true);
@@ -421,8 +424,10 @@ inline void edgeGcPBuffer() {
         return edgeDone();
     });
     scheduler.join(task);
+    heap.flushThreadBarriers();
     EDGE_CHECK(heap.stats().bufferedBarriers == 2);
     heap.store(*static_cast<void**>(box), child);
+    heap.flushThreadBarriers();
     EDGE_CHECK(heap.stats().bufferedBarriers == 2);
     heap.collect();
     EDGE_CHECK(heap.objects() == 2);
@@ -585,31 +590,35 @@ inline void edgeStackMap() {
         uintptr_t loWord;
         uintptr_t raw;
     };
-    // Grow+verify in a separate frame so post-grow C++ cannot touch caller
-    // locals via a stale rbp into the freed stack block.
-    using GrowVerifyFn = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, const uint8_t*);
+    // 扩容后核对：地址、帧里的指针字都必须原封不动。
+    using GrowVerifyFn = void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
     GrowVerifyFn growVerify = +[](uintptr_t base, uintptr_t oldInside, uintptr_t oldRaw,
-                                  uintptr_t oldHi, uintptr_t oldLo, uintptr_t oldOutside,
-                                  const uint8_t* bitp) {
-        runtime::StackMap map{base, 5, bitp};
-        auto before = runtime::Scheduler::currentStack();
-        // Freeze scalars before grow — after grow, stack locals may be reached
-        // through a stale rbp into the freed block.
-        size_t beforeBytes = before.bytes();
-        uintptr_t beforeHi = before.hi;
-        asm volatile("" : "+r"(beforeBytes), "+r"(beforeHi) :: "memory");
-        runtime::Scheduler::growStack(beforeBytes, map);
-        asm volatile("" ::: "memory");
-        auto after = runtime::Scheduler::currentStack();
-        EDGE_CHECK(after.bytes() == beforeBytes * 2);
-        uintptr_t delta = after.hi - beforeHi;
-        EDGE_CHECK(delta != 0);
-        auto* moved = reinterpret_cast<Words volatile*>(base + delta);
-        EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->outside) == oldOutside);
-        EDGE_CHECK(reinterpret_cast<uintptr_t>(moved->inside) == oldInside + delta);
-        EDGE_CHECK(moved->hiWord == oldHi);
-        EDGE_CHECK(moved->loWord == oldLo);
-        EDGE_CHECK(moved->raw == oldRaw);
+                                  uintptr_t oldHi, uintptr_t oldLo, uintptr_t oldOutside) {
+        for (int i = 0; i < 2; ++i) {
+            auto before = runtime::Scheduler::currentStack();
+            size_t beforeBytes = before.bytes();
+            uintptr_t beforeHi = before.hi;
+            uintptr_t beforeLo = before.lo;
+            asm volatile("" : "+r"(beforeBytes), "+r"(beforeHi), "+r"(beforeLo) :: "memory");
+            EDGE_CHECK(runtime::Scheduler::growStack(beforeBytes));
+            asm volatile("" ::: "memory");
+            auto after = runtime::Scheduler::currentStack();
+            // 无锚点（不是生成代码入口）的扩容只原地扩窗：窗口向下变大、到块容量
+            // 为止，地址不变。超过容量就要搬迁，那是生成代码入口才做的事。
+            EDGE_CHECK(after.bytes() > beforeBytes);
+            EDGE_CHECK(after.bytes() <= runtime::kStackWindow);
+            EDGE_CHECK(after.hi == beforeHi);
+            EDGE_CHECK(after.lo == beforeHi - after.bytes());
+            EDGE_CHECK(after.lo < beforeLo);
+        }
+        // 原地扩窗：所有地址都不变。
+        auto* words = reinterpret_cast<Words volatile*>(base);
+        EDGE_CHECK(reinterpret_cast<uintptr_t>(words->outside) == oldOutside);
+        EDGE_CHECK(reinterpret_cast<uintptr_t>(words->inside) == oldInside);
+        EDGE_CHECK(words->hiWord == oldHi);
+        EDGE_CHECK(words->loWord == oldLo);
+        EDGE_CHECK(words->raw == oldRaw);
+        EDGE_CHECK(*reinterpret_cast<int volatile*>(oldInside) == 0x11);
     };
     runtime::Heap heap;
     void* outsideObj = nullptr;
@@ -627,20 +636,17 @@ inline void edgeStackMap() {
             words.hiWord = span.hi;
             words.loWord = span.lo;
             words.raw = reinterpret_cast<uintptr_t>(const_cast<int*>(&marker));
-            uint8_t bits = 0x0f;
             uintptr_t base = 0, oldInside = 0, oldRaw = 0, oldHi = 0, oldLo = 0, oldOutside = 0;
-            const uint8_t* bitp = nullptr;
             asm volatile("" : "=r"(base) : "0"(reinterpret_cast<uintptr_t>(const_cast<Words*>(&words))) : "memory");
             asm volatile("" : "=r"(oldInside) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&marker))) : "memory");
             asm volatile("" : "=r"(oldRaw) : "0"(reinterpret_cast<uintptr_t>(const_cast<int*>(&marker))) : "memory");
             asm volatile("" : "=r"(oldHi) : "0"(span.hi) : "memory");
             asm volatile("" : "=r"(oldLo) : "0"(span.lo) : "memory");
             asm volatile("" : "=r"(oldOutside) : "0"(reinterpret_cast<uintptr_t>(outsideObj)) : "memory");
-            asm volatile("" : "=r"(bitp) : "0"(&bits) : "memory");
             words.inside = reinterpret_cast<void*>(oldInside);
             words.raw = oldRaw;
-            asm volatile("" :: "m"(words), "m"(marker), "m"(bits) : "memory");
-            growVerify(base, oldInside, oldRaw, oldHi, oldLo, oldOutside, bitp);
+            asm volatile("" :: "m"(words), "m"(marker) : "memory");
+            growVerify(base, oldInside, oldRaw, oldHi, oldLo, oldOutside);
         });
         bool released = false;
         released = runtime::Scheduler::currentStack().bytes() == 0;
@@ -1088,10 +1094,14 @@ inline void edgeEntryRelocation() {
         for (int i = 5; i < 8; ++i)
             EDGE_CHECK(*reinterpret_cast<unsigned char*>(blocks[i]->lo) == i + 1);
         auto* reused = pool.alloc(16 * 1024);
-        EDGE_CHECK(reused == blocks[4]);
+        // 断言「复用了刚释放的块之一」，而不是「恰好是最后释放的那块」。
+        bool fromReleased = false;
+        for (int i = 0; i <= 4; ++i)
+            if (reused == blocks[i]) fromReleased = true;
+        EDGE_CHECK(fromReleased);
         pool.release(reused);
         for (int i = 5; i < 8; ++i) pool.release(blocks[i]);
-        EDGE_CHECK(pool.all.size() == 1);
+        EDGE_CHECK(pool.stats().liveBytes == 0);
     }
     using S = runtime::Scheduler;
     for (int workers : {1, 4}) {

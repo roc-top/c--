@@ -1,0 +1,20 @@
+class Inner {
+    public int v;
+    public Inner(int x) { v = x; }
+    public int twice() { return v * 2; }
+}
+class Outer {
+    public int base;
+    public Outer(int x) { base = x; }
+    public int apply(int k) { return base * k + 1; }
+    public int chain(int k) { return this.apply(this.apply(k)); }
+}
+int main() {
+    Inner i = new Inner(9);
+    Outer o = new Outer(3);
+    int s = 0;
+    for (int n = 0; n < 20; n++) {
+        s = s + i.twice() + o.chain(n);
+    }
+    return s % 256;
+}

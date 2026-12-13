@@ -1,0 +1,4 @@
+int main() {
+  中文变量 = 'x;
+  return 0;
+}

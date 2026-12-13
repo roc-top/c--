@@ -1,0 +1,21 @@
+// deep-optimize：内联后右/左旋惯用法由 DAG 收成 ror/rol（默认路径语义相同）。
+
+uint rotr32(uint x, int64 n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+uint rotl32(uint x, int64 n) {
+    return (x << n) | (x >> (32 - n));
+}
+
+int main() {
+    uint x = 305419896; // 0x12345678
+    uint a = rotr32(x, 8);
+    uint b = rotl32(x, 8);
+    if (a != 2014458966) { return 1; } // 0x78123456
+    if (b != 878082066) { return 2; }  // 0x34567812
+    if (rotr32(a, 8) != 1450709556) { return 3; } // 0x56781234
+    if (rotl32(b, 8) != 1450709556) { return 4; }
+    println("ok");
+    return 0;
+}

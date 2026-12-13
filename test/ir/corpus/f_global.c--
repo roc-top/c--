@@ -1,0 +1,11 @@
+int counter = 0;
+string greeting = "hi";
+bool flag = false;
+
+int bump() { counter = counter + 1; return counter; }
+
+int main() {
+    bump();
+    bump();
+    return counter;
+}

@@ -1,3 +1,0 @@
-class Box { public int n; public var v; }
-var accept(bool b) { return b; }
-int main() { int a[] = [1]; var x = a; return 0; }

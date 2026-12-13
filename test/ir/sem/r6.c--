@@ -1,0 +1,9 @@
+// EXPECT: a=0 b=0
+import @std.io;
+int main() {
+    int zero = 0;
+    int a = 7 / zero;
+    int b = 7 % zero;
+    println("a=" ~ a ~ " b=" ~ b);
+    return 0;
+}

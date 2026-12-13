@@ -1,0 +1,13 @@
+// EXPECT: alias=99
+//   after_dup a0=99 c0=7
+import @std.io;
+int main() {
+  int a[3] = [1,2,3];
+  int b[] = a;
+  b[0] = 99;
+  println("alias=" ~ a[0]);
+  int c[] = a.dup();
+  c[0] = 7;
+  println("after_dup a0=" ~ a[0] ~ " c0=" ~ c[0]);
+  return 0;
+}

@@ -1,0 +1,6 @@
+// EXPECT: n=16
+import @std.io;
+class C { public int n; public C() { n = 0; }
+  public void add(int v) { n += v; } public void inc() { n++; }
+  public int get() { return n; } }
+int main() { C c = new C(); c.add(5); c.inc(); c.add(10); println("n=" ~ c.get()); return 0; }

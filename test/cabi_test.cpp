@@ -1,6 +1,6 @@
 // cabi_test.cpp：C ABI 测试
 // 模拟编译产物：只通过 runtime_cabi.h 的 C ABI 使用运行时。
-// 手写的“生成代码”遵守 design/frame-layout.md 的约定：
+// 手写的“生成代码”遵守 document/impl/frame-layout.md 的约定：
 //   序言先 cm_stack_check，含引用的帧用 cm_frame_push 发布，帧内引用槽按位图标记，
 //   堆写入走 cm_store_ref。必须以 -O0 -fno-omit-frame-pointer 编译，
 //   保证局部变量按 rbp 相对寻址，栈被复制后仍有效。

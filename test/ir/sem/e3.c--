@@ -1,0 +1,9 @@
+// EXPECT: c=true d=false
+import @std.io;
+int main() {
+  bool a = true; bool b = false;
+  bool c = (a && b) || (!a && !b) || (a && !b);
+  bool d = a ? (b ? 1 : 0) : (b ? 0 : 1);
+  println("c=" ~ c ~ " d=" ~ d);
+  return 0;
+}

@@ -1,0 +1,10 @@
+// EXPECT: chain=3
+import @std.io;
+class Node { public int v; public Node next; public Node(int x) { v = x; } }
+int main() {
+  Node a = new Node(1);
+  Node b = new Node(2);
+  a.next = b;
+  println("chain=" ~ (a.v + a.next.v));
+  return 0;
+}

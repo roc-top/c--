@@ -1,0 +1,10 @@
+int main() {
+    var empty = {};
+    int n = empty.keys().length;
+    var u = {name: "x", "age": 1};
+    u.flag = true;
+    u["k2"] = null;
+    string ks[] = u.keys();
+    u.remove("age");
+    return (ks.length > 0 && n == 0) ? 0 : 1;
+}

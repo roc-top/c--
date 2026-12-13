@@ -1,8 +1,0 @@
-class Box {
-    public int value() { return 1; }
-}
-int main() {
-    int n = Box::value();
-    println("n " ~ n);
-    return 0;
-}

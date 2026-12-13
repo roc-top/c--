@@ -1,0 +1,15 @@
+class Point {
+    public int x;
+    public int y;
+    public Point(int a, int b) { x = a; y = b; }
+    public int sum() { return x + y; }
+    public void move(int dx, int dy) { x = x + dx; y = y + dy; }
+}
+
+int main() {
+    Point p = new Point(3, 4);
+    int s = p.sum();
+    p.move(1, 2);
+    p.x = 10;
+    return p.x + s;
+}

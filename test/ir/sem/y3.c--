@@ -1,0 +1,3 @@
+// EXPECT: 01234
+import @std.io;
+int main() { string s = ""; for (int i = 0; i < 5; i++) { s = s ~ i; } println(s); return 0; }

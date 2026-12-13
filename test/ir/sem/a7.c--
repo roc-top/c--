@@ -1,0 +1,3 @@
+// EXPECT: abc
+import @std.io;
+int main() { string s = "a"; s = s ~ "b"; s = s ~ "c"; println(s); return 0; }

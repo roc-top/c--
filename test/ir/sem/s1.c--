@@ -1,0 +1,11 @@
+// EXPECT: n=5
+import @std.io;
+class Counter { public int n; public Counter() { n = 0; }
+  public void bump() { n = n + 1; }
+  public int get() { return n; } }
+int main() {
+  Counter c = new Counter();
+  for (int i = 0; i < 5; i++) { c.bump(); }
+  println("n=" ~ c.get());
+  return 0;
+}

@@ -1,0 +1,22 @@
+// EXPECT: 127
+// string 下标 `s[i]` 的类型是 wchar（IR 里 i32），字符字面量是 char（i8）。
+// 语义层允许 wchar 与 char 比较（见 SemExpr 的相等/关系比较），所以代码生成
+// 必须先把两者统一到 i32 再 icmp —— 否则会产出
+// `icmp 操作数类型不匹配: i32 vs i8` 的非法 IR，编译器还会报成「内部错误」。
+// 这条用例覆盖 == / != / < / > / <= / >= 六种比较，以及反向书写（字面量在左）。
+import @std.io;
+int main() {
+  string s = "hello";
+  int n = 0;
+  if (s[0] == 'h') { n = n + 1; }
+  if (s[0] != 'x') { n = n + 2; }
+  if (s[1] < 'z') { n = n + 4; }
+  if (s[4] > 'a') { n = n + 8; }
+  if (s[2] <= 'l') { n = n + 16; }
+  if ('a' <= s[1]) { n = n + 32; }
+  // wchar 显式变量与 char 比较
+  wchar w = 'm';
+  if (w == 'm') { n = n + 64; }
+  println("" ~ n);
+  return 0;
+}

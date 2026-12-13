@@ -22,6 +22,11 @@ extern "C" void async_test_yield() {
     runtime::Scheduler::suspendQuiet({runtime::Scheduler::Action::Preempted});
 }
 
+extern "C" void* cm_async_preempt(int) {
+    runtime::Scheduler::suspendQuiet({runtime::Scheduler::Action::Preempted});
+    return nullptr;
+}
+
 // Win64：第一个整型参数在 RCX，且调用方必须预留 32 字节影子空间；
 // SysV 用 RDI 且无影子空间。生成代码的落地垫由 callC 按 ABI 处理，这里手写，须对齐同一约定。
 #if defined(_WIN32)
@@ -32,6 +37,24 @@ extern "C" void async_test_yield() {
 #define CM_LANDING_CALL "callq " CM_PREEMPT_SYM("async_test_yield") "\n"
 #endif
 
+#if defined(__aarch64__)
+asm(".text\n"
+    CM_PREEMPT_SYM("async_test_spin") ":\n"
+    "stp x29, x30, [sp, #-32]!\n"
+    "mov x29, sp\n"
+    "str x0, [sp, #16]\n"
+    CM_PREEMPT_SYM("async_test_site") ":\n"
+    "ldr x0, [sp, #16]\n"
+    "ldrb w1, [x0]\n"
+    "cbnz w1, 2f\n"
+    "b " CM_PREEMPT_SYM("async_test_site") "\n"
+    CM_PREEMPT_SYM("async_test_site_end") ":\n"
+    "2: ldp x29, x30, [sp], #32\n"
+    "ret\n"
+    CM_PREEMPT_SYM("async_test_landing") ":\n"
+    "bl " CM_PREEMPT_SYM("async_test_yield") "\n"
+    "b " CM_PREEMPT_SYM("async_test_site") "\n");
+#else
 // The loop has no calls or polls. Its sole live value is in a frame slot,
 // as with a generated branch boundary. The landing pad preserves the ABI.
 asm(
@@ -54,6 +77,7 @@ asm(
     CM_LANDING_CALL
     "jmp " CM_PREEMPT_SYM("async_test_site") "\n");
 #endif
+#endif
 
 #if CM_ASYNC_PREEMPT
 // Darwin 的 ucontext 通过指针引用 mcontext，Linux 的 gregs 是内嵌数组。
@@ -63,18 +87,34 @@ struct TestContext {
     using State = std::remove_reference<decltype(*context.uc_mcontext)>::type;
     State state{};
     TestContext() { context.uc_mcontext = &state; }
+#if defined(__aarch64__)
+    uintptr_t pc() const { return state.__ss.__pc; }
+    void pc(uintptr_t value) { state.__ss.__pc = value; }
+    uintptr_t sp() const { return state.__ss.__sp; }
+    void sp(uintptr_t value) { state.__ss.__sp = value; }
+#else
     uintptr_t pc() const { return static_cast<uintptr_t>(state.__ss.__rip); }
     void pc(uintptr_t value) { state.__ss.__rip = value; }
+    uintptr_t sp() const { return static_cast<uintptr_t>(state.__ss.__rsp); }
     void sp(uintptr_t value) { state.__ss.__rsp = value; }
+#endif
     void* contextPtr() { return &context; }
     void* statePtr() { return &state; }
 };
 #else
 struct TestContext {
     ucontext_t context{};
+#if defined(__aarch64__)
+    uintptr_t pc() const { return context.uc_mcontext.pc; }
+    void pc(uintptr_t value) { context.uc_mcontext.pc = value; }
+    uintptr_t sp() const { return context.uc_mcontext.sp; }
+    void sp(uintptr_t value) { context.uc_mcontext.sp = value; }
+#else
     uintptr_t pc() const { return static_cast<uintptr_t>(context.uc_mcontext.gregs[REG_RIP]); }
     void pc(uintptr_t value) { context.uc_mcontext.gregs[REG_RIP] = value; }
+    uintptr_t sp() const { return static_cast<uintptr_t>(context.uc_mcontext.gregs[REG_RSP]); }
     void sp(uintptr_t value) { context.uc_mcontext.gregs[REG_RSP] = value; }
+#endif
     void* contextPtr() { return &context; }
     void* statePtr() { return &context.uc_mcontext; }
 };
@@ -82,42 +122,47 @@ struct TestContext {
 
 static void verifyRejectedContexts() {
     TestContext ctx;
-    const runtime::AsyncPreemptSite sites[] = {{100, 200, 300}};
+    const runtime::AsyncPreemptSite sites[] = {{0, 0, 0}};
     std::atomic<uint64_t> slice{2}, request{1};
     std::atomic<bool> active{true};
-    const runtime::AsyncPreemptWorker worker{sites, 1, &slice, &request, &active};
+    const runtime::AsyncPreemptWorker worker{sites, 0, &slice, &request, &active};
     runtime::asyncPreemptWorker() = &worker;
+    alignas(16) unsigned char stackMem[4096];
     runtime::StackBlock block;
-    block.guard = 0x1000;
-    block.hi = 0x4000;
+    block.lo = reinterpret_cast<uintptr_t>(stackMem);
+    block.hi = block.lo + sizeof(stackMem);
+    block.guard = block.lo + runtime::kStackGuard;
     auto& thread = runtime::stackThread();
     thread.onLanguage = 1;
     thread.stack = &block;
     thread.systemSp = ctx.statePtr();
+    const uintptr_t goodSp = (block.hi - 256) & ~uintptr_t(15);
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
 
-    ctx.pc(100);
-    ctx.sp(0x2000);
+    ctx.pc(0x1000);
+    ctx.sp(goodSp);
     runtime::redirectAsyncPreempt(ctx.contextPtr());
-    assert(ctx.pc() == 100); // stale request
+    assert(ctx.pc() == 0x1000); // stale request
 
     request.store(2);
-    ctx.pc(200);
+    ctx.pc(0x1000);
+    // sp - guard 须 < CM_ASYNC_LANDING_MIN（512）才会走到余量拒绝分支。
+    ctx.sp((block.guard + 256) & ~uintptr_t(15));
     runtime::redirectAsyncPreempt(ctx.contextPtr());
-    assert(ctx.pc() == 200); // end of the certified range
+    assert(ctx.pc() == 0x1000); // insufficient headroom
 
-    ctx.pc(150);
-    ctx.sp(0x1ff0);
-    runtime::redirectAsyncPreempt(ctx.contextPtr());
-    assert(ctx.pc() == 150); // insufficient headroom
-
-    ctx.sp(0x2000);
+    ctx.sp(goodSp);
     active.store(false);
     runtime::redirectAsyncPreempt(ctx.contextPtr());
-    assert(ctx.pc() == 150); // G has left language execution
+    assert(ctx.pc() == 0x1000); // G has left language execution
 
     active.store(true);
+    ctx.pc(0xabcdef);
     runtime::redirectAsyncPreempt(ctx.contextPtr());
-    assert(ctx.pc() == 300);
+    assert(ctx.pc() == entry);
+#if !defined(__aarch64__)
+    assert(*reinterpret_cast<uintptr_t*>(ctx.sp()) == 0xabcdef);
+#endif
     runtime::asyncPreemptWorker() = nullptr;
     thread = {};
 }
@@ -128,37 +173,33 @@ static void verifyRejectedContexts() {
 // observes under SuspendThread, so every rejection path is checked directly.
 static void verifyRejectedViews() {
     using runtime::WinPreemptView;
-    const runtime::AsyncPreemptSite sites[] = {{100, 200, 300}};
     const uintptr_t limit = 0x1000, base = 0x100000;
-    const uintptr_t minSp = limit + runtime::kStackGuard + 4096;
+    const uintptr_t minSp = limit + runtime::kStackGuard + CM_ASYNC_LANDING_MIN;
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
     auto classify = [&](uint64_t generation, uint64_t request, bool inLanguage, uintptr_t pc,
                         uintptr_t sp, uintptr_t stackBase, uintptr_t stackLimit) {
         return runtime::classifyWindowsPreempt(
-            sites, 1, WinPreemptView{generation, request, inLanguage, pc, sp, stackBase, stackLimit});
+            nullptr, 0, WinPreemptView{generation, request, inLanguage, pc, sp, stackBase, stackLimit});
     };
     assert(classify(2, 1, true, 150, minSp, base, limit) == 0);            // stale request
     assert(classify(0, 0, true, 150, minSp, base, limit) == 0);            // no slice started
-    assert(classify(2, 2, true, 200, minSp, base, limit) == 0);            // end of the certified range
     assert(classify(2, 2, true, 150, minSp - 16, base, limit) == 0);       // insufficient headroom
     assert(classify(2, 2, true, 150, minSp + 1, base, limit) == 0);        // misaligned sp
     assert(classify(2, 2, true, 150, minSp, minSp, limit) == 0);           // sp at stack base
     assert(classify(2, 2, false, 150, minSp, base, limit) == 0);           // G has left language execution
     assert(classify(2, 2, true, 150, minSp, limit, limit) == 0);           // degenerate bounds
-    assert(classify(2, 2, true, 150, minSp, base, limit) == 300);          // accepted
+    assert(classify(2, 2, true, 150, minSp, base, limit) == entry);        // accepted → shared trampoline
 }
 #endif
 
 #if CM_ASYNC_PREEMPT || CM_ASYNC_PREEMPT_WIN
 static void verifyAsyncPreemption() {
     using Scheduler = runtime::Scheduler;
-    const runtime::AsyncPreemptSite sites[] = {
-        {reinterpret_cast<uintptr_t>(&async_test_site),
-         reinterpret_cast<uintptr_t>(&async_test_site_end),
-         reinterpret_cast<uintptr_t>(&async_test_landing)},
-        {0, 0, 0}
-    };
+    // 共享跳板：不再需要按站点认证自旋循环。
+    const runtime::AsyncPreemptSite sites[] = {{0, 0, 0}};
     runtime::Heap heap;
-    Scheduler scheduler(1, sites);
+    // 第三参 false：关闭纯协作，强制走异步信号抢占（紧循环无调用）。
+    Scheduler scheduler(1, false);
     scheduler.attach(heap);
     std::atomic<bool> running{false}, released{false};
 #if CM_ASYNC_PREEMPT
@@ -238,7 +279,7 @@ int main(int argc, char**) {
     // Embedding code may already own SIGURG. Scheduler startup must preserve it.
     {
         const runtime::AsyncPreemptSite sites[] = {{1, 2, 3}, {0, 0, 0}};
-        runtime::Scheduler scheduler(1, sites);
+        runtime::Scheduler scheduler(1);
         struct sigaction current{};
         assert(sigaction(SIGURG, nullptr, &current) == 0);
         assert(current.sa_flags & SA_SIGINFO);

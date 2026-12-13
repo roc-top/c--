@@ -1,0 +1,16 @@
+// EXPECT: r=3111
+import @std.io;
+int main() {
+  int r = 0;
+  for (int i = 0; i < 3; i++) {
+    if (i == 0) { r = r + 1; }
+    else if (i == 1) { r = r + 10; }
+    else { r = r + 100; }
+    for (int j = 0; j < 2; j++) {
+      if (j == 0) { continue; }
+      r = r + 1000;
+    }
+  }
+  println("r=" ~ r);
+  return 0;
+}

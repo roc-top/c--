@@ -1,0 +1,11 @@
+int main() {
+    int64 acc = 1;
+    uint64 mask = 0;
+    for (int i = 0; i < 40; i++) {
+        acc = acc << 3;
+        acc = acc ^ (int64)i;
+        acc = acc >> 2;
+        mask = mask | ((uint64)1 << (i % 64));
+    }
+    return (int)((acc % 251) + (int64)(mask % 251)) % 256;
+}

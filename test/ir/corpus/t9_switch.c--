@@ -1,0 +1,8 @@
+int main() {
+    int n = 3;
+    switch (n) {
+        case 1, 2 { return 10; }
+        case 3..5 { return 20; }
+        default { return 30; }
+    }
+}

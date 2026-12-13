@@ -1,0 +1,5 @@
+// EXPECT: ab=12
+import @std.io;
+class A { public int a; public A(int x) { a = x; } }
+class B : A { public int b; public B(int x, int y) : A(x) { b = y; } }
+int main() { B o = new B(5, 7); println("ab=" ~ (o.a + o.b)); return 0; }

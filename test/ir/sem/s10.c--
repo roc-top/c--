@@ -1,0 +1,3 @@
+// EXPECT: len=4 last=4
+import @std.io;
+int main() { int a[] = [1,2]; a[] = 3; a[] = 4; println("len=" ~ a.length ~ " last=" ~ a[3]); return 0; }

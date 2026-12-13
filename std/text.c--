@@ -11,10 +11,10 @@
 // 把文本编码为 UTF-8 字节数组。结果是新的可修改数组，改它不影响原字符串。
 public char[] encodeUTF8(string text) {
     int64 count = __text_byte_length(text);
-    char bytes[] = [];
+    char bytes[count];
     int64 i = 0;
     while (i < count) {
-        bytes[] = (char)__text_byte_at(text, i);
+        bytes[i] = (char)__text_byte_at(text, i);
         i = i + 1;
     }
     return bytes;

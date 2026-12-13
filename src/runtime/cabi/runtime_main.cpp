@@ -3,18 +3,24 @@
 #include "runtime_cabi.h"
 #include "../AsyncPreempt.h"
 
-// 异步抢占的认证站点表由生成的程序提供；未生成站点时此处提供
-// 只含哨兵项的弱定义（ELF/Mach-O/COFF 下强符号都会覆盖它）。
-#if defined(__x86_64__) && \
+// Definitions live in a separate TU: GCC/COFF must not fold weak defaults or
+// carry their section offsets into references to the generated strong symbols.
+#if (defined(__x86_64__) || defined(__aarch64__)) && \
     (defined(__APPLE__) || defined(__linux__) || (defined(_WIN32) && !defined(CM_WIN_NO_ASYNC_PREEMPT)))
-extern "C" const CmAsyncPreemptSite cm_async_sites[] __attribute__((weak)) = {{0, 0, 0}};
+extern "C" const CmAsyncPreemptSite cm_async_sites[];
+extern "C" const volatile uint64_t cm_async_required;
+extern "C" void cm_async_defaults_link(void);
 #endif
 
+// 宿主调度器通过本机 ABI 调用入口，cm_main 使用生成代码的 ABI。
+static int runLanguageMain() { return cm_main(); }
+
 int main(int, char**) {
-#if defined(__x86_64__) && \
+#if (defined(__x86_64__) || defined(__aarch64__)) && \
     (defined(__APPLE__) || defined(__linux__) || (defined(_WIN32) && !defined(CM_WIN_NO_ASYNC_PREEMPT)))
-    return cm_rt_run_with_async_sites(cm_main, cm_async_sites);
+    cm_async_defaults_link();
+    return cm_rt_run_with_policy(runLanguageMain, cm_async_sites, cm_async_required);
 #else
-    return cm_rt_run(cm_main);
+    return cm_rt_run(runLanguageMain);
 #endif
 }

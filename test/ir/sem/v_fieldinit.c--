@@ -1,0 +1,52 @@
+// EXPECT: a=1/11/21/100 b=1005 c=7/1 d=109 e=42
+// 字段初始化器、构造函数与隐式基类构造的调用顺序。
+//
+// 曾经全部缺失，且都是**静默错误结果**：
+//   - 带初始化器的字段从不执行（读到清零后的 0）；
+//   - 类没有构造函数时，基类的无参构造从不调用；
+//   - 被导入模块里的对象类型全局变量既不初始化也不报错。
+//
+// 顺序依据 document/impl/native-backend.md：基类构造 -> 本类字段初始化 -> 构造函数体。
+int g = 100;
+int bump(int v) { return v + 1; }
+
+class A {
+    public int a = 1;
+    public int b = a + 10;
+    public int c = bump(20);
+    public int d = g;
+}
+class Base { public int v; public Base() { v = 42; } }
+class Child : Base { public int w; }
+class B : A {
+    public int e = 5;
+    public B() { e = e + 1000; }
+}
+class C : B {
+    public int f = 7;
+}
+class D {
+    public int x = 9;
+    public D(int v) { x = x + v; }
+}
+
+int main() {
+    A a = new A();
+    B b = new B();
+    C c = new C();
+    D d = new D(100);
+    Child ch = new Child();
+    if (a.a != 1) { return 1; }
+    if (a.b != 11) { return 2; }
+    if (a.c != 21) { return 3; }
+    if (a.d != 100) { return 4; }
+    if (b.e != 1005) { return 5; }
+    if (c.f != 7) { return 6; }
+    if (c.a != 1) { return 7; }
+    if (d.x != 109) { return 8; }
+    if (ch.v != 42) { return 9; }
+    println("a=" ~ a.a ~ "/" ~ a.b ~ "/" ~ a.c ~ "/" ~ a.d
+            ~ " b=" ~ b.e ~ " c=" ~ c.f ~ "/" ~ c.a
+            ~ " d=" ~ d.x ~ " e=" ~ ch.v);
+    return 0;
+}

@@ -1,0 +1,7 @@
+// EXPECT: abcd/4/true
+import @std.io;
+int main() {
+    string s = "ab" ~ "cd";
+    println(s ~ "/" ~ s.length ~ "/" ~ (s == "abcd"));
+    return 0;
+}

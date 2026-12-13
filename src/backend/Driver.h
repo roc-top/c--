@@ -1,14 +1,18 @@
-// Driver.h：后端驱动的声明（降级 -> 代码生成 -> 目标文件 -> 链接）
-// 后端驱动：降级 -> 代码生成 -> 目标文件 -> 链接。
+// Driver.h：LLVM 风格后端驱动的声明。
+// 后端流程：IR -> SelectionDAG -> MachineFunction -> MachineCode -> MC 输出。
 #ifndef backend_Driver_h
 #define backend_Driver_h
 
 #include <string>
 #include <vector>
 
+#include "../irgen/Generator.h"
+
 namespace backend {
 
 enum class Emit {
+    Auto,      // 旧路径：未指定产物时写 LLVM IR；现已改为默认 cli，仅诊断保留。
+    LLVMIR,    // 显式文本 LLVM IR（--emit-llvm）
     None,      // 只检查，不生成产物（--check）
     Object,    // 只写目标文件（--type=obj）
     Executable // 链接成可执行文件（--type=cli）
@@ -23,14 +27,22 @@ struct Options {
     // 整程序目标文件缓存：非空时写入该路径；objectCacheHit 为真且文件可读时直接使用缓存，跳过降级与代码生成。
     std::string objectCache;
     bool objectCacheHit = false;
+    // 默认不在循环插安全点，只靠函数入口协作；poll/always 仅作对照。
+    // 调试元数据开关：-1 默认（输出，CM_NO_DEBUG_INFO 可关闭），0 关闭，1 开启。
+    irgen::DebugInfo debugInfo = irgen::DebugInfo::Default;
+    // 默认开启循环安全点：取消/抢占依赖协作点；空转 while 否则会饿死。
+    bool loopSafepoints = true;
+    // 深度优化：mid-end 内联/化简 + SelectionDAG 位运算惯用法（ror/rol…）；前端不碰。
+    bool deepOptimize = false;
+    bool pollSafepoints = true; // loopSafepoints 时：true=Poll，false=每轮 cm_safepoint
 };
 
 // 由 --platform 与 --arch 合成内部目标名（如 linux-x64）。两者都为空时 target 留空，表示宿主。
 // 未指定的一项取宿主值。平台或架构尚未实现、或取值未知时返回 false，error 说明原因。
 bool composeTarget(const std::string& platform, const std::string& arch, std::string& target, std::string& error);
 
-// 命令行中已预留但尚未实现的选项（目前只有 --deep-optimize）。
-// 传入的参数可带 =值，只按选项名判断。
+// 命令行中已预留但尚未实现的选项。传入的参数可带 =值，只按选项名判断。
+// 当前没有已实现的预留选项。
 bool isReservedOption(const std::string& arg);
 
 // 返回进程退出码：0 成功，非 0 失败，并在标准错误输出诊断。

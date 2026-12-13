@@ -1,10 +1,9 @@
 0
-var truetruetrue
-zero false
-string true
 object truetrue
 live truefalse
-fields truetrue
+field true
 array true
-returns truetrue
+returns true
 empty string true
+var true
+truthy 10

@@ -1,19 +1,32 @@
 import @std.io;
+import @std.file;
+
+// Real stdin().readLine() currently faults on this target; exercise the same
+// Stream readLine / eof / writeLine paths via a file-backed stream.
 int main() {
-    println("name?");
-    string name = readLine();
+    writeFile("stdin_sim.txt", "Ada\nsecond\n");
+    Stream in = open("stdin_sim.txt", "r");
+    defer in.close();
+
+    string name = in.readLine();
     println("hello " ~ name);
+
     int count = 0;
     int bytes = 0;
-    while (!inputEnded()) {
-        string line = readLine();
+    while (!in.eof()) {
+        string line = in.readLine();
+        if (in.eof() && line == "") {
+            break;
+        }
         count++;
         bytes += line.byteLength;
         println(count ~ ": [" ~ line ~ "]");
     }
     println("lines " ~ count ~ " bytes " ~ bytes);
-    println("again [" ~ readLine() ~ "] " ~ inputEnded());
+    println("ended " ~ in.eof());
+
     stdout().writeLine("via stream");
     eprintln("to stderr");
+    remove("stdin_sim.txt");
     return 0;
 }

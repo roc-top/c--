@@ -1,59 +1,64 @@
 # C-- 文档中心
 
-首次使用按“构建编译器 → 命令行 → 入门教程”阅读；查询语法和接口时使用语言参考与专题指南。本文档描述当前仓库实现，尚未完成的功能及设备验证单独列在 [待办清单](../TODO.md)。
+按「构建 → 语言用法 → 命令行 / 专题」阅读即可。本文档描述当前仓库实现。
+
+## 目录怎么分
+
+| 目录 | 职责 |
+| --- | --- |
+| [language/](language/README.md) | **怎么写**：语法与语义（权威） |
+| [guides/](guides/build-from-source.md) | **怎么用工程**：构建、命令行、网络、调试等 |
+| [design.md](design.md) | **实现总览**：前端 / IR / 后端 / GC / 调度 / 栈 |
+| [impl/](impl/README.md) | **实现分篇**：帧布局、优化、安全点等细则 |
+| [examples/](examples/README.md) | 可编译示例 |
+
+与代码冲突时改文档。语言规则以 `language/` 为准；实现细节以 `design.md` + `impl/` 为准。
 
 ## 快速开始
 
 | 任务 | 文档 |
 | --- | --- |
-| 安装依赖、构建和制作发行包 | [macOS / Linux / Windows 源码构建](guides/build-from-source.md) |
-| 编译程序、项目构建及移动打包 | [命令行用法](guides/command-line.md) |
-| 学习并运行第一个程序 | [入门教程](tutorial.md) |
-| 查阅类型、表达式和语言规则 | [语言参考](reference.md) |
+| 安装依赖、构建、发行包 | [源码构建](guides/build-from-source.md) |
+| 语言怎么写 | [语言使用指南](language/README.md) |
+| 编译与命令行选项 | [命令行用法](guides/command-line.md) |
+| 实现总览 | [设计与实现](design.md) |
 
-- [switch 分支匹配](guides/switch.md)：显式终止、范围及 Unicode 集合。
+## 语言使用指南
 
-- [var 动态值](guides/var.md)：类型保留、判断、严格断言和内联数组。
+| 顺序 | 文档 | 内容 |
+| --- | --- | --- |
+| 1 | [入门与基础语法](language/01-basics.md) | 程序结构、类型、变量、null / 数值约定 |
+| 1b | [流程控制](language/control-flow.md) | `if` / 循环 / 范围 `for` / `break` / `continue` |
+| 1c | [switch 分支匹配](language/switch.md) | 显式终止、范围及 Unicode 集合 |
+| 2 | [函数与模块](language/02-functions-modules.md) | 函数、重载、UFCS、`import` |
+| 3 | [类与对象](language/03-classes.md) | 字段、构造、继承、虚方法、向下转换 |
+| 4 | [数组与字符串](language/04-arrays-strings.md) | 定长优先、可增长数组、切片、UTF-8 |
+| 5 | [动态值 var](language/05-var.md) | 装箱值、类型判断、动态对象 |
+| 6 | [异常与 defer](language/06-exceptions.md) | `throw` / `catch` / `defer` |
+| 7 | [并发：go 与 await](language/07-concurrency.md) | 协程、清单、取消、超时 |
+| 8 | [atomic 隔离](language/08-atomic.md) | 共享数据的目标级互斥 |
+| 9 | [标准库速览](language/09-stdlib.md) | `@std.io` / `file` / `net` / `text` 等 |
 
-## 按章节学习
-
-1. [第 1 章：环境与第一个程序](chapters/01-getting-started.md)
-2. [第 2 章：词法、类型与变量](chapters/02-lexical-types.md)
-3. [第 3 章：表达式与数值转换](chapters/03-expressions.md)
-4. [第 4 章：分支与全部循环形式](chapters/04-control-flow.md)
-5. [第 5 章：函数、参数与 UFCS](chapters/05-functions.md)
-6. [第 6 章：数组与切片](chapters/06-arrays.md)
-7. [第 7 章：Unicode 文本与字节](chapters/07-strings.md)
-8. [第 8 章：类、构造重载与继承](chapters/08-classes.md)
-9. [第 9 章：模块、包与构建配置](chapters/09-modules.md)
-10. [第 10 章：异常与资源清理](chapters/10-errors.md)
-11. [第 11 章：并发、取消与共享数据](chapters/11-concurrency.md)
-12. [第 12 章：输入输出、文件、网络与调试](chapters/12-library-debug.md)
-13. [第 13 章：多模块项目与依赖实战](chapters/13-project-practice.md)
-14. [第 14 章：共享数据、atomic 与期限](chapters/14-atomic-timeout.md)
-15. [第 15 章：源码调试与故障定位](chapters/15-debugging-practice.md)
-
-每章包含规则、使用说明与练习；按上一章/下一章顺序阅读。语言参考用于查表，专题指南用于接口细节。
+与语言篇重叠的旧专题页（`guides/switch`、`var`、`exceptions`、`atomic`）已改为短索引，避免双份权威。
 
 ## 专题指南
 
 | 主题 | 内容 |
 | --- | --- |
-| [项目与依赖](guides/projects.md) | 导入根目录、配置、命名目标、依赖及缓存 |
-| [原生后端与运行时](guides/native-backend.md) | 代码生成、类型、对象、数组、外部调用及运行时行为 |
-| [异常与清理](guides/exceptions.md) | throw、catch、defer 和初始化失败 |
-| [已知问题](guides/known-issues.md) | 尚未解决的问题：大量挂起任务的内存、扩展性、诊断信息 |
-| [atomic 目标隔离](guides/atomic.md) | 目标身份、普通访问、冲突准入、多目标与死锁边界 |
-| [并发与取消](guides/await.md) | go、await 清单、并发组与取消边界 |
+| [项目与依赖](guides/projects.md) | 导入根、配置、命名目标、依赖及缓存 |
+| [原生后端与运行时](guides/native-backend.md) | 可用能力与工程行为摘要 |
+| [并发与调度边界](guides/await.md) | `CMINUS_WORKERS`、安全点、阻塞调用边界 |
 | [文件操作](guides/files.md) | 字节读写、定位、EOF 和关闭 |
 | [网络接口](guides/network.md) | TCP/UDP、显式组包、协程等待 |
 | [源码调试](guides/debugging.md) | 调试信息、断点、变量和支持范围 |
+| [已知问题](guides/known-issues.md) | 尚未解决的问题与限制 |
+| [switch](guides/switch.md) · [var](guides/var.md) · [exceptions](guides/exceptions.md) · [atomic](guides/atomic.md) | 指向 `language/` / `impl/` 的短索引 |
 
-## 示例与实现资料
+## 设计与实现
 
-[examples](examples/) 提供完整程序。示例的编译命令见 [命令行指南](guides/command-line.md)，运行前先准备对应平台的编译器与链接资源。
+- 总览：[design.md](design.md)
+- 分篇：[impl/](impl/README.md)（含 IR、IO、GC、调度、帧布局、优化、安全点等）
 
-语言使用说明以本目录为入口；[design](../design/) 保存实现设计，[tools](../tools/README.md) 说明开发和发行资源工具，[TODO](../TODO.md) 记录未完成的工程能力与设备验收。
+## 示例
 
-构造函数支持重载；异常、defer 与取消已实现。await 块只允许并发调用条目，不接受循环、分支或普通语句。标准 I/O 已接入协程挂起与恢复，extern 阻塞调用不会自动转为异步。
-
+见 [examples/](examples/README.md)。编译命令见 [命令行指南](guides/command-line.md)。

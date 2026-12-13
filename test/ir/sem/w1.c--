@@ -1,0 +1,20 @@
+// EXPECT: 01234567
+// string 下标返回 Unicode 码点（wchar，i32）。它的 IR 值必须也是 i32：
+// 之前实现把它截断到 i8，与语义类型不符，拼接时走 wchar 分支会产出
+// 参数类型错误的 call（LLVM 直接拒绝整份 IR）。
+import @std.io;
+string hexWord(uint x) {
+    string hex = "0123456789abcdef";
+    string out = "";
+    int shift = 28;
+    while (shift >= 0) {
+        int idx = (int)((x >> shift) & 15);
+        out = out ~ hex[idx];
+        shift = shift - 4;
+    }
+    return out;
+}
+int main() {
+    println(hexWord(0x01234567));
+    return 0;
+}

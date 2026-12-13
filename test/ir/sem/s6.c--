@@ -1,0 +1,11 @@
+// EXPECT: gt=true q=2147483647 wide=4294967295
+import @std.io;
+int main() {
+  uint a = 4294967295;
+  uint b = 1;
+  bool gt = a > b;
+  uint q = a / 2;
+  int64 wide = a;
+  println("gt=" ~ gt ~ " q=" ~ q ~ " wide=" ~ wide);
+  return 0;
+}

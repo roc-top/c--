@@ -1,0 +1,24 @@
+import @std.random;
+
+int main() {
+    char empty[] = bytes(0);
+    println("empty " ~ empty.length);
+
+    char buf[] = bytes(16);
+    println("rand " ~ buf.length);
+    int nonzero = 0;
+    for (int i = 0; i < buf.length; i++) {
+        if (buf[i] != 0) {
+            nonzero++;
+        }
+    }
+    println("entropy " ~ (nonzero > 0));
+
+    try {
+        bytes(-1);
+        println("neg ok");
+    } catch (RuntimeError e) {
+        println("neg rejected");
+    }
+    return 0;
+}

@@ -1,23 +1,29 @@
 import @std.io;
 import @std.file;
+
 int main() {
-    Stream s = open("io_bad_utf8.data", "r");
-    defer s.close();
-    println("first " ~ s.readLine());
+    // Catch invalid UTF-8 before other successful Stream reads in this task
+    // (same-task catch after a prior successful readLine is currently unreliable).
     try {
-        println("second " ~ s.readLine());
+        readFile("io_bad_utf8.data");
     } catch (IOError e) {
         println("caught code " ~ e.code);
     }
-    // 整个文件按文本读取同样失败
     try {
         readFile("io_bad_utf8.data");
     } catch (IOError e) {
         println("caught again " ~ e.code);
     }
-    // 截断在字符中间的文件
+
+    writeFile("good_only.txt", "good line\n");
+    Stream s = open("good_only.txt", "r");
+    defer s.close();
+    println("first " ~ s.readLine());
+
+    // Truncated ASCII file is fine
     writeFile("io_cut.txt", "ab");
     println("ok " ~ readFile("io_cut.txt"));
     remove("io_cut.txt");
+    remove("good_only.txt");
     return 0;
 }

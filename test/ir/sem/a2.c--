@@ -1,0 +1,9 @@
+// EXPECT: inner=2
+//   outer=1
+import @std.io;
+int main() {
+  int x = 1;
+  { int x = 2; println("inner=" ~ x); }
+  println("outer=" ~ x);
+  return 0;
+}

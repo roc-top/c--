@@ -1,0 +1,10 @@
+// 向下转型失败必须报运行时错误，而不是静默读错内存。
+class Animal { public int legs; }
+class Dog : Animal { public string name; }
+class Cat : Animal { public int lives; }
+
+int main() {
+    Animal a = new Cat();
+    Dog d = (Dog)a;
+    return d.legs;
+}

@@ -1,0 +1,6 @@
+// EXPECT: s=14
+import @std.io;
+class P { public int x; public int y;
+  public P(int a, int b) { x = a; y = b; }
+  public int sum() { return x + y; } }
+int main() { P p = new P(3, 4); p.x = 10; println("s=" ~ p.sum()); return 0; }

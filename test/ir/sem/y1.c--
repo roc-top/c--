@@ -1,0 +1,13 @@
+// EXPECT: a=7 b=9 c=7
+import @std.io;
+class Inner { public int v; public Inner(int x) { v = x; } public int get() { return v; } }
+class Outer { public Inner inner; public Outer(int x) { inner = new Inner(x); } }
+Inner make(int x) { return new Inner(x); }
+int main() {
+  Outer o = new Outer(7);
+  int a = o.inner.v;
+  int b = make(9).get();
+  int c = o.inner.get();
+  println("a=" ~ a ~ " b=" ~ b ~ " c=" ~ c);
+  return 0;
+}

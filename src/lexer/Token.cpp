@@ -1,96 +1,69 @@
 // Token.cpp：词法单元的实现
 #include "Token.h"
 
-// 初始化特殊字符和运算符优先级。
-std::map<char, int> Token::specialChars;
-std::map<TokEnum, int> Token::binOpPrecedence;
-std::map<TokEnum, int> Token::isAssignment;
+int Token::precOf[512];
+unsigned char Token::assignOf[512];
 
+void Token::setBinOpPrecedence() {
+    for (int i = 0; i < 512; ++i) {
+        precOf[i] = 0;
+        assignOf[i] = 0;
+    }
+    auto put = [](TokEnum kind, int weight) {
+        precOf[static_cast<unsigned>(kind)] = weight;
+    };
+    // 数组访问、自增自减、逻辑非。& 在这里先记一笔，下面按位与会改掉它。
+    put(TokEnum::L_BRACKET, 999);
+    put(TokEnum::ADD_ADD, 999);
+    put(TokEnum::MIN_MIN, 999);
+    put(TokEnum::NOT, 999);
+    put(TokEnum::AND, 999);
 
-void Token::setBinOpPrecedence(){
-    int weight = 999;
-    // 单目运算符（最高优先级）
-    binOpPrecedence[TokEnum::L_BRACKET] = weight;// 数组访问
+    put(TokEnum::MUL, 998);
+    put(TokEnum::DIV, 998);
+    put(TokEnum::MOD, 998);
 
-    binOpPrecedence[TokEnum::ADD_ADD] = weight; // ++
-    binOpPrecedence[TokEnum::MIN_MIN] = weight; // --
-    binOpPrecedence[TokEnum::NOT]     = weight; // !
-    binOpPrecedence[TokEnum::AND]     = weight; // &
+    put(TokEnum::ADD, 997);
+    put(TokEnum::MIN, 997);
+    put(TokEnum::TILDE, 997);
 
-    weight--;
-    // 乘除模
-    binOpPrecedence[TokEnum::MUL] = weight; // *
-    binOpPrecedence[TokEnum::DIV] = weight; // /
-    binOpPrecedence[TokEnum::MOD] = weight; // %
+    put(TokEnum::SH_L, 996);
+    put(TokEnum::SH_R, 996);
 
-    weight--;
-    // 加减与拼接
-    binOpPrecedence[TokEnum::ADD]   = weight; // +
-    binOpPrecedence[TokEnum::MIN]   = weight; // -
-    binOpPrecedence[TokEnum::TILDE] = weight; // ~  字符串/数组拼接
+    put(TokEnum::LT, 995);
+    put(TokEnum::GT, 995);
+    put(TokEnum::LE, 995);
+    put(TokEnum::GE, 995);
+    put(TokEnum::IS, 994);
 
-    weight--;
-    // 位移
-    binOpPrecedence[TokEnum::SH_L] = weight; // <<
-    binOpPrecedence[TokEnum::SH_R] = weight; // >>
+    put(TokEnum::EQ, 994);
+    put(TokEnum::NOT_EQ, 994);
 
-    weight--;
-    binOpPrecedence[TokEnum::IS] = weight - 1;
-    // 关系运算符
-    binOpPrecedence[TokEnum::LT]     = weight; // <
-    binOpPrecedence[TokEnum::GT]     = weight; // >
-    binOpPrecedence[TokEnum::LE]     = weight; // <=
-    binOpPrecedence[TokEnum::GE]     = weight; // >=
+    put(TokEnum::AND, 993);
+    put(TokEnum::XOR, 992);
+    put(TokEnum::OR, 991);
+    put(TokEnum::AND_AND, 990);
+    put(TokEnum::OR_OR, 989);
 
-    weight--;
-    // 相等性
-    binOpPrecedence[TokEnum::EQ]     = weight; // ==
-    binOpPrecedence[TokEnum::NOT_EQ] = weight; // !=
+    put(TokEnum::ASSIGN, 988);
+    put(TokEnum::ADD_ASS, 988);
+    put(TokEnum::MIN_ASS, 988);
+    put(TokEnum::MUL_ASS, 988);
+    put(TokEnum::DIV_ASS, 988);
+    put(TokEnum::MOD_ASS, 988);
+    put(TokEnum::AND_ASS, 988);
+    put(TokEnum::OR_ASS, 988);
+    put(TokEnum::XOR_ASS, 988);
+    put(TokEnum::SHL_ASS, 988);
+    put(TokEnum::SHR_ASS, 988);
+    put(TokEnum::TILDE_ASS, 988);
 
-    weight--;
-    // 按位与
-    binOpPrecedence[TokEnum::AND]     = weight; // &
-
-    weight--;
-    // 按位异或
-    binOpPrecedence[TokEnum::XOR] = weight; // ^
-
-    weight--;
-    // 按位或
-    binOpPrecedence[TokEnum::OR]  = weight; // |
-
-    weight--;
-    // 逻辑运算符
-    binOpPrecedence[TokEnum::AND_AND]= weight; // &&
-    binOpPrecedence[TokEnum::OR_OR]  = weight; // ||
-
-    weight--;
-    binOpPrecedence[TokEnum::ASSIGN]  = weight; // =
-    binOpPrecedence[TokEnum::ADD_ASS] = weight; // +=
-    binOpPrecedence[TokEnum::MIN_ASS] = weight; // -=
-    binOpPrecedence[TokEnum::MUL_ASS] = weight; // *=
-    binOpPrecedence[TokEnum::DIV_ASS] = weight; // /=
-    binOpPrecedence[TokEnum::MOD_ASS] = weight; // %=
-    binOpPrecedence[TokEnum::AND_ASS] = weight; // &=
-    binOpPrecedence[TokEnum::OR_ASS]  = weight; // |=
-    binOpPrecedence[TokEnum::XOR_ASS] = weight; // ^=
-    binOpPrecedence[TokEnum::SHL_ASS] = weight; // <<=
-    binOpPrecedence[TokEnum::SHR_ASS]   = weight; // >>=
-    binOpPrecedence[TokEnum::TILDE_ASS] = weight; // ~=
-
-
-    isAssignment[TokEnum::ASSIGN]  = 1; // =
-    isAssignment[TokEnum::ADD_ASS] = 1; // +=
-    isAssignment[TokEnum::MIN_ASS] = 1; // -=
-    isAssignment[TokEnum::MUL_ASS] = 1; // *=
-    isAssignment[TokEnum::DIV_ASS] = 1; // /=
-    isAssignment[TokEnum::MOD_ASS] = 1; // %=
-    isAssignment[TokEnum::AND_ASS] = 1; // &=
-    isAssignment[TokEnum::OR_ASS]  = 1; // |=
-    isAssignment[TokEnum::XOR_ASS] = 1; // ^=
-    isAssignment[TokEnum::SHL_ASS] = 1; // <<=
-    isAssignment[TokEnum::SHR_ASS]   = 1; // >>=
-    isAssignment[TokEnum::TILDE_ASS] = 1; // ~=
+    const TokEnum assigns[] = {
+        TokEnum::ASSIGN, TokEnum::ADD_ASS, TokEnum::MIN_ASS, TokEnum::MUL_ASS,
+        TokEnum::DIV_ASS, TokEnum::MOD_ASS, TokEnum::AND_ASS, TokEnum::OR_ASS,
+        TokEnum::XOR_ASS, TokEnum::SHL_ASS, TokEnum::SHR_ASS, TokEnum::TILDE_ASS,
+    };
+    for (TokEnum kind : assigns) assignOf[static_cast<unsigned>(kind)] = 1;
 }
 
 const char* tokenName(TokEnum t) {
@@ -205,7 +178,6 @@ const char* tokenName(TokEnum t) {
         case TokEnum::NOTES:        return "NOTES";
         case TokEnum::CHAR:         return "CHAR";
         case TokEnum::WCHAR:        return "WCHAR";
-        case TokEnum::NUM_INT:      return "NUM_INT";
         case TokEnum::NUM_DECIMAL:  return "NUM_DECIMAL";
         case TokEnum::NUM_BINARY:   return "NUM_BINARY";
         case TokEnum::NUM_OCTAL:    return "NUM_OCTAL";
@@ -218,38 +190,3 @@ const char* tokenName(TokEnum t) {
     return "UNKNOWN";
 }
 
-void Token::setSpecialChars() {
-    specialChars['('] = 1;
-    specialChars[')'] = 1;
-    specialChars['['] = 1;
-    specialChars[']'] = 1;
-    specialChars['{'] = 1;
-    specialChars['}'] = 1;
-    specialChars['~'] = 1;
-    specialChars['@'] = 1;
-    specialChars['.'] = 1;
-    specialChars[','] = 1;
-    specialChars[';'] = 1;
-    specialChars['?'] = 1;
-    specialChars['<'] = 1;
-    specialChars['>'] = 1;
-    specialChars['='] = 1;
-    specialChars['+'] = 1;
-    specialChars['-'] = 1;
-    specialChars['*'] = 1;
-    specialChars['/'] = 1;
-    specialChars['%'] = 1;
-    specialChars['&'] = 1;
-    specialChars['|'] = 1;
-    specialChars['^'] = 1;
-    specialChars['!'] = 1;
-    specialChars[':'] = 1;
-    specialChars[' '] = 1;
-    specialChars['\t'] = 1;
-    specialChars['\f'] = 1;
-    specialChars['\r'] = 1;
-    specialChars['\n'] = 1;
-    specialChars['\''] = 1;
-    specialChars['\\'] = 1;
-    specialChars['"'] = 1;
-}

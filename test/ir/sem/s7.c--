@@ -1,0 +1,11 @@
+// EXPECT: c=3.75 i=3 back=3
+import @std.io;
+int main() {
+  double a = 1.5; double b = 2.5;
+  double c = a * b;
+  int i = (int)c;
+  float f = (float)a;
+  double back = (double)i;
+  println("c=" ~ c ~ " i=" ~ i ~ " back=" ~ back);
+  return 0;
+}

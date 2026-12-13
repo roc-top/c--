@@ -1,0 +1,20 @@
+import @std.text;
+
+int main() {
+    string roundtrip = decodeUTF8Ignore(encodeUTF8("hello"));
+    println("eq " ~ (roundtrip == "hello"));
+    println(roundtrip);
+
+    int x = 7;
+    string y = "z";
+    string mixed = "a" ~ x ~ "b" ~ y;
+    println(mixed);
+    println("mixed " ~ (mixed == "a7bz"));
+
+    string name = "bench";
+    int mbps = 42;
+    int ms = 3;
+    string line = name ~ ": " ~ mbps ~ " MB/s （" ~ ms ~ " ms）";
+    println(line);
+    return 0;
+}

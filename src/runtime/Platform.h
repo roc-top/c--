@@ -165,6 +165,25 @@ inline void unmapAnonymous(void* p, size_t) {
     if (p) ::VirtualFree(p, 0, MEM_RELEASE);
 }
 
+// 语言栈的预留/提交分离：一次性预留上限大小的地址空间，只提交真正用到的部分。
+// 提交/撤销提交都保持地址不变，栈因此不需要搬迁。
+inline void* reserveStackMemory(size_t bytes) {
+    return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+inline bool commitStackMemory(void* p, size_t bytes) {
+    if (!p || !bytes) return true;
+    return ::VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+}
+
+inline void decommitStackMemory(void* p, size_t bytes) {
+    if (p && bytes) ::VirtualFree(p, bytes, MEM_DECOMMIT);
+}
+
+inline void releaseStackMemory(void* p, size_t) {
+    if (p) ::VirtualFree(p, 0, MEM_RELEASE);
+}
+
 inline int mprotect(void* addr, size_t len, int prot) {
     DWORD fl = PAGE_NOACCESS;
     if (prot == PROT_NONE) fl = PAGE_NOACCESS;
@@ -408,6 +427,29 @@ inline void* mapAnonymous(size_t bytes) {
 }
 
 inline void unmapAnonymous(void* p, size_t bytes) {
+    if (p && bytes) ::munmap(p, bytes);
+}
+
+// 语言栈预留：整块映射成可读写但 MAP_NORESERVE，页面在首次触达时才真正分配，
+// 所以预留 2 MiB 的地址空间几乎不占物理内存，也不计入提交量（进程/容器不会因为
+// 并发任务多而 OOM）。扩缩栈只改哨兵边界，不搬内存。
+inline void* reserveStackMemory(size_t bytes) {
+#ifdef MAP_NORESERVE
+    const int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
+#else
+    const int flags = MAP_PRIVATE | MAP_ANON;
+#endif
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+
+// POSIX 上预留即可写，提交是隐式的。
+inline bool commitStackMemory(void*, size_t) { return true; }
+inline void decommitStackMemory(void* p, size_t bytes) {
+    // 页内容立即丢弃，下次触达重新清零；映射与地址保持不变。
+    if (p && bytes) ::madvise(p, bytes, MADV_DONTNEED);
+}
+inline void releaseStackMemory(void* p, size_t bytes) {
     if (p && bytes) ::munmap(p, bytes);
 }
 inline int setNonBlocking(int fd) {

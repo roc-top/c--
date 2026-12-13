@@ -1,497 +1,646 @@
 #ifndef parse__ExprNode_h
 #define parse__ExprNode_h
 
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <map>
 #include "../lexer/TokEnum.h"
+#include "../lexer/Token.h"
+#include "../lexer/Lexer.h"
 #include "Type.h"
-
-const int JsonIdent = 4;
+#include "Table.h"
 
 class Lexer;
 class Token;
 class Parser;
+class Pool;
 class BlockExprNode;
+class ObjectDeclaration;
+class FunctionDeclaration;
+class VarDeclarator;
+class ExprNode;
 
-// 基础表达式。
-class ExprNode {
-public:
-    virtual ~ExprNode() = default;
-    // 助手函数，将当前类格式化为字符串。
-    virtual std::string toString() const = 0;
-    // 递归输出 JSON 字符串，带缩进
-    virtual std::string toJsonString(int indent = 0) const = 0;
-    // 语义分析器，
-
-    // 语义分析时的助手函数
-    virtual Type inferType(Parser* p, BlockExprNode* b) const = 0;
-    virtual bool semanticAnalysis(Parser* p, BlockExprNode* b) const = 0;
-
-    // 语义标注：由 Helper::annotate() 在语义分析通过后写入，供后端直接读取。
-    // 表达式节点在 semType 保存其静态类型；语句节点保持 typed == false。
-    mutable Type semType;
-    mutable bool typed = false;
+// 每个语法节点的种类。查种类是一次整数比较，不再沿继承关系问「你是不是这种节点」。
+enum class NodeKind : unsigned char {
+    ImportExpr, LiteralExpr, VariableExpr, TypeTestExpr, BinaryExpr, UnaryExpr, CallExpr,
+    ArrayAccessExpr, ArrayAppendExpr, ArraySliceExpr, MemberAccessExpr, PostfixExpr,
+    TernaryExpr, ArrayLiteralExpr, ObjectLiteralExpr, NewExpr, TypeCastExpr, VarDeclarator,
+    BlockStatement, EmptyStatement, FunctionDeclaration, ReturnStatement, ObjectDeclaration,
+    IfStatement, SwitchStatement, WhileStatement, DoWhileStatement, ForStatement, RangeForStatement,
+    JumpStatement, ThrowStatement, DeferStatement, TryStatement, GoStatement, AwaitExpr,
+    AwaitGroupStatement, AtomicStatement,
 };
 
-// 导入语句
-class ImportExpr : public ExprNode {
-public:
-    bool inProject = true;    // 引入的是项目内文件
-    bool importAll = true;    // 引入全部符号表
-    std::vector<Token*> path; // 路径
-    std::string asName;       // 别名
-    std::map<std::string, std::string> symbolTable; // 引入符号表，asName => name;
-
-    ImportExpr(bool inProject)
-            : inProject(inProject){}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ImportExpr();
+// 一组表达式指针。个数是多少就有多少格，不另外持有内存。
+struct ExprSpan {
+    ExprNode** p = nullptr;
+    uint32_t n = 0;
+    ExprSpan() = default;
+    ExprSpan(ExprNode** ptr, uint32_t count) : p(ptr), n(count) {}
+    // 不要从 std::vector 隐式构造：指针不持有生命周期，传临时 vector 会悬垂。
+    uint32_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    ExprNode* operator[](uint32_t i) const { return p[i]; }
+    ExprNode** begin() const { return p; }
+    // p 为空时不能做指针加法（nullptr + n 是未定义行为），空范围直接返回 nullptr。
+    ExprNode** end() const { return p ? p + n : nullptr; }
 };
 
-// 字面量表达式（整数、浮点数、字符串等）
+// 语句头。8 字节里放种类、标记、源文件编号和字节偏移。
+// 运算符和关键字的拼写长度由种类决定；标识符的长度记在具体节点上。
+// 表达式再加一个类型指针，变成 16 字节。语句不带类型，所以 break 就是这 8 字节。
+class Node {
+public:
+    const NodeKind tag;
+    // 第 0 位：表达式的类型已经算过。
+    // 变量再用第 1–3 位记绑定，第 4 位记布尔字面量的值。
+    // 成员访问用第 1–3 位记成员种类。
+    mutable uint8_t flags = 0;
+    uint8_t file = 0;
+    uint8_t tok = 0;
+    uint32_t at = 0;
+
+    explicit Node(NodeKind k) : tag(k) {}
+    // 把记号收成文件编号和偏移。文本仍在源码缓冲区里，节点不再留指针。
+    void take(const Token* t);
+    Loc loc() const;
+    Text spell() const { return loc().spell(); }
+    TokEnum tokenType() const { return unpackTok(tok); }
+
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
+};
+static_assert(sizeof(Node) == 8, "语句头是 8 字节");
+
+// 语义求值的递归上限。解析阶段的 NestingScope 只覆盖递归下降的入口，
+// 但右结合/后缀链在解析时用循环拼装：AST 可以深几万层而解析不递归，
+// 随后的类型推导按树递归就会打穿原生栈。类型推导统一走
+// ExprNode::keepType，守卫就安在那里。
+// 定义放在这里而不是 Sem.h：keepType 是头文件内联的，而 Sem.h 反过来
+// 依赖本文件，不能形成循环包含。
+namespace sem {
+// 语义期 AST 递归上限。与 Parser 里解析期的 kMaxNestingDepth 是两道独立的
+// 闸（见 Parser.cpp 的说明）：这道防 AST 递归，那道防递归下降。
+constexpr int kMaxEvalDepth = 2000;
+
+// 进入求值 +1，离开 -1；超限抛诊断（定义在 SemCheck.cpp）。
+struct EvalScope {
+    Parser* p;
+    explicit EvalScope(Parser* parser);
+    ~EvalScope();
+    EvalScope(const EvalScope&) = delete;
+    EvalScope& operator=(const EvalScope&) = delete;
+};
+} // 结束命名空间 sem
+
+// 表达式在语句头后面加一个类型指针。
+class ExprNode : public Node {
+public:
+    mutable const Type* semPtr = nullptr;
+    explicit ExprNode(NodeKind k) : Node(k) {}
+
+    const Type& semType() const {
+        static const Type empty;
+        return semPtr ? *semPtr : empty;
+    }
+    void remember(const Type& t) const {
+        semPtr = internType(t);
+        flags = static_cast<uint8_t>(flags | 1);
+    }
+    // 第一次算出类型并记下。同一节点再查直接用上次的结果。
+    //
+    // 递归深度守卫放在这里，而不是某一个具体节点上：会打穿原生栈的不止
+    // 二元运算。成员访问链 a.b.c...、下标链 a[i][j]...、调用链 f()()...
+    // 都是解析阶段用 while 循环拼出来的，AST 可以深几万层，而类型推导是
+    // 按树递归的 —— 任何一条链都能让编译器栈溢出。
+    Type keepType(Parser* p, BlockExprNode* b) const {
+        if (flags & 1) return semType();
+        sem::EvalScope evalScope(p);
+        remember(inferType(p, b));
+        return semType();
+    }
+};
+static_assert(sizeof(ExprNode) == 16, "表达式头是 16 字节");
+
+template<class T>
+T* as(Node* n) {
+    return n && n->tag == T::Tag ? static_cast<T*>(n) : nullptr;
+}
+template<class T>
+const T* as(const Node* n) {
+    return n && n->tag == T::Tag ? static_cast<const T*>(n) : nullptr;
+}
+
+// 块里的语句指针。一两句时直接排在内存池里；长块改用可释放的数组，结束时再收成正好的长度。
+// cap 的最高位标记 data 是 new[] 分配的堆数组，其余位是容量。
+constexpr uint32_t kStmtHeap = 0x80000000u;
+constexpr uint32_t kStmtCapMask = 0x7fffffffu;
+
+struct StmtList {
+    Node** data = nullptr;
+    uint32_t n = 0;
+    uint32_t cap = 0;
+
+    StmtList() = default;
+    StmtList(const StmtList&) = delete;
+    StmtList& operator=(const StmtList&) = delete;
+    ~StmtList();
+
+    bool empty() const { return n == 0; }
+    uint32_t size() const { return n; }
+    Node* operator[](uint32_t i) const { return data[i]; }
+    Node** begin() const { return data; }
+    Node** end() const { return data + n; }
+
+    void push(Node* s, Pool& pool);
+    void seal(Pool& pool);
+};
+
+// 节点里的名字/类型长度是 uint16。词法器保证标识符不超过 kMaxIdentLength，
+// 所以这里的截断分支只为防御外部构造的记号，正常源码走不到。
+inline uint16_t capLen(uint32_t n) {
+    return n > kMaxIdentLength ? static_cast<uint16_t>(kMaxIdentLength) : static_cast<uint16_t>(n);
+}
+
+// 导入语句。路径和别名很少，仍用原来的容器。
+class ImportExpr : public Node {
+public:
+    static constexpr NodeKind Tag = NodeKind::ImportExpr;
+    bool inProject = true;
+    bool importAll = true;
+    std::vector<Token*> path;
+    std::string asName;
+    std::map<std::string, std::string> symbolTable;
+
+    explicit ImportExpr(bool inProject) : Node(Tag), inProject(inProject) {}
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
+};
+
+// 字面量。数字指向源码；转义后的字符串指向词法器的稳定缓冲区，所以仍留这枚指针。
 class LiteralExpr : public ExprNode {
 public:
-    Token* token;
-    explicit LiteralExpr(Token* token) : token(token) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~LiteralExpr();
+    static constexpr NodeKind Tag = NodeKind::LiteralExpr;
+    const char* text = "";
+    uint32_t length = 0;
+    explicit LiteralExpr(Token* t)
+            : ExprNode(Tag), text(t && t->text ? t->text : ""), length(t ? t->length : 0) {
+        if (t) tok = packTok(t->tokenType);
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(LiteralExpr) == 32, "字面量节点是 32 字节");
 
-// 变量表达式（标识符）
+// 变量。头里是名字在源码中的位置，后面只有声明指针。
 class VariableExpr : public ExprNode {
 public:
-    // 名称解析结果。
-    //   Field: 方法内直接写字段名（隐式 this），decl 是字段声明
-    enum class Binding { Unresolved, Local, Param, Global, Field, This, BoolLiteral };
-    mutable Binding binding = Binding::Unresolved;
-    mutable VarDeclarator* decl = 0;     // Local / Global 的声明
-    mutable int paramIndex = -1;         // Param 在 paramOrder 中的位置
-    mutable bool boolValue = false;      // 对应 BoolLiteral 绑定
-    Token* token;
-    explicit VariableExpr(Token* token) : token(token) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
+    static constexpr NodeKind Tag = NodeKind::VariableExpr;
+    enum class Binding : uint8_t { Unresolved, Local, Param, Global, Field, This, BoolLiteral };
+    uint16_t span = 0;
+    mutable uint16_t paramIndex = 0xFFFF;
+    mutable VarDeclarator* decl = nullptr;
 
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~VariableExpr();
+    explicit VariableExpr(Token* t) : ExprNode(Tag) {
+        take(t);
+        span = t ? capLen(t->length) : 0;
+    }
+    Binding binding() const { return static_cast<Binding>((flags >> 1) & 7); }
+    void setBinding(Binding b) const {
+        flags = static_cast<uint8_t>((flags & ~static_cast<uint8_t>(7 << 1)) |
+                                     (static_cast<uint8_t>(b) << 1));
+    }
+    bool boolValue() const { return (flags & 16) != 0; }
+    void setBoolValue(bool v) const {
+        flags = static_cast<uint8_t>(v ? (flags | 16) : (flags & ~static_cast<uint8_t>(16)));
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(VariableExpr) == 32, "变量节点是 32 字节");
 
 class TypeTestExpr : public ExprNode {
 public:
-    ExprNode* value;
-    Token* target;
-    TypeTestExpr(ExprNode* v, Token* t) : value(v), target(t) {}
-    ~TypeTestExpr() { delete value; }
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-    Type inferType(Parser*, BlockExprNode*) const override;
-    bool semanticAnalysis(Parser*, BlockExprNode*) const override;
+    static constexpr NodeKind Tag = NodeKind::TypeTestExpr;
+    ExprNode* value = nullptr;
+    uint16_t typeLen = 0;
+    TypeTestExpr(ExprNode* v, Token* t) : ExprNode(Tag), value(v) {
+        take(t);
+        typeLen = t ? capLen(t->length) : 0;
+    }
+    Loc target() const { return loc(); }
+    Type inferType(Parser*, BlockExprNode*) const;
+    bool semanticAnalysis(Parser*, BlockExprNode*) const;
 };
+static_assert(sizeof(TypeTestExpr) == 32, "类型测试节点是 32 字节");
 
-// 二元运算表达式（如 a + b）
 class BinaryExpr : public ExprNode {
 public:
-    Token* opToken;
-    ExprNode* left;
-    ExprNode* right;
+    static constexpr NodeKind Tag = NodeKind::BinaryExpr;
+    ExprNode* left = nullptr;
+    ExprNode* right = nullptr;
     BinaryExpr(Token* op, ExprNode* l, ExprNode* r);
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~BinaryExpr();
+    TokEnum opKind() const { return tokenType(); }
+    Text opSpell() const { return spell(); }
+    Loc opLoc() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(BinaryExpr) == 32, "二元运算节点是 32 字节");
 
-// 一元运算表达式（如 -x, !flag）
 class UnaryExpr : public ExprNode {
 public:
-    Token* opToken;
-    ExprNode* operand;
-    UnaryExpr(Token* op, ExprNode* expr)
-            : opToken(op), operand(expr) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~UnaryExpr();
+    static constexpr NodeKind Tag = NodeKind::UnaryExpr;
+    ExprNode* operand = nullptr;
+    UnaryExpr(Token* op, ExprNode* expr) : ExprNode(Tag), operand(expr) { take(op); }
+    TokEnum opKind() const { return tokenType(); }
+    Text opSpell() const { return spell(); }
+    Loc opLoc() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(UnaryExpr) == 24, "一元运算节点是 24 字节");
 
-// 函数调用表达式（如 foo(1, 2)）
+// 调用。实参指针紧挨在节点后面，个数是多少就留多少格。
 class CallExpr : public ExprNode {
 public:
-    // 调用解析结果。
-    //   Function: 自由函数 f(a)
-    //   Method:   对象方法 o.m(a)，接收者是 callee 的 object
-    //   Ufcs:     o.f(a) 解析为自由函数 f(o, a)
-    //   Dup:      数组或字符串的 dup()
-    enum class Target { Unresolved, Function, Method, Ufcs, Dup };
+    static constexpr NodeKind Tag = NodeKind::CallExpr;
+    enum class Target : uint8_t { Unresolved, Function, Method, Ufcs, Dup, DynKeys, DynRemove };
+    mutable FunctionDeclaration* function = nullptr;
+    ExprNode* callee = nullptr;
+    uint32_t argc = 0;
     mutable Target target = Target::Unresolved;
-    mutable FunctionDeclaration* function = 0;
-    ExprNode* callee;
-    Token* parenToken;
-    std::vector<ExprNode*> arguments;
-    CallExpr(ExprNode* callee, Token* paren, std::vector<ExprNode*> args)
-            : callee(callee), parenToken(paren), arguments(std::move(args)) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
 
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~CallExpr();
+    CallExpr(ExprNode* callee, Token* paren, ExprNode* const* args, uint32_t n);
+    ExprSpan arguments() const {
+        return {reinterpret_cast<ExprNode**>(const_cast<CallExpr*>(this) + 1), argc};
+    }
+    Loc parenToken() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(CallExpr) == 40, "调用节点固定部分是 40 字节");
+static_assert(sizeof(CallExpr) % sizeof(void*) == 0, "调用实参要从对齐的位置排起");
 
-// 数组下标访问表达式（如 arr[5]）
 class ArrayAccessExpr : public ExprNode {
 public:
-    ExprNode* array;
-    ExprNode* index;
-    Token* bracket;   // '['，用于定位越界等运行时错误
+    static constexpr NodeKind Tag = NodeKind::ArrayAccessExpr;
+    ExprNode* array = nullptr;
+    ExprNode* index = nullptr;
     ArrayAccessExpr(ExprNode* arr, ExprNode* idx, Token* open = nullptr)
-            : array(arr), index(idx), bracket(open) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ArrayAccessExpr();
+            : ExprNode(Tag), array(arr), index(idx) { take(open); }
+    Loc bracket() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ArrayAccessExpr) == 32, "下标节点是 32 字节");
 
-// 数组追加位置 a[]：只能作为 `a[] = value` 的左侧。
 class ArrayAppendExpr : public ExprNode {
 public:
-    ExprNode* array;
-    Token* bracket;   // '['，用于定位报错
-    bool assignTarget = false;   // 由 `a[] = v` 的赋值节点置位；其他位置使用 a[] 都是错误
-    ArrayAppendExpr(ExprNode* arr, Token* open) : array(arr), bracket(open) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ArrayAppendExpr();
+    static constexpr NodeKind Tag = NodeKind::ArrayAppendExpr;
+    ExprNode* array = nullptr;
+    ArrayAppendExpr(ExprNode* arr, Token* open) : ExprNode(Tag), array(arr) { take(open); }
+    bool assignTarget() const { return (flags & 32) != 0; }
+    void setAssignTarget() const { flags = static_cast<uint8_t>(flags | 32); }
+    Loc bracket() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ArrayAppendExpr) == 24, "追加节点是 24 字节");
 
-// 数组切片 a[lo:hi]，lo/hi 均可省略。作右值得到新数组；作 `=` 左侧时替换一段元素。
 class ArraySliceExpr : public ExprNode {
 public:
-    ExprNode* array;
-    ExprNode* lo;     // 可空：从 0 开始
-    ExprNode* hi;     // 可空：到 length 结束
-    Token* bracket;
+    static constexpr NodeKind Tag = NodeKind::ArraySliceExpr;
+    ExprNode* array = nullptr;
+    ExprNode* lo = nullptr;
+    ExprNode* hi = nullptr;
     ArraySliceExpr(ExprNode* arr, ExprNode* l, ExprNode* h, Token* open)
-            : array(arr), lo(l), hi(h), bracket(open) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ArraySliceExpr();
+            : ExprNode(Tag), array(arr), lo(l), hi(h) { take(open); }
+    Loc bracket() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ArraySliceExpr) == 40, "切片节点是 40 字节");
 
-// 成员访问表达式（如 obj.member 或 ptr->member）
+// 成员访问。运算符在头里，成员名用后面的 8 字节。种类塞进标记位。
 class MemberAccessExpr : public ExprNode {
 public:
-    enum class Kind { Unresolved, Field, StaticField, ArrayLength, ArrayCapacity,
-                      StringLength, StringByteLength };
-    mutable Kind kind = Kind::Unresolved;
-    mutable VarDeclarator* field = 0;          // 对应 Field / StaticField（实例字段或静态字段）
-    mutable ObjectDeclaration* owner = 0;      // 声明该字段的类
-    ExprNode* object;
-    Token* opToken;  // . 或 ->
-    Token* memberName;
-    MemberAccessExpr(ExprNode* obj, Token* op, Token* member)
-            : object(obj), opToken(op), memberName(member) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
+    static constexpr NodeKind Tag = NodeKind::MemberAccessExpr;
+    enum class Kind : uint8_t { Unresolved, Field, StaticField, ArrayLength, ArrayCapacity,
+                                StringLength, StringByteLength, DynField };
+    ExprNode* object = nullptr;
+    mutable VarDeclarator* field = nullptr;
+    mutable ObjectDeclaration* owner = nullptr;
+    uint32_t nameAt = 0;
+    uint16_t nameLen = 0;
+    uint8_t nameFile = 0;
+    uint8_t nameTok = 0;
 
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~MemberAccessExpr();
+    MemberAccessExpr(ExprNode* obj, Token* op, Token* member);
+    Kind kind() const { return static_cast<Kind>((flags >> 1) & 7); }
+    void setKind(Kind k) const {
+        flags = static_cast<uint8_t>((flags & ~static_cast<uint8_t>(7 << 1)) |
+                                     (static_cast<uint8_t>(k) << 1));
+    }
+    TokEnum opKind() const { return tokenType(); }
+    Text opSpell() const { return spell(); }
+    Loc opLoc() const { return loc(); }
+    Loc memberName() const { return locFrom(nameFile, nameTok, nameAt, nameLen); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(MemberAccessExpr) == 48, "成员访问节点是 48 字节");
 
-// 后缀自增/自减表达式（如 a++、b--）
 class PostfixExpr : public ExprNode {
 public:
-    ExprNode* left;
-    Token* opToken; // ++ 或 --
-    PostfixExpr(ExprNode* expr, Token* op) : left(expr), opToken(op) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~PostfixExpr();
+    static constexpr NodeKind Tag = NodeKind::PostfixExpr;
+    ExprNode* left = nullptr;
+    PostfixExpr(ExprNode* expr, Token* op) : ExprNode(Tag), left(expr) { take(op); }
+    TokEnum opKind() const { return tokenType(); }
+    Text opSpell() const { return spell(); }
+    Loc opLoc() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(PostfixExpr) == 24, "后缀运算节点是 24 字节");
 
-// 三目条件表达式（如 a ? b : c）
 class TernaryExpr : public ExprNode {
 public:
-    ExprNode* condition;
-    ExprNode* thenExpr;
-    ExprNode* elseExpr;
+    static constexpr NodeKind Tag = NodeKind::TernaryExpr;
+    ExprNode* condition = nullptr;
+    ExprNode* thenExpr = nullptr;
+    ExprNode* elseExpr = nullptr;
     TernaryExpr(ExprNode* cond, ExprNode* tExpr, ExprNode* eExpr)
-            : condition(cond), thenExpr(tExpr), elseExpr(eExpr) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~TernaryExpr();
+            : ExprNode(Tag), condition(cond), thenExpr(tExpr), elseExpr(eExpr) {}
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(TernaryExpr) == 40, "三元表达式是 40 字节");
 
-// 数组字面量表达式（如 {1, 2, 3}）
 class ArrayLiteralExpr : public ExprNode {
 public:
-    std::vector<ExprNode*> elements;  // 数组元素列表
-
-    explicit ArrayLiteralExpr(const std::vector<ExprNode*>& elems)
-            : elements(elems) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ArrayLiteralExpr();
+    static constexpr NodeKind Tag = NodeKind::ArrayLiteralExpr;
+    uint32_t n = 0;
+    ArrayLiteralExpr(ExprNode* const* elems, uint32_t count);
+    ExprSpan elements() const {
+        return {reinterpret_cast<ExprNode**>(const_cast<ArrayLiteralExpr*>(this) + 1), n};
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ArrayLiteralExpr) == 24, "数组字面量固定部分是 24 字节");
+static_assert(sizeof(ArrayLiteralExpr) % sizeof(void*) == 0, "数组元素要从对齐的位置排起");
 
-// new 对象表达式
+// 动态对象字面量字段：键位置 + 值表达式。排在 ObjectLiteralExpr 后面。
+struct ObjectLitField {
+    uint32_t keyAt = 0;
+    uint16_t keyLen = 0;
+    uint8_t keyFile = 0;
+    uint8_t keyTok = 0;
+    ExprNode* value = nullptr;
+    Loc keyLoc() const { return locFrom(keyFile, keyTok, keyAt, keyLen); }
+};
+static_assert(sizeof(ObjectLitField) == 16, "对象字面量字段是 16 字节");
+
+// {name: "x", age: 20}。类型为 var，内容为动态对象引用。
+class ObjectLiteralExpr : public ExprNode {
+public:
+    static constexpr NodeKind Tag = NodeKind::ObjectLiteralExpr;
+    uint32_t n = 0;
+    ObjectLiteralExpr(const ObjectLitField* fields, uint32_t count);
+    ObjectLitField* fields() const {
+        return reinterpret_cast<ObjectLitField*>(const_cast<ObjectLiteralExpr*>(this) + 1);
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
+};
+static_assert(sizeof(ObjectLiteralExpr) == 24, "对象字面量固定部分是 24 字节");
+static_assert(sizeof(ObjectLiteralExpr) % sizeof(void*) == 0, "对象字段要从对齐的位置排起");
+
 class NewExpr : public ExprNode {
 public:
-    mutable ObjectDeclaration* cls = 0;
-    mutable FunctionDeclaration* ctor = 0;    // 没有声明构造函数时为空
-    Token* constructorName;
-    std::vector<ExprNode*> arguments;
+    static constexpr NodeKind Tag = NodeKind::NewExpr;
+    mutable ObjectDeclaration* cls = nullptr;
+    mutable FunctionDeclaration* ctor = nullptr;
+    uint16_t nameLen = 0;
+    uint16_t padN = 0;
+    uint32_t argc = 0;
 
-    NewExpr(Token* name, const std::vector<ExprNode*> args)
-            : constructorName(name), arguments(args) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~NewExpr();
+    NewExpr(Token* name, ExprNode* const* args, uint32_t n);
+    Loc constructorName() const { return loc(); }
+    ExprSpan arguments() const {
+        return {reinterpret_cast<ExprNode**>(const_cast<NewExpr*>(this) + 1), argc};
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(NewExpr) == 40, "new 表达式固定部分是 40 字节");
+static_assert(sizeof(NewExpr) % sizeof(void*) == 0, "new 的实参要从对齐的位置排起");
 
-// 类型转换表达式 (Type)expr
 class TypeCastExpr : public ExprNode {
 public:
-    Token* typeToken;
-    ExprNode* expr;
-    TypeCastExpr(Token* type, ExprNode* e) : typeToken(type), expr(e) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~TypeCastExpr();
+    static constexpr NodeKind Tag = NodeKind::TypeCastExpr;
+    ExprNode* expr = nullptr;
+    uint16_t typeLen = 0;
+    TypeCastExpr(Token* type, ExprNode* e) : ExprNode(Tag), expr(e) {
+        take(type);
+        typeLen = type ? capLen(type->length) : 0;
+    }
+    Loc typeToken() const { return loc(); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(TypeCastExpr) == 32, "类型转换节点是 32 字节");
 
-
-// 表达式语句（如 a = 1; 3 +2;）等
-class ExpressionStatement : public ExprNode {
-public:
-    ExprNode* expr;
-    explicit ExpressionStatement(ExprNode* expr) : expr(expr) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ExpressionStatement();
-};
-
-
-// 类成员的访问级别；缺省为 private。
 enum class Access { Public, Protected, Private };
 
-// 变量声明中的单个声明符（如 a[10] 或 matrix[3][4]）。
-// dimensions 的每个元素对应一维：数字字面量是声明的初始容量，空指针表示省略(默认 32)。
+// 变量声明。名字在头里，类型用紧跟着的 8 字节。没有维度时不另分配。
 class VarDeclarator : public ExprNode {
 public:
+    static constexpr NodeKind Tag = NodeKind::VarDeclarator;
     enum class Storage { Unresolved, Local, Global, Field, StaticField };
-    Access access = Access::Private;        // 类成员的访问级别
+    uint16_t nameLen = 0;
+    uint16_t typeLen = 0;
+    uint32_t typeAt = 0;
+    uint8_t typeFile = 0;
+    uint8_t typeTok = 0;
+    uint8_t isPublic = 0;
+    uint8_t isStatic = 0;
+    uint8_t isConst = 0;
+    uint16_t dimCount = 0;
+    Access access = Access::Private;
     mutable Storage storage = Storage::Unresolved;
-    mutable ObjectDeclaration* owner = 0;   // Field / StaticField 所属的类
-    Token* name;                // 变量名
-    Token* type;                // 变量类型
-    std::vector<ExprNode*> dimensions; // 数组维度
-    ExprNode* initExpr = 0;     // 初始化表达式
-    bool isPublic = false;      // 顶层全局变量是否 public
-    bool isStatic = false;      // 类静态字段
-    bool isConst = false;       // const 变量：必须有初始值，之后不能再被赋值
-    std::string module;         // 所属模块；入口文件为空
+    mutable ObjectDeclaration* owner = nullptr;
+    ExprNode** dimPtr = nullptr;
+    ExprNode* initExpr = nullptr;
+    const std::string* moduleName = nullptr;
 
-    // 修改构造函数
-    VarDeclarator(Token* type, Token* name,
-                  const std::vector<ExprNode*>& dims = {},
-                  ExprNode* init = 0)
-            : type(type), name(name), dimensions(dims), initExpr(init) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~VarDeclarator();
+    VarDeclarator(Token* type, Token* name, ExprNode** dims, uint16_t nDims, ExprNode* init);
+    Loc name() const { return loc(); }
+    Loc type() const { return locFrom(typeFile, typeTok, typeAt, typeLen); }
+    ExprSpan dims() const { return {dimPtr, dimCount}; }
+    const std::string& module() const {
+        static const std::string empty;
+        return moduleName ? *moduleName : empty;
+    }
+    void setModule(const std::string& s) { moduleName = s.empty() ? nullptr : internName(s); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(VarDeclarator) == 72, "变量声明是 72 字节");
 
-class BlockExprNode : public ExprNode {
+// 块。父块和变量表留着，语句指针按条数排，不再用会扩成两倍的数组。
+class BlockExprNode : public Node {
 public:
-    BlockExprNode* parent = 0; // 父级模块
-    std::map<std::string, VarDeclarator*> varTable; // 变量表
-    std::vector<ExprNode*> body;
+    explicit BlockExprNode(NodeKind k) : Node(k) {}
+    BlockExprNode* parent = nullptr;
+    Table<VarDeclarator> varTable;
+    StmtList body;
 
-    virtual std::string toString() const = 0;
-    // 语义分析时的助手函数
-    virtual Type inferType(Parser* p, BlockExprNode* b) const = 0;
-    virtual bool semanticAnalysis(Parser* p, BlockExprNode* b) const = 0;
-
-    int pushVariable(Token* name, VarDeclarator* v, Lexer* l);
+    int pushVariable(Loc name, VarDeclarator* v, Lexer* l, Pool& pool);
+    void seal(Pool& pool) { body.seal(pool); }
 };
+static_assert(sizeof(BlockExprNode) == 40, "块头是 40 字节");
 
-// 块语句（如 { a = 1; b = 2; }）
 class BlockStatement : public BlockExprNode {
 public:
-    BlockStatement(BlockExprNode* p) {
-        this->parent = p;
-    }
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~BlockStatement();
+    static constexpr NodeKind Tag = NodeKind::BlockStatement;
+    explicit BlockStatement(BlockExprNode* p) : BlockExprNode(Tag) { parent = p; }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(BlockStatement) == 40, "块语句是 40 字节");
 
-// 空语句（单独的 ;）
-class EmptyStatement : public ExprNode {
+class EmptyStatement : public Node {
 public:
-    std::string toString() const override {
-        return ";";
-    }
-    std::string toJsonString(int indent = 0) const override {
-        return std::string(indent, ' ') + ";";
-    }
+    static constexpr NodeKind Tag = NodeKind::EmptyStatement;
+    EmptyStatement() : Node(Tag) {}
+    Type inferType(Parser*, BlockExprNode*) const { return Type::none(); }
+    bool semanticAnalysis(Parser*, BlockExprNode*) const { return true; }
+};
+static_assert(sizeof(EmptyStatement) == 8, "空语句是 8 字节");
 
-    Type inferType(Parser* p, BlockExprNode* b) const override {
-        return Type::none();
-    }
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override {
-        return true;
-    }
+// 一个形参。名字是驻留后的指针，类型是源码里的位置，没有参数时函数上不留这块。
+struct Param {
+    const std::string* name = nullptr;
+    uint32_t at = 0;
+    uint16_t len = 0;
+    uint16_t dims = 0;
+    uint8_t file = 0;
+    uint8_t tok = 0;
+    Loc typeLoc() const { return locFrom(file, tok, at, len); }
+    Text typeSpell() const { return typeLoc().spell(); }
 };
 
-// 函数声明语句
 class FunctionDeclaration : public BlockExprNode {
 public:
-    Token* returnType;            // 返回类型
-    Token* name;                  // 函数名
-    bool isStatic = false;
-    mutable ObjectDeclaration* owner = 0;   // 方法所属的类，自由函数为空
-    bool isBuiltin = false;                 // 编译器内建函数(无函数体)
-    const char* intrinsic = nullptr;        // 内部函数：对应的运行时符号，只允许标准库调用
-    bool cancellable = false;               // 内部函数在等待期间可能被取消
-    bool isPublic = false;                  // 顶层声明是否 public(决定能否被 import)
-    Access access = Access::Private;        // 类成员方法的访问级别
-    std::string module;                     // 所属模块；入口文件为空，决定符号名前缀
-    std::map<std::string, Token*> params; // 参数列表
-    std::vector<std::pair<std::string, Token*>> paramOrder;
-    std::vector<int> paramDims;             // 与 paramOrder 对应的数组维数
-    int returnDims = 0;                     // 返回类型的数组维数
-    bool isConstructor = false;             // 与类同名、不写返回类型的构造函数
-    Token* baseInitType = nullptr;          // `: Base(args)` 里的直接基类；省略则为空
-    std::vector<ExprNode*> baseInitArgs;
+    static constexpr NodeKind Tag = NodeKind::FunctionDeclaration;
+    uint16_t nameLen = 0;
+    uint16_t retLen = 0;
+    uint32_t retAt = 0;
+    uint8_t retFile = 0;
+    uint8_t retTok = 0;
+    uint8_t baseFile = 0;
+    uint8_t baseTok = 0;
+    uint32_t baseAt = 0;
+    uint16_t baseLen = 0;
+    uint16_t returnDims = 0;
+    uint16_t nparams = 0;
+    uint16_t nbase = 0;
+    uint16_t paramCap = 0;   // params 数组的容量，成倍增长，避免逐个追加的平方拷贝
+    uint8_t isStatic = 0;
+    uint8_t isBuiltin = 0;
+    uint8_t cancellable = 0;
+    uint8_t isPublic = 0;
+    uint8_t isConstructor = 0;
+    Access access = Access::Private;
+    mutable ObjectDeclaration* owner = nullptr;
+    const char* intrinsic = nullptr;
+    const std::string* moduleName = nullptr;
+    Param* params = nullptr;
+    ExprNode** baseArgs = nullptr;
     mutable FunctionDeclaration* baseCtor = nullptr;
 
-    Type paramType(size_t index) const;     // 第 index 个参数的完整类型
-    Type resultType() const;                // 返回类型
-
-    FunctionDeclaration(BlockExprNode* p, Token* retType, Token* id, bool stat = false) {
-        parent = p; returnType = retType; name = id; isStatic = stat;
+    FunctionDeclaration(BlockExprNode* p, Token* retType, Token* id, bool stat = false);
+    Loc name() const { return loc(); }
+    Loc resultLoc() const { return locFrom(retFile, retTok, retAt, retLen); }
+    Loc baseInitType() const { return locFrom(baseFile, baseTok, baseAt, baseLen); }
+    bool hasBaseInit() const { return baseTok != 0 || baseFile != 0; }
+    ExprSpan baseInitArgs() const { return {baseArgs, nbase}; }
+    void setBase(Token* type);
+    void setBaseArgs(Pool& pool, const std::vector<ExprNode*>& args);
+    void addParam(Pool& pool, const std::string& paramName, const Token* type, int dims);
+    const std::string& module() const {
+        static const std::string empty;
+        return moduleName ? *moduleName : empty;
     }
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~FunctionDeclaration();
+    void setModule(const std::string& s) { moduleName = s.empty() ? nullptr : internName(s); }
+    Type paramType(size_t index) const;
+    Type resultType() const;
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(FunctionDeclaration) == 128, "函数声明是 128 字节");
 
-// Return语句节点
-class ReturnStatement : public ExprNode {
+class ReturnStatement : public Node {
 public:
-    ExprNode* value;    // 返回值表达式（可为空）
-
-    ReturnStatement(ExprNode* val = 0)
-            : value(val) {}
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ReturnStatement();
+    static constexpr NodeKind Tag = NodeKind::ReturnStatement;
+    ExprNode* value = nullptr;
+    explicit ReturnStatement(Token* kw, ExprNode* val = nullptr) : Node(Tag), value(val) { take(kw); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ReturnStatement) == 16, "return 是 16 字节");
 
-// 类声明语句
 class ObjectDeclaration : public BlockExprNode {
 public:
-    Token* name;                 // 类名称
-    Token* extends;              // 继承类
-    bool isPublic = false;       // 是否 public(决定能否被 import)
-    bool isStd = false;          // 是否声明在标准库模块中
-    bool isBuiltinClass = false; // 是否编译器预置异常类
-    std::string module;          // 所属模块名
-    std::vector<FunctionDeclaration*> ctors;   // 全部构造方法(可重载)，按声明顺序
-    mutable FunctionDeclaration* implicitBaseCtor = nullptr; // 本类没有构造函数时，要调用的基类无参构造
+    static constexpr NodeKind Tag = NodeKind::ObjectDeclaration;
+    uint16_t nameLen = 0;
+    uint16_t extLen = 0;
+    uint32_t extAt = 0;
+    uint8_t extFile = 0;
+    uint8_t extTok = 0;
+    uint8_t isPublic = 0;
+    uint8_t isStd = 0;
+    uint8_t isBuiltinClass = 0;
+    const std::string* moduleName = nullptr;
+    std::vector<FunctionDeclaration*> ctors;
+    mutable FunctionDeclaration* implicitBaseCtor = nullptr;
+    // 语义分析解析出的基类声明。跨模块时按类名在入口解析器的类名表里可能
+    // 找不到同名类，代码生成直接用这个指针，不再按名字猜。
+    mutable ObjectDeclaration* baseClass = nullptr;
 
-    ObjectDeclaration(Token* id, Token* extends)
-            : name(id), extends(extends) { parent = 0; }
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ObjectDeclaration();
+    ObjectDeclaration(Token* id, Token* extends);
+    Loc name() const { return loc(); }
+    Loc extends() const { return locFrom(extFile, extTok, extAt, extLen); }
+    const std::string& module() const {
+        static const std::string empty;
+        return moduleName ? *moduleName : empty;
+    }
+    void setModule(const std::string& s) { moduleName = s.empty() ? nullptr : internName(s); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
 
-// 添加IF语句
-class IfStatement : public ExprNode {
+class IfStatement : public Node {
 public:
-    ExprNode* condition;
-    BlockStatement* thenBranch;
-    BlockStatement* elseBranch;
-
-    IfStatement(ExprNode* cond, BlockStatement* then, BlockStatement* els = 0)
-            : condition(cond), thenBranch(then), elseBranch(els) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~IfStatement();
+    static constexpr NodeKind Tag = NodeKind::IfStatement;
+    ExprNode* condition = nullptr;
+    BlockStatement* thenBranch = nullptr;
+    BlockStatement* elseBranch = nullptr;
+    IfStatement(Token* kw, ExprNode* cond, BlockStatement* then, BlockStatement* els = nullptr)
+            : Node(Tag), condition(cond), thenBranch(then), elseBranch(els) { take(kw); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(IfStatement) == 32, "if 是 32 字节");
 
 struct SwitchMatch {
     Token* token = nullptr;
     ExprNode* low = nullptr;
     ExprNode* high = nullptr;
     std::string unicode;
-    // Semantic-normalized disjoint numeric intervals (raw 64-bit endpoint bits).
     mutable std::vector<std::pair<uint64_t, uint64_t>> ranges;
     mutable std::string stringValue;
 };
@@ -501,215 +650,182 @@ struct SwitchCase {
     std::vector<SwitchMatch> matches;
     BlockStatement* body = nullptr;
 };
-class SwitchStatement : public ExprNode {
+class SwitchStatement : public Node {
 public:
-    Token* token;
-    ExprNode* value;
+    static constexpr NodeKind Tag = NodeKind::SwitchStatement;
+    ExprNode* value = nullptr;
     std::vector<SwitchCase> cases;
     mutable bool exhaustive = false;
-    SwitchStatement(Token* t, ExprNode* v) : token(t), value(v) {}
-    ~SwitchStatement();
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-    Type inferType(Parser*, BlockExprNode*) const override;
-    bool semanticAnalysis(Parser*, BlockExprNode*) const override;
+    SwitchStatement(Token* t, ExprNode* v) : Node(Tag), value(v) { take(t); }
+    Type inferType(Parser*, BlockExprNode*) const;
+    bool semanticAnalysis(Parser*, BlockExprNode*) const;
 };
 
-// while语句
-class WhileStatement : public ExprNode {
+class WhileStatement : public Node {
 public:
-    ExprNode* condition;
-    BlockStatement* body;
-
-    WhileStatement(ExprNode* cond, BlockStatement* b)
-            : condition(cond), body(b) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~WhileStatement();
+    static constexpr NodeKind Tag = NodeKind::WhileStatement;
+    ExprNode* condition = nullptr;
+    BlockStatement* body = nullptr;
+    WhileStatement(Token* kw, ExprNode* cond, BlockStatement* b)
+            : Node(Tag), condition(cond), body(b) { take(kw); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(WhileStatement) == 24, "while 是 24 字节");
 
-// do ... while 语句。
-class DoWhileStatement : public ExprNode {
+class DoWhileStatement : public Node {
 public:
-    ExprNode* condition;
-    BlockStatement* body;
-
-    DoWhileStatement(BlockStatement* b, ExprNode* cond)
-            : condition(cond), body(b) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~DoWhileStatement();
+    static constexpr NodeKind Tag = NodeKind::DoWhileStatement;
+    ExprNode* condition = nullptr;
+    BlockStatement* body = nullptr;
+    DoWhileStatement(Token* kw, BlockStatement* b, ExprNode* cond)
+            : Node(Tag), condition(cond), body(b) { take(kw); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(DoWhileStatement) == 24, "do while 是 24 字节");
 
-// for 语句。四种形式：
-//   三段式  for (init; cond; update) {}   条件式  for (cond) {}
-//   无条件  for {}                        范围    for (Type v : array) {}
-class ForStatement : public ExprNode {
+// 三段式、条件式、无条件 for。初始化和更新排在节点后面。范围 for 是另一个节点。
+class ForStatement : public Node {
 public:
-    BlockStatement* scope;               // 循环作用域，保存 init 声明的变量
-    std::vector<ExprNode*> init;         // VarDeclarator 或表达式
-    ExprNode* condition = 0;
-    std::vector<ExprNode*> update;
-    BlockStatement* body = 0;
-
-    bool isRange = false;
-    Token* rangeType = 0;
-    Token* rangeName = 0;
-    ExprNode* rangeExpr = 0;
-    VarDeclarator* rangeVar = 0;
-
-    explicit ForStatement(BlockStatement* s) : scope(s) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ForStatement();
+    static constexpr NodeKind Tag = NodeKind::ForStatement;
+    BlockStatement* scope = nullptr;
+    ExprNode* condition = nullptr;
+    BlockStatement* body = nullptr;
+    uint16_t ninit = 0;
+    uint16_t nupdate = 0;
+    ForStatement(BlockStatement* s, ExprNode* cond, uint16_t ni, uint16_t nu,
+                 ExprNode* const* init, ExprNode* const* update);
+    ExprSpan inits() const {
+        return {reinterpret_cast<ExprNode**>(const_cast<ForStatement*>(this) + 1), ninit};
+    }
+    ExprSpan updates() const {
+        return {reinterpret_cast<ExprNode**>(const_cast<ForStatement*>(this) + 1) + ninit, nupdate};
+    }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ForStatement) == 40, "for 固定部分是 40 字节");
+static_assert(sizeof(ForStatement) % sizeof(void*) == 0, "for 的子句要从对齐的位置排起");
 
-// break / continue 跳转语句
-class JumpStatement : public ExprNode {
+class RangeForStatement : public Node {
 public:
-    Token* token;     // BREAK 或 CONTINUE
-    explicit JumpStatement(Token* t) : token(t) {}
-    bool isBreak() const;
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
+    static constexpr NodeKind Tag = NodeKind::RangeForStatement;
+    BlockStatement* scope = nullptr;
+    BlockStatement* body = nullptr;
+    ExprNode* rangeExpr = nullptr;
+    // 非空时表示整数闭区间 for (int i : lo..hi)，rangeExpr 为 lo。
+    ExprNode* rangeHi = nullptr;
+    VarDeclarator* rangeVar = nullptr;
+    uint32_t typeAt = 0;
+    uint32_t nameAt = 0;
+    uint16_t typeLen = 0;
+    uint16_t nameLen = 0;
+    uint8_t typeFile = 0;
+    uint8_t typeTok = 0;
+    uint8_t nameFile = 0;
+    uint8_t nameTok = 0;
+    RangeForStatement(Token* kw, BlockStatement* s, Token* type, Token* var, ExprNode* expr, VarDeclarator* decl);
+    Loc rangeType() const { return locFrom(typeFile, typeTok, typeAt, typeLen); }
+    Loc rangeName() const { return locFrom(nameFile, nameTok, nameAt, nameLen); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
 
-// throw 表达式; 语句。value 为空表示 `throw;`，重新抛出当前 catch 捕获的异常。
-class ThrowStatement : public ExprNode {
+class JumpStatement : public Node {
 public:
-    Token* token;
-    ExprNode* value;
-    ThrowStatement(Token* t, ExprNode* v) : token(t), value(v) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~ThrowStatement();
+    static constexpr NodeKind Tag = NodeKind::JumpStatement;
+    explicit JumpStatement(Token* t) : Node(Tag) { take(t); }
+    bool isBreak() const { return tokenType() == TokEnum::BREAK; }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(JumpStatement) == 8, "break 和 continue 是 8 字节");
 
-// defer 语句：在所属块退出时执行。单条语句也包装成块。
-class DeferStatement : public ExprNode {
+class ThrowStatement : public Node {
 public:
-    Token* token;
-    BlockStatement* body;
-    DeferStatement(Token* t, BlockStatement* b) : token(t), body(b) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~DeferStatement();
+    static constexpr NodeKind Tag = NodeKind::ThrowStatement;
+    ExprNode* value = nullptr;
+    ThrowStatement(Token* t, ExprNode* v) : Node(Tag), value(v) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(ThrowStatement) == 16, "throw 是 16 字节");
+
+class DeferStatement : public Node {
+public:
+    static constexpr NodeKind Tag = NodeKind::DeferStatement;
+    BlockStatement* body = nullptr;
+    DeferStatement(Token* t, BlockStatement* b) : Node(Tag), body(b) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
+};
+static_assert(sizeof(DeferStatement) == 16, "defer 是 16 字节");
 
 struct CatchClause {
-    Token* type = 0;               // 捕获的异常类
-    Token* name = 0;               // 绑定变量名
-    BlockStatement* scope = 0;     // 保存绑定变量的作用域
-    BlockStatement* body = 0;      // 处理块(父级是 scope)
-    VarDeclarator* var = 0;
+    Token* type = nullptr;
+    Token* name = nullptr;
+    BlockStatement* scope = nullptr;
+    BlockStatement* body = nullptr;
+    VarDeclarator* var = nullptr;
 };
 
-class TryStatement : public ExprNode {
+class TryStatement : public Node {
 public:
-    Token* token;
-    BlockStatement* body = 0;
+    static constexpr NodeKind Tag = NodeKind::TryStatement;
+    BlockStatement* body = nullptr;
     std::vector<CatchClause> catches;
-    explicit TryStatement(Token* t) : token(t) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~TryStatement();
+    explicit TryStatement(Token* t) : Node(Tag) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
 
-// go 调用; —— 启动协程，不等待结果。
-class GoStatement : public ExprNode {
+class GoStatement : public Node {
 public:
-    Token* token;
-    ExprNode* call;   // 调用表达式 CallExpr
-    GoStatement(Token* t, ExprNode* c) : token(t), call(c) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~GoStatement();
+    static constexpr NodeKind Tag = NodeKind::GoStatement;
+    ExprNode* call = nullptr;
+    GoStatement(Token* t, ExprNode* c) : Node(Tag), call(c) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(GoStatement) == 16, "go 是 16 字节");
 
-// await 调用 —— 在新协程中执行调用并等待结果，类型是被调用函数的返回类型。
+// await 是表达式，结果类型要留下来。
 class AwaitExpr : public ExprNode {
 public:
-    Token* token;
-    ExprNode* call;   // 调用表达式 CallExpr
-    AwaitExpr(Token* t, ExprNode* c) : token(t), call(c) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~AwaitExpr();
+    static constexpr NodeKind Tag = NodeKind::AwaitExpr;
+    ExprNode* call = nullptr;
+    AwaitExpr(Token* t, ExprNode* c) : ExprNode(Tag), call(c) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+static_assert(sizeof(AwaitExpr) == 24, "await 表达式是 24 字节");
 
 struct AwaitEntry {
-    Token* targetToken = 0;         // 可选：接收结果的简单变量标识符
-    VariableExpr* target = 0;       // 接收变量的 AST 节点(供绑定与类型检查)
-    Token* goToken = 0;
-    ExprNode* call = 0;             // 调用表达式 CallExpr
+    Token* targetToken = nullptr;
+    VariableExpr* target = nullptr;
+    Token* goToken = nullptr;
+    ExprNode* call = nullptr;
 };
 
-// await [ ( canceller ) ] { entry* } —— 结构化并发调用清单语句。
-class AwaitGroupStatement : public ExprNode {
+class AwaitGroupStatement : public Node {
 public:
-    Token* token;
-    ExprNode* canceller = 0;
+    static constexpr NodeKind Tag = NodeKind::AwaitGroupStatement;
+    ExprNode* canceller = nullptr;
     std::vector<AwaitEntry> entries;
-    explicit AwaitGroupStatement(Token* t) : token(t) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~AwaitGroupStatement();
+    explicit AwaitGroupStatement(Token* t) : Node(Tag) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
 
-// atomic ( target1, target2, ... ) { ... } —— 多目标原子区域语句。
-class AtomicStatement : public ExprNode {
+class AtomicStatement : public Node {
 public:
-    Token* token;
+    static constexpr NodeKind Tag = NodeKind::AtomicStatement;
     std::vector<ExprNode*> targets;
-    BlockStatement* body = 0;
-    explicit AtomicStatement(Token* t) : token(t) {}
-
-    std::string toString() const override;
-    std::string toJsonString(int indent = 0) const override;
-
-    Type inferType(Parser* p, BlockExprNode* b) const override;
-    bool semanticAnalysis(Parser* p, BlockExprNode* b) const override;
-    ~AtomicStatement();
+    BlockStatement* body = nullptr;
+    explicit AtomicStatement(Token* t) : Node(Tag) { take(t); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
 
-#endif // 结束条件编译：parse__ExprNode_h。
+#endif

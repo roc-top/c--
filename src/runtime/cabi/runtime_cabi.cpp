@@ -43,29 +43,32 @@
 #endif
 #include <sys/stat.h>
 #include <sys/types.h>
+#if !defined(_WIN32)
+#include <signal.h>
+#endif
 
 using runtime::AtomicDomain;
 using runtime::Heap;
 using runtime::Scheduler;
 using runtime::StackMap;
 
+// 任务初始 ensure：优先用编译器写入的静态调用树预算（cm_entry_stack_budget）。
+// 弱符号缺省为 0 时不预留，靠各帧 cm_function_enter 扩栈（与 Go 式余量策略一致）。
+extern "C" const volatile uint64_t cm_entry_stack_budget;
+static size_t languageEntryBudget() {
+    return static_cast<size_t>(cm_entry_stack_budget);
+}
+
 namespace {
 
-// x64 上，生成代码会在调用点先检查原生桥的空间够不够，
-// 所以这里进入 C ABI 时不必再预留（预算为 0）。
-// ARM 后端还没完成验证，暂时保留原来的 8KB 进入预算。
-#if defined(__x86_64__)
-constexpr size_t kLanguageEntryBudget = 0;
-#else
-constexpr size_t kLanguageEntryBudget = 8 * 1024;
-#endif
-
 #ifdef CMINUS_RUNTIME_TESTING
+// 测试挂钩：旧异步抢占探测位；生产路径不再置位。
 std::atomic<bool> g_asyncPreempted{false};
 #endif
 
 Heap* g_heap = nullptr;
 Scheduler* g_sched = nullptr;
+std::mutex g_runtimeGcMutex;
 
 const CmClassInfo* g_clsRuntimeError = nullptr;
 const CmClassInfo* g_clsCancelledError = nullptr;
@@ -200,6 +203,21 @@ struct SingleError {
         set(other.exception, other.origin, other.trace);
         created = other.created;
     }
+    // 真正的移动：连同已有的 Root 一起搬走，不重新分配。
+    // copyFrom 每次都 ensureRoot，会为一个短暂转移付一次 new；defer 与
+    // catch 都在热路径上，不能这样。
+    void moveFrom(SingleError& other) {
+        exception = other.exception;
+        origin = other.origin;
+        created = other.created;
+        trace = std::move(other.trace);
+        root = std::move(other.root);
+        other.exception = nullptr;
+        other.origin = nullptr;
+        other.created = nullptr;
+        other.trace.clear();
+        other.root.reset();
+    }
     std::unique_ptr<SingleError> clone() const {
         std::unique_ptr<SingleError> out(new SingleError());
         out->copyFrom(*this);
@@ -226,9 +244,9 @@ struct PendingState {
         secondary.clear();
     }
     void moveFrom(PendingState& other) {
-        primary.copyFrom(other.primary);
+        primary.moveFrom(other.primary);
         secondary = std::move(other.secondary);
-        other.clearAll();
+        other.secondary.clear();
     }
     void addSecondaryFrom(const PendingState& other) {
         if (other.hasRealError()) secondary.push_back(other.primary.clone());
@@ -334,6 +352,12 @@ struct TaskCtx {
     std::vector<std::shared_ptr<GroupCtx>> activeGroups;
     std::shared_ptr<TaskCtx> singleAwaited;
     std::vector<std::unique_ptr<DeferFrame>> deferStack;
+    // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
+    // 稳态不能碰堆。
+    std::vector<std::unique_ptr<DeferFrame>> deferFree;
+    // catch 接管期间的异常对象的根。catch 体里可能分配并触发 GC，
+    // 而语言栈帧尚未参与扫描，所以由运行时持根。
+    SingleError held;
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
@@ -802,7 +826,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     self->atEntry = true;
                     if (!Scheduler::currentTaskCancelledNow()) {
                         // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
-                        return Scheduler::callGenerated([self] { self->fn(self->arg); }, kLanguageEntryBudget);
+                        return Scheduler::callGenerated([self] { self->fn(self->arg); }, languageEntryBudget());
                     } else {
                         self->pendingState.primary.set(g_cancelSentinel);
                         Scheduler::markLanguageDone();
@@ -1402,6 +1426,90 @@ void arraySliceAssign(void* dst, int64_t lo, int64_t hi, void* srcArr, uint64_t 
     onSystem([&] { rs.release(); });
 }
 
+void fillRuntimeStats(CmRuntimeStats& out) {
+    out = CmRuntimeStats{};
+    if (g_heap) {
+        Heap::MemStats heap = g_heap->memStats();
+        out.liveObjects = heap.liveObjects;
+        out.liveBytes = heap.liveBytes;
+        out.targetBytes = heap.targetBytes;
+        out.allocatedBytes = heap.allocatedBytes;
+        out.markedObjects = heap.markedObjects;
+        out.markedBytes = heap.markedBytes;
+        out.sweepBacklog = heap.sweepBacklog;
+        out.spanCount = heap.spanCount;
+        out.spanBytes = heap.spanBytes;
+        out.slotBytes = heap.slotBytes;
+        out.freeSlotBytes = heap.freeSlotBytes;
+        out.emptySpanBytes = heap.emptySpanBytes;
+        out.cacheFreeSlots = heap.cacheFreeSlots;
+        out.cacheFreeBytes = heap.cacheFreeBytes;
+        out.pageMapBytes = heap.pageMapBytes;
+        out.roots = heap.roots;
+        out.barrierWrites = heap.barrierWrites;
+        out.assistSteps = heap.assistSteps;
+        out.epoch = heap.epoch;
+        out.phase = static_cast<uint64_t>(heap.phase);
+        out.growthPercent = heap.growthPercent;
+    }
+    if (g_sched) {
+        Scheduler::MemoryPools pools = g_sched->memoryPools();
+        out.stackSpans = pools.stackSpans;
+        out.stackReservedBytes = pools.stackReservedBytes;
+        out.stackLiveBytes = pools.stackLiveBytes;
+        out.stackFreeBytes = pools.stackFreeBytes;
+        out.poolChunks = pools.poolChunks;
+        out.poolReservedBytes = pools.poolReservedBytes;
+        out.poolFreeBytes = pools.poolFreeBytes;
+        out.tasksLive = pools.tasksLive;
+    }
+}
+
+// 诊断：SIGUSR1 置位打印堆快照；SIGUSR2 请求一次 cm_gc_collect。
+std::atomic<bool> g_memTraceWanted{false};
+std::atomic<bool> g_gcCollectWanted{false};
+
+void dumpRuntimeMemTrace(const char* tag) {
+    CmRuntimeStats s{};
+    fillRuntimeStats(s);
+    auto mb = [](uint64_t b) { return double(b) / (1024.0 * 1024.0); };
+    std::fprintf(stderr,
+        "MEMTRACE %s liveObjs=%llu live=%.1fMB target=%.1fMB span=%.1fMB freeSlot=%.1fMB emptySpan=%.1fMB "
+        "cacheFree=%.1fMB stackRes=%.1fMB stackLive=%.1fMB stackFree=%.1fMB poolRes=%.1fMB tasks=%llu epoch=%llu phase=%llu\n",
+        tag ? tag : "?",
+        static_cast<unsigned long long>(s.liveObjects),
+        mb(s.liveBytes), mb(s.targetBytes), mb(s.spanBytes), mb(s.freeSlotBytes), mb(s.emptySpanBytes),
+        mb(s.cacheFreeBytes), mb(s.stackReservedBytes), mb(s.stackLiveBytes), mb(s.stackFreeBytes),
+        mb(s.poolReservedBytes),
+        static_cast<unsigned long long>(s.tasksLive),
+        static_cast<unsigned long long>(s.epoch),
+        static_cast<unsigned long long>(s.phase));
+}
+
+void maybeDumpMemTrace(const char* tag) {
+    if (!g_memTraceWanted.exchange(false, std::memory_order_acq_rel)) return;
+    dumpRuntimeMemTrace(tag);
+}
+
+void maybeRunRequestedCollect() {
+    if (!g_gcCollectWanted.exchange(false, std::memory_order_acq_rel)) return;
+    if (!g_heap) return;
+    onSystem([&] {
+        if (g_sched) g_sched->collect();
+        else g_heap->collect();
+    });
+    dumpRuntimeMemTrace("after-collect");
+}
+
+#if !defined(_WIN32)
+void onMemTraceSignal(int) {
+    g_memTraceWanted.store(true, std::memory_order_release);
+}
+void onGcCollectSignal(int) {
+    g_gcCollectWanted.store(true, std::memory_order_release);
+}
+#endif
+
 } // 结束匿名命名空间
 
 extern "C" {
@@ -1415,26 +1523,51 @@ int cm_rt_run(int (*entry)(void)) {
 }
 
 int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sites) {
+    return cm_rt_run_with_policy(entry, sites, 0);
+}
+
+int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, uint64_t asyncRequired) {
     int result = 0;
     try {
         size_t procs = std::thread::hardware_concurrency();
         const char* env = std::getenv("CMINUS_WORKERS");
-        if (env) {
-            long value = std::strtol(env, nullptr, 10);
-            if (value >= 1 && value <= 256) procs = static_cast<size_t>(value);
+        if (env && *env) {
+            char* end = nullptr;
+            const long value = std::strtol(env, &end, 10);
+            if (end && *end == '\0' && value >= 1 && value <= 256) {
+                procs = static_cast<size_t>(value);
+            } else {
+                std::fprintf(stderr,
+                             "warning: CMINUS_WORKERS=%s 无效（要求 1..256 的整数），使用默认并发度 %zu\n",
+                             env, procs);
+            }
         }
         runtime::platform::setStdioBinary();
         Heap heap;
-        g_heap = &heap;
+        {
+            std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
+            g_heap = &heap;
+        }
         attachRootPool(heap);
         bool cooperativePreemption = true;
 #ifdef CMINUS_RUNTIME_TESTING
         cooperativePreemption = std::getenv("CMINUS_TEST_ASYNC_ONLY") == nullptr;
         g_asyncPreempted.store(false, std::memory_order_relaxed);
 #endif
-        Scheduler scheduler(procs ? procs : 1, sites, cooperativePreemption);
-        g_sched = &scheduler;
-        scheduler.attach(heap);
+        Scheduler scheduler(procs ? procs : 1, cooperativePreemption);
+        // 异步信号抢占已移除；sites / asyncRequired 仅保留旧 ABI。
+        (void)sites;
+        (void)asyncRequired;
+        {
+            std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
+            g_sched = &scheduler;
+            scheduler.attach(heap);
+        }
+#if !defined(_WIN32)
+        // 临时诊断钩子：USR1=MEMTRACE，USR2=强制 GC
+        std::signal(SIGUSR1, onMemTraceSignal);
+        std::signal(SIGUSR2, onGcCollectSignal);
+#endif
         g_cancellers.clear();
         g_activeAtomicCount.store(0, std::memory_order_relaxed);
 
@@ -1447,7 +1580,7 @@ int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sit
             Scheduler::setCurrentTaskContext(mainCtx.get());
             if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
-                return Scheduler::callGenerated([entry, &result] { result = entry(); }, kLanguageEntryBudget);
+                return Scheduler::callGenerated([entry, &result] { result = entry(); }, languageEntryBudget());
             }
             if (testFault("main")) return Scheduler::Action{Scheduler::Action::Failed};
             // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
@@ -1456,10 +1589,8 @@ int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sit
             onSystem([&] {
                 uncaught = reportUncaught();
 #ifdef CMINUS_RUNTIME_TESTING
-                if (!cooperativePreemption && !g_asyncPreempted.load(std::memory_order_relaxed)) {
-                    std::fputs("async preemption test reached process exit without a signal landing\n", stderr);
-                    uncaught = true;
-                }
+                (void)cooperativePreemption;
+                (void)g_asyncPreempted;
 #endif
                 mainCtx->unhandled.clearAll();
                 std::fflush(stdout);
@@ -1483,10 +1614,13 @@ int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sit
             std::_Exit(1);
         }
         mainCtx.reset();
-        scheduler.stop();
-        g_sched = nullptr;
-        detachRootPool(heap);
-        g_heap = nullptr;
+        {
+            std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
+            scheduler.stop();
+            g_sched = nullptr;
+            detachRootPool(heap);
+            g_heap = nullptr;
+        }
         g_clsRuntimeError = nullptr;
         g_clsCancelledError = nullptr;
         g_clsTimeoutError = nullptr;
@@ -1521,41 +1655,140 @@ void cm_exit(int status) {
 // 栈
 // ---------------------------------------------------------------------------
 
-static const size_t kProbeSlack = 512;
+// ---------------------------------------------------------------------------
+// 语言栈入口跳板
+//
+// 生成代码在函数入口调用 cm_function_enter(frameBytes)。栈搬迁需要两个只有
+// 汇编才知道的量：调用处的语言栈 sp（返回地址就在那里）和生成帧的帧指针。
+// 因此真正的入口是下面这个裸函数：它把这两个量交给 C++ 实现。
+//
+// 跳板必须在调用实现之前把被调用者保存寄存器压栈（见 CM_ENTER_SAVE）。
+// 搬迁发生在实现内部：它的 C++ 帧分配在 sp 之下，随旧栈整块丢弃，
+// cm_stack_relocated_return 只恢复 rsp/rbp。生成代码跨调用依赖 rbx/r12-r15
+// 被子调用者保存（ABI），若不在跳板里保存，搬迁后它们就是运行时的残留值，
+// 调用者的循环变量、常量、栈槽地址全部错乱 —— 轻则算错，重则无限递归直到
+// 「stack overflow」。保存区紧贴返回地址下方并随 [sp, hi) 一起复制，搬迁路径
+// 用 add $N,%rsp; ret 把它跳过。
+// ---------------------------------------------------------------------------
 
-// 栈已超出可增长上限（已用部分 + 保护区 + 请求帧 > kStackMax）时，
-// 直接在系统栈上终止，而不在语言栈上抛出 C++ 异常。语言栈上的展开会
-// 穿过生成代码的帧，无法安全进行。
-static void failIfCannotGrow(uint64_t frameBytes) {
+// C++ 内联汇编里必须写目标平台的真实符号名。
+#if defined(__APPLE__)
+#define CM_ASM_SYM(name) "_" name
+#else
+#define CM_ASM_SYM(name) name
+#endif
+
+extern "C" void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp,
+                                        uintptr_t entry);
+extern "C" void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp,
+                                    uintptr_t entry);
+extern "C" void* cm_function_enter(uint64_t frameBytes);
+
+#if defined(__x86_64__) && defined(_WIN32)
+// SysV 入口的 rdi 转为 Win64 实现的 rcx，并为实现预留影子空间。
+#define CM_ENTER_SAVE "pushq %rbx\n\t" "pushq %r12\n\t" "pushq %r13\n\t" "pushq %r14\n\t" "pushq %r15\n\t"
+#define CM_ENTER_ARGS "movq %rdi, %rcx\n\tsubq $32, %rsp\n\t" "leaq 32(%rsp), %rdx\n\t" "movq %rbp, %r8\n\t" "movq 72(%rsp), %r9\n\t"
+#define CM_ENTER_FINISH "addq $32, %rsp\n\t"
+#define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
+#define CM_ENTER_CALL(target) "call " target "\n\t"
+#elif defined(__x86_64__)
+// SysV：rdi=frameBytes 已在位；保存区 40 字节紧贴返回地址下方。
+#define CM_ENTER_SAVE "pushq %rbx\n\t" "pushq %r12\n\t" "pushq %r13\n\t" "pushq %r14\n\t" "pushq %r15\n\t"
+#define CM_ENTER_ARGS "movq %rsp, %rsi\n\t" "movq %rbp, %rdx\n\t" "movq 40(%rsp), %rcx\n\t"
+#define CM_ENTER_FINISH ""
+#define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
+#define CM_ENTER_CALL(target) "call " target "\n\t"
+#elif defined(__aarch64__)
+// AAPCS64：x0=frameBytes 已在位；保存 x19-x28 与 x30（96 字节，保持 16 对齐）。
+#define CM_ENTER_SAVE \
+    "sub sp, sp, #96\n\t" \
+    "stp x19, x20, [sp, #0]\n\t" "stp x21, x22, [sp, #16]\n\t" \
+    "stp x23, x24, [sp, #32]\n\t" "stp x25, x26, [sp, #48]\n\t" \
+    "stp x27, x28, [sp, #64]\n\t" "str x30, [sp, #80]\n\t"
+#define CM_ENTER_ARGS "mov x1, sp\n\t" "mov x2, x29\n\t" "mov x3, x30\n\t"
+#define CM_ENTER_FINISH ""
+#define CM_ENTER_RESTORE \
+    "ldp x19, x20, [sp, #0]\n\t" "ldp x21, x22, [sp, #16]\n\t" \
+    "ldp x23, x24, [sp, #32]\n\t" "ldp x25, x26, [sp, #48]\n\t" \
+    "ldp x27, x28, [sp, #64]\n\t" "ldr x30, [sp, #80]\n\t" "add sp, sp, #96\n\t"
+#define CM_ENTER_CALL(target) "bl " target "\n\t"
+#endif
+#if defined(CM_ENTER_SAVE)
+#define CM_ENTER_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
+    CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
+#define CM_CHECK_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
+    CM_ENTER_CALL(CM_ASM_SYM("cm_stack_check_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
+#endif
+
+#if defined(CM_ENTER_SHIM_BODY)
+// arm64 GCC 与 Windows MinGW 都会丢掉/拒绝 naked：改为真正的汇编符号入口。
+#if (defined(__aarch64__) && !defined(__clang__)) || (defined(_WIN32) && defined(__GNUC__))
+#if defined(_WIN32)
+#define CM_ENTER_SYMBOL "cm_function_enter"
+#define CM_ENTER_HEADER ".globl " CM_ENTER_SYMBOL "\n"
+#define CM_CHECK_SYMBOL "cm_stack_check"
+#define CM_CHECK_HEADER ".globl " CM_CHECK_SYMBOL "\n"
+#elif defined(__APPLE__)
+#define CM_ENTER_SYMBOL "_cm_function_enter"
+#define CM_ENTER_HEADER ".globl " CM_ENTER_SYMBOL "\n"
+#define CM_CHECK_SYMBOL "_cm_stack_check"
+#define CM_CHECK_HEADER ".globl " CM_CHECK_SYMBOL "\n"
+#else
+#define CM_ENTER_SYMBOL "cm_function_enter"
+#define CM_ENTER_HEADER ".globl " CM_ENTER_SYMBOL "\n.type " CM_ENTER_SYMBOL ", %function\n"
+#define CM_CHECK_SYMBOL "cm_stack_check"
+#define CM_CHECK_HEADER ".globl " CM_CHECK_SYMBOL "\n.type " CM_CHECK_SYMBOL ", %function\n"
+#endif
+asm(".text\n.p2align 4\n" CM_ENTER_HEADER CM_ENTER_SYMBOL ":\n" CM_ENTER_SHIM_BODY);
+asm(".text\n.p2align 4\n" CM_CHECK_HEADER CM_CHECK_SYMBOL ":\n" CM_CHECK_SHIM_BODY);
+#else
+extern "C" __attribute__((naked, noinline, used)) void* cm_function_enter(uint64_t) {
+    __asm__ __volatile__(CM_ENTER_SHIM_BODY);
+}
+extern "C" __attribute__((naked, noinline, used)) void cm_stack_check(uint64_t) {
+    __asm__ __volatile__(CM_CHECK_SHIM_BODY);
+}
+#endif
+#endif
+
+// 生成代码入口的栈检查。sp/fp/entry 来自入口跳板；不足时扩窗，再不够就搬迁
+// （搬迁从这里长跳出去，不会返回）。
+static void ensureEntryRoom(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
     runtime::StackThread& thread = runtime::stackThread();
     if (!thread.stack || !thread.onLanguage) return;
-    uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    if (sp > thread.stack->hi) return;
-    uint64_t used = static_cast<uint64_t>(thread.stack->hi - sp);
-    if (frameBytes > runtime::kStackMax || used + runtime::kStackGuard + frameBytes > runtime::kStackMax) {
-        onSystem([&] { fatal("stack overflow"); });
-    }
+    const uintptr_t limit = thread.stack->lo + runtime::kStackGuard;
+    if (sp >= limit && frameBytes + runtime::kGrowReserve <= sp - limit) return;
+    if (!Scheduler::growAtEntry(static_cast<size_t>(frameBytes), sp, fp, entry))
+        onSystem([] { fatal("stack overflow"); });
 }
 
-void cm_stack_check(uint64_t frameBytes) {
-    {
-        runtime::StackThread& thread = runtime::stackThread();
-        if (thread.stack && thread.onLanguage) {
-            uintptr_t sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-            size_t size = static_cast<size_t>(thread.stack->hi - thread.stack->lo);
-            if (size >= runtime::kStackMax &&
-                (sp < thread.stack->guard + kProbeSlack || frameBytes + kProbeSlack > sp - thread.stack->guard)) {
-                onSystem([&] { fatal("stack overflow"); });
-            }
-        }
-    }
-    failIfCannotGrow(frameBytes);
-    if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes)))
-        onSystem([&] { fatal("stack check failed"); });
+void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
+    ensureEntryRoom(frameBytes, sp, fp, entry);
+}
+
+// 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
+void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
+    ensureEntryRoom(frameBytes, sp, fp, entry);
+    Scheduler::checkpointGateIfNeeded();
+    Scheduler::cooperateGcAtCall();
+    Scheduler::yieldIfSliceExpired();
+    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    PendingState& state = pending();
+    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
+    return cm_exc_pending();
+}
+
+void* cm_cancel_enter(void) {
+    Scheduler::checkpointGateIfNeeded();
+    Scheduler::cooperateGcAtCall();
+    Scheduler::yieldIfSliceExpired();
+    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    PendingState& state = pending();
+    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
+    return cm_exc_pending();
 }
 
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
-    failIfCannotGrow(frameBytes);
     if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes), StackMap{base, nbits, bits}))
         onSystem([&] { fatal("stack growth failed"); });
 }
@@ -1574,20 +1807,32 @@ void* cm_frame_push_values(uintptr_t base, uint32_t nbits, const uint8_t* bits, 
 }
 
 void cm_frame_pop(void* frame) {
+    Scheduler::noteCurrentFrames();
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
 }
 
-// 只有站在编译器认证过的指令边界上，才会跳进这个函数。
-// 因此这里不需要做栈增长，也不需要调用任何语言函数，直接挂起即可；
-// 恢复后原样回到被打断的那个分支继续执行。
-void cm_async_preempt(void) {
-#ifdef CMINUS_RUNTIME_TESTING
-    g_asyncPreempted.store(true, std::memory_order_relaxed);
-#endif
-    Scheduler::suspendQuiet(Scheduler::Action{Scheduler::Action::Preempted});
+// 链接兼容空桩：异步抢占已移除。
+void* cm_async_preempt(int /*deliverCancellation*/) { return nullptr; }
+extern "C" void cm_async_note_spill(uintptr_t, uintptr_t) {}
+extern "C" void cm_async_clear_spill(void) {}
+
+void* cm_poll_address(void) {
+    auto* task = static_cast<Scheduler::Task*>(runtime::stackThread().task);
+    return task ? static_cast<void*>(&task->pollEpoch) : static_cast<void*>(&cm_poll_epoch);
+}
+
+void cm_gc_point(const CmStatepointDesc* /*desc*/) {
+    // 阶段 1：desc 细项尚未由编译器发射；整帧位图发布与 shadeFrame 链等价。
+    Scheduler::publishCurrentStatepoint();
+}
+
+void cm_gc_stack_dirty(void) {
+    Scheduler::markStackRootsDirty();
 }
 
 void cm_safepoint(void) {
+    // 显式安全点：先发布当前根，再进入协作（取消 / 让出 / 收尾）。
+    Scheduler::publishCurrentStatepoint();
     if (!Scheduler::safepointQuiet()) {
         PendingState& state = pending();
         if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
@@ -1601,6 +1846,10 @@ void cm_safepoint(void) {
 void* cm_alloc(uint64_t size, const CmTypeDesc* desc) {
     if (!g_heap) fatal("allocation outside a running program");
     if (size > UINT32_MAX) cm_panic(CM_ERR_OVERFLOW, nullptr);
+    // safepoint.md：分配是 GC 点；调用前必须发布当前活跃根（阶段 1=整帧）。
+    Scheduler::publishCurrentStatepoint();
+    maybeRunRequestedCollect();
+    maybeDumpMemTrace("alloc");
     void* result = nullptr;
     onSystem([&] {
         if (desc && desc->nbits && static_cast<uint64_t>(desc->nbits) * sizeof(void*) > size)
@@ -1617,6 +1866,7 @@ void* cm_alloc_array(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) 
     }
     // 单个堆对象上限为 UINT32_MAX 字节（与 Heap::allocate 一致）。
     if (elemSize != 0 && count > UINT32_MAX / elemSize) cm_panic(CM_ERR_OVERFLOW, nullptr);
+    Scheduler::publishCurrentStatepoint();
     void* result = nullptr;
     onSystem([&] {
         uint64_t total = elemSize * count;
@@ -1649,6 +1899,11 @@ void cm_array_slice_assign(void* dst, int64_t lo, int64_t hi, void* src, uint64_
 
 void cm_store_ref(void** slot, void* value) {
     if (!g_heap) { *slot = value; return; }
+    // 堆门关闭：写屏障未武装，在语言栈走空闲 burst（旗帜留到 call/flush）。
+    if (!g_heap->writeBarrierArmed()) {
+        g_heap->storeBurst(*slot, value);
+        return;
+    }
     onSystem([&] { g_heap->store(*slot, value); });
 }
 
@@ -1662,8 +1917,55 @@ void cm_root_register(void** slot) {
 }
 
 void cm_gc_collect(void) {
+    std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
     if (!g_heap) return;
-    onSystem([&] { g_heap->collect(); });
+    // 请求推进一次协作回收；shutdown 必须等待本次请求退出后才清除全局对象。
+    onSystem([&] {
+        if (g_sched) g_sched->collect();
+        else g_heap->collect();
+    });
+}
+
+void cm_runtime_stats(CmRuntimeStats* out) {
+    if (!out) return;
+    fillRuntimeStats(*out);
+}
+
+int64_t cm_runtime_stat(int64_t which) {
+    CmRuntimeStats s{};
+    fillRuntimeStats(s);
+    switch (which) {
+        case CM_STAT_LIVE_OBJECTS: return static_cast<int64_t>(s.liveObjects);
+        case CM_STAT_LIVE_BYTES: return static_cast<int64_t>(s.liveBytes);
+        case CM_STAT_TARGET_BYTES: return static_cast<int64_t>(s.targetBytes);
+        case CM_STAT_ALLOCATED_BYTES: return static_cast<int64_t>(s.allocatedBytes);
+        case CM_STAT_MARKED_OBJECTS: return static_cast<int64_t>(s.markedObjects);
+        case CM_STAT_MARKED_BYTES: return static_cast<int64_t>(s.markedBytes);
+        case CM_STAT_SWEEP_BACKLOG: return static_cast<int64_t>(s.sweepBacklog);
+        case CM_STAT_SPAN_COUNT: return static_cast<int64_t>(s.spanCount);
+        case CM_STAT_SPAN_BYTES: return static_cast<int64_t>(s.spanBytes);
+        case CM_STAT_SLOT_BYTES: return static_cast<int64_t>(s.slotBytes);
+        case CM_STAT_FREE_SLOT_BYTES: return static_cast<int64_t>(s.freeSlotBytes);
+        case CM_STAT_EMPTY_SPAN_BYTES: return static_cast<int64_t>(s.emptySpanBytes);
+        case CM_STAT_CACHE_FREE_SLOTS: return static_cast<int64_t>(s.cacheFreeSlots);
+        case CM_STAT_CACHE_FREE_BYTES: return static_cast<int64_t>(s.cacheFreeBytes);
+        case CM_STAT_PAGE_MAP_BYTES: return static_cast<int64_t>(s.pageMapBytes);
+        case CM_STAT_ROOTS: return static_cast<int64_t>(s.roots);
+        case CM_STAT_BARRIER_WRITES: return static_cast<int64_t>(s.barrierWrites);
+        case CM_STAT_ASSIST_STEPS: return static_cast<int64_t>(s.assistSteps);
+        case CM_STAT_EPOCH: return static_cast<int64_t>(s.epoch);
+        case CM_STAT_PHASE: return static_cast<int64_t>(s.phase);
+        case CM_STAT_GROWTH_PERCENT: return static_cast<int64_t>(s.growthPercent);
+        case CM_STAT_STACK_SPANS: return static_cast<int64_t>(s.stackSpans);
+        case CM_STAT_STACK_RESERVED_BYTES: return static_cast<int64_t>(s.stackReservedBytes);
+        case CM_STAT_STACK_LIVE_BYTES: return static_cast<int64_t>(s.stackLiveBytes);
+        case CM_STAT_STACK_FREE_BYTES: return static_cast<int64_t>(s.stackFreeBytes);
+        case CM_STAT_POOL_CHUNKS: return static_cast<int64_t>(s.poolChunks);
+        case CM_STAT_POOL_RESERVED_BYTES: return static_cast<int64_t>(s.poolReservedBytes);
+        case CM_STAT_POOL_FREE_BYTES: return static_cast<int64_t>(s.poolFreeBytes);
+        case CM_STAT_TASKS_LIVE: return static_cast<int64_t>(s.tasksLive);
+        default: return -1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,6 +2027,28 @@ void cm_exc_caught(void) {
     onSystem([&] { pending().secondary.clear(); });
 }
 
+// catch 接管：把待处理槽里的主异常连同它的 Root 一起移到任务的 held 槽，
+// 返回同一个指针。移动不分配。此后 cm_exc_pending() 为空——异常已被接管，
+// 不应该再触发展开；catch 体内的分配由 held 槽持根，不依赖栈位图。
+void* cm_exc_hold(void) {
+    void* held = nullptr;
+    onSystem([&] {
+        TaskCtx* task = currentTask();
+        if (!task) return;
+        task->held.moveFrom(task->pendingState.primary);
+        held = task->held.exception;
+    });
+    return held;
+}
+
+// 释放 held 槽。catch 正常结束、或被 break/continue/return 跳过时都要调用。
+void cm_exc_release(void) {
+    onSystem([&] {
+        TaskCtx* task = currentTask();
+        if (task) task->held.clear();
+    });
+}
+
 int cm_catch_match(void* exception, const CmClassInfo* type) {
     if (!exception || exception == g_cancelSentinel) return 0;
     const auto* actual = *static_cast<const CmClassInfo* const*>(exception);
@@ -1734,22 +2058,40 @@ int cm_catch_match(void* exception, const CmClassInfo* type) {
     return 0;
 }
 
+// defer 可以出现在循环体里，每轮都执行 enter/leave，所以这两条路径必须
+// 「稳态零分配」：
+//   - DeferFrame 从任务的空闲链取，用完还回去。每个 defer 嵌套深度只在
+//     第一次执行时分配一次，之后不再碰堆。
+//   - 取消屏蔽组惰性创建：defer 体不 go 子任务就根本不建组。组只用于
+//     收集 defer 期间启动的子任务（见 cm_go），没有子任务时毫无意义。
 void cm_defer_enter(void) {
     Scheduler::pushCancelShield();
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        std::unique_ptr<DeferFrame> frame(new DeferFrame());
+        std::unique_ptr<DeferFrame> frame;
+        if (!task->deferFree.empty()) {
+            frame = std::move(task->deferFree.back());
+            task->deferFree.pop_back();
+        } else {
+            frame.reset(new DeferFrame());
+        }
         frame->saved.moveFrom(task->pendingState);
+        task->deferStack.push_back(std::move(frame));
+    });
+}
+
+// defer 期间启动的子任务归入该 defer 的保护组。组长在第一次需要时才建。
+static std::shared_ptr<GroupCtx> deferShieldGroupLocked(TaskCtx* task) {
+    if (task->deferStack.empty()) return nullptr;
+    DeferFrame* frame = task->deferStack.back().get();
+    if (!frame->shieldGroup) {
         frame->shieldGroup = std::make_shared<GroupCtx>();
         frame->shieldGroup->owner = task;
         frame->shieldGroup->shielded = true;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
-            task->activeGroups.push_back(frame->shieldGroup);
-        }
-        task->deferStack.push_back(std::move(frame));
-    });
+        task->activeGroups.push_back(frame->shieldGroup);
+    }
+    return frame->shieldGroup;
 }
 
 void cm_defer_leave(void) {
@@ -1788,6 +2130,11 @@ void cm_defer_leave(void) {
         // 若进入 defer 前只是取消通知(或正常退出)，清理期的真实异常升格为主异常。
         task->pendingState.moveFrom(frame->saved);
         task->pendingState.mergeIncoming(cleanupErr);
+
+        // 还回空闲链，供下一轮（循环体里的 defer）复用。
+        frame->saved.clearAll();
+        frame->shieldGroup.reset();
+        if (task->deferFree.size() < 32) task->deferFree.push_back(std::move(frame));
     });
     Scheduler::popCancelShield();
 }
@@ -1824,10 +2171,12 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
         std::shared_ptr<GroupCtx> targetGroup;
         if (parent) {
             // 若当前处于 defer 清理保护区，go 出的子任务归入该 defer 的保护组；否则归入本任务的隐式组。
-            if (!parent->deferStack.empty() && parent->deferStack.back()->shieldGroup)
-                targetGroup = parent->deferStack.back()->shieldGroup;
-            else
+            if (!parent->deferStack.empty()) {
+                std::lock_guard<std::mutex> lock(g_groupMutex);
+                targetGroup = deferShieldGroupLocked(parent);
+            } else {
                 targetGroup = parent->implicitGroup;
+            }
         }
         std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
         *holder = spawnTaskInternal(fn, arg, targetGroup, false, createdAt);
@@ -2500,6 +2849,218 @@ void cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrc
     });
 }
 
+namespace {
+
+// 动态对象：插入序向量 + 线性查找。字段值为完整 CmVar（引用类需 GC 扫描）。
+struct DynEntry {
+    uint8_t* key = nullptr;
+    int64_t keyLen = 0;
+    CmVar value{};
+};
+struct DynObject {
+    DynEntry* entries = nullptr;
+    int64_t length = 0;
+    int64_t capacity = 0;
+};
+
+bool dynKeyEq(const DynEntry& e, const uint8_t* key, int64_t keyLen) {
+    return e.key && e.keyLen == keyLen &&
+           (keyLen == 0 || std::memcmp(e.key, key, static_cast<size_t>(keyLen)) == 0);
+}
+
+Heap::Scanner dynObjectScanner() {
+    return [](void* obj, const std::function<void(void*)>& visit) {
+        auto* d = static_cast<DynObject*>(obj);
+        if (!d || !d->entries) return;
+        visit(d->entries);
+        for (int64_t i = 0; i < d->length; ++i) {
+            DynEntry& e = d->entries[i];
+            if (e.key) visit(e.key);
+            runtime::value::Value v{e.value.tag, e.value.payload};
+            if (v.hasReference() && v.reference()) visit(v.reference());
+        }
+    };
+}
+
+int64_t dynFind(DynObject* d, const uint8_t* key, int64_t keyLen) {
+    for (int64_t i = 0; i < d->length; ++i)
+        if (dynKeyEq(d->entries[i], key, keyLen)) return i;
+    return -1;
+}
+
+void dynEnsure(DynObject* d, int64_t need) {
+    if (d->capacity >= need) return;
+    int64_t cap = d->capacity ? d->capacity * 2 : 4;
+    while (cap < need) cap *= 2;
+    auto* fresh = static_cast<DynEntry*>(
+        g_heap->allocate(static_cast<size_t>(cap) * sizeof(DynEntry), {}));
+    if (d->entries && d->length)
+        std::memcpy(fresh, d->entries, static_cast<size_t>(d->length) * sizeof(DynEntry));
+    d->entries = fresh;
+    d->capacity = cap;
+}
+
+double varAsNumber(const runtime::value::Value& v, bool& ok) {
+    ok = true;
+    using K = runtime::value::Kind;
+    switch (v.kind()) {
+        case K::Bool: case K::Char: case K::Wchar:
+        case K::I8: case K::U8: case K::I16: case K::U16:
+        case K::I32: case K::U32: case K::I64: case K::U64:
+            return static_cast<double>(static_cast<int64_t>(v.payload));
+        case K::F32: {
+            uint32_t bits = static_cast<uint32_t>(v.payload);
+            float f;
+            std::memcpy(&f, &bits, sizeof(f));
+            return static_cast<double>(f);
+        }
+        case K::F64: {
+            double d;
+            std::memcpy(&d, &v.payload, sizeof(d));
+            return d;
+        }
+        default:
+            ok = false;
+            return 0;
+    }
+}
+
+} // namespace
+
+void* cm_dyn_new(void) {
+    void* out = nullptr;
+    onSystem([&] {
+        out = g_heap->allocate(sizeof(DynObject), dynObjectScanner());
+    });
+    return out;
+}
+
+void cm_dyn_set(void* obj, const uint8_t* key, int64_t keyLen, uint64_t tag, uint64_t payload) {
+    onSystem([&] {
+        auto* d = static_cast<DynObject*>(obj);
+        if (!d || !key || keyLen < 0) return;
+        int64_t at = dynFind(d, key, keyLen);
+        if (at >= 0) {
+            d->entries[at].value = CmVar{tag, payload};
+            return;
+        }
+        dynEnsure(d, d->length + 1);
+        DynEntry& e = d->entries[d->length++];
+        e.key = static_cast<uint8_t*>(g_heap->allocate(static_cast<size_t>(keyLen ? keyLen : 1), {}));
+        if (keyLen) std::memcpy(e.key, key, static_cast<size_t>(keyLen));
+        e.keyLen = keyLen;
+        e.value = CmVar{tag, payload};
+    });
+}
+
+void cm_dyn_get(CmVar* out, void* obj, const uint8_t* key, int64_t keyLen, const CmSrcLoc* loc) {
+    onSystem([&] {
+        auto* d = static_cast<DynObject*>(obj);
+        if (!d || !out) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+        int64_t at = dynFind(d, key, keyLen);
+        if (at < 0) { cm_panic(CM_ERR_VAR_TYPE, loc); return; } // 缺失字段
+        *out = d->entries[at].value;
+    });
+}
+
+void cm_dyn_remove(void* obj, const uint8_t* key, int64_t keyLen) {
+    onSystem([&] {
+        auto* d = static_cast<DynObject*>(obj);
+        if (!d) return;
+        int64_t at = dynFind(d, key, keyLen);
+        if (at < 0) return;
+        for (int64_t i = at + 1; i < d->length; ++i) d->entries[i - 1] = d->entries[i];
+        --d->length;
+    });
+}
+
+void* cm_dyn_keys(void* obj) {
+    void* result = nullptr;
+    onSystem([&] {
+        auto* d = static_cast<DynObject*>(obj);
+        static const uint8_t strBits[] = {1};
+        static const CmTypeDesc strElem{1, 0, strBits}; // CmStr：word0 是指针
+        static const uint8_t arrBits[] = {1};
+        static const CmTypeDesc arrDesc{3, 0, arrBits};
+        const int64_t n = d ? d->length : 0;
+        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
+        void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmStr)),
+                                      arrayScanner(sizeof(CmStr), static_cast<uint64_t>(n ? n : 1), &strElem));
+        auto* a = static_cast<ArrayObject*>(hdr);
+        a->data = data;
+        a->length = n;
+        a->capacity = n;
+        auto* slots = static_cast<CmStr*>(data);
+        for (int64_t i = 0; i < n; ++i) {
+            cm_str_dup(&slots[i], d->entries[i].key, d->entries[i].keyLen);
+        }
+        result = hdr;
+    });
+    return result;
+}
+
+void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint64_t rpay,
+                  int32_t op, const CmSrcLoc* loc) {
+    onSystem([&] {
+        if (!out) return;
+        runtime::value::Value L{ltag, lpay}, R{rtag, rpay};
+        bool lok = false, rok = false;
+        double ld = varAsNumber(L, lok), rd = varAsNumber(R, rok);
+        if (!lok || !rok) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
+        auto boxBool = [&](bool v) {
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), v ? 1ull : 0ull};
+        };
+        auto boxI64 = [&](int64_t v) {
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_I64), static_cast<uint64_t>(v)};
+        };
+        auto boxF64 = [&](double v) {
+            uint64_t bits;
+            std::memcpy(&bits, &v, sizeof(bits));
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_F64), bits};
+        };
+        const bool useFloat = L.kind() == runtime::value::Kind::F32 ||
+                              L.kind() == runtime::value::Kind::F64 ||
+                              R.kind() == runtime::value::Kind::F32 ||
+                              R.kind() == runtime::value::Kind::F64;
+        switch (op) {
+            case 10: boxBool(ld < rd); return;
+            case 11: boxBool(ld <= rd); return;
+            case 12: boxBool(ld > rd); return;
+            case 13: boxBool(ld >= rd); return;
+            case 14: boxBool(ld == rd); return;
+            case 15: boxBool(ld != rd); return;
+            default: break;
+        }
+        if (useFloat) {
+            double r = 0;
+            switch (op) {
+                case 0: r = ld + rd; break;
+                case 1: r = ld - rd; break;
+                case 2: r = ld * rd; break;
+                case 3: r = rd == 0.0 ? 0.0 : ld / rd; break;
+                default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
+            }
+            boxF64(r);
+            return;
+        }
+        int64_t li = static_cast<int64_t>(ld), ri = static_cast<int64_t>(rd), r = 0;
+        switch (op) {
+            case 0: r = li + ri; break;
+            case 1: r = li - ri; break;
+            case 2: r = li * ri; break;
+            case 3: r = ri == 0 ? 0 : li / ri; break;
+            case 4: r = ri == 0 ? 0 : li % ri; break;
+            case 5: r = li & ri; break;
+            case 6: r = li | ri; break;
+            case 7: r = li ^ ri; break;
+            case 8: r = li << (ri & 63); break;
+            case 9: r = li >> (ri & 63); break;
+            default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
+        }
+        boxI64(r);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 输出与字符串
 // ---------------------------------------------------------------------------
@@ -2781,12 +3342,21 @@ int64_t cm_text_check(void* array) {
 }
 
 int64_t cm_bytes_index_of(void* array, int64_t begin, int64_t byte) {
+    // 调用方可能只把数组引用放在寄存器里；并发 Mark 时必须有精确根，
+    // 否则 data 缓冲会被误回收，memchr 读到复用后的堆内容（常见为 'x' 填充）。
+    RootSet rs;
+    if (g_heap) onSystem([&] { rs.add(array); });
     int64_t n;
-    const uint8_t* p = byteArrayView(array, &n);
+    const uint8_t* p = byteArrayView(g_heap ? rs.get(0) : array, &n);
     if (begin < 0) begin = 0;
-    if (!p || begin >= n) return -1;
-    const void* hit = std::memchr(p + begin, static_cast<int>(byte & 0xFF), static_cast<size_t>(n - begin));
-    return hit ? static_cast<const uint8_t*>(hit) - p : -1;
+    int64_t result = -1;
+    if (p && begin < n) {
+        const void* hit =
+            std::memchr(p + begin, static_cast<int>(byte & 0xFF), static_cast<size_t>(n - begin));
+        result = hit ? static_cast<const uint8_t*>(hit) - p : -1;
+    }
+    if (g_heap) onSystem([&] { rs.release(); });
+    return result;
 }
 
 // ignore 非零：跳过非法字节(逐字节)；否则假定已通过 cm_text_check，原样复制。
@@ -2889,6 +3459,15 @@ void* cm_cast_check(void* obj, const CmClassInfo* target, const CmSrcLoc* loc) {
     }
     cm_panic(CM_ERR_BAD_CAST, loc);
     return nullptr;
+}
+
+int64_t cm_is_instance(void* obj, const CmClassInfo* target) {
+    if (!obj || !target) return 0;
+    const CmClassInfo* actual = *static_cast<const CmClassInfo* const*>(obj);
+    for (const CmClassInfo* c = actual; c; c = c->base) {
+        if (c == target) return 1;
+    }
+    return 0;
 }
 
 } // 结束 extern "C" 链接块
@@ -4398,7 +4977,9 @@ int64_t cm_net_tcp_listen(const uint8_t* host, int64_t hostLength, int64_t port)
 
 int64_t cm_net_tcp_accept(int64_t listener) {
     Lease lease = findNet(listener);
-    if (!lease || lease->kind != NetSocket::Listener) return failNet(false, "套接字已关闭或不是监听套接字");
+    if (!lease || lease->kind != NetSocket::Listener) {
+        return failNet(false, "套接字已关闭或不是监听套接字");
+    }
     DirHold hold(*lease, lease->readLock);
     if (!hold.acquire()) return -1;
     int64_t fd = runNet(*lease, false, POLLIN, "接受连接", [&](bool& wouldBlock) -> int64_t {
@@ -4511,8 +5092,9 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
     DirHold hold(*lease, lease->writeLock);
     if (!hold.acquire()) return -1;
 
-    // 快速路径：在单次协调系统栈调用中直接从数组缓冲尝试非阻塞 send；
-    // 只有遇到 EAGAIN 或短写时才为剩余字节分配堆快照，常见写操作零堆分配。
+    // 直接从数组缓冲尝试非阻塞 send。只有 EAGAIN 或短写才为剩余字节做堆快照。
+    // 没有 atomic 临界区时不拿分片锁：这块数组没有被 atomic 持有，发送不必串行。
+    // 有人进入 atomic 后仍在分片锁里发送，进入方排空这把锁就能等到这次发送结束。
     int64_t fastSent = 0;
     int fastErr = 0;
     bool fastTimedOut = false;
@@ -4520,7 +5102,7 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
     SysBox<std::string> remData;
     int64_t totalLen = 0;
     int64_t deadline = lease->writeDeadline.load(std::memory_order_acquire);
-    bool coordinated = runCoordinated(reinterpret_cast<uintptr_t>(bytes), [&] {
+    auto attemptSend = [&] {
         if (lease->closed.load(std::memory_order_acquire)) { fastClosed = true; return; }
         auto* a = static_cast<ArrayObject*>(bytes);
         if (!a || a->length <= 0 || !a->data) { totalLen = 0; return; }
@@ -4546,8 +5128,16 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
             fastErr = errno;
             return;
         }
-    });
-    if (!coordinated) return -1;
+    };
+    bool usedFast = false;
+    if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
+        onSystem([&] {
+            if (g_activeAtomicCount.load(std::memory_order_acquire) != 0) return;
+            usedFast = true;
+            attemptSend();
+        });
+    }
+    if (!usedFast && !runCoordinated(reinterpret_cast<uintptr_t>(bytes), attemptSend)) return -1;
     if (fastClosed) return failNet(false, "套接字已关闭");
     if (fastTimedOut) return failNet(true, "写入", "超时");
     if (fastErr != 0) return failNet(false, "写入", "失败", fastErr);

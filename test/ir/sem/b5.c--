@@ -1,0 +1,3 @@
+// EXPECT: a_empty=true b=x
+import @std.io;
+int main() { string a = "" ~ ""; string b = "x" ~ ""; println("a_empty=" ~ (a == "") ~ " b=" ~ b); return 0; }

@@ -1,0 +1,4 @@
+// EXPECT: 1230
+import @std.io;
+int f(int n) { switch (n) { case -5 { return 1; } case 0 { return 2; } case 100..102 { return 3; } default { return 0; } } }
+int main() { println(f(-5) ~ f(0) ~ f(101) ~ f(7)); return 0; }

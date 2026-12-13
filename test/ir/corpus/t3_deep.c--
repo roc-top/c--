@@ -1,0 +1,4 @@
+class A { public int a; public A(int x) { a = x; } }
+class B : A { public int b; public B(int x, int y) : A(x) { b = y; } }
+class C : B { public int c; public C(int x, int y, int z) : B(x, y) { c = z; } }
+int main() { C o = new C(1,2,3); return o.a + o.b + o.c; }

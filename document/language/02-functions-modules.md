@@ -1,0 +1,135 @@
+# 函数与模块
+
+## 函数
+
+写出返回类型、名字、参数列表和函数体。`void` 表示没有返回值。
+
+```cpp
+int add(int a, int b) {
+    return a + b;
+}
+
+void greet(string name) {
+    println("你好，" ~ name);
+}
+
+int main() {
+    greet("C--");
+    return add(2, 3) == 5 ? 0 : 1;
+}
+```
+
+### 重载
+
+同名函数只要参数个数或类型不同即可重载。返回类型不同、参数相同则不行。
+
+```cpp
+int max(int a, int b) {
+    return a > b ? a : b;
+}
+
+double max(double a, double b) {
+    return a > b ? a : b;
+}
+```
+
+### 调用约定上的小限制
+
+普通函数调用没有特别的参数个数硬上限；但通过 `go` / `await` 启动的调用（含实例方法的隐藏 `this`）最多 **32** 个参数。实例方法若要 `go`，显式参数最多 31 个。详见 [并发](07-concurrency.md)。
+
+## UFCS：像方法一样调用自由函数
+
+若 `recv.f(a)` 在类型上找不到方法 `f`，编译器会改写为自由函数调用 `f(recv, a)`（若存在匹配重载）。标准库大量使用这种写法：
+
+解析顺序与边界：
+
+1. **实例成员优先**（含继承来的成员）。成员存在但不可访问、不是方法或签名不匹配时**直接报错**，不会回退到自由函数。
+2. 没有同名成员时，再在当前模块可见的自由函数中查找（含 `import { ... }` 进来的函数）。
+3. `包别名.调用` 与 `Type::静态成员` **不走** UFCS。
+4. 自由函数名被局部变量、形参或字段遮蔽时拒绝 UFCS。
+5. 接收者参与第一个形参的个数、类型与转换检查；接收者表达式在语义上**只求值一次**（链式 `x.f().g()` 逐步以返回类型检查下一步）。
+6. 纯语法阶段不能断定是否 UFCS。小数点词法歧义时，数值字面量建议写 `(1).square()` 而不是 `1.square()`。
+
+```cpp
+import @std.text;
+
+int main() {
+    string s = "你好";
+    char bytes[] = s.encodeUTF8();   // 实际是 encodeUTF8(s)
+    return bytes.length > 0 ? 0 : 1;
+}
+```
+
+自己的工具函数也可以：
+
+```cpp
+string twice(string s) {
+    return s ~ s;
+}
+
+int main() {
+    println("哈".twice());
+    return 0;
+}
+```
+
+## 模块与 import
+
+C-- **没有**单独的 `module` 声明语法；模块就是源文件路径。
+
+| 写法 | 含义 |
+| --- | --- |
+| `import a.b;` | 加载项目根下的 `a/b.c--` |
+| `import @std.io;` | 标准库模块 |
+| `import @pkg.mod;` | 依赖包（见 `config.json`） |
+| `import util as u;` | 整个模块起别名 |
+| `import util { Foo, bar as baz };` | 只导入列出的公开名字 |
+| `import util.math { PI, add as plus, ..., hour };` | 列出若干符号；`...` 表示其余 `public` 成员仍用原名导入 |
+
+```cpp
+import @std.io;
+import @std.exception { Exception, RuntimeError };
+import common.math as math;
+
+int main() {
+    println(math.add(1, 2) ~ "");
+    return 0;
+}
+```
+
+规则要点：
+
+- 路径 + 文件名即模块名（例如 `utils/math.c--` → `utils.math`）；不要求单独的 `package` 声明。
+- 只有标记为 `public` 的顶层声明才能被其他模块导入。
+- 不能通过 `import` 再导出别人的名字。
+- **不能** `import utils` 导入整个目录；依赖包须写 `import @pkg.concrete_mod;`，必须点到具体模块。
+- 首次 `import` 某模块时会执行该模块顶层变量（含 `const`）的初始化，顺序按依赖图；跨模块初始化须无环。
+- 模块依赖不能成环，成环会在语义分析时报错。
+- 单次编译单元最多 **255** 个源文件。
+
+### public 示例
+
+`math.c--`：
+
+```cpp
+public int add(int a, int b) {
+    return a + b;
+}
+
+int helper(int x) {   // 模块私有，外部 import 不到
+    return x * x;
+}
+```
+
+多文件项目更推荐使用 `c-- build` 与 `config.json`，见 [项目指南](../guides/projects.md)。注意：当前 `c-- build` 在 Windows 上尚未实现，macOS / Linux 可用。
+
+## 内建名字
+
+下列名字由编译器注入，不必导入即可使用（若语义上需要也可再 `import @std.exception` 明示）：
+
+- `print` / `println`
+- `Exception`、`RuntimeError`、`TimeoutError`、`CancelledError`
+
+## 下一步
+
+组织状态与行为：[类与对象](03-classes.md)。

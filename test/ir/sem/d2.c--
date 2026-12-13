@@ -1,0 +1,8 @@
+// EXPECT: i=3 back=3 neg=-2 f=3.9
+import @std.io;
+int main() {
+  double d = 3.9; int i = (int)d; float f = (float)d; double back = (double)i;
+  int neg = (int)-2.7;
+  println("i=" ~ i ~ " back=" ~ back ~ " neg=" ~ neg ~ " f=" ~ f);
+  return 0;
+}

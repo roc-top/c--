@@ -1,0 +1,5 @@
+// EXPECT: a=10 b=20
+import @std.io;
+class A { public static int n = 1; }
+class B { public static int n = 2; }
+int main() { A::n = 10; B::n = 20; println("a=" ~ A::n ~ " b=" ~ B::n); return 0; }

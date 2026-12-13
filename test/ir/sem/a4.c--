@@ -1,0 +1,8 @@
+// EXPECT: last=3
+import @std.io;
+int main() {
+  int last = -1;
+  for (int i = 0; i < 4; i++) { last = i; }
+  println("last=" ~ last);
+  return 0;
+}

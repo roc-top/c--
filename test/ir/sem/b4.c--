@@ -1,0 +1,12 @@
+// EXPECT: e_eq_empty=true e_eq_n=false
+//   e_len=0 e_byteLen=0 n_len=1
+//   e falsy
+import @std.io;
+int main() {
+  string e = "";
+  string n = "x";
+  println("e_eq_empty=" ~ (e == "") ~ " e_eq_n=" ~ (e == n));
+  println("e_len=" ~ e.length ~ " e_byteLen=" ~ e.byteLength ~ " n_len=" ~ n.length);
+  if (e) { println("e truthy"); } else { println("e falsy"); }
+  return 0;
+}

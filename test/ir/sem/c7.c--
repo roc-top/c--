@@ -1,0 +1,4 @@
+// EXPECT: len=3 v=2
+import @std.io;
+class Buf { public int d[]; public Buf() { d = [1,2,3]; } }
+int main() { Buf b = new Buf(); println("len=" ~ b.d.length ~ " v=" ~ b.d[1]); return 0; }

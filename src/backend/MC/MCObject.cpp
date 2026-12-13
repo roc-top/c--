@@ -1,0 +1,481 @@
+#include "MCObject.h"
+
+#include "../X86/X86MCCodeEmitter.h"
+
+#include <algorithm>
+#include <map>
+#include <unordered_set>
+
+namespace backend {
+
+namespace {
+
+void writeI32(std::vector<uint8_t>& out, uint32_t offset, int32_t value) {
+    for (int i = 0; i < 4; ++i)
+        out[offset + i] = static_cast<uint8_t>((static_cast<uint32_t>(value) >> (8 * i)) & 0xFF);
+}
+
+void writeI8(std::vector<uint8_t>& out, uint32_t offset, int8_t value) {
+    out[offset] = static_cast<uint8_t>(value);
+}
+
+bool isLocalBranchOpcode(MCOpcode op) {
+    switch (op) {
+        case MCOpcode::JMP:
+        case MCOpcode::JCC_E: case MCOpcode::JCC_NE: case MCOpcode::JCC_L:
+        case MCOpcode::JCC_LE: case MCOpcode::JCC_G: case MCOpcode::JCC_GE:
+        case MCOpcode::JCC_B: case MCOpcode::JCC_BE: case MCOpcode::JCC_A:
+        case MCOpcode::JCC_AE: case MCOpcode::JCC_P: case MCOpcode::JCC_NP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// 窥孔：消恒等 mov；消跳到下一条指令的无条件 jmp（让出 fallthrough）。
+void peepholeFunction(MCFunction& fn) {
+    std::vector<MCInst> kept;
+    kept.reserve(fn.instrs.size());
+    std::map<size_t, std::string> newLabelAt;
+    std::map<std::string, size_t> newLabels;
+
+    auto isIdentityMov = [](const MCInst& inst) {
+        if (inst.opcode != MCOpcode::MOV64rr && inst.opcode != MCOpcode::MOV32rr &&
+            inst.opcode != MCOpcode::MOVSSrr && inst.opcode != MCOpcode::MOVSDrr)
+            return false;
+        return inst.operands.size() == 2 && inst.operands[0].isReg() &&
+               inst.operands[1].isReg() &&
+               inst.operands[0].regValue == inst.operands[1].regValue;
+    };
+
+    for (size_t i = 0; i < fn.instrs.size(); ++i) {
+        const MCInst& inst = fn.instrs[i];
+        if (isIdentityMov(inst)) continue;
+        if (inst.opcode == MCOpcode::JMP && inst.operands.size() == 1 &&
+            inst.operands[0].isSymbol()) {
+            // 若目标是「下一条仍保留的指令」上的标签，则可删。
+            const std::string& target = inst.operands[0].symbolName;
+            size_t next = i + 1;
+            while (next < fn.instrs.size() && isIdentityMov(fn.instrs[next])) ++next;
+            bool fallsThrough = false;
+            if (next < fn.instrs.size()) {
+                auto at = fn.labelAtInstr.find(next);
+                if (at != fn.labelAtInstr.end() && at->second == target) fallsThrough = true;
+                auto lab = fn.labels.find(target);
+                if (lab != fn.labels.end() && lab->second == next) fallsThrough = true;
+            }
+            if (fallsThrough) continue;
+        }
+        const size_t newIndex = kept.size();
+        auto at = fn.labelAtInstr.find(i);
+        if (at != fn.labelAtInstr.end()) {
+            newLabelAt[newIndex] = at->second;
+            newLabels[at->second] = newIndex;
+        }
+        for (const auto& entry : fn.labels)
+            if (entry.second == i) newLabels[entry.first] = newIndex;
+        kept.push_back(inst);
+    }
+    fn.instrs = std::move(kept);
+    fn.labelAtInstr = std::move(newLabelAt);
+    fn.labels = std::move(newLabels);
+}
+
+// 在已知布局下尝试把能短跳的局部分支标成 shortBranch；返回是否有新变化。
+bool relaxBranches(MCFunction& fn, const X86MCCodeEmitter& emitter, std::string& error) {
+    std::vector<uint32_t> offsets(fn.instrs.size());
+    std::vector<uint32_t> sizes(fn.instrs.size());
+    uint32_t cursor = 0;
+    for (size_t i = 0; i < fn.instrs.size(); ++i) {
+        offsets[i] = cursor;
+        MCEncodedInst out;
+        if (!emitter.encode(fn.instrs[i], out, error)) return false;
+        sizes[i] = static_cast<uint32_t>(out.bytes.size());
+        cursor += sizes[i];
+    }
+    std::map<std::string, uint32_t> labelOff;
+    for (const auto& entry : fn.labelAtInstr)
+        if (entry.first < offsets.size()) labelOff[entry.second] = offsets[entry.first];
+    for (const auto& entry : fn.labels)
+        if (entry.second < offsets.size()) labelOff[entry.first] = offsets[entry.second];
+
+    bool changed = false;
+    for (size_t i = 0; i < fn.instrs.size(); ++i) {
+        MCInst& inst = fn.instrs[i];
+        if (!isLocalBranchOpcode(inst.opcode) || inst.shortBranch) continue;
+        if (inst.operands.empty() || !inst.operands[0].isSymbol()) continue;
+        auto target = labelOff.find(inst.operands[0].symbolName);
+        if (target == labelOff.end()) continue;
+        // 假设改成短跳后指令变短：jmp 5→2，jcc 6→2。
+        const uint32_t shortSize = 2;
+        const int32_t rel = static_cast<int32_t>(target->second) -
+                            static_cast<int32_t>(offsets[i] + shortSize);
+        if (rel >= -128 && rel <= 127) {
+            inst.shortBranch = true;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void appendU32(std::vector<uint8_t>& out, uint32_t value) {
+    for (int i = 0; i < 4; ++i)
+        out.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xFF));
+}
+
+void appendULEB(std::vector<uint8_t>& out, uint64_t value) {
+    do {
+        uint8_t byte = static_cast<uint8_t>(value & 0x7F);
+        value >>= 7;
+        if (value) byte |= 0x80;
+        out.push_back(byte);
+    } while (value);
+}
+
+void appendSLEB(std::vector<uint8_t>& out, int64_t value) {
+    bool more = true;
+    while (more) {
+        uint8_t byte = static_cast<uint8_t>(value & 0x7F);
+        value >>= 7;
+        const bool sign = (byte & 0x40) != 0;
+        if ((value == 0 && !sign) || (value == -1 && sign)) more = false;
+        else byte |= 0x80;
+        out.push_back(byte);
+    }
+}
+
+// DWARF CFI for the fixed rbp frame (document/impl/eh-frame.md).
+void appendCIE(std::vector<uint8_t>& out) {
+    const size_t lengthAt = out.size();
+    appendU32(out, 0);                 // length placeholder
+    appendU32(out, 0);                 // CIE_id
+    out.push_back(1);                  // version
+    out.push_back('z');
+    out.push_back('R');
+    out.push_back(0);                  // augmentation
+    appendULEB(out, 1);                // code_align
+    appendSLEB(out, -8);               // data_align
+    appendULEB(out, 16);               // return_reg = rip
+    appendULEB(out, 1);                // augmentation_length
+    out.push_back(0x1B);               // FDE encoding: pcrel | sdata4
+    // initial instructions empty — CFA/offsets live in each FDE
+    while ((out.size() - lengthAt - 4) % 8 != 0) out.push_back(0);
+    writeI32(out, static_cast<uint32_t>(lengthAt),
+             static_cast<int32_t>(out.size() - lengthAt - 4));
+}
+
+void appendFDE(std::vector<uint8_t>& out, uint32_t cieOffset,
+               const std::vector<uint8_t>& savedRegs,
+               uint32_t& pcBeginFieldOffset) {
+    const size_t lengthAt = out.size();
+    appendU32(out, 0);                 // length placeholder
+    // CIE pointer: negative offset from this field to CIE start.
+    const uint32_t ciePointerAt = static_cast<uint32_t>(out.size());
+    appendU32(out, ciePointerAt - cieOffset);
+    pcBeginFieldOffset = static_cast<uint32_t>(out.size());
+    appendU32(out, 0);                 // pc_begin (relocated)
+    appendU32(out, 0);                 // pc_range placeholder, filled by caller
+    appendULEB(out, 0);                // augmentation_length
+
+    // DW_CFA_def_cfa rbp(6), 16
+    out.push_back(0x0C);
+    out.push_back(0x06);
+    out.push_back(0x10);
+    // DW_CFA_offset rbp(6), 2  => CFA-16
+    out.push_back(0x80 | 6);
+    out.push_back(0x02);
+    // Saved callee regs at CFA-24, CFA-32, ... => factors 3, 4, ...
+    for (size_t i = 0; i < savedRegs.size(); ++i) {
+        out.push_back(static_cast<uint8_t>(0x80 | savedRegs[i]));
+        appendULEB(out, static_cast<uint64_t>(3 + i));
+    }
+    while ((out.size() - lengthAt - 4) % 8 != 0) out.push_back(0);
+    writeI32(out, static_cast<uint32_t>(lengthAt),
+             static_cast<int32_t>(out.size() - lengthAt - 4));
+}
+
+} // namespace
+
+bool MCObjectBuilder::build(const std::vector<MCFunction>& functions,
+                            const std::vector<MCGlobal>& globals,
+                            std::string& error) {
+    return build(functions.size(),
+        [&](size_t index, MCFunction& function, std::string&) {
+            function = functions[index];
+            return true;
+        }, globals, error);
+}
+
+bool MCObjectBuilder::build(
+    size_t functionCount,
+    const std::function<bool(size_t, MCFunction&, std::string&)>& nextFunction,
+    const std::vector<MCGlobal>& globals, std::string& error) {
+    return build(functionCount, nextFunction, globals.size(),
+        [&](size_t index, std::string&) { return &globals[index]; }, error);
+}
+
+bool MCObjectBuilder::build(
+    size_t functionCount,
+    const std::function<bool(size_t, MCFunction&, std::string&)>& nextFunction,
+    size_t globalCount,
+    const std::function<const MCGlobal*(size_t, std::string&)>& nextGlobal,
+    std::string& error) {
+    error.clear();
+    sections_.clear();
+    symbols_.clear();
+
+    MCSection text;
+    text.name = "__text";
+    text.segname = "__TEXT";
+    text.alignLog2 = 4;                       // 函数按 16 字节对齐
+    text.flags = 0x80000400;                  // PURE_INSTRUCTIONS | SOME_INSTRUCTIONS
+    sections_.push_back(std::move(text));
+
+    X86MCCodeEmitter emitter;
+
+    // 第一遍：把每个函数编码成字节，记下函数起始偏移与各标签偏移。
+    // 函数内的分支要在这里就能算相对位移，所以必须先把整段编完。
+    struct EncodedFn {
+        std::string name;
+        uint32_t startOffset = 0;
+        uint32_t length = 0;
+        std::vector<uint8_t> ehFrameSavedRegs;
+        std::map<std::string, uint32_t> labelOffsets;
+        // 待回填的站内分支：字节偏移 + 目标标签 + 修正类型
+        std::vector<std::pair<uint32_t, MCFixup>> intraBranch;
+    };
+    std::vector<EncodedFn> encoded;
+    std::vector<MCGlobal> frameGlobals;
+    for (size_t index = 0; index < functionCount; ++index) {
+        MCFunction fn;
+        if (!nextFunction(index, fn, error)) return false;
+        if (!fn.frameGcBitsName.empty()) {
+            MCGlobal bits;
+            bits.name = fn.frameGcBitsName;
+            bits.bytes = fn.frameGcBits;
+            bits.align = 1;
+            bits.readOnly = true;
+            frameGlobals.push_back(std::move(bits));
+        }
+        if (!fn.frameGcValuesName.empty()) {
+            MCGlobal values;
+            values.name = fn.frameGcValuesName;
+            values.bytes = fn.frameGcValues;
+            values.align = 1;
+            values.readOnly = true;
+            frameGlobals.push_back(std::move(values));
+        }
+        peepholeFunction(fn);
+        // 分支放松：反复尝试短跳，直到布局稳定（短跳变短可能让更多跳可达）。
+        for (unsigned round = 0; round < 8; ++round) {
+            const bool changed = relaxBranches(fn, emitter, error);
+            if (!error.empty()) return false;
+            if (!changed) break;
+        }
+
+        MCSection& textSection = sections_.front();
+        // 函数按 16 字节对齐：与常见 C 编译器一致，也让调用目标对齐。
+        while (textSection.bytes.size() % 16 != 0) textSection.bytes.push_back(0);
+
+        if (textSection.bytes.size() > INT32_MAX) {
+            error = "目标文件代码段超过重定位范围";
+            return false;
+        }
+        EncodedFn ef;
+        ef.name = fn.name;
+        ef.startOffset = static_cast<uint32_t>(textSection.bytes.size());
+        ef.ehFrameSavedRegs = fn.ehFrameSavedRegs;
+
+        // 标签落在「指令下标」上：它的字节偏移是该指令的开始。
+        std::vector<uint32_t> instrOffsets;
+        instrOffsets.reserve(fn.instrs.size());
+        for (size_t i = 0; i < fn.instrs.size(); ++i) {
+            instrOffsets.push_back(static_cast<uint32_t>(textSection.bytes.size()));
+
+            MCEncodedInst out;
+            if (!emitter.encode(fn.instrs[i], out, error)) {
+                error = "函数 " + fn.name + " 的第 " + std::to_string(i) +
+                        " 条指令编码失败: " + error;
+                return false;
+            }
+
+            if (out.bytes.size() > INT32_MAX - textSection.bytes.size()) {
+                error = "目标文件代码段超过重定位范围";
+                return false;
+            }
+
+            // 修正项：目标可能在本函数内（直接回填）或外部（重定位）。
+            for (const MCFixup& fixup : out.fixups) {
+                const uint32_t at = static_cast<uint32_t>(textSection.bytes.size()) +
+                                    fixup.offset;
+                ef.intraBranch.emplace_back(at, fixup);
+            }
+
+            textSection.bytes.insert(textSection.bytes.end(), out.bytes.begin(), out.bytes.end());
+        }
+        ef.length = static_cast<uint32_t>(textSection.bytes.size()) - ef.startOffset;
+
+        // 记录标签偏移。标签名在函数之间可能重复（都是 "bb"），
+        // 所以只在本函数内解析。
+        for (const auto& entry : fn.labelAtInstr) {
+            if (entry.first < instrOffsets.size())
+                ef.labelOffsets[entry.second] = instrOffsets[entry.first];
+        }
+        for (const auto& entry : fn.labels) {
+            if (entry.second < instrOffsets.size())
+                ef.labelOffsets[entry.first] = instrOffsets[entry.second];
+        }
+
+        symbols_.push_back(MCSymbol{fn.name, 1, ef.startOffset, true, true});
+        // Resolve local branches before discarding this function's labels.
+        for (const auto& branch : ef.intraBranch) {
+            const uint32_t at = branch.first;
+            const MCFixup& fixup = branch.second;
+            if (fixup.kind == MCFixupKind::LocalBranch32 ||
+                fixup.kind == MCFixupKind::LocalBranch8) {
+                auto target = ef.labelOffsets.find(fixup.symbol);
+                if (target == ef.labelOffsets.end()) {
+                    error = "函数 " + fn.name + " 缺少局部分支标签: " + fixup.symbol;
+                    return false;
+                }
+                if (fixup.kind == MCFixupKind::LocalBranch8) {
+                    const int32_t rel = static_cast<int32_t>(target->second) -
+                                        static_cast<int32_t>(at + 1);
+                    if (rel < -128 || rel > 127) {
+                        error = "函数 " + fn.name + " 短跳超出范围: " + fixup.symbol;
+                        return false;
+                    }
+                    writeI8(sections_.front().bytes, at, static_cast<int8_t>(rel));
+                } else {
+                    // rel32 相对「位移字段之后」的地址。
+                    const int32_t rel = static_cast<int32_t>(target->second) -
+                                        static_cast<int32_t>(at + 4);
+                    writeI32(sections_.front().bytes, at, rel);
+                }
+            } else {
+                // 跨函数调用：目标符号由链接器解析。
+                MCRelocation reloc;
+                reloc.section = 1;
+                reloc.offset = at;
+                reloc.symbol = fixup.symbol;
+                reloc.pcRelative = true;
+                reloc.addend = -4;   // 相对地址字段起点
+                reloc.length = 2;
+                reloc.type = fixup.kind == MCFixupKind::PCRel32Signed ? 1 : 2;
+                sections_.front().relocations.push_back(reloc);
+            }
+        }
+        encoded.push_back(std::move(ef));
+    }
+
+    // __eh_frame：所有函数编码完成后统一生成（FDE 需要函数长度）。
+    // Darwin ld 不接受该段上的 SIGNED 重定位；与 clang 一样在目标文件里
+    // 按最终段布局直接写入 pcrel 值（nreloc=0）。段序固定为 text 后紧跟 eh_frame。
+    if (!encoded.empty()) {
+        MCSection eh;
+        eh.name = "__eh_frame";
+        eh.segname = "__TEXT";
+        eh.alignLog2 = 3;
+        const uint32_t cieOffset = 0;
+        appendCIE(eh.bytes);
+        struct PendingPc {
+            uint32_t fieldOffset = 0;
+            uint32_t funcOffset = 0;
+            uint32_t funcLength = 0;
+        };
+        std::vector<PendingPc> pending;
+        for (const EncodedFn& ef : encoded) {
+            uint32_t pcBeginAt = 0;
+            appendFDE(eh.bytes, cieOffset, ef.ehFrameSavedRegs, pcBeginAt);
+            writeI32(eh.bytes, pcBeginAt + 4, static_cast<int32_t>(ef.length));
+            pending.push_back({pcBeginAt, ef.startOffset, ef.length});
+        }
+        const uint32_t textAddr = 0; // MachOWriter 从 0 排布；__text 为第一段
+        const uint32_t textSize = static_cast<uint32_t>(sections_.front().bytes.size());
+        const uint32_t ehAlign = 1u << eh.alignLog2;
+        const uint32_t ehAddr = (textSize + ehAlign - 1u) & ~(ehAlign - 1u);
+        for (const PendingPc& pc : pending) {
+            const int32_t rel = static_cast<int32_t>(textAddr + pc.funcOffset) -
+                                static_cast<int32_t>(ehAddr + pc.fieldOffset);
+            writeI32(eh.bytes, pc.fieldOffset, rel);
+        }
+        sections_.push_back(std::move(eh));
+    }
+
+    MCSection readOnly, writable;
+    readOnly.name = "__const";
+    readOnly.segname = "__TEXT";
+    writable.name = "__data";
+    writable.segname = "__DATA";
+    writable.alignLog2 = 3;
+    std::vector<MCSymbol> readOnlySymbols, writableSymbols;
+    auto emitGlobal = [&](const MCGlobal& g) -> bool {
+        auto& section = g.readOnly ? readOnly : writable;
+        auto& symbols = g.readOnly ? readOnlySymbols : writableSymbols;
+        const unsigned align = g.align ? g.align : 1;
+        if ((align & (align - 1)) != 0) {
+            error = "全局对象对齐必须是 2 的幂: " + g.name;
+            return false;
+        }
+        unsigned exponent = 0;
+        for (unsigned value = align; value > 1; value >>= 1) ++exponent;
+        section.alignLog2 = std::max(section.alignLog2, exponent);
+        const size_t padding = (align - section.bytes.size() % align) % align;
+        const uint64_t offset = uint64_t{section.bytes.size()} + padding;
+        if (offset > INT32_MAX || g.bytes.size() > INT32_MAX - offset) {
+            error = "目标文件数据段超过重定位范围";
+            return false;
+        }
+        for (const MCRelocation& relocation : g.relocations) {
+            if (relocation.length > 3 ||
+                uint64_t{relocation.offset} + (uint64_t{1} << relocation.length) > g.bytes.size()) {
+                error = "全局对象的重定位超出对象范围: " + g.name;
+                return false;
+            }
+            MCRelocation adjusted = relocation;
+            adjusted.offset = static_cast<uint32_t>(offset + relocation.offset);
+            section.relocations.push_back(std::move(adjusted));
+        }
+        section.bytes.resize(offset, 0);
+        section.bytes.insert(section.bytes.end(), g.bytes.begin(), g.bytes.end());
+        symbols.push_back(MCSymbol{g.name, 0, static_cast<uint32_t>(offset), true, true});
+        return true;
+    };
+    for (const MCGlobal& g : frameGlobals) {
+        if (!emitGlobal(g)) return false;
+    }
+    for (size_t i = 0; i < globalCount; ++i) {
+        const MCGlobal* g = nextGlobal(i, error);
+        if (!g) return false;
+        if (!emitGlobal(*g)) return false;
+    }
+    auto appendSection = [&](MCSection& section, std::vector<MCSymbol>& symbols) {
+        if (symbols.empty()) return;
+        const unsigned index = static_cast<unsigned>(sections_.size()) + 1;
+        for (auto& reloc : section.relocations) reloc.section = index;
+        for (auto& symbol : symbols) {
+            symbol.section = index;
+            symbols_.push_back(std::move(symbol));
+        }
+        sections_.push_back(std::move(section));
+    };
+    appendSection(readOnly, readOnlySymbols);
+    appendSection(writable, writableSymbols);
+
+    // 被引用但没有在本模块定义的符号（运行时函数、外部变量）要进符号表，
+    // 否则链接器无法解析重定位。它们排在已定义符号之后。
+    std::unordered_set<std::string> defined;
+    for (const MCSymbol& sym : symbols_) defined.insert(sym.name);
+    std::unordered_set<std::string> undefined;
+    for (const MCSection& section : sections_) {
+        for (const MCRelocation& reloc : section.relocations) {
+            if (defined.count(reloc.symbol) || undefined.count(reloc.symbol)) continue;
+            undefined.insert(reloc.symbol);
+            symbols_.push_back(MCSymbol{reloc.symbol, 0, 0, false, true});
+        }
+    }
+
+    return true;
+}
+
+} // namespace backend

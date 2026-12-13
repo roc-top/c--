@@ -1,0 +1,22 @@
+// 数组参数会发布 GC 帧。循环上界若落在 %rdi/%rsi，序言里的 cm_frame_push 不能把它冲掉。
+int64 spin(int64 n, int64 a, int64 b, int64 c, int64 d, int64 e, char box[]) {
+    int64 i = 0;
+    int64 s = a;
+    while (i < n) {
+        s = s + a;
+        s = s + b;
+        s = s + c;
+        s = s + d;
+        s = s + e;
+        i = i + 1;
+    }
+    box[0] = (char)(s & 255);
+    return i;
+}
+
+int main() {
+    char box[] = [0];
+    println("" ~ spin(1000, 1, 2, 3, 4, 5, box));
+    println("" ~ (box[0] & 255));
+    return 0;
+}

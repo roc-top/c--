@@ -1,0 +1,4 @@
+// EXPECT: fib=610
+import @std.io;
+int fib(int n) { if (n < 2) { return n; } return fib(n-1) + fib(n-2); }
+int main() { println("fib=" ~ fib(15)); return 0; }

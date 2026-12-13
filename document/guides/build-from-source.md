@@ -56,6 +56,26 @@ cmake --install build-macos --prefix dist/cminus-macos
 ./dist/cminus-macos/c-- --help
 ```
 
+### 构建期质量门禁
+
+构建配置里还有几个只影响编译器自身、不改变发布产物的选项：
+
+| 选项 | 默认 | 作用 |
+| --- | --- | --- |
+| `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未显式指定时给出明确的优化 + 调试信息默认值，避免裸 `cmake -B build` 得到无优化且 `assert` 生效的构建 |
+| `CMINUS_WARNINGS` | `ON` | 给编译器源文件打开 `-Wall -Wextra`，构建期暴露未使用变量、字段初始化顺序等问题 |
+| `CMINUS_SANITIZE` | 空 | 为编译器（不含语言运行库）插桩，取值如 `address`、`undefined`、`thread` |
+
+```sh
+cmake -S test -B build-san -DCMINUS_SANITIZE=address,undefined
+cmake --build build-san -j 4
+ctest --test-dir build-san --output-on-failure -R '^(lexer_exception|ir_corpus_validate|types_)'
+```
+
+语言运行时静态库不会被插桩：它会被链接进生成的程序，插桩后会缺少 `__asan_*` 等符号。CI 中的 `sanitizers.yml` 用这两个选项对 `address`、`undefined`、`thread` 各跑一遍前端与 IR 回归。
+
+测试工程里直接进入/切换语言栈的几个二进制（`runtime_test`、`runtime_cases`、`runtime_bench`、`cabi_test`、`stack_large_regression`）在 `CMINUS_SANITIZE` 下不插桩：它们用 `mmap` 的自定义栈替换线程栈，缺少 fiber 切换钩子时 ASan 会把栈复制的 `memcpy` 误判为 `stack-buffer-underflow`。这些路径由 `test/stress/` 的独立压测覆盖。
+
 开发构建中的 SDK 路径可能是本机符号链接；分发时使用安装后的整个目录，不要直接复制开发构建目录。安装流程会收集链接器、动态库和 SDK 链接描述。
 
 ## Linux
@@ -140,13 +160,13 @@ cmake --build build-windows -j 4
 
 构建会自动准备 Windows 运行时、启动文件、静态库、Windows 原生 `ld.exe` 和链接器需要的工具链 DLL。编译器自身静态链接 GCC/C++ 运行库。
 
-运行 Windows 宿主冒烟测试；它覆盖发行目录搬移、中文及空格路径、标准库、生成并执行 EXE、重复覆盖输出、失败时保留旧产物和项目构建：
+运行已注册测试，确认发行目录、标准库和链接资源可用：
 
 ```sh
-ctest --test-dir build-windows -R windows_host_regression --output-on-failure
+ctest --test-dir build-windows --output-on-failure
 ```
 
-此测试是验证步骤，不应将“构建成功”直接视为测试已通过。需要时可去掉 `-R windows_host_regression` 运行全部注册测试。
+此测试是验证步骤，不应将“构建成功”直接视为测试已通过。Windows 上 `c-- build` 子命令尚未实现，项目构建相关测试只在 macOS/Linux 上运行；Windows 使用直接编译和 `--link`。
 
 制作发行目录：
 
@@ -221,12 +241,12 @@ Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名�
 | CMake 版本低于 3.29 | 安装新版并检查 `which cmake` / `cmake --version`，Windows 检查是否位于 UCRT64 终端 |
 | 缺少 C++14 功能或 `<shared_mutex>` | 升级编译器及匹配标准库，更换工具链后另建构建目录 |
 | 缺少 `libstdc++.a` | Fedora 安装 `libstdc++-static`；其他系统安装所选工具链的静态库开发包 |
-| Windows 出现 `realpath` / `readlink` / `locale_t` 未声明 | 确认已同步 Windows 适配源码，包含 `src/platform/Host.h`；在新目录重新配置 |
+| Windows 出现 `realpath` / `readlink` / `locale_t` 未声明 | 确认使用当前仓库源码并在 UCRT64 终端重新配置；Windows 适配分布在 `src/main.cpp`、`src/build/Project.cpp` 与 `src/runtime/Platform.h`，不要混用旧源码副本 |
 | 找不到系统链接器 | 按报错中的平台说明安装工具链（Linux 为 gcc/binutils 或 build-essential，macOS 为 `xcode-select --install`），确认 `cc`（Linux）或 `ld`（macOS）在 `PATH` 中 |
 | macOS 提示运行库最低系统版本高于链接目标 | 统一 `CMAKE_OSX_DEPLOYMENT_TARGET`，重新配置并重编译运行时 |
 
 `.cminus/native/` 是编译缓存，可删除后重新生成；不属于源码或编译器发行资源。项目的 `.cminus/packages/` 还可能保存依赖副本，删除后需重新准备相应依赖。
 
-## Linux ARM64 本地模拟测试
+## ARM64 回归
 
-Intel 宿主机可使用 Docker 的 ARM64/QEMU 环境，执行真实编译器与运行时测试。构建镜像、运行和代理配置见 [Linux ARM64 验收入口](../../test/arm64-linux/README.md)。构建目录与 x64 分离。Linux、macOS、Windows 三个平台的 ARM64 已由 GitHub Actions 原生 ARM64 运行器完成全量回归与稳定性复跑（见 `.github/workflows/arm64.yml`），本地 Docker/QEMU 方案仅用于无 ARM 硬件时的补充验证。
+完整回归与稳定性复跑由 [.github/workflows/arm64.yml](../../.github/workflows/arm64.yml) 在 GitHub Actions 原生 ARM64 运行器上完成（Linux、macOS、Windows 可分别选择）。本机请在对应架构主机或交叉工具链上构建并跑 e2e；仓库不再附带 Unicorn 模拟器脚本。

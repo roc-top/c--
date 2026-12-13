@@ -1,0 +1,79 @@
+// 新前端/IR 能力压力：大量动态对象字段、虚调用、区间与字符串遍历、重载调用。
+import @std.io;
+
+class Base {
+    public int kind() { return 1; }
+}
+class Mid : Base {
+    public int kind() { return 2; }
+}
+class Leaf : Mid {
+    public int kind() { return 3; }
+}
+
+int pick(int x) { return x; }
+int pick(int x, int y) { return x + y; }
+int pick(int64 x) { return (int)x * 3; }
+
+int main() {
+    var bag = {};
+    for (int k : 0..199) {
+        bag["" ~ k] = k;
+    }
+    println("ins " ~ bag.keys().length);
+
+    for (int k : 0..199) {
+        if ((k & 1) == 0) {
+            bag.remove("" ~ k);
+        } else {
+            bag["" ~ k] = (int)bag["" ~ k] + 1;
+        }
+    }
+    string left[] = bag.keys();
+    int oddSum = 0;
+    for (string key : left) {
+        oddSum = oddSum + (int)bag[key];
+    }
+    println("odd " ~ left.length ~ " " ~ oddSum);
+
+    int alive = 0;
+    for (int t : 1..500) {
+        var tmp = {n: t, tag: "x"};
+        if ((t & 15) == 0) {
+            alive = alive + (int)tmp.n;
+        }
+    }
+    println("gc " ~ alive);
+
+    Base xs[3] = [new Base(), new Mid(), new Leaf()];
+    int tags = 0;
+    for (int r : 1..1000) {
+        for (Base o : xs) {
+            tags = tags + o.kind();
+        }
+    }
+    println("virt " ~ tags);
+
+    int ov = 0;
+    for (int r : 1..500) {
+        ov = ov + pick(r) + pick(r, 1) + pick((int64)r);
+    }
+    println("ov " ~ ov);
+
+    int rangeSum = 0;
+    for (int v : 1..100) { rangeSum = rangeSum + v; }
+    string long = "";
+    for (int v : 1..50) { long = long ~ "测"; }
+    int cps = 0;
+    for (wchar c : long) { cps = cps + 1; }
+    println("range " ~ rangeSum ~ " cps " ~ cps);
+
+    int grid[][] = [[1, 2, 3], [4, 5], [6]];
+    int cells = 0;
+    for (int row[] : grid) {
+        for (int v : row) { cells = cells + v; }
+    }
+    println("grid " ~ cells);
+
+    return 0;
+}

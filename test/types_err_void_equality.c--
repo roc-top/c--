@@ -1,0 +1,3 @@
+void f() {}
+bool g(){ return f() == f(); }
+int main(){return 0;}

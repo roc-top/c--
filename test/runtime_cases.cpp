@@ -11,7 +11,23 @@ static Scheduler::Action done() { return {Scheduler::Action::Done}; }
 int main(int argc, char** argv) {
  try {
  CHECK(argc == 2); std::string name = argv[1];
- if (name == "gc_graph") {
+ if (name == "gc_burst_allocate") {
+   Heap h; void* root=nullptr; Heap::Root guard(h,root);
+   h.allocateInto(root,64);
+   h.storeBurst(root,root);
+   // 自动 GC 必须结束发起线程留下的 burst，而不是等它自己。
+   for(int i=0;i<100000;++i) h.allocate(64);
+   h.collect(); h.collect(); CHECK(h.objects()==1); CHECK(root!=nullptr);
+ } else if (name == "sched_inbox_backlog") {
+   Scheduler s(1); std::atomic<bool> release{false}, entered{false};
+   std::atomic<int> completed{0}; std::vector<Scheduler::Handle> tasks;
+   auto blocker=s.submit([&]{entered.store(true);while(!release.load())std::this_thread::yield();return done();});
+   while(!entered.load())std::this_thread::yield();
+   for(int i=0;i<20000;++i)tasks.push_back(s.submit([&]{++completed;return done();}));
+   release.store(true);s.join(blocker);
+   for(auto& task:tasks)CHECK(s.join(task).status==Scheduler::ResumeStatus::Completed);
+   CHECK(completed==20000);
+ } else if (name == "gc_graph") {
    Heap h; void* a=nullptr; Heap::Root root(h,a);
    auto scan=[](void* p,const std::function<void(void*)>& visit){visit(*static_cast<void**>(p));};
    h.allocateInto(a,sizeof(void*),scan);

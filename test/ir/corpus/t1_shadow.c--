@@ -1,0 +1,2 @@
+class C { public int x; public C(int x) { this.x = x; } public int get(int x) { return this.x + x; } }
+int main() { C c = new C(10); return c.get(5); }

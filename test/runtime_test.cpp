@@ -138,8 +138,11 @@ int main() {
  auto bornTask = stacked.submit([] {
    if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
      auto born = runtime::Scheduler::currentStack();
-     assert(born.bytes() == runtime::Scheduler::stackMin);
-     assert(born.initial == runtime::Scheduler::stackMin);
+     // takeStack(0) 实际提交 kStackMin + guard + growReserve，便于首次 enter 原地扩窗。
+     const size_t bornExpect =
+         runtime::Scheduler::stackMin + runtime::kStackGuard + runtime::kGrowReserve;
+     assert(born.bytes() == bornExpect);
+     assert(born.initial == bornExpect);
      assert(born.guard == born.lo + runtime::Scheduler::stackGuard);
      volatile char* guardByte = reinterpret_cast<char*>(born.lo);
      *guardByte = 0;
@@ -154,10 +157,12 @@ int main() {
    // 语言栈只在生成代码里。C++ 续体在 g0 上，这里还没有语言栈。
    if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
      auto first = runtime::Scheduler::currentStack();
-     assert(first.initial == runtime::Scheduler::stackMin);
+     const size_t bornExpect =
+         runtime::Scheduler::stackMin + runtime::kStackGuard + runtime::kGrowReserve;
+     assert(first.initial == bornExpect);
      assert(first.guard == first.lo + runtime::Scheduler::stackGuard);
      assert(first.hi == first.lo + first.bytes());
-     assert(first.bytes() >= runtime::Scheduler::stackMin);
+     assert(first.bytes() >= bornExpect);
      // 软件保护区在栈内，可写。溢出靠序言检查，不靠 lo 下面的 PROT_NONE 页。
      volatile char* guardByte = reinterpret_cast<char*>(first.lo);
      *guardByte = 0;
@@ -197,7 +202,7 @@ int main() {
      asm volatile("" ::: "memory");
      auto second = runtime::Scheduler::currentStack();
      assert(second.bytes() == beforeBytes * 2);
-     assert(second.initial == runtime::Scheduler::stackMin);
+     assert(second.initial == bornExpect);
      assert(second.lo != beforeLo);
      uintptr_t delta = second.hi - beforeHi;
      uintptr_t gotSlot = *reinterpret_cast<uintptr_t volatile*>(oldSlot + delta);

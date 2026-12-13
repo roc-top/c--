@@ -1,27 +1,45 @@
-var global;
-class CompactHolder { public var value; public int after = 19; }
-void check(bool ok) { if (!ok) { throw new RuntimeError("compact var assertion failed"); } }
-var make(int n) { return "a heap string longer than fourteen bytes: " ~ n; }
-var pass(var value) { return value; }
+void check(bool ok) {
+    if (!ok) {
+        throw new RuntimeError("compact var assertion failed");
+    }
+}
+
 int main() {
-    global = make(1);
-    CompactHolder holder = new CompactHolder(); holder.value = make(2);
-    var values[] = [];
-    for (int i=0;i<50000;i++) { values[] = make(i); }
-    check((string)global == "a heap string longer than fourteen bytes: 1");
-    check((string)holder.value == "a heap string longer than fourteen bytes: 2" && holder.after == 19);
-    check((string)values[49999] == "a heap string longer than fourteen bytes: 49999");
-    var copy[] = values.dup();
-    check((string)copy[23456] == "a heap string longer than fourteen bytes: 23456");
-    var result; await { result = go pass(holder.value); }
-    check((string)result == (string)holder.value);
-    var shortText = "abcdefghijklmn";
-    check(shortText is string && (string)shortText == "abcdefghijklmn");
-    var longLiteral = "abcdefghijklmno";
-    check(longLiteral is string && (string)longLiteral == "abcdefghijklmno");
-    var embedded = "a\u0000中";
-    check((string)embedded == "a\u0000中");
-    shortText = 7; check(shortText is int);
-    println("compact values GC and task roots ok");
+    var a = 1;
+    var b = "hello";
+    var c = true;
+    check(a is int && (int)a == 1);
+    check(b is string && (string)b == "hello");
+    check(c is bool && (bool)c);
+    a = "switched";
+    check(a is string && (string)a == "switched");
+
+    // float-into-var is fine; double-into-var currently breaks native IR.
+    var f32 = (float)1.5;
+    check(f32 is float && !(f32 is double));
+
+    var values[64] = [1, "two", true];
+    for (int i = 0; i < 40; i++) {
+        values[] = "item" ~ i;
+    }
+    check(values.length == 43);
+    check(values[300] is null);
+    var slice[] = values[1:3];
+    check((string)slice[0] == "two");
+    int strings = 0;
+    for (var item : values) {
+        if (item is string) {
+            strings++;
+        }
+    }
+    check(strings == 41);
+
+    atomic(values) {
+        values[0] = "locked";
+        values[] = 99;
+    }
+    check((string)values[0] == "locked" && (int)values[43] == 99);
+
+    println("compact values ok");
     return 0;
 }

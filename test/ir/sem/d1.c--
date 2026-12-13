@@ -1,0 +1,12 @@
+// EXPECT: a=100 b=100 c=100 d=100
+//   f=300 g=44 i=5 w=A back=65
+import @std.io;
+int main() {
+  int8 a = 100; int16 b = a; int c = b; int64 d = c;
+  int64 e = 300; int f = e; int8 g = f;
+  uint u = 5; int i = u;
+  char ch = 'A'; wchar w = ch;
+  println("a=" ~ a ~ " b=" ~ b ~ " c=" ~ c ~ " d=" ~ d);
+  println("f=" ~ f ~ " g=" ~ g ~ " i=" ~ i ~ " w=" ~ w ~ " back=" ~ (int)ch);
+  return 0;
+}

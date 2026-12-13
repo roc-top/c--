@@ -1,0 +1,21 @@
+// 默认优化回归：空循环累加 + 整数热路径（类摘要轮）。
+int mix(int seed, int n) {
+    int a = seed;
+    int b = 0;
+    for (int i = 0; i < n; i++) {
+        a = a + i;
+        b = b + (a << 3);
+    }
+    return a + b;
+}
+
+int main() {
+    int s = 0;
+    for (int i = 0; i < 1000; i++) {
+        s = s + 1;
+    }
+    int h = mix(1, 8);
+    println("s " ~ s);
+    println("h " ~ h);
+    return 0;
+}

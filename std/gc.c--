@@ -1,0 +1,88 @@
+// @std.gc：垃圾回收与内存统计。
+//
+// 统计把「仍被引用的 GC 对象」和「进程已保留、可复用的容量」分开报告，
+// 用于诊断内存增长：
+//   liveBytes      GC 堆上仍被引用对象的载荷字节数；
+//   spanBytes      GC 堆向系统保留的 span 总字节数；
+//   freeSlotBytes  堆内空闲槽位（不含 @std 分配缓存）；
+//   cacheFreeBytes 各 P 分配缓存中的空闲槽位；
+//   stackReservedBytes / poolReservedBytes 是语言栈与任务控制块池的保留量。
+// 保留量在进程内复用，RSS 还包含分配器自身保留和代码映射，不等于以上任何一项。
+//
+// 用法：
+//   import @std.gc;
+//   gcCollect();
+//   GcStats s = GcStats::sample();
+
+public class GcStats {
+    public int64 liveObjects;
+    public int64 liveBytes;
+    public int64 targetBytes;
+    public int64 allocatedBytes;
+    public int64 markedObjects;
+    public int64 markedBytes;
+    public int64 sweepBacklog;
+    public int64 spanCount;
+    public int64 spanBytes;
+    public int64 slotBytes;
+    public int64 freeSlotBytes;
+    public int64 emptySpanBytes;
+    public int64 cacheFreeSlots;
+    public int64 cacheFreeBytes;
+    public int64 pageMapBytes;
+    public int64 roots;
+    public int64 barrierWrites;
+    public int64 assistSteps;
+    public int64 epoch;
+    public int64 phase;
+    public int64 growthPercent;
+    public int64 stackSpans;
+    public int64 stackReservedBytes;
+    public int64 stackLiveBytes;
+    public int64 stackFreeBytes;
+    public int64 poolChunks;
+    public int64 poolReservedBytes;
+    public int64 poolFreeBytes;
+    public int64 tasksLive;
+
+    // 采一次快照。各字段分次读取，不保证跨字段严格同一瞬间，空闲时可当作一致。
+    public static GcStats sample() {
+        GcStats s = new GcStats();
+        s.liveObjects = __runtime_stat(1);
+        s.liveBytes = __runtime_stat(2);
+        s.targetBytes = __runtime_stat(3);
+        s.allocatedBytes = __runtime_stat(4);
+        s.markedObjects = __runtime_stat(5);
+        s.markedBytes = __runtime_stat(6);
+        s.sweepBacklog = __runtime_stat(7);
+        s.spanCount = __runtime_stat(8);
+        s.spanBytes = __runtime_stat(9);
+        s.slotBytes = __runtime_stat(10);
+        s.freeSlotBytes = __runtime_stat(11);
+        s.emptySpanBytes = __runtime_stat(12);
+        s.cacheFreeSlots = __runtime_stat(13);
+        s.cacheFreeBytes = __runtime_stat(14);
+        s.pageMapBytes = __runtime_stat(15);
+        s.roots = __runtime_stat(16);
+        s.barrierWrites = __runtime_stat(17);
+        s.assistSteps = __runtime_stat(18);
+        s.epoch = __runtime_stat(19);
+        s.phase = __runtime_stat(20);
+        s.growthPercent = __runtime_stat(21);
+        s.stackSpans = __runtime_stat(22);
+        s.stackReservedBytes = __runtime_stat(23);
+        s.stackLiveBytes = __runtime_stat(24);
+        s.stackFreeBytes = __runtime_stat(25);
+        s.poolChunks = __runtime_stat(26);
+        s.poolReservedBytes = __runtime_stat(27);
+        s.poolFreeBytes = __runtime_stat(28);
+        s.tasksLive = __runtime_stat(29);
+        return s;
+    }
+}
+
+// 请求推进一次协作回收（标记 + 清扫）。若任务帧尚未交齐，本轮继续保留，
+// 后续分配或调度会推进；不会暂停所有任务等待收尾。
+public void gcCollect() {
+    __gc_collect();
+}

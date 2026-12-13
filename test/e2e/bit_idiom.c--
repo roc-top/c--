@@ -1,0 +1,44 @@
+// 位运算惯用法。默认优化保持移位展开；--deep-optimize 收成单指令。两边结果必须相同。
+uint rot7(uint x) {
+    return (x >> 7) | (x << 25);
+}
+
+uint rotr(uint x, int64 n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+uint bswap(uint x) {
+    uint y = x & 4294967295;
+    return ((y & 255) << 24) | (((y >> 8) & 255) << 16) | (((y >> 16) & 255) << 8) | (y >> 24);
+}
+
+uint byte1(uint x) {
+    return (x >> 8) & 255;
+}
+
+uint bic(uint a, uint b) {
+    return a & ~b;
+}
+
+uint funnel(uint hi, uint lo) {
+    return (lo >> 7) | (hi << 25);
+}
+
+uint64 rotr64(uint64 x, int64 n) {
+    return (x >> n) | (x << (64 - n));
+}
+
+int main() {
+    uint x = 305419896;
+    uint64 z = 81985529216486895;
+    println("" ~ rot7(x));
+    println("" ~ rotr(x, 7));
+    println("" ~ bswap(x));
+    println("" ~ byte1(x));
+    println("" ~ bic(x, 15));
+    println("" ~ funnel(15, x));
+    uint64 r = rotr64(z, 17);
+    println("" ~ (r & 4294967295));
+    println("" ~ (r >> 32));
+    return 0;
+}

@@ -1,0 +1,4 @@
+// EXPECT: a false
+//   b true
+import @std.io;
+int main() { string a = ""; string b = "x"; if (a) { println("a true"); } else { println("a false"); } if (b) { println("b true"); } return 0; }

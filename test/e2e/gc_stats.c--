@@ -1,0 +1,27 @@
+import @std.gc;
+
+class Node {
+    public int n;
+    public Node next;
+}
+
+int main() {
+    Node head = null;
+    for (int i = 0; i < 200; i++) {
+        Node x = new Node();
+        x.n = i;
+        x.next = head;
+        head = x;
+    }
+    gcCollect();
+    GcStats before = GcStats::sample();
+    println("live " ~ (before.liveObjects > 0));
+    println("bytes " ~ (before.liveBytes > 0));
+    println("spans " ~ (before.spanCount >= 0));
+
+    head = null;
+    gcCollect();
+    GcStats after = GcStats::sample();
+    println("epoch " ~ (after.epoch >= before.epoch));
+    return 0;
+}

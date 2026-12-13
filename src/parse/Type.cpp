@@ -2,8 +2,38 @@
 #include "Type.h"
 #include "ExprNode.h"
 #include "Parser.h"
+#include "Sem.h"
+#include "../lexer/Lexer.h"
 #include "../lexer/Token.h"
 #include <cstdint>
+#include <deque>
+#include <unordered_map>
+
+const Type* internType(const Type& type) {
+    struct Key {
+        const std::string* name;
+        TokEnum kind;
+        int dims;
+        bool operator==(const Key& other) const {
+            return name == other.name && kind == other.kind && dims == other.dims;
+        }
+    };
+    struct Hash {
+        size_t operator()(const Key& key) const {
+            return reinterpret_cast<size_t>(key.name) ^ (static_cast<size_t>(key.kind) << 8) ^ (static_cast<size_t>(key.dims) * 131u);
+        }
+    };
+    // deque 尾部插入不搬动已有元素，节点里的指针一直有效。
+    static std::deque<Type> store;
+    static std::unordered_map<Key, const Type*, Hash> index;
+    Key key{type.name.p, type.kind, type.dimensions};
+    auto it = index.find(key);
+    if (it != index.end()) return it->second;
+    store.push_back(type);
+    const Type* kept = &store.back();
+    index.emplace(key, kept);
+    return kept;
+}
 
 Type Type::none() {
     return Type();
@@ -54,6 +84,30 @@ Type Type::str() {
 }
 
 Type Type::primitive(TokEnum kind, int dimensions) {
+    // 常用类型只造一份：名字的驻留与字符串构造只在第一次发生。
+    if (dimensions == 0) {
+        static const Type cache[] = {
+            [] { Type t; t.kind = TokEnum::type_char;   t.name = "char";   return t; }(),
+            [] { Type t; t.kind = TokEnum::type_var;    t.name = "var";    return t; }(),
+            [] { Type t; t.kind = TokEnum::type_wchar;  t.name = "wchar";  return t; }(),
+            [] { Type t; t.kind = TokEnum::type_bool;   t.name = "bool";   return t; }(),
+            [] { Type t; t.kind = TokEnum::type_void;   t.name = "void";   return t; }(),
+            [] { Type t; t.kind = TokEnum::type_int8;   t.name = "int8";   return t; }(),
+            [] { Type t; t.kind = TokEnum::type_uint8;  t.name = "uint8";  return t; }(),
+            [] { Type t; t.kind = TokEnum::type_int16;  t.name = "int16";  return t; }(),
+            [] { Type t; t.kind = TokEnum::type_uint16; t.name = "uint16"; return t; }(),
+            [] { Type t; t.kind = TokEnum::type_int;    t.name = "int";    return t; }(),
+            [] { Type t; t.kind = TokEnum::type_uint;   t.name = "uint";   return t; }(),
+            [] { Type t; t.kind = TokEnum::type_int64;  t.name = "int64";  return t; }(),
+            [] { Type t; t.kind = TokEnum::type_uint64; t.name = "uint64"; return t; }(),
+            [] { Type t; t.kind = TokEnum::type_float;  t.name = "float";  return t; }(),
+            [] { Type t; t.kind = TokEnum::type_double; t.name = "double"; return t; }(),
+            [] { Type t; t.kind = TokEnum::type_string; t.name = "string"; return t; }(),
+        };
+        const unsigned base = static_cast<unsigned>(TokEnum::type_char);
+        const unsigned index = static_cast<unsigned>(kind) - base;
+        if (index < sizeof(cache) / sizeof(cache[0])) return cache[index];
+    }
     Type t;
     t.kind = kind;
     t.dimensions = dimensions;
@@ -88,43 +142,43 @@ Type Type::object(const std::string& className, int dimensions) {
     return t;
 }
 
-Type Type::fromToken(Token* token, int dimensions) {
+Type Type::fromToken(Loc token, int dimensions) {
     if (!token) {
         return none();
     }
-    if (token->tokenType >= TokEnum::type_char && token->tokenType < TokEnum::type_end) {
-        return primitive(token->tokenType, dimensions);
+    if (token.tokenType() >= TokEnum::type_char && token.tokenType() < TokEnum::type_end) {
+        return primitive(token.tokenType(), dimensions);
     }
-    if (token->tokenType == TokEnum::IDENTIFIER) {
-        return object(token->value, dimensions);
+    if (token.tokenType() == TokEnum::IDENTIFIER) {
+        return object(token.spell(), dimensions);
     }
     return none();
 }
 
-static bool parseIntegerLiteral(Token* token, std::uint64_t& value) {
-    if (!token || token->value.empty()) {
+static bool parseIntegerLiteral(Loc token, std::uint64_t& value) {
+    if (!token || token.spell().empty()) {
         return false;
     }
     int base = 10;
-    if (token->tokenType == TokEnum::NUM_BINARY) base = 2;
-    else if (token->tokenType == TokEnum::NUM_OCTAL) base = 8;
-    else if (token->tokenType == TokEnum::NUM_HEX) base = 16;
-    else if (token->tokenType == TokEnum::NUM_DECIMAL || token->tokenType == TokEnum::NUM_INT) base = 10;
+    if (token.tokenType() == TokEnum::NUM_BINARY) base = 2;
+    else if (token.tokenType() == TokEnum::NUM_OCTAL) base = 8;
+    else if (token.tokenType() == TokEnum::NUM_HEX) base = 16;
+    else if (token.tokenType() == TokEnum::NUM_DECIMAL) base = 10;
     else return false;
     try {
         size_t idx = 0;
-        value = std::stoull(token->value, &idx, base);
-        return idx == token->value.size();
+        value = std::stoull(token.spell(), &idx, base);
+        return idx == token.spell().size();
     } catch (...) {
         return false;
     }
 }
 
-Type Type::fromLiteral(Token* token) {
+Type Type::fromLiteral(Loc token) {
     if (!token) {
         return none();
     }
-    switch (token->tokenType) {
+    switch (token.tokenType()) {
         case TokEnum::NULL_VALUE:
             return primitive(TokEnum::NULL_VALUE);
         case TokEnum::CHAR:
@@ -135,7 +189,6 @@ Type Type::fromLiteral(Token* token) {
             return str();
         case TokEnum::NUM_DOUBLE:
             return floating64();
-        case TokEnum::NUM_INT:
         case TokEnum::NUM_DECIMAL:
         case TokEnum::NUM_BINARY:
         case TokEnum::NUM_OCTAL:
@@ -158,7 +211,7 @@ Type Type::fromLiteral(Token* token) {
 }
 
 std::string Type::toString() const {
-    std::string s = name.empty() ? "?" : name;
+    std::string s = name.empty() ? std::string("?") : name.str();
     for (int i = 0; i < dimensions; ++i) {
         s += "[]";
     }
@@ -167,7 +220,10 @@ std::string Type::toString() const {
 
 bool Type::isNull() const { return kind == TokEnum::NULL_VALUE && dimensions == 0; }
 bool Type::isVar() const { return kind == TokEnum::type_var && dimensions == 0; }
-bool Type::canBoxVar() const { return isNumeric() || isWchar() || isString(); }
+bool Type::canBoxVar() const {
+    // var 可包装：标量、string、类实例、数组引用（含任意维）。
+    return isNumeric() || isWchar() || isString() || isClass() || isArray();
+}
 
 bool Type::isNone() const { return kind == TokEnum::RESERVED && name.empty(); }
 bool Type::isVoid() const { return kind == TokEnum::type_void && dimensions == 0; }
@@ -253,6 +309,9 @@ bool Type::operator!=(const Type& other) const {
     return !(*this == other);
 }
 
+// 比 int 窄的整数先抬到 int，再参加运算。int、uint、int64、uint64 保持原样。
+//   int8 + int8    两边都抬成 int
+//   int64 + int8   只有 int8 抬成 int，再和 int64 做通常算术转换
 Type integerPromote(const Type& type) {
     if (type.dimensions || !type.isInteger()) {
         return type;
@@ -283,6 +342,13 @@ static int integerRank(const Type& type) {
     }
 }
 
+// 两个数值运算时，结果用哪一个类型。有浮点就用浮点，double 优先于 float。
+// 整数先提升，再按下面的顺序选：
+//   相同类型直接用
+//   都有符号或都无符号时，用更宽的那个
+//   uint 和 int64：int64 装得下全部 uint，结果是 int64
+//   int64 和 uint64：结果是 uint64
+//   其他有符号配无符号：无符号更宽或一样宽时用无符号
 Type usualArithmetic(const Type& left, const Type& right) {
     if (left.isFloat() || right.isFloat()) {
         if (left.kind == TokEnum::type_double || right.kind == TokEnum::type_double) {
@@ -326,23 +392,23 @@ static ObjectDeclaration* classOf(Parser* p, const Type& type) {
     return it->second;
 }
 
+// src 是不是 dst 本身，或者 dst 的子类。比较的是类声明对象，不是名字字符串。
+// 这样 import { Counter as C } 之后，C 和 Counter 算同一个类。
+//
+//   Dog 继承 Animal
+//   sameClassOrDerived(Animal, Dog)     真
+//   sameClassOrDerived(Dog, Animal)     假
 bool sameClassOrDerived(Parser* p, const Type& dst, const Type& src) {
     if (!dst.isClass() || !src.isClass()) {
         return false;
     }
-    if (dst.name == src.name) {
-        return true;
-    }
+    ObjectDeclaration* want = classOf(p, dst);
     ObjectDeclaration* cls = classOf(p, src);
-    while (cls && cls->extends) {
-        if (cls->extends->value == dst.name) {
-            return true;
-        }
-        auto it = p->classTable.find(cls->extends->value);
-        if (it == p->classTable.end()) {
-            break;
-        }
-        cls = it->second;
+    if (!want || !cls) return dst.name == src.name;
+    while (cls) {
+        if (cls == want) return true;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
     }
     return false;
 }
@@ -351,6 +417,14 @@ bool relatedObjects(Parser* p, const Type& a, const Type& b) {
     return sameClassOrDerived(p, a, b) || sameClassOrDerived(p, b, a);
 }
 
+// 值 src 能不能放进 dst。
+//   完全相同           可以
+//   null               可以给类、数组、var
+//   标量或 string      可以装进 var
+//   数组               必须维数和元素类型都相同，子类数组不能赋给父类数组
+//   类                 子类可以赋给父类
+//   char               可以赋给 wchar；wchar 不能赋给 char
+//   数值               彼此可以赋，窄类型接宽类型也允许，由调用处决定要不要再查常量范围
 bool assignable(Parser* p, const Type& dst, const Type& src) {
     if (dst.isNone() || src.isNone() || dst.isVoid() || src.isVoid()) {
         return false;
@@ -369,24 +443,15 @@ bool assignable(Parser* p, const Type& dst, const Type& src) {
     if (dst.isWchar() && src.isChar()) {
         return true;
     }
-    if (dst.isChar() && src.isWchar()) {
-        return false;
-    }
+    // bool 属于 isInteger()，char 也是；下面的 numeric 分支已经覆盖它们，
+    // 所以 dst 是 bool/char 而 src 是 wchar 的情况只能落到末尾的 false。
     if (dst.isNumeric() && src.isNumeric()) {
         return true;
-    }
-    if (dst.isBool() && src.isBool()) {
-        return true;
-    }
-    if (dst.isString() && src.isString()) {
-        return true;
-    }
-    if (dst.isWchar() && src.isInteger() && !src.isChar() && !src.isBool()) {
-        return false;
     }
     return false;
 }
 
+// 能不能放在 if / while 的括号里。数组不行，见 checkCondition。
 bool isConditionType(const Type& type) {
     if (type.isVoid() || type.isNone() || type.isArray()) {
         return false;
@@ -394,6 +459,8 @@ bool isConditionType(const Type& type) {
     return type.isNumeric() || type.isBool() || type.isWchar() || type.isString() || type.isClass();
 }
 
+// 能不能用 ~ 接到字符串后面。数值、布尔、wchar、string 可以。
+// char、类、数组不行：char 会和整数加法混淆，类没有约定的文本形式。
 bool isConcatPiece(const Type& type) {
     if (type.isChar() || type.isClass() || type.isArray() || type.isVoid() || type.isNone()) {
         return false;
@@ -403,7 +470,7 @@ bool isConcatPiece(const Type& type) {
 
 ObjectDeclaration* enclosingClass(BlockExprNode* b) {
     while (b) {
-        if (auto o = dynamic_cast<ObjectDeclaration*>(b)) {
+        if (auto o = as<ObjectDeclaration>(b)) {
             return o;
         }
         b = b->parent;
@@ -413,7 +480,7 @@ ObjectDeclaration* enclosingClass(BlockExprNode* b) {
 
 FunctionDeclaration* enclosingFunction(BlockExprNode* b) {
     while (b) {
-        if (auto f = dynamic_cast<FunctionDeclaration*>(b)) {
+        if (auto f = as<FunctionDeclaration>(b)) {
             return f;
         }
         b = b->parent;
@@ -421,101 +488,133 @@ FunctionDeclaration* enclosingFunction(BlockExprNode* b) {
     return nullptr;
 }
 
-// 沿作用域链找变量声明；函数形参没有 VarDeclarator，返回空。
-bool localVisibleAt(BlockExprNode* scope, VarDeclarator* decl, Token* use) {
-    if (dynamic_cast<ObjectDeclaration*>(scope)) return true;
-    if (!decl || !decl->name || !use || use->index == 0) return true;
-    return decl->name->index < use->index;
+// 局部变量必须写在使用点前面。类字段在整个类里都能用，不受先后限制。
+// 记号下标是 0 的是编译器造出来的名字，不当成「写在源码前面」。
+//
+//   println(x); int x = 1;    局部 x 还看不见
+//   class C { int m() { return f; } int f; }   字段 f 可以写在方法后面
+bool localVisibleAt(Lexer* lexer, BlockExprNode* scope, VarDeclarator* decl, Loc use) {
+    if (as<ObjectDeclaration>(scope)) return true;
+    if (!decl || !use || !lexer) return true;
+    Token useTok = use.token();
+    Token defTok = decl->name().token();
+    if (!lexer->owns(&useTok) || !lexer->owns(&defTok)) return true;
+    return lexer->offsetOf(&defTok) < lexer->offsetOf(&useTok);
 }
 
-VarDeclarator* lookupVariableDecl(Parser* p, BlockExprNode* b, Token* name) {
-    if (!name) {
-        return nullptr;
+// 由近到远：当前块的变量或类字段、函数形参、再外层，最后是全局。
+// 找到形参就停，不再看更外面的同名变量。没有任何绑定时，true 和 false 才是字面量。
+// 名字解析只有这一份实现：语法分析按源码顺序维护的绑定栈优先，
+// 栈上没有时再沿块链回溯。VariableExpr 与原子目标校验都走它。
+ResolvedVar resolveVar(Parser* p, BlockExprNode* b, Loc name) {
+    ResolvedVar out;
+    if (!name || name.tokenType() == TokEnum::THIS) return out;
+    const Text spell = name.spell();
+    const char* text = spell.data();
+    const std::size_t len = spell.size();
+
+    // 1. 语义分析进行中：作用域栈已经按源码顺序收好了局部变量和形参。
+    // 绑定栈按内容查名字，变量引用不用每次驻留字符串。
+    if (b && len) {
+        if (sem::NameBind* found = sem::topBind(text, len)) {
+            if (found->kind == sem::NameBind::Kind::Local && found->decl) {
+                out.decl = found->decl;
+                out.type = Type::fromToken(found->decl->type(), static_cast<int>(found->decl->dims().size()));
+                out.kind = ResolvedVar::Kind::Local;
+                return out;
+            }
+            if (found->kind == sem::NameBind::Kind::Param && found->fn) {
+                out.kind = ResolvedVar::Kind::Param;
+                out.fn = found->fn;
+                out.paramIndex = found->paramIndex;
+                out.type = found->fn->paramType(static_cast<size_t>(found->paramIndex));
+                return out;
+            }
+        }
     }
+    // 2. 沿块链回溯：类字段、外层局部，然后是本函数的形参。
     for (BlockExprNode* cur = b; cur; cur = cur->parent) {
-        auto it = cur->varTable.find(name->value);
-        if (it != cur->varTable.end() && it->second && localVisibleAt(cur, it->second, name)) {
-            return it->second;
+        if (VarDeclarator* decl = cur->varTable.get(text, len)) {
+            if (localVisibleAt(p ? p->lexer : nullptr, cur, decl, name)) {
+                out.decl = decl;
+                out.type = Type::fromToken(decl->type(), static_cast<int>(decl->dims().size()));
+                out.kind = as<ObjectDeclaration>(cur) ? ResolvedVar::Kind::Field : ResolvedVar::Kind::Local;
+                return out;
+            }
         }
-        if (auto func = dynamic_cast<FunctionDeclaration*>(cur)) {
-            for (const auto& param : func->paramOrder) {
-                if (param.first == name->value) {
-                    return nullptr;
+        if (auto fn = as<FunctionDeclaration>(cur)) {
+            for (size_t i = 0; i < fn->nparams; ++i) {
+                if (*fn->params[i].name == spell) {
+                    out.kind = ResolvedVar::Kind::Param;
+                    out.fn = fn;
+                    out.paramIndex = static_cast<int>(i);
+                    out.type = fn->paramType(i);
+                    return out;
                 }
             }
         }
     }
+    // 3. 文件级全局变量。
     if (p) {
-        auto git = p->varTable.find(name->value);
-        if (git != p->varTable.end() && git->second) {
-            return git->second;
+        if (VarDeclarator* g = p->varTable.get(text, len)) {
+            out.kind = ResolvedVar::Kind::Global;
+            out.decl = g;
+            out.type = Type::fromToken(g->type(), static_cast<int>(g->dims().size()));
+            return out;
         }
+    }
+    // 4. 没有任何变量占用这个名字时，true/false 才是布尔字面量。
+    if (spell == "true" || spell == "false") {
+        out.kind = ResolvedVar::Kind::BoolLiteral;
+        out.boolValue = spell == "true";
+        out.type = Type::boolean();
+    }
+    return out;
+}
+
+// 只要带声明的变量。形参和字面 true/false 没有 VarDeclarator，返回空。
+// switch 的 case 用这个函数，所以形参常量不会被当成 case 常量。
+VarDeclarator* lookupVariableDecl(Parser* p, BlockExprNode* b, Loc name) {
+    ResolvedVar found = resolveVar(p, b, name);
+    if (found.kind == ResolvedVar::Kind::Param || found.kind == ResolvedVar::Kind::BoolLiteral) return nullptr;
+    return found.decl;
+}
+
+// 名字的类型。字面 true/false 不算变量，调用方要自己识别布尔字面量。
+Type lookupVariable(Parser* p, BlockExprNode* b, Loc name) {
+    ResolvedVar found = resolveVar(p, b, name);
+    if (found.kind == ResolvedVar::Kind::None || found.kind == ResolvedVar::Kind::BoolLiteral) return Type::none();
+    return found.type;
+}
+
+VarDeclarator* lookupField(Parser* p, const Type& objectType, const char* member, size_t memberLen) {
+    ObjectDeclaration* cls = classOf(p, objectType);
+    while (cls) {
+        if (VarDeclarator* found = cls->varTable.get(member, memberLen)) return found;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
     }
     return nullptr;
 }
 
-Type lookupVariable(Parser* p, BlockExprNode* b, Token* name) {
-    if (!name) {
-        return Type::none();
-    }
-    BlockExprNode* cur = b;
-    while (cur) {
-        auto it = cur->varTable.find(name->value);
-        if (it != cur->varTable.end() && it->second && localVisibleAt(cur, it->second, name)) {
-            return Type::fromToken(it->second->type, static_cast<int>(it->second->dimensions.size()));
-        }
-        if (auto func = dynamic_cast<FunctionDeclaration*>(cur)) {
-            for (size_t i = 0; i < func->paramOrder.size(); ++i) {
-                if (func->paramOrder[i].first == name->value) {
-                    return func->paramType(i);
-                }
-            }
-        }
-        cur = cur->parent;
-    }
-    if (p) {
-        auto git = p->varTable.find(name->value);
-        if (git != p->varTable.end() && git->second) {
-            return Type::fromToken(git->second->type, static_cast<int>(git->second->dimensions.size()));
-        }
-    }
-    return Type::none();
+// 方法在表里的键是「类名::方法名」。调用方给的是字符串，这里拼到栈缓冲里按字节查，
+// 不构造 std::string、不驻留，也不为每一层继承重新分配。
+static void methodKey(const ObjectDeclaration* cls, const char* member, size_t memberLen, std::string& out) {
+    const Text name = cls->name().spell();
+    out.assign(name.data(), name.size());
+    out += "::";
+    out.append(member, memberLen);
 }
 
-VarDeclarator* lookupField(Parser* p, const Type& objectType, const std::string& member) {
+FunctionDeclaration* lookupMethod(Parser* p, const Type& objectType, const char* member, size_t memberLen) {
     ObjectDeclaration* cls = classOf(p, objectType);
+    std::string key;
+    key.reserve(memberLen + 24);
     while (cls) {
-        auto it = cls->varTable.find(member);
-        if (it != cls->varTable.end()) {
-            return it->second;
-        }
-        if (!cls->extends) {
-            break;
-        }
-        auto next = p->classTable.find(cls->extends->value);
-        if (next == p->classTable.end()) {
-            break;
-        }
-        cls = next->second;
-    }
-    return nullptr;
-}
-
-FunctionDeclaration* lookupMethod(Parser* p, const Type& objectType, const std::string& member) {
-    ObjectDeclaration* cls = classOf(p, objectType);
-    while (cls) {
-        auto it = p->funcTable.find(cls->name->value + "::" + member);
-        if (it != p->funcTable.end()) {
-            return it->second;
-        }
-        if (!cls->extends) {
-            break;
-        }
-        auto next = p->classTable.find(cls->extends->value);
-        if (next == p->classTable.end()) {
-            break;
-        }
-        cls = next->second;
+        methodKey(cls, member, memberLen, key);
+        if (FunctionDeclaration* fn = p->funcTable.get(key.data(), key.size())) return fn;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
     }
     return nullptr;
 }
@@ -531,68 +630,72 @@ FunctionDeclaration* lookupFunction(Parser* p, const std::string& name) {
     return it->second;
 }
 
-ObjectDeclaration* fieldOwner(Parser* p, const Type& objectType, const std::string& member) {
+ObjectDeclaration* fieldOwner(Parser* p, const Type& objectType, const char* member, size_t memberLen) {
     ObjectDeclaration* cls = classOf(p, objectType);
     while (cls) {
-        if (cls->varTable.count(member)) return cls;
-        if (!cls->extends) break;
-        auto next = p->classTable.find(cls->extends->value);
-        if (next == p->classTable.end()) break;
-        cls = next->second;
+        if (cls->varTable.has(member, memberLen)) return cls;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
     }
     return nullptr;
 }
 
-ObjectDeclaration* methodOwner(Parser* p, const Type& objectType, const std::string& member) {
+ObjectDeclaration* methodOwner(Parser* p, const Type& objectType, const char* member, size_t memberLen) {
     ObjectDeclaration* cls = classOf(p, objectType);
+    std::string key;
+    key.reserve(memberLen + 24);
     while (cls) {
-        if (p->funcTable.count(cls->name->value + "::" + member)) return cls;
-        if (!cls->extends) break;
-        auto next = p->classTable.find(cls->extends->value);
-        if (next == p->classTable.end()) break;
-        cls = next->second;
+        methodKey(cls, member, memberLen, key);
+        if (p->funcTable.has(key.data(), key.size())) return cls;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
     }
     return nullptr;
 }
 
 // private：只有声明类内部；protected：声明类及其子类内部；public：任何位置。
+// 从 from 所在的类出发，能不能看见 owner 上这个访问级别的成员。
+// public 到处可以。private 必须就在 owner 里。protected 可以在 owner 或其子类里。
 bool canAccessMember(Parser* p, BlockExprNode* from, ObjectDeclaration* owner, Access access) {
     if (access == Access::Public || !owner) return true;
     ObjectDeclaration* here = enclosingClass(from);
     if (!here) return false;
     if (here == owner) return true;
     if (access == Access::Private) return false;
-    return sameClassOrDerived(p, Type::object(owner->name->value), Type::object(here->name->value));
+    return sameClassOrDerived(p, Type::object(owner->name().spell()), Type::object(here->name().spell()));
 }
 
+// 赋值左边必须是变量、字段、下标或切片。字面量、调用结果、this 都不行。
 bool writableLocation(ExprNode* expr) {
     if (!expr) {
         return false;
     }
-    if (auto var = dynamic_cast<VariableExpr*>(expr)) {
-        if (var->token->tokenType == TokEnum::THIS) {
+    if (auto var = as<VariableExpr>(expr)) {
+        if (var->tokenType() == TokEnum::THIS) {
             return false;
         }
-        const auto& n = var->token->value;
+        const auto n = var->spell();
         if (n == "true" || n == "false") {
-            return lookupVariable(nullptr, nullptr, var->token).isNone() == false;
+            // 名字解析已经按作用域定过性：有同名变量时绑定不是 BoolLiteral，
+            // 这时它是可写变量；否则它只是字面量，不能赋值。
+            return var->binding() != VariableExpr::Binding::BoolLiteral;
         }
         return true;
     }
-    if (dynamic_cast<ArrayAccessExpr*>(expr)) {
+    if (as<ArrayAccessExpr>(expr)) {
         return true;
     }
-    if (dynamic_cast<MemberAccessExpr*>(expr)) {
+    if (as<MemberAccessExpr>(expr)) {
         return true;
     }
     return false;
 }
 
-bool parseIntegerLiteralValue(Token* token, std::uint64_t& value) {
+bool parseIntegerLiteralValue(Loc token, std::uint64_t& value) {
     return parseIntegerLiteral(token, value);
 }
 
-Type typeOfNegatedLiteral(Token* token) {
+Type typeOfNegatedLiteral(Loc token) {
     std::uint64_t magnitude = 0;
     if (!parseIntegerLiteral(token, magnitude)) {
         return Type::none();

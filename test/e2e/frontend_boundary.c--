@@ -1,0 +1,100 @@
+// 新前端/IR 能力的边界正例：动态对象、var、重载、虚分派、扩展 for、字面量。
+import @std.io;
+
+class A {
+    public int tag() { return 1; }
+    public int mix(int x) { return x + 10; }
+    public int mix(int64 x) { return (int)x + 100; }
+}
+class B : A {
+    public int tag() { return 2; }
+}
+class C : B {
+    public int tag() { return 3; }
+}
+
+int id(int x) { return x; }
+int id(int64 x) { return (int)x + 1000; }
+int id(int x, int y) { return x + y; }
+
+int[] nums() { return [7, 8, 9]; }
+int take(int xs[]) { return (int)xs.length + xs[0]; }
+
+int main() {
+    var empty = {};
+    println("" ~ empty.keys().length);
+
+    var u = {a: 1, "b": "x", flag: true};
+    println("" ~ (int)u.a);
+    println((string)u["b"]);
+    println((bool)u.flag ? "t" : "f");
+
+    u.c = 3;
+    u["a"] = 11;
+    string ks[] = u.keys();
+    println("" ~ ks.length);
+    int snap = (int)ks.length;
+    u.d = 4;
+    println("" ~ snap);
+    u.remove("b");
+    u.remove("missing");
+    println("" ~ u.keys().length);
+
+    var nested = {inner: {n: 5}};
+    var inn = nested.inner;
+    println("" ~ (int)inn.n);
+
+    var arr[] = [1, 2];
+    var boxed = arr;
+    println(boxed == null ? "null" : "arr");
+    boxed = null;
+    println(boxed == null ? "null" : "arr");
+
+    A a0 = new A();
+    var va = a0;
+    println("" ~ ((A)va).tag());
+
+    var n = 3;
+    println("" ~ (n + 4));
+    var m = 5;
+    println("" ~ (int)(n + m));
+
+    println("" ~ id(2));
+    println("" ~ id((int64)2));
+    println("" ~ id(3, 4));
+    B b = new B();
+    println("" ~ b.mix(1));
+    println("" ~ b.mix((int64)2));
+
+    A x = new C();
+    println("" ~ x.tag());
+    A y = new B();
+    println("" ~ y.tag());
+    A z = new A();
+    println("" ~ z.tag());
+
+    int sum = 0;
+    for (int i : 1..4) { sum = sum + i; }
+    println("" ~ sum);
+    sum = 0;
+    for (int i : 5..3) { sum = sum + 1; }
+    println("" ~ sum);
+    string s = "";
+    for (wchar c : s) { sum = sum + 1; }
+    println("" ~ sum);
+    s = "π";
+    for (wchar c : s) { sum = sum + 1; }
+    println("" ~ sum);
+
+    int grid[][] = [[1, 2], [3]];
+    int outer = 0;
+    for (int row[] : grid) { outer = outer + (int)row.length; }
+    println("" ~ outer);
+
+    println("" ~ take([10, 20]));
+    println("" ~ nums()[2]);
+    int lit[] = [4, 5, 6];
+    println("" ~ lit[1]);
+
+    return 0;
+}

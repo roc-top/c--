@@ -1,0 +1,5 @@
+// 读取缺失动态字段必须运行时失败。
+int main() {
+    var u = {a: 1};
+    return (int)u.missing;
+}

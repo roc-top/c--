@@ -1,0 +1,21 @@
+// 引用数组绑定 for（string[] / 对象数组 / 多维行）。
+class Base {
+    public int tag() { return 1; }
+}
+class Child : Base {
+    public int tag() { return 2; }
+}
+
+int main() {
+    string keys[] = ["a", "b"];
+    int n = 0;
+    for (string k : keys) { n = n + (int)k.length; }
+
+    Base xs[2] = [new Base(), new Child()];
+    int tags = 0;
+    for (Base o : xs) { tags = tags + o.tag(); }
+
+    int grid[][] = [[1, 2], [3]];
+    for (int row[] : grid) { n = n + (int)row.length; }
+    return (n == 5 && tags == 3) ? 0 : 1;
+}

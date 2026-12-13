@@ -1,0 +1,27 @@
+// 向上转型零开销；向下转型与 is 读对象 word 0 的类描述，沿 base 链核对。
+class Animal { public int legs; }
+class Dog : Animal { public string name; }
+class Cat : Animal { public int lives; }
+
+int main() {
+    Animal a = new Dog();
+    Animal b = new Cat();
+    if (a is Dog) { println("a dog"); }
+    if (a is Cat) { println("a cat"); }
+    if (a is Animal) { println("a animal"); }
+    if (b is Dog) { println("b dog"); }
+    if (b is Cat) { println("b cat"); }
+
+    Dog d = (Dog)a;
+    d.name = "rex";
+    println(d.name);
+
+    Cat c = (Cat)b;
+    c.lives = 9;
+    println("lives " ~ c.lives);
+
+    Animal n = null;
+    if (n is null) { println("n null"); }
+    if (n is Dog) { println("n dog"); }
+    return 0;
+}

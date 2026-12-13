@@ -1,4 +1,11 @@
 0
-scalar types and strict assertions ok
-inline arrays and GC ok
-fields calls tasks and atomic arrays ok
+age 18
+小明
+bool true
+null true
+scalars ok
+小明
+北京
+keys 2
+fields ok
+atomic 1

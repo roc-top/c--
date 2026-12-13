@@ -1,0 +1,14 @@
+// EXPECT: a=3 b=2 size=1
+import @std.io;
+class Stack { public int data[]; public int top;
+  public Stack() { data = [0,0,0,0]; top = 0; }
+  public void push(int v) { data[top] = v; top = top + 1; }
+  public int pop() { top = top - 1; return data[top]; }
+  public int size() { return top; } }
+int main() {
+  Stack s = new Stack();
+  s.push(1); s.push(2); s.push(3);
+  int a = s.pop(); int b = s.pop();
+  println("a=" ~ a ~ " b=" ~ b ~ " size=" ~ s.size());
+  return 0;
+}

@@ -1,0 +1,56 @@
+import @std.task;
+import @std.exception;
+
+// 语言栈搬迁回归。
+//
+// 单块栈只预留 kStackWindow（256 KiB），递归再深就要整块搬迁到更大的栈：
+// 复制内容、沿 RBP 链修正帧指针、切到新栈继续执行。这里递归到远超预留的
+// 深度，并且连做三轮（搬迁之后每一层帧里的局部变量都必须还是对的）。
+int depth(int n, int acc) {
+    int a = n;
+    int b = acc;
+    if (n == 0) {
+        return b;
+    }
+    int r = depth(n - 1, b + 1);
+    return r + (a - a);
+}
+
+// 帧更大的版本：帧越大搬迁越频繁，也更容易暴露帧内局部变量被踩坏的问题。
+int wide(int n, int acc) {
+    int a0 = n;
+    int a1 = n + 1;
+    int a2 = n + 2;
+    int a3 = n + 3;
+    if (n == 0) {
+        return acc + (a0 - a0) + (a1 - a1) + (a2 - a2) + (a3 - a3);
+    }
+    int r = wide(n - 1, acc + 1);
+    return r;
+}
+
+// 定长数组进帧：帧超过 256B，序言在 sub rsp 之前调用 cm_stack_check，
+// 递归几层就把预留窗口用完。搬迁必须连调用者跨调用保存在 rbx/r12-r15
+// 里的常量和帧内数组一起保住，否则下标判断读到残留值。
+int bigFrame(int n) {
+    char buf[65536];
+    buf[0] = (char)n;
+    if (n == 0) {
+        return buf[0];
+    }
+    int r = bigFrame(n - 1);
+    return r + buf[0];
+}
+
+int main() {
+    // 深度须超过 kStackWindow（256 KiB）以触发搬迁，又须落在 kStackMax 内。
+    // 每帧约 64B：8k 层 ≈ 512 KiB（必搬迁）；运行中不缩栈，多轮要留余量。
+    println("d1 " ~ depth(8000, 0));
+    println("d2 " ~ depth(8000, 7));
+    println("d3 " ~ depth(10000, 3));
+    println("w1 " ~ wide(6000, 0));
+    println("w2 " ~ wide(8000, 11));
+    // 0+1+…+10：任何一层搬迁丢失寄存器或帧内数组都会算错。
+    println("b1 " ~ bigFrame(10));
+    return 0;
+}

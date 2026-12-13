@@ -1,0 +1,5 @@
+// EXPECT: d=20
+import @std.io;
+int base = 10;
+int doubled = base * 2;
+int main() { println("d=" ~ doubled); return 0; }

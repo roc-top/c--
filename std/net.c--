@@ -61,13 +61,19 @@ public class TcpStream {
         if (count < 0) {
             throw new RuntimeError("readExactly: count 不能为负数");
         }
-        char out[] = [];
-        while (out.length < count) {
-            char chunk[] = __net_tcp_read(this.handle, count - out.length);
+        char out[count];
+        int64 filled = 0;
+        while (filled < count) {
+            char chunk[] = __net_tcp_read(this.handle, count - filled);
             if (chunk.length == 0) {
-                throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端只发送了 " ~ out.length ~ " 字节后关闭");
+                throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端只发送了 " ~ filled ~ " 字节后关闭");
             }
-            out = out ~ chunk;
+            int64 j = 0;
+            while (j < chunk.length) {
+                out[filled + j] = chunk[j];
+                j++;
+            }
+            filled = filled + chunk.length;
         }
         return out;
     }
@@ -188,11 +194,14 @@ public class BufferedReader {
         if (this.end == this.buffer.length) {
             int64 size = this.buffer.length * 2;
             if (size < 4096) { size = 4096; }
-            char grown[] = [];
+            char grown[size];
             int64 i = 0;
+            while (i < remaining) {
+                grown[i] = this.buffer[i];
+                i++;
+            }
             while (i < size) {
-                if (i < remaining) { grown[] = this.buffer[i]; }
-                else { grown[] = '\0'; }
+                grown[i] = '\0';
                 i++;
             }
             this.buffer = grown;

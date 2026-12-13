@@ -1,0 +1,11 @@
+int main() {
+    double a = 1.5;
+    double b = 2.5;
+    double c = a + b * 0.5;
+    c = c / 2.0;
+    float f = 1.0;
+    f = f + 1.0;
+    if (c) { c = 0.0; }
+    while (f) { f = 0.0; }
+    return 0;
+}

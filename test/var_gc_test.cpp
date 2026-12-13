@@ -58,4 +58,42 @@ int main() {
         else check(value.kind() == Kind::Null);
     } while (!done.load(std::memory_order_acquire));
     writer.join();
+    Value global;
+    heap.registerValueRoot(&global);
+    void* target = heap.allocate(48);
+    heap.storeValue(&global,Value::reference(Kind::Object,target));
+    heap.collect();
+    check(heap.loadValue(&global).reference() == target);
+    check(heap.objects() == 2);
+    heap.storeValue(&global,Value::shortString("no reference",12));
+    heap.collect();
+    check(heap.objects() == 1);
+    {
+        runtime::Heap mappedHeap;
+        runtime::Scheduler scheduler(1);
+        scheduler.attach(mappedHeap);
+        auto task = scheduler.submit([&] {
+            return runtime::Scheduler::callGeneratedOnce([&] {
+                // Frame VRs run downward: payload, metadata, adjacent raw ref.
+                uintptr_t words[3] = {};
+                const uint8_t raw = 4, tagged = 2;
+                auto* frame = runtime::Scheduler::publishFrameFast(
+                    reinterpret_cast<uintptr_t>(words), 3, &raw, &tagged);
+                auto first = Value::reference(Kind::Object, mappedHeap.allocate(48));
+                words[0] = first.payload; words[1] = first.meta;
+                words[2] = reinterpret_cast<uintptr_t>(mappedHeap.allocate(64));
+                runtime::Scheduler::systemCall([&] { mappedHeap.collect(); });
+                check(mappedHeap.objects() == 2);
+                words[1] = Value::scalar(Kind::U64, 0).meta;
+                runtime::Scheduler::systemCall([&] { mappedHeap.collect(); });
+                check(mappedHeap.objects() == 1);
+                words[2] = 0;
+                runtime::Scheduler::systemCall([&] { mappedHeap.collect(); });
+                check(mappedHeap.objects() == 0);
+                runtime::Scheduler::unpublishFrameFast(frame);
+            }, 16384);
+        });
+        scheduler.join(task);
+    }
+
 }

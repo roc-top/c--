@@ -1,0 +1,12 @@
+// EXPECT: direct=2
+//   static=2
+import @std.io;
+class Animal { public int legs() { return 4; } }
+class Bird : Animal { public int legs() { return 2; } }
+int count(Animal a) { return a.legs(); }
+int main() {
+  Bird b = new Bird();
+  println("direct=" ~ b.legs());
+  println("static=" ~ count(b));
+  return 0;
+}

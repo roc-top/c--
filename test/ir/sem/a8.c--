@@ -1,0 +1,4 @@
+// EXPECT: v=2
+import @std.io;
+class P { public int v; public P(int x) { v = x; } }
+int main() { P p = new P(1); p = new P(2); println("v=" ~ p.v); return 0; }

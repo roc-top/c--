@@ -5,9 +5,8 @@ C-- 是一门原生编译语言，提供类与模块、动态数组、GC、协�
 ## 开始使用
 
 - [从源码构建编译器](document/guides/build-from-source.md)：macOS、Linux、Windows 的依赖、构建、测试与发行包制作。
-- [命令行用法](document/guides/command-line.md)：源码编译、项目目标、调试和移动打包。
-- [入门教程](document/tutorial.md)：运行第一个程序并学习主要语法。
-- [文档中心](document/README.md)：章节教程、语言参考和专题指南。
+- [命令行用法](document/guides/command-line.md)：源码编译、项目目标、跨平台与预留选项。
+- [文档中心](document/README.md)：语言专题指南、示例与运行时说明。
 
 当前仓库提供源码构建流程。不同平台请按构建指南准备工具链，构建成功后使用对应目录下的编译器。
 
@@ -47,7 +46,7 @@ Windows PowerShell：
 | Windows x64 | MSYS2 UCRT64 / MinGW-w64 POSIX | Windows 原生构建已获实机确认 |
 | Windows ARM64 | MSYS2 CLANGARM64 | GitHub Actions 原生 ARM64 全量回归通过 |
 
-Linux、macOS、Windows 三个平台的 ARM64 均已在 GitHub Actions 原生 ARM64 运行器上完成全量回归与 `runtime` 重复压测，六端（三种系统 × x64/ARM64）HTTP 服务器集成探测亦全部通过；入口见 [arm64.yml](.github/workflows/arm64.yml)。无 ARM 硬件时可在 Intel 宿主机用 Docker/QEMU 复跑 Linux ARM64，见 [Linux ARM64 验收](test/arm64-linux/README.md)。
+Linux、macOS、Windows 三个平台的 ARM64 均已在 GitHub Actions 原生 ARM64 运行器上完成全量回归与 `runtime` 重复压测，六端（三种系统 × x64/ARM64）HTTP 服务器集成探测亦全部通过；入口见 [arm64.yml](.github/workflows/arm64.yml)。
 
 Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具链。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
 
@@ -59,21 +58,21 @@ Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具�
 
 | 内容 | 入口 |
 | --- | --- |
-| 完整语言规则 | [语言参考](document/reference.md) |
+| 文档中心（用法 + 设计入口） | [document/](document/README.md) |
+| 语言怎么写 | [语言使用指南](document/language/README.md) |
+| 编译器 / 运行时实现概览 | [设计与实现](document/design.md) |
 | 模块、依赖与多目标配置 | [项目指南](document/guides/projects.md) |
 | 原生代码、类型和外部调用 | [原生后端与运行时](document/guides/native-backend.md) |
-| 异常、defer 与清理 | [异常指南](document/guides/exceptions.md) |
-| go、await 与取消 | [并发指南](document/guides/await.md) |
-| 文件与网络 | [文件指南](document/guides/files.md) · [网络指南](document/guides/network.md) |
-| 源码断点与调试限制 | [调试指南](document/guides/debugging.md) |
-| 可编译示例 | [示例目录](document/examples/) |
-| IO 与标准库实现 | [IO 与 std 设计](design/io.md) |
-| 开发工具 | [工具说明](tools/README.md) |
-| 未完成能力与设备验证 | [待办清单](TODO.md) |
+| 异常、defer 与清理 | [异常](document/language/06-exceptions.md) |
+| go、await 与取消 | [并发](document/language/07-concurrency.md) · [调度边界](document/guides/await.md) |
+| 文件与网络 | [文件](document/guides/files.md) · [网络](document/guides/network.md) |
+| 源码调试 | [调试指南](document/guides/debugging.md) |
+| 可编译示例 | [examples/](document/examples/README.md) |
+| 设计分篇细则 | [impl/](document/impl/README.md) |
 
 ## 参与开发
 
-修改前请先查阅当前语言规则和相关 [设计文档](design/)。新增功能应同步实现、回归测试与使用说明。
+修改前请先查阅 [语言使用指南](document/language/README.md) 与 [设计与实现](document/design.md)。新增功能应同步实现、回归测试与使用说明。
 
 | 联系方式 | 信息 |
 | --- | --- |
