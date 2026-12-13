@@ -57,7 +57,7 @@ c-- app.c--                 # 直接编译，不读取目标的 args
 
 ## 依赖
 
-path 相对于声明配置目录，version 从本地 Hub 精确目录解析，二选一。导入写 @shared.module；std 为保留包。递归闭包中同名包必须统一来源和版本，当前没有网络下载或版本范围求解。
+path 相对于声明配置目录，version 从本地 Hub 精确目录解析，二选一。导入写 @shared.module；std 为保留包。递归闭包中同名包必须统一来源和版本。本地 Hub 缺该版本时自动从远端注册表拉取并校验 SHA-256（默认 http://cminus.roc.top/，可用 CMINUS_HUB_URL 覆盖），锁文件快照可用时仍可离线构建；版本范围求解尚未实现。
 
 提交 config.json 与 cminus.lock，忽略 .cminus 生成缓存。锁校验阻止已锁定版本悄悄改内容；path 源码变化后更新快照。缓存不是源码的人工编辑入口。
 

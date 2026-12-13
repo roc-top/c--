@@ -446,6 +446,194 @@ std::string hubRoot() {
     return std::string(home) + "/.cminus/hub";
 }
 
+// ---------- 远端 Hub ----------
+
+// 官方注册表地址，可用 CMINUS_HUB_URL 覆盖（镜像或本地测试）。
+const char* defaultHubURL = "http://cminus.roc.top/";
+
+std::string hubURL() {
+    const char* env = std::getenv("CMINUS_HUB_URL");
+    std::string base = env && *env ? env : defaultHubURL;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    return base;
+}
+
+// 清单中的归档路径只能是注册表内的相对路径。
+bool validArchivePath(const std::string& path) {
+    if (path.empty() || path[0] == '/' || path[0] == '\\') return false;
+    if (path.find('\\') != std::string::npos || path.find("://") != std::string::npos) return false;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find('/', start);
+        if (end == std::string::npos) end = path.size();
+        const std::string part = path.substr(start, end - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        start = end + 1;
+    }
+    return true;
+}
+
+bool validSha256(const std::string& text) {
+    if (text.size() != 64) return false;
+    for (char c : text) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+std::string curlFailure(int code, const std::string& url) {
+    std::string reason;
+    switch (code) {
+        case 6: reason = "无法解析远端主机"; break;
+        case 7: reason = "无法连接远端"; break;
+        case 22: reason = "远端返回 HTTP 错误（版本或文件不存在）"; break;
+        case 28: reason = "远端请求超时"; break;
+        case 127: reason = "找不到 curl 命令"; break;
+        default: reason = "curl 退出码 " + std::to_string(code); break;
+    }
+    return reason + "：" + url;
+}
+
+bool downloadFile(const std::string& url, const std::string& dest, std::string& error) {
+    const int rc = runProcess({"curl", "-fsSL", "--connect-timeout", "10", "--max-time", "120",
+                               "--retry", "1", "--retry-delay", "1", "-o", dest, url});
+    if (rc == 0 && isRegularFile(dest)) return true;
+    std::remove(dest.c_str());
+    error = curlFailure(rc, url);
+    return false;
+}
+
+bool sha256OfFile(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    Sha256 h;
+    char buffer[65536];
+    while (f) {
+        f.read(buffer, sizeof buffer);
+        const std::streamsize n = f.gcount();
+        if (n > 0) h.update(buffer, static_cast<size_t>(n));
+    }
+    if (f.bad()) return false;
+    out = h.finish();
+    return true;
+}
+
+struct RemoteManifest {
+    std::string name;
+    std::string version;
+    std::string archive;
+    std::string sha256;
+};
+
+bool readRemoteManifest(const std::string& text, RemoteManifest& out, std::string& error) {
+    JsonValue doc;
+    try {
+        doc = parseJson(text);
+    } catch (const std::runtime_error& e) {
+        error = "版本清单不是合法 JSON：" + std::string(e.what());
+        return false;
+    }
+    if (doc.kind != JsonValue::Kind::Object) {
+        error = "版本清单顶层必须是对象";
+        return false;
+    }
+    const JsonValue* name = doc.find("name");
+    const JsonValue* version = doc.find("version");
+    const JsonValue* archive = doc.find("archive");
+    const JsonValue* sha = doc.find("sha256");
+    if (!name || name->kind != JsonValue::Kind::String ||
+        !version || version->kind != JsonValue::Kind::String ||
+        !archive || archive->kind != JsonValue::Kind::String ||
+        !sha || sha->kind != JsonValue::Kind::String) {
+        error = "版本清单缺少 name、version、archive 或 sha256 字符串字段";
+        return false;
+    }
+    out.name = name->text;
+    out.version = version->text;
+    out.archive = archive->text;
+    out.sha256 = sha->text;
+    if (!validArchivePath(out.archive)) {
+        error = "版本清单的 archive 不是注册表内的相对路径：" + out.archive;
+        return false;
+    }
+    if (!validSha256(out.sha256)) {
+        error = "版本清单的 sha256 不是 64 位小写十六进制";
+        return false;
+    }
+    return true;
+}
+
+// 从远端注册表下载 name@version，校验后原子安装到 <hub>/<name>/<version>。
+// 失败只返回原因，由调用方决定是否回退到锁文件快照。
+bool fetchFromRemote(const std::string& hub, const std::string& name, const std::string& version,
+                     std::string& error) {
+    const std::string base = hubURL();
+    const std::string pkgDir = hub + "/" + name;
+    const std::string target = pkgDir + "/" + version;
+    if (isDirectory(target)) return true;
+
+    std::cerr << "正在从 " << base << " 拉取 " << name << "@" << version << "\n";
+
+    static unsigned long sequence = 0;
+    const std::string suffix = std::to_string(getpid()) + "." + std::to_string(sequence++);
+    const std::string manifestPath = pkgDir + "/." + version + ".manifest." + suffix;
+    const std::string archivePath = pkgDir + "/." + version + ".archive." + suffix;
+    const std::string staging = pkgDir + "/." + version + ".staging." + suffix;
+
+    bool ok = false;
+    std::string detail;
+    try {
+        makeDirs(pkgDir);
+        do {
+            if (!downloadFile(base + "/packages/" + name + "/" + version + ".json", manifestPath, detail)) break;
+            std::string text;
+            if (!readFile(manifestPath, text)) { detail = "无法读取下载的版本清单"; break; }
+            RemoteManifest m;
+            if (!readRemoteManifest(text, m, detail)) break;
+            if (m.name != name || m.version != version) {
+                detail = "版本清单与请求不一致：" + m.name + "@" + m.version;
+                break;
+            }
+            if (!downloadFile(base + "/" + m.archive, archivePath, detail)) break;
+            std::string actual;
+            if (!sha256OfFile(archivePath, actual)) { detail = "无法计算归档摘要：" + archivePath; break; }
+            if (actual != m.sha256) {
+                detail = "归档 SHA-256 校验失败（期望 " + m.sha256 + "，实际 " + actual + "）";
+                break;
+            }
+
+            removeTree(staging);
+            makeDirs(staging);
+            const int rc = runProcess({"tar", "-xzf", archivePath, "-C", staging});
+            if (rc != 0) { detail = "解压归档失败（tar 退出码 " + std::to_string(rc) + "）"; break; }
+
+            if (isDirectory(target)) { ok = true; break; }   // 另一进程已抢先安装
+            if (std::rename(staging.c_str(), target.c_str()) != 0) {
+                if (isDirectory(target)) { ok = true; break; }
+                detail = "无法发布安装目录：" + target;
+                break;
+            }
+            ok = true;
+        } while (false);
+    } catch (const std::runtime_error& e) {
+        detail = e.what();
+    }
+
+    try {
+        std::remove(manifestPath.c_str());
+        std::remove(archivePath.c_str());
+        removeTree(staging);
+    } catch (const std::runtime_error&) {
+        // 清理失败只留下隐藏的临时项，不影响安装结果。
+    }
+    if (ok) {
+        std::cerr << "已安装 " << name << "@" << version << " 到 " << target << "\n";
+    } else {
+        error = detail;
+    }
+    return ok;
+}
+
 // ---------- cminus.lock ----------
 
 struct LockEntry {
@@ -531,6 +719,25 @@ void resolveOne(Resolver& r, const DependencySpec& dep, std::vector<std::string>
     std::string source = dep.fromPath ? absolutePath(dep.declaredDir, dep.value)
                                       : absolutePath(r.hub, name + "/" + dep.value);
     bool available = isDirectory(source);
+    std::string fetchError;
+
+    // Hub 缺该版本时离线优先：先用锁文件快照，快照不可用才访问远端。
+    if (!available && !dep.fromPath) {
+        bool snapshotUsable = false;
+        auto locked = r.lock.find(name);
+        if (locked != r.lock.end() && locked->second.version == dep.value) {
+            const std::string snapshot = r.projectRoot + "/.cminus/packages/" + name + "/" + locked->second.sha256;
+            try {
+                snapshotUsable = isDirectory(snapshot) && hashDirectory(snapshot, true) == locked->second.sha256;
+            } catch (const std::runtime_error&) {
+                snapshotUsable = false;   // 损坏的快照不应阻止重新拉取
+            }
+        }
+        if (!snapshotUsable && fetchFromRemote(r.hub, name, dep.value, fetchError)) {
+            available = isDirectory(source);
+        }
+    }
+
     std::string sourceKey = available ? canonicalPath(source) : source;
 
     if (std::find(stack.begin(), stack.end(), sourceKey) != stack.end()) {
@@ -544,12 +751,20 @@ void resolveOne(Resolver& r, const DependencySpec& dep, std::vector<std::string>
         // 仓库不可用：只有锁中记录了同一版本，并且快照摘要校验通过，才继续使用快照。
         auto locked = r.lock.find(name);
         if (locked == r.lock.end() || locked->second.version != dep.value) {
-            fail("找不到依赖包 " + name + "@" + dep.value + "：" + source + note("Hub 中没有该精确版本的目录，且锁文件中也没有可用快照", "设置 CMINUS_HUB_ROOT 指向包含 <包名>/<版本>/ 的 Hub，或确认版本号"));
+            std::string message = "找不到依赖包 " + name + "@" + dep.value + "：" + source +
+                note("Hub 中没有该精确版本的目录，远端拉取也失败，且锁文件中没有可用快照",
+                     "检查网络或 CMINUS_HUB_URL，或设置 CMINUS_HUB_ROOT 指向包含 <包名>/<版本>/ 的 Hub");
+            if (!fetchError.empty()) message += "\n  远端: " + fetchError;
+            fail(message);
         }
         sha = locked->second.sha256;
         std::string snapshot = r.projectRoot + "/.cminus/packages/" + name + "/" + sha;
         if (!isDirectory(snapshot) || hashDirectory(snapshot, true) != sha) {
-            fail("依赖包 " + name + "@" + dep.value + " 不可用，且没有经过摘要校验的快照" + note("仓库无法访问，锁文件记录的快照缺失或摘要不符", "恢复对 Hub 的访问，或从其他机器复制 .cminus/packages 中的快照"));
+            std::string message = "依赖包 " + name + "@" + dep.value + " 不可用，且没有经过摘要校验的快照" +
+                note("Hub 无法访问，锁文件记录的快照缺失或摘要不符",
+                     "恢复对 Hub 或远端注册表的访问，或从其他机器复制 .cminus/packages 中的快照");
+            if (!fetchError.empty()) message += "\n  远端: " + fetchError;
+            fail(message);
         }
     } else {
         fail("找不到依赖包 " + name + "：" + source + note("path 依赖的目录不存在；路径相对声明它的 config.json 解析", "检查 path 的写法和目录是否存在"));

@@ -1,5 +1,5 @@
 // 项目配置(config.json)、依赖解析、源码快照、cminus.lock 与 `c-- build` 子命令。
-// 规则见 document/impl/project-build.md 与 document/impl/package.md。Hub 网络下载不在范围内。
+// 规则见 document/impl/project-build.md 与 document/impl/package.md。缺少的 Hub 版本会从远端注册表拉取并校验摘要。
 #ifndef build__Project_h
 #define build__Project_h
 

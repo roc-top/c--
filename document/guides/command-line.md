@@ -211,6 +211,7 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 | 变量 | 作用于 | 取值与默认 |
 | --- | --- | --- |
 | `CMINUS_HUB_ROOT` | `c-- build` | 依赖包的本地 Hub 目录。相对路径按当前目录解析；未设置时为 `$HOME/.cminus/hub`。 |
+| `CMINUS_HUB_URL` | `c-- build` | 远端注册表地址，默认 `http://cminus.roc.top/`。本地 Hub 缺少声明的精确版本时，从该地址读取版本清单、下载归档并校验 SHA-256。可指向镜像或本地测试服务。 |
 | `CMINUS_CACHE_DIR` | `c-- build` | 模块目标文件缓存目录。未设置时为 `<项目根>/.cminus/native`。 |
 | `CMINUS_CACHE_KEEP` | `c-- build` | 模块目标文件缓存的保留个数，默认 128；超出时按修改时间删除最旧的。只接受正整数，无效值会打印警告并使用默认值。 |
 | `CMINUS_LINK_TIMEOUT_MS` | 编译器 | 调用系统链接器的超时毫秒数，默认 600000（10 分钟），范围 1 到 86400000。超时后终止链接器并以退出码 124 报错；无效值会打印警告并使用默认值。 |
@@ -222,7 +223,7 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 | `CM_IR_STATS` | 编译器 | 设置后输出模块统计（函数、基本块、指令、全局变量数量）。 |
 | `CM_CODEGEN_CHECK` | 编译器 | 旧后端对照路径：设为非空时走一遍后端 Pass 管线。`CM_CODEGEN_OBJ`、`CM_CODEGEN_STOP_AT_FRAME` 可进一步控制产物与阶段。仅用于诊断，不是稳定接口。 |
 
-`CMINUS_WORKERS`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET` 由生成的程序在启动时读取，不影响编译器本身；三者都会校验取值，配置写错时向标准错误打印一行警告后使用默认值，而不是静默忽略。`CMINUS_HUB_ROOT` 与 `CMINUS_CACHE_DIR`、`CMINUS_CACHE_KEEP` 只在 `c-- build` 中生效。`CMINUS_LINK_TIMEOUT_MS`、`CM_NO_DEBUG_INFO`、`CM_IR_TIME`、`CM_IR_STATS`、`CM_CODEGEN_CHECK` 只影响编译器进程，其中后两者只写诊断输出、不改变产物。CMake 构建变量（如 `CMINUS_STD_DIR`、`CMINUS_WARNINGS`、`CMINUS_SANITIZE`）属于构建过程，不是运行时环境变量，不在此列。
+`CMINUS_WORKERS`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET` 由生成的程序在启动时读取，不影响编译器本身；三者都会校验取值，配置写错时向标准错误打印一行警告后使用默认值，而不是静默忽略。`CMINUS_HUB_ROOT`、`CMINUS_HUB_URL` 与 `CMINUS_CACHE_DIR`、`CMINUS_CACHE_KEEP` 只在依赖解析与 `c-- build` 的缓存中使用。`CMINUS_LINK_TIMEOUT_MS`、`CM_NO_DEBUG_INFO`、`CM_IR_TIME`、`CM_IR_STATS`、`CM_CODEGEN_CHECK` 只影响编译器进程，其中后两者只写诊断输出、不改变产物。CMake 构建变量（如 `CMINUS_STD_DIR`、`CMINUS_WARNINGS`、`CMINUS_SANITIZE`）属于构建过程，不是运行时环境变量，不在此列。
 
 ## 其他选项与参数写法
 
