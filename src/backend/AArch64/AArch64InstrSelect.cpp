@@ -132,12 +132,13 @@ class Selector final : private MCCodeEmitter {
     void cset(unsigned dst, unsigned cond) { put(0x1a9f07e0u | ((cond ^ 1) << 12) | dst); }
     void floatOp(const MachineInstr& i, unsigned d, unsigned n, unsigned m) {
         using cminus::ir::FPred;
-        auto bits = i.operands()[1].valueWidth();
+        const unsigned bits = i.operands()[1].valueWidth();
+        const unsigned rhsBits = i.opcode() == Op::FCmp ? i.operands()[2].valueWidth() : bits;
         auto width = i.width();
         const uint32_t precision = bits == 64 ? 1u << 22 : 0;
         const uint32_t result = width == 64 ? 1u << 22 : 0;
         toFloat(16, n, bits);
-        toFloat(17, m, bits);
+        toFloat(17, m, rhsBits);
         switch (i.opcode()) {
         case Op::FAdd:
             op(0x1e202800 | precision, 16, 16, 17);
@@ -173,7 +174,14 @@ class Selector final : private MCCodeEmitter {
             extend(d, d, width);
             return;
         case Op::FCmp: {
-            op(0x1e202000 | precision, 0, 16, 17);
+            uint32_t cmpPrecision = precision;
+            if (rhsBits != bits) {
+                // FCMP 两端精度必须一致；把窄的那端做数值扩展（fcvt d,s）。
+                const unsigned narrow = rhsBits == 32 ? 17 : 16;
+                op(0x1e22c000, narrow, narrow);
+                cmpPrecision = 1u << 22;
+            }
+            op(0x1e202000 | cmpPrecision, 0, 16, 17);
             // FCMP 遇 NaN 时 NZCV=0011；有序不等与无序相等需组合两个条件。
             auto pred = static_cast<FPred>(i.predicate());
             if (pred == FPred::True || pred == FPred::False)
@@ -193,6 +201,32 @@ class Selector final : private MCCodeEmitter {
             throw std::runtime_error("未支持的机器指令");
         }
         fromFloat(d, 16, width);
+    }
+
+    // ICmp 只被紧随其后的 CondJump 使用：合并成 SUBS + B.cond，
+    // 省掉 cset 与 cbz。条件码表与 ICmp 的 cset 路径一致。
+    void fusedBranch(const MachineInstr& cmpInstr, const MachineInstr& branch) {
+        const auto& o = cmpInstr.operands();
+        const unsigned width = cmpInstr.width();
+        unsigned n = reg(o.at(1)), m = n;
+        if (o.size() > 2) {
+            if (o[2].isReg())
+                m = reg(o[2]);
+            else {
+                constant(17, o[2].imm());
+                m = 17;
+            }
+        }
+        if (cmpInstr.predicate() >= 6) {
+            extend(9, n, width, true);
+            extend(10, m, width, true);
+            n = 9;
+            m = 10;
+        }
+        op(0xeb000000, 31, n, m);
+        constexpr unsigned cond[] = {0, 1, 8, 2, 3, 9, 12, 10, 11, 13};
+        jumpIf(cond[cmpInstr.predicate()], branch.operands().at(1).symbol());
+        jump(branch.operands().at(2).symbol());
     }
 
     void emit(const MachineInstr& i) {
@@ -323,10 +357,19 @@ class Selector final : private MCCodeEmitter {
             cset(d, cond[i.predicate()]);
             return;
         }
-        case Op::Select:
+        case Op::Select: {
+            unsigned alt;
+            if (o.at(3).isReg())
+                alt = reg(o.at(3));
+            else if (o.at(3).kind() == MO::Kind::Immediate) {
+                constant(16, o.at(3).imm());
+                alt = 16;
+            } else
+                throw std::runtime_error("不支持的 Select 备选值");
             op(0xf1000000, 31, n);
-            op(0x9a801000, d, m, reg(o.at(3)));
+            op(0x9a801000, d, m, alt);
             break;
+        }
         case Op::SExt:
             extend(d, n, o[1].valueWidth(), true);
             break;
@@ -355,11 +398,24 @@ class Selector final : private MCCodeEmitter {
         bool published = false;
         for (const auto& b : fn.blocks()) {
             label(b.name());
-            for (const auto& i : b.instrs()) {
+            const auto& instrs = b.instrs();
+            for (size_t k = 0; k < instrs.size(); ++k) {
+                const MachineInstr& i = instrs[k];
                 // 先把所有入参（含溢出）移出易失寄存器，才能调用帧发布入口。
                 if (!published && i.opcode() != Op::CopyFromReg && i.opcode() != Op::Store) {
                     publish();
                     published = true;
+                }
+                if (i.opcode() == Op::ICmp && i.branchOnlyCompare() && k + 1 < instrs.size()) {
+                    const MachineInstr& next = instrs[k + 1];
+                    if (next.opcode() == Op::CondJump && next.operands().size() >= 3 &&
+                        next.operands()[0].isPhysicalReg() && i.operands().size() >= 3 &&
+                        i.operands()[0].isPhysicalReg() &&
+                        i.operands()[0].reg() == next.operands()[0].reg()) {
+                        fusedBranch(i, next);
+                        ++k;
+                        continue;
+                    }
                 }
                 emit(i);
             }

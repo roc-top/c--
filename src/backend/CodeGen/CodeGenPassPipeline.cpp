@@ -341,7 +341,7 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
             !translator.translate(dag, function, error)) return false;
     }
     if (!verifyMachineCFG(function, error)) return false;
-    if (!arm_) markBranchOnlyCompares(function);
+    markBranchOnlyCompares(function);
     PassManager passManager;
     attachDumpObserver(passManager);
 

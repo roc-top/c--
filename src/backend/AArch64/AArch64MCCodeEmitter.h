@@ -11,6 +11,7 @@ class MCCodeEmitter {
     struct Branch {
         size_t word;
         std::string target;
+        bool conditional = false;
     };
     std::vector<Branch> branches_;
     std::map<std::string, size_t> labels_;
@@ -51,6 +52,9 @@ class MCCodeEmitter {
         }
     }
     void access(bool load, unsigned width, unsigned r, unsigned base, int64_t off) {
+        // 与 x86 一致：不认识的位宽必须报错，不能静默退化成字节/64 位访问。
+        if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
+            throw std::runtime_error("原生访存不支持位宽 " + std::to_string(width));
         const unsigned size = width <= 8 ? 0 : width == 16 ? 1 : width == 32 ? 2 : 3;
         if (off < 0 || (off & ((1 << size) - 1)) || (off >> size) >= 4096) {
             address(16, base, off);
@@ -82,9 +86,19 @@ class MCCodeEmitter {
         branches_.push_back({mc.words.size(), target});
         put(0x14000000);
     }
+    void jumpIf(unsigned cond, const std::string& target) {
+        branches_.push_back({mc.words.size(), target, true});
+        put(0x54000000u | (cond & 0xf));
+    }
     void finish() {
         for (auto& br : branches_) {
             const int64_t offset = int64_t(labels_.at(br.target)) - int64_t(br.word);
+            if (br.conditional) {
+                if (offset < -(1 << 18) || offset >= (1 << 18))
+                    throw std::runtime_error("AArch64 条件分支距离超过 1 MiB");
+                mc.words[br.word] |= (uint32_t(offset) & 0x7ffff) << 5;
+                continue;
+            }
             if (offset < -(1 << 25) || offset >= (1 << 25))
                 throw std::runtime_error("AArch64 分支距离超过 128 MiB");
             mc.words[br.word] |= uint32_t(offset) & 0x03ffffff;
