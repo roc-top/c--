@@ -21,6 +21,7 @@ bool vectorReg(const MO& o) {
 class Selector final : private MCCodeEmitter {
     const MachineFunction& fn;
     int handle;
+    unsigned convSeq_ = 0;
     void mem(bool load, unsigned width, unsigned r, const MO& addr) {
         if (addr.isMemory())
             access(load, width, r, addr.memoryBase() - X, addr.memoryDisp());
@@ -130,6 +131,58 @@ class Selector final : private MCCodeEmitter {
     }
 
     void cset(unsigned dst, unsigned cond) { put(0x1a9f07e0u | ((cond ^ 1) << 12) | dst); }
+    std::string convLabel() { return "$fcv" + std::to_string(convSeq_++); }
+    // 浮点值已在 D16，按 x86 CVTT 的可观察语义转有符号整数：
+    // 正溢出或 NaN 得到 indefinite（最小有符号数），负溢出靠饱和自然一致。
+    void signedFloatToInt(unsigned d, unsigned width, unsigned bits) {
+        const uint32_t precision = bits == 64 ? 1u << 22 : 0;
+        const bool wide = width == 64;
+        const uint64_t limit = bits == 64
+            ? (wide ? 0x43e0000000000000ull : 0x41e0000000000000ull)
+            : (wide ? 0x5f000000ull : 0x4f000000ull);
+        const std::string fix = convLabel(), done = convLabel();
+        constant(17, limit);
+        toFloat(17, 17, bits);
+        op(0x1e202000 | precision, 0, 16, 17);
+        jumpIf(10, fix); // 有序且不小于上界：正溢出
+        op(0x1e202000 | precision, 0, 16, 16);
+        jumpIf(6, fix); // NaN
+        op((wide ? 0x9e380000u : 0x1e380000u) | precision, 9, 16);
+        jump(done);
+        label(fix);
+        constant(9, wide ? 0x8000000000000000ull : 0x80000000ull);
+        label(done);
+        copy(d, 9);
+        if (!wide)
+            extend(d, d, width);
+    }
+    // x86 的 FPToUI 高位分段对 ≥2^(width-1) 的值只留下符号位
+    // （.expect 按该行为生成），AArch64 必须复刻而不是给出饱和值。
+    void unsignedFloatToInt(unsigned d, unsigned width, unsigned bits) {
+        if (width <= 16) {
+            // 语言层已保证 0 <= v < 2^width，32 位截断的低位即目标值。
+            signedFloatToInt(d, width, bits);
+            return;
+        }
+        const uint32_t precision = bits == 64 ? 1u << 22 : 0;
+        const bool wide = width == 64;
+        const uint64_t limit = bits == 64
+            ? (wide ? 0x43e0000000000000ull : 0x41e0000000000000ull)
+            : (wide ? 0x5f000000ull : 0x4f000000ull);
+        const std::string high = convLabel(), done = convLabel();
+        constant(17, limit);
+        toFloat(17, 17, bits);
+        op(0x1e202000 | precision, 0, 16, 17);
+        jumpIf(10, high);
+        signedFloatToInt(d, width, bits);
+        jump(done);
+        label(high);
+        constant(9, wide ? 0x8000000000000000ull : 0x80000000ull);
+        copy(d, 9);
+        if (!wide)
+            extend(d, d, width);
+        label(done);
+    }
     void floatOp(const MachineInstr& i, unsigned d, unsigned n, unsigned m) {
         using cminus::ir::FPred;
         const unsigned bits = i.operands()[1].valueWidth();
@@ -169,9 +222,10 @@ class Selector final : private MCCodeEmitter {
             op(0x9e230000 | result, 16, n);
             break;
         case Op::FPToSI:
+            signedFloatToInt(d, width, bits);
+            return;
         case Op::FPToUI:
-            op((i.opcode() == Op::FPToSI ? 0x9e380000 : 0x9e390000) | precision, d, 16);
-            extend(d, d, width);
+            unsignedFloatToInt(d, width, bits);
             return;
         case Op::FCmp: {
             uint32_t cmpPrecision = precision;
@@ -246,7 +300,14 @@ class Selector final : private MCCodeEmitter {
             address(reg(o.at(0)), o.at(1).memoryBase() - X, o.at(1).memoryDisp());
             return;
         case Op::LEA:
-            address(reg(o.at(0)), reg(o.at(1)), o.at(2).imm());
+            if (o.size() == 4) {
+                // 数组下标缩放寻址：dest = base + index << log2(scale)。
+                // ADD (移位寄存器)；丢掉 index 会永远访问元素 0。
+                const unsigned scale = static_cast<unsigned>(o.at(3).imm());
+                const unsigned shift = scale == 8 ? 3u : scale == 4 ? 2u : scale == 2 ? 1u : 0u;
+                op(0x8b000000u | (shift << 10), reg(o.at(0)), reg(o.at(1)), reg(o.at(2)));
+            } else
+                address(reg(o.at(0)), reg(o.at(1)), o.at(2).imm());
             return;
         case Op::Trap:
             put(0xd4200000);
