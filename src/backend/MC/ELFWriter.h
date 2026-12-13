@@ -14,7 +14,9 @@ namespace backend {
 // 输入是 MC 层的段/符号（段名仍是 Mach-O 风格 __text/__const/__data）；
 // 写出时映射为 .text / .rodata / .data。符号名不加下划线前缀。
 class ELFWriter {
+    bool arm_;
 public:
+    explicit ELFWriter(bool arm = false) : arm_(arm) {}
     bool write(const std::vector<MCSection>& sections,
                const std::vector<MCSymbol>& symbols,
                std::ostream& out, std::string& error) const;

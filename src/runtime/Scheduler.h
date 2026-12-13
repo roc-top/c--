@@ -2450,6 +2450,7 @@ private:
             catch (...) { break; }
             wait = 0; // 后续只非阻塞把账本掏到上限
             if (n <= 0) break;
+            size_t before = woken;
             for (int i = 0; i < n && woken < outCap; ++i) {
                 auto* pd = static_cast<PollDesc*>(events[i].token);
                 if (!pd || pd->closing.load(std::memory_order_acquire)) continue;
@@ -2464,6 +2465,10 @@ private:
                 if (rTask && woken < outCap) out[woken++] = rTask;
                 if (wTask && wTask != rTask && woken < outCap) out[woken++] = wTask;
             }
+            // 电平触发后端（WSAPoll）会对已投递但尚未运行的描述符反复报就绪。
+            // 这一轮没有唤出新任务，继续问只会拿到同一批旧事件：必须收工，
+            // 否则批次永远填不满，已唤醒的任务也永远发不出去。
+            if (woken == before) break;
             if (static_cast<size_t>(n) < evCap) break;
         }
         // 这条队列自己的双代隔离。别的队列正在收割的描述符不会出现在这里。

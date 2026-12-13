@@ -1,6 +1,8 @@
 name: ARM64 extreme smoke
 
 on:
+  push:
+    branches: [arch-arm64]
   workflow_dispatch:
     inputs:
       platform:
@@ -122,7 +124,7 @@ jobs:
             build-arm64-smoke/error-flow/
   http:
     name: HTTP ${{ matrix.name }}
-    if: inputs.suite != 'smoke'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'http'
     strategy:
       fail-fast: false
       matrix:
@@ -170,7 +172,7 @@ jobs:
           cmake --build build-http --target c-- --parallel 2
       - name: Build HTTP server
         run: |
-          build-http/c-- bench/http_server.c-- -o build-http/http_server
+          build-http/c-- document/examples/http_server.c-- -o build-http/http_server
           SERVER=build-http/http_server
           if [ ! -f "$SERVER" ] && [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
           [ -f "$SERVER" ] || { echo 'server binary missing'; ls -l build-http/; exit 1; }

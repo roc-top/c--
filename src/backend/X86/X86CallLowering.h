@@ -21,7 +21,7 @@ namespace backend {
 // 尚未支持的形态（立即数/内存实参、非寄存器被调用者）明确报错。
 class X86CallLowering : public MachineFunctionPass {
 public:
-    static bool checkNativeABI(const cminus::ir::Module& module, std::string& error);
+
     const char* name() const override { return "x86-call-lowering"; }
     bool run(MachineFunction& function, std::string& error) override;
 };

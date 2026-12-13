@@ -1,6 +1,7 @@
 #ifndef cminus_backend_CodeGenPassPipeline_h
 #define cminus_backend_CodeGenPassPipeline_h
 
+#include "../Target/TargetMachine.h"
 #include <string>
 #include <vector>
 
@@ -10,6 +11,10 @@ class MachineFunction;
 
 class CodeGenPassPipeline {
 public:
+    void setTarget(const TargetMachine& target) {
+        arm_ = target.name() == "AArch64";
+        darwin_ = target.triple().find("apple") != std::string::npos;
+    }
     void setDeepOptimize(bool enabled) { deepOptimize_ = enabled; }
 
     bool run(cminus::ir::Function& irFunction, MachineFunction& function, std::string& error);
@@ -18,6 +23,7 @@ public:
              std::string& error);
 
 private:
+    bool arm_ = false, darwin_ = false;
     bool deepOptimize_ = false;
 };
 

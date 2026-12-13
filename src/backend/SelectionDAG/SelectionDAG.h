@@ -84,6 +84,10 @@ private:
 
 class SelectionDAGBuilder {
 public:
+    void setIntegerReturns(unsigned first, unsigned second) {
+        returns_[0] = first;
+        returns_[1] = second;
+    }
     void setDeepOptimize(bool enabled) { deepOptimize_ = enabled; }
 
     bool build(cminus::ir::Function& function, SelectionDAG& dag, std::string& error);
@@ -91,6 +95,7 @@ public:
                std::string& error);
 
 private:
+    unsigned returns_[2] = {};
     bool deepOptimize_ = false;
     // 仅 --deep-optimize：旋转 /（后续）bswap、andn、位域等 LLVM 同类惯用法。
     void combineBitIdioms(SelectionDAG& dag) const;

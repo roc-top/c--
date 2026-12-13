@@ -181,7 +181,16 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
             int64_t addend = r.addend;
             // MCObject 对跨函数 call/lea 已按「相对 disp32 之后」写入 addend=-4；
             // ELF RELA 直接用该值，不要再减 4（否则会变成 -8，链接后跳飞 → SIGILL）。
-            if (r.pcRelative || r.type == 2 /* BRANCH */ || r.type == 1 /* SIGNED */) {
+            if (arm_) {
+                // ABS64, CALL26, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC
+                switch (r.type) {
+                    case 0: type = 257; break;
+                    case 2: type = 283; break;
+                    case 3: type = 275; break;
+                    case 4: type = 277; break;
+                    default: error = "ELF: 不支持的 AArch64 重定位"; return std::vector<uint8_t>{};
+                }
+            } else if (r.pcRelative || r.type == 2 /* BRANCH */ || r.type == 1 /* SIGNED */) {
                 type = (r.type == 2) ? R_X86_64_PLT32 : R_X86_64_PC32;
             } else if (r.length == 2) {
                 // 罕见的绝对 32 位；不要误判成 PC32。
@@ -274,7 +283,7 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
         for (int i = 0; i < 8; ++i) out[at + i] = static_cast<uint8_t>(v >> (8 * i));
     };
     poke16(16, 1);            // ET_REL
-    poke16(18, EM_X86_64);
+    poke16(18, arm_ ? 183 : EM_X86_64);
     poke32(20, 1);
     poke64(24, 0);
     poke64(32, 0);

@@ -454,7 +454,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                     SDNode agg(NodeKind::ConstantAggregate);
                     for (size_t f = 0; f < retType->fields().size(); ++f) {
                         SDNode copy(NodeKind::Copy, widthOf(retType->fields()[f]));
-                        copy.imm = static_cast<int64_t>(kReturnRegs[f]);
+                        copy.imm = returns_[f] ? returns_[f] : kReturnRegs[f];
                         const unsigned copyId = dag.add(copy);
                         block.nodes.push_back(copyId);
                         agg.operands.push_back(copyId);
@@ -582,7 +582,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                     return false;
                 }
                 if (stride && static_cast<uint64_t>(inst->imm()) > maxFrame / stride) {
-                    error = "SelectionDAG: alloca 超出 x86 栈帧范围";
+                    error = "SelectionDAG: alloca 超出栈帧范围";
                     return false;
                 }
                 node.stackBytes = static_cast<unsigned>(stride * inst->imm());

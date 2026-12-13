@@ -97,6 +97,7 @@ aux_source_directory(src/backend/SelectionDAG SELECTIONDAG_SRCS)
 aux_source_directory(src/backend/IRTranslator IRTRANSLATOR_SRCS)
 aux_source_directory(src/backend/Passes PASSES_SRCS)
 aux_source_directory(src/backend/X86 X86_SRCS)
+aux_source_directory(src/backend/AArch64 ARM64_SRCS)
 aux_source_directory(src/backend/MC MC_SRCS)
 aux_source_directory(src/irgen IRGEN_SRCS)
 aux_source_directory(src/build BUILD_SRCS)
@@ -123,7 +124,7 @@ if(CMINUS_WARNINGS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     set_source_files_properties(
         ${LEXER_SRCS} ${PARSE_SRCS} ${EXCEPTION_SRCS}
         ${TARGET_SRCS} ${CODEGEN_SRCS} ${SELECTIONDAG_SRCS} ${IRTRANSLATOR_SRCS}
-        ${PASSES_SRCS} ${X86_SRCS} ${MC_SRCS} ${IRGEN_SRCS} ${BUILD_SRCS}
+        ${PASSES_SRCS} ${X86_SRCS} ${ARM64_SRCS} ${MC_SRCS} ${IRGEN_SRCS} ${BUILD_SRCS}
         src/backend/Driver.cpp
         PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra")
 endif()
@@ -143,7 +144,7 @@ add_executable(
     ${SELECTIONDAG_SRCS}
     ${IRTRANSLATOR_SRCS}
     ${PASSES_SRCS}
-    ${X86_SRCS}
+    ${X86_SRCS} ${ARM64_SRCS}
     ${MC_SRCS}
     ${IRGEN_SRCS}
     ${BUILD_SRCS}

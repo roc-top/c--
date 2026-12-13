@@ -56,6 +56,9 @@ struct MCGlobal {
 
 // 单个函数的机器指令序列，由上层（CodeGenPassPipeline -> MC 对象层）给出。
 struct MCFunction {
+    // 定长指令目标在选择后输出机器字，局部分支已解析。跨符号修正交给对象层。
+    std::vector<uint32_t> words;
+    std::vector<MCRelocation> relocations;
     std::string name;
     std::vector<MCInst> instrs;
     // 函数内的基本块标签 -> 指令下标。分支目标用它解析成函数内偏移。

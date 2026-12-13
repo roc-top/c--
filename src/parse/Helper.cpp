@@ -63,7 +63,7 @@ static void printUsage(std::ostream& out) {
         << "  --arch=riscv64                 RISC-V 目标架构\n"
         << "  --type=desktop|app|web         桌面应用、移动应用、H5\n"
         << "\n"
-        << "未指定 --type 时默认生成可执行文件（cli）。输出 LLVM IR 请使用 --emit-llvm。原生产物仅支持 macOS x86-64。\n"
+        << "未指定 --type 时默认生成可执行文件（cli）。输出 LLVM IR 请使用 --emit-llvm。原生产物支持 macOS、Linux、Windows 的 x86-64 和 ARM64。\n"
         << "\n"
         << "环境变量：\n"
         << "  CMINUS_HUB_ROOT      依赖包 Hub 目录，默认 ~/.cminus/hub（仅 c-- build）\n"

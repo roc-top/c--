@@ -66,7 +66,7 @@ jobs:
           cmake --build build-http --target c-- --parallel 2
       - name: Build HTTP server
         run: |
-          build-http/c-- bench/http_server.c-- -o build-http/http_server
+          build-http/c-- document/examples/http_server.c-- -o build-http/http_server
           SERVER=build-http/http_server
           if [ ! -f "$SERVER" ] && [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
           [ -f "$SERVER" ] || { echo 'server binary missing'; ls -l build-http/; exit 1; }
