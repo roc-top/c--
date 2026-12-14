@@ -348,7 +348,19 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     X86Reg dstReg, srcReg;
                     if (!toX86(inst.operands()[0].reg(), dstReg)) break;
                     if (!toX86(inst.operands()[1].reg(), srcReg)) break;
-                    emitRegMove(out.instrs, dstReg, srcReg, wide);
+                    if (x86IsXMMRegister(dstReg) && !x86IsXMMRegister(srcReg)) {
+                        MCInst move;
+                        move.opcode = wide ? MCOpcode::MOV64toXMMrr : MCOpcode::MOV32toXMMrr;
+                        move.operands = {MCOperand::reg(dstReg), MCOperand::reg(wide ? x86As64(srcReg) : x86As32(srcReg))};
+                        out.instrs.push_back(move);
+                    } else if (!x86IsXMMRegister(dstReg) && x86IsXMMRegister(srcReg)) {
+                        MCInst move;
+                        move.opcode = wide ? MCOpcode::MOV64fromXMMrr : MCOpcode::MOV32fromXMMrr;
+                        move.operands = {MCOperand::reg(wide ? x86As64(dstReg) : x86As32(dstReg)), MCOperand::reg(srcReg)};
+                        out.instrs.push_back(move);
+                    } else if (x86IsXMMRegister(dstReg)) {
+                        emitXmmMove(out.instrs, dstReg, srcReg, inst.width());
+                    } else emitRegMove(out.instrs, dstReg, srcReg, wide);
                     continue;
                 }
 

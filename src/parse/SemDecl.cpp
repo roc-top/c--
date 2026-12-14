@@ -221,6 +221,23 @@ bool FunctionDeclaration::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         }
     }
     Type ret = resultType();
+    if (isExtern) {
+        const std::string symbol = name().spell();
+        if (symbol == "main" || symbol.rfind("cm_", 0) == 0 || symbol.rfind("__", 0) == 0)
+            throw ParseException(p->lexer, name(), "extern 不能覆盖入口或保留的运行时符号");
+        auto scalar = [](const Type& t) {
+            return t.isNumeric() || t.isWchar() || t.isCptr();
+        };
+        if (!ret.isVoid() && !scalar(ret))
+            throw ParseException(p->lexer, resultLoc(), "extern 返回值仅支持 C 标量或 cptr；禁止 string/数组/对象");
+        if (nparams > 32) throw ParseException(p->lexer, name(), "extern 最多支持 32 个参数");
+        for (size_t i = 0; i < nparams; ++i) {
+            Type t = paramType(i);
+            if (!scalar(t) && !(t.dimensions == 1 && t.kind == TokEnum::type_char))
+                throw ParseException(p->lexer, params[i].typeLoc(), "extern 参数仅支持 C 标量、cptr 或 char[]，文本请显式编码");
+        }
+        return true;
+    }
     if (ret.isVoid() && returnDims > 0) {
         throw ParseException(p->lexer, resultLoc(), "void 不能作为数组元素类型");
     }

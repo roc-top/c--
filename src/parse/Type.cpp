@@ -103,6 +103,7 @@ Type Type::primitive(TokEnum kind, int dimensions) {
             [] { Type t; t.kind = TokEnum::type_float;  t.name = "float";  return t; }(),
             [] { Type t; t.kind = TokEnum::type_double; t.name = "double"; return t; }(),
             [] { Type t; t.kind = TokEnum::type_string; t.name = "string"; return t; }(),
+            [] { Type t; t.kind = TokEnum::type_cptr; t.name = "cptr"; return t; }(),
         };
         const unsigned base = static_cast<unsigned>(TokEnum::type_char);
         const unsigned index = static_cast<unsigned>(kind) - base;
@@ -128,6 +129,7 @@ Type Type::primitive(TokEnum kind, int dimensions) {
         case TokEnum::type_uint64: t.name = "uint64"; break;
         case TokEnum::type_float:  t.name = "float"; break;
         case TokEnum::type_double: t.name = "double"; break;
+        case TokEnum::type_cptr: t.name = "cptr"; break;
         case TokEnum::type_string: t.name = "string"; break;
         default: t.name = "?"; break;
     }
@@ -218,6 +220,7 @@ std::string Type::toString() const {
     return s;
 }
 
+bool Type::isCptr() const { return kind == TokEnum::type_cptr && dimensions == 0; }
 bool Type::isNull() const { return kind == TokEnum::NULL_VALUE && dimensions == 0; }
 bool Type::isVar() const { return kind == TokEnum::type_var && dimensions == 0; }
 bool Type::canBoxVar() const {
@@ -432,7 +435,7 @@ bool assignable(Parser* p, const Type& dst, const Type& src) {
     if (dst == src) {
         return true;
     }
-    if (src.isNull()) return dst.isVar() || dst.isClass() || dst.isArray();
+    if (src.isNull()) return dst.isVar() || dst.isClass() || dst.isArray() || dst.isCptr();
     if (dst.isVar() && src.canBoxVar()) return true;
     if (dst.isArray() || src.isArray()) {
         return dst == src;

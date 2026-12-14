@@ -68,6 +68,7 @@ static void registerBuiltins(Parser* p) {
         {"__io_sleep",     "cm_io_sleep",         "i",   'i', true},
         {"__io_strerror",  "cm_io_strerror",      "i",   's', false},
         {"__task_cancel",  "cm_canceller_cancel", "c",   'v', true},
+        {"__ffi_errno", "cm_ffi_errno", "", 'i', false},
         {"__gc_collect",   "cm_gc_collect",       "",    'v', false},
         {"__runtime_stat", "cm_runtime_stat",     "i",   'i', false},
         {"__text_check",   "cm_text_check",       "a",   'i', false},
@@ -247,6 +248,10 @@ int Parser::pushMethods(Loc t, FunctionDeclaration* f, ObjectDeclaration* o){
     }
 
     f->setModule(this->module);
+    if (auto* old = funcTable.get(fName)) {
+        if (old->isExtern || f->isExtern)
+            throw ParseException(lexer, t, "extern 符号不能重复声明或重载: " + fName);
+    }
     auto sameSignature = [&](FunctionDeclaration* other) {
         if (other->nparams != f->nparams) return false;
         for (size_t i = 0; i < f->nparams; ++i) {
@@ -641,11 +646,15 @@ int Parser::parsePackages() {
         // 修饰符：访问级别与 const 可以按任意顺序出现各一次(public const / const public)。
         TokEnum SHOW = TokEnum::PRIVATE;
         bool CONST = false;
+        bool EXTERNAL = false;
         bool hasShow = false;
         Token* firstModifier = current;
-        while (match(TokEnum::CONST) || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
+        while (match(TokEnum::EXTERN) || match(TokEnum::CONST) || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
                       current->tokenType <= TokEnum::ACCESS_MODIFIER_END)) {
-            if (match(TokEnum::CONST)) {
+            if (match(TokEnum::EXTERN)) {
+                if (EXTERNAL) throw ParseException(lexer, current, "重复 extern 修饰符");
+                EXTERNAL = true;
+            } else if (match(TokEnum::CONST)) {
                 if (CONST) throw ParseException(lexer, current, "重复的 const 修饰符");
                 CONST = true;
             } else {
@@ -656,6 +665,7 @@ int Parser::parsePackages() {
             advance();
         }
         if (match(TokEnum::CLASS)) {
+            if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持顶层函数");
             if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
             auto o = parseObjectDeclaration();
             o->isPublic = SHOW == TokEnum::PUBLIC;
@@ -674,11 +684,12 @@ int Parser::parsePackages() {
             lookahead = atLook(nameAt + 1);
             if (lookahead->tokenType == TokEnum::L_PAREN) {
                 if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
-                auto f = parseFunctionDeclaration(true, 0);
+                auto f = parseFunctionDeclaration(true, 0, false, EXTERNAL);
                 f->isPublic = SHOW == TokEnum::PUBLIC;
                 body.push_back(f);
                 this->pushMethods(f->name(), f, 0);
             } else {
+                if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持函数");
                 auto v = parseVarDeclaration(CONST);
                 for (auto vv : v) {
                     vv->isPublic = SHOW == TokEnum::PUBLIC;
@@ -1011,7 +1022,7 @@ ObjectDeclaration* Parser::parseObjectDeclaration() {
 }
 
 // 函数声明解析
-FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode* o, bool constructor) {
+FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode* o, bool constructor, bool external) {
     Token* returnType;
     int returnDims = 0;
     Token* name;
@@ -1033,6 +1044,7 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
 
     auto res = pool.make<FunctionDeclaration>(o, returnType, name, STATIC);
     res->returnDims = returnDims;
+    res->isExtern = external;
 
     // 解析参数列表
     if (!match(TokEnum::R_PAREN)) {
@@ -1071,6 +1083,11 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
         consume(TokEnum::R_PAREN, "基类初始化需要 ')'");
     }
 
+    if (external) {
+        consume(TokEnum::SEMICOLON, "extern 声明需要分号，不能有函数体");
+        res->seal(pool);
+        return res;
+    }
     // 解析函数体
     consume(TokEnum::L_CURLY, "需要 '{'");
     while (!match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) {

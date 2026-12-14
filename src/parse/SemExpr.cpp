@@ -129,7 +129,7 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
     if (leftType.isNull() || rightType.isNull()) {
         Type other = leftType.isNull() ? rightType : leftType;
         require(p,opLoc(),(op == TokEnum::EQ || op == TokEnum::NOT_EQ) &&
-                (other.isNull() || other.isVar() || other.isClass() || other.isArray()),
+                (other.isNull() || other.isVar() || other.isClass() || other.isArray() || other.isCptr()),
                 "null 只能与 var 或引用类型进行相等比较");
         return Type::boolean();
     }
@@ -814,7 +814,7 @@ Type TypeCastExpr::inferType(Parser* p, BlockExprNode* b) const {
     Type src = expr->keepType(p, b);
     if (dst == src) { return dst; }
     if (src.isNull()) {
-        require(p, typeToken(), dst.isVar() || dst.isClass(), "null 只能转换为 var 或引用类型");
+        require(p, typeToken(), dst.isVar() || dst.isClass() || dst.isCptr(), "null 只能转换为 var 或引用类型");
         return dst;
     }
     if (dst.isVar() || src.isVar()) {

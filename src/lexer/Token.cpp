@@ -125,6 +125,7 @@ const char* tokenName(TokEnum t) {
         case TokEnum::NULL_VALUE: return "NULL";
         case TokEnum::type_var: return "VAR";
         case TokEnum::IDENTIFIER:   return "IDENTIFIER";
+        case TokEnum::type_cptr: return "type_cptr";
         case TokEnum::type_char:    return "type_char";
         case TokEnum::type_wchar:   return "type_wchar";
         case TokEnum::type_bool:    return "type_bool";

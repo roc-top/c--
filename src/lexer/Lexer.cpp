@@ -107,7 +107,7 @@ void initPack() {
     addTok(TokEnum::type_int, 3); addTok(TokEnum::type_uint, 4);
     addTok(TokEnum::type_int64, 5); addTok(TokEnum::type_uint64, 6);
     addTok(TokEnum::type_float, 5); addTok(TokEnum::type_double, 6);
-    addTok(TokEnum::type_string, 6); addTok(TokEnum::type_end, 0);
+    addTok(TokEnum::type_cptr, 4); addTok(TokEnum::type_string, 6); addTok(TokEnum::type_end, 0);
     addTok(TokEnum::KEYWORDS_START, 0);
     addTok(TokEnum::MODULE, 6); addTok(TokEnum::IMPORT, 6); addTok(TokEnum::FROM, 4); addTok(TokEnum::AS, 2);
     addTok(TokEnum::ENUM, 4); addTok(TokEnum::NEW, 3); addTok(TokEnum::CLASS, 5);
@@ -1500,6 +1500,7 @@ static TokEnum keywordKind(const char* s, uint32_t n) {
         case 4:
             if (sameWord(s, "bool", 4)) return TokEnum::type_bool;
             if (sameWord(s, "case", 4)) return TokEnum::CASE;
+            if (sameWord(s, "cptr", 4)) return TokEnum::type_cptr;
             if (sameWord(s, "char", 4)) return TokEnum::type_char;
             if (sameWord(s, "else", 4)) return TokEnum::ELSE;
             if (sameWord(s, "enum", 4)) return TokEnum::ENUM;

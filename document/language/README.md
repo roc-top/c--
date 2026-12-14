@@ -41,3 +41,5 @@ int main() {
 ```
 
 构建步骤见 [从源码构建](../guides/build-from-source.md)，选项见 [命令行用法](../guides/command-line.md)。示例见 [examples/](../examples/README.md)。
+
+- [C ABI](10-c-abi.md)：固定参数 extern、不透明 cptr、字节缓冲区与错误码。

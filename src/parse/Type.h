@@ -41,6 +41,7 @@ struct Type {
     static Type fromLiteral(Loc token);
 
     std::string toString() const;
+    bool isCptr() const;
     bool isNull() const;
     bool isVar() const;
     bool canBoxVar() const;

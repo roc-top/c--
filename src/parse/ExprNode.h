@@ -550,6 +550,7 @@ public:
     uint16_t nbase = 0;
     uint16_t paramCap = 0;   // params 数组的容量，成倍增长，避免逐个追加的平方拷贝
     uint8_t isStatic = 0;
+    uint8_t isExtern = 0;
     uint8_t isBuiltin = 0;
     uint8_t cancellable = 0;
     uint8_t isPublic = 0;

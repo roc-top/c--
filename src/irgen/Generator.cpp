@@ -130,7 +130,7 @@ bool unsignedCompare(const Type& t) { return t.isUnsigned() || t.isWchar(); }
 uint32_t elementSize(const Type& t) {
     if (t.isVar()) return 16;
     if (isStr(t)) return 16;
-    if (isRef(t)) return 8;
+    if (isRef(t) || t.isCptr()) return 8;
     if (t.isWchar()) return 4;
     if (t.isFloat()) return t.kind == TokEnum::type_double ? 8 : 4;
     switch (t.kind) {
@@ -543,6 +543,7 @@ private:
     lir::Type* lirType(const Type& t) {
         // 任意维数的数组都是数组对象引用；多维只是元素本身又是数组引用，
         // 每层各自是独立对象，与一维共用同一套 {data, length, capacity} 布局。
+        if (t.isCptr()) return ptr0();
         if (t.isArray()) return ptr1();
         if (t.isString()) return stringTy();
         // 类实例在 IR 里是托管堆上的指针，指向按 LLVM 规则布局的具名结构体。
@@ -2070,7 +2071,7 @@ private:
         for (auto& entry : Helper::pkg) {
             if (!entry.second) continue;
             for (Node* node : entry.second->body) {
-                if (containsAtomic(node)) {
+                if (containsAtomic(node) || (as<FunctionDeclaration>(node) && as<FunctionDeclaration>(node)->isExtern)) {
                     hasAtomicInProgram_ = true;
                     return;
                 }
@@ -4257,9 +4258,9 @@ private:
                 return op == TokEnum::EQ ? isNull
                                          : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
             }
-            else if (isArr(objT) || objT.isClass()) p = obj;
+            else if (isArr(objT) || objT.isClass() || objT.isCptr()) p = obj;
             else throw errorAt(x, "只能把引用类型与 null 比较");
-            lir::Value* isNull = icmp(lir::IPred::EQ, p, nullPtr(ptr1()));
+            lir::Value* isNull = icmp(lir::IPred::EQ, p, nullPtr(p->type()));
             return op == TokEnum::EQ ? isNull : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
         }
         if (isArr(lt) || isArr(rt)) {
@@ -4270,7 +4271,7 @@ private:
             return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
         }
         // 类实例按引用身份比较，等价于指针相等。
-        if (lt.isClass() || rt.isClass()) {
+        if (lt.isClass() || rt.isClass() || lt.isCptr() || rt.isCptr()) {
             if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
                 throw errorAt(x, "类实例只能比较相等性");
             lir::Value* l = lowerExpr(x->left);
@@ -5006,6 +5007,7 @@ private:
         }
 
         auto emitDirect = [&](FunctionDeclaration* target) -> lir::Value* {
+            if (target->isExtern) return emitForeignCall(target, argVals, d->loc());
             lir::Function* f = calleeOf(target, d->loc());
             std::vector<lir::Value*> ops;
             ops.push_back(f);
@@ -5236,6 +5238,90 @@ private:
         return nullptr;
     }
 
+    // Foreign calls run on g0 through a generated native thunk. Slots contain
+    // scalar bits; managed arrays are rooted separately and converted by runtime.
+    std::unordered_map<FunctionDeclaration*, lir::Function*> externThunks_;
+
+    lir::Value* ffiBits(lir::Value* v) {
+        if (v->type()->isPtr()) return emit(lir::Opcode::PtrToInt, i64Ty(), {v});
+        if (v->type()->isFloat()) {
+            v = castTo(lir::Opcode::BitCast, v, v->type() == f32Ty() ? i32Ty() : i64Ty());
+        }
+        if (v->type() != i64Ty()) v = castTo(lir::Opcode::ZExt, v, i64Ty());
+        return v;
+    }
+
+    lir::Value* ffiValue(lir::Value* bits, lir::Type* type) {
+        if (type->isPtr()) return emit(lir::Opcode::IntToPtr, type, {bits});
+        if (type->isFloat()) {
+            if (type == f32Ty()) bits = castTo(lir::Opcode::Trunc, bits, i32Ty());
+            return castTo(lir::Opcode::BitCast, bits, type);
+        }
+        return type == i64Ty() ? bits : castTo(lir::Opcode::Trunc, bits, type);
+    }
+
+    lir::Value* emitForeignCall(FunctionDeclaration* d, const std::vector<lir::Value*>& values, Loc at) {
+        auto found = externThunks_.find(d);
+        lir::Function* thunk;
+        if (found == externThunks_.end()) {
+            thunk = mod_->addFunction(ctx_.fnTy(voidTy(), {ptr0()}),
+                                     "cm_ffi_thunk_" + std::to_string(externThunks_.size()), false);
+            thunk->addArgument(ptr0());
+            externThunks_[d] = thunk;
+        } else thunk = found->second;
+        uint64_t arrays = 0;
+        auto* packedType = ctx_.arrayTy(i64Ty(), d->nparams + 1);
+        auto* packed = entryAlloca(packedType);
+        storeValue(ci(i64Ty(), 0), gep(packed, packedType, {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (d->paramType(i).isArray()) arrays |= uint64_t{1} << i;
+            storeValue(ffiBits(values[i]), gep(packed, packedType, {ci(i32Ty(), 0), ci(i32Ty(), i + 1)}));
+        }
+        callRuntime(rtDecl("cm_ffi_call", voidTy(), {ptr0(), ptr0(), i32Ty(), i64Ty(), ptr0()}),
+                    {thunk, asPtr0(packed), ci(i32Ty(), d->nparams), ci(i64Ty(), arrays), srcLocFor(at)});
+        if (d->resultType().isVoid()) return nullptr;
+        return ffiValue(loadValue(i64Ty(), gep(packed, packedType, {ci(i32Ty(), 0), ci(i32Ty(), 0)})), lirType(d->resultType()));
+    }
+
+    lir::Value* lowerExtern(CallExpr* c, FunctionDeclaration* d) {
+        std::vector<lir::Value*> values;
+        size_t base = c->target == CallExpr::Target::Ufcs ? 1 : 0;
+        if (base) {
+            auto* m = as<MemberAccessExpr>(c->callee);
+            values.push_back(pinIfHeapRef(convert(lowerExpr(m->object), m->object->semType(), d->paramType(0)), d->paramType(0)));
+        }
+        for (size_t i = 0; i < c->argc; ++i) {
+            auto* a = c->arguments()[i];
+            Type pt = d->paramType(i + base);
+            values.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
+        }
+        return emitForeignCall(d, values, c->parenToken());
+    }
+
+    void buildExternThunks() {
+        for (const auto& item : externThunks_) {
+            FunctionDeclaration* d = item.first;
+            curFn_ = item.second;
+            cur_ = curFn_->addBlock("entry");
+            auto* slots = curFn_->argument(0);
+            std::vector<lir::Type*> types;
+            std::vector<lir::Value*> args;
+            for (size_t i = 0; i < d->nparams; ++i) {
+                auto* type = d->paramType(i).isArray() ? ptr0() : lirType(d->paramType(i));
+                types.push_back(type);
+                auto* value = loadValue(i64Ty(), gep(slots, i64Ty(), {ci(i64Ty(), i + 1)}));
+                args.push_back(ffiValue(value, type));
+            }
+            auto* native = rtDecl(d->name().spell(), lirType(d->resultType()), types);
+            std::vector<lir::Value*> operands{native};
+            operands.insert(operands.end(), args.begin(), args.end());
+            // No runtime helpers between the C return and errno capture.
+            auto* result = emit(lir::Opcode::Call, lirType(d->resultType()), operands);
+            if (!d->resultType().isVoid()) storeValue(ffiBits(result), slots);
+            emit(lir::Opcode::Ret, voidTy());
+        }
+    }
+
     lir::Value* lowerCall(CallExpr* c) {
         FunctionDeclaration* d = c->function;
         if (c->target == CallExpr::Target::Method) {
@@ -5260,6 +5346,7 @@ private:
         }
         if (!d) throw errorAt(c->parenToken(), "无法解析被调用的函数");
 
+        if (d->isExtern) return lowerExtern(c, d);
         if (d->isBuiltin) {
             const std::string builtinName = d->name().spell();
             if (builtinName == "println" || builtinName == "print") {
@@ -6360,7 +6447,7 @@ void Generator::build() {
         const bool entryModule = (p == entryParser);
         for (Node* node : p->body) {
             if (auto* fn = as<FunctionDeclaration>(node)) {
-                if (fn->isBuiltin) continue;
+                if (fn->isBuiltin || fn->isExtern) continue;
                 const Node* bad = firstUnsupported(fn);
                 const bool sigOk = typeOk(fn->resultType()) && [&]() {
                     for (size_t i = 0; i < fn->nparams; ++i)
@@ -6429,6 +6516,7 @@ void Generator::build() {
     if (!mainDecl) throw Error("", 0, 0, "缺少 main 函数");
     globalInit_ = lowerGlobalInits();
     lowerEntryWrapper(mainDecl);
+    buildExternThunks();
 
     if (std::getenv("CM_IR_STATS")) dumpModuleStats(*mod_);
 

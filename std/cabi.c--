@@ -1,0 +1,2 @@
+// 当前协程最近一次 extern 调用的 errno 快照。只在 C 接口指明失败时解释。
+public int lastErrno() { return (int)__ffi_errno(); }

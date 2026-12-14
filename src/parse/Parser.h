@@ -146,7 +146,7 @@ private:
     ObjectDeclaration* parseObjectDeclaration();
     // 函数声明
     FunctionDeclaration* parseFunctionDeclaration(bool STATIC = false,
-                                                 BlockExprNode* o = 0, bool constructor = false);
+                                                 BlockExprNode* o = 0, bool constructor = false, bool external = false);
     // 变量声明
     std::vector<VarDeclarator*> parseVarDeclaration(bool CONST = false);
     ReturnStatement* parseReturnStatement();

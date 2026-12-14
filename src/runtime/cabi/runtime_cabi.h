@@ -92,6 +92,9 @@ int cm_rt_run_with_policy(int (*entry)(void), const struct CmAsyncPreemptSite* s
 // 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
 int CM_LANG_ABI cm_main(void);
 
+void CM_LANG_ABI cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* slots, int count, uint64_t arrays, const CmSrcLoc* loc);
+int64_t CM_LANG_ABI cm_ffi_errno(void);
+
 // 立即终止进程(先刷新输出)。
 void CM_LANG_ABI cm_exit(int status) __attribute__((noreturn));
 

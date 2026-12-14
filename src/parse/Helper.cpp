@@ -323,6 +323,7 @@ Parser* Helper::contextParser() {
 }
 
 void Helper::semanticAnalysis(){
+    std::map<std::string, FunctionDeclaration*> foreignSymbols;
     // 标准异常类不属于任何文件，但同样要校验（基类、字段类型）。
     // 每个 Parser 的 classTable 都注册了这些类，用入口模块做上下文即可。
     if (Parser* context = Helper::contextParser()) {
@@ -339,6 +340,19 @@ void Helper::semanticAnalysis(){
         if (!parser) continue;
         for (Node* node : parser->body) {
             try {
+                if (auto* fn = as<FunctionDeclaration>(node)) {
+                    if (fn->isExtern) {
+                        auto key = fn->name().spell().str();
+                        auto inserted = foreignSymbols.emplace(key, fn);
+                        if (!inserted.second) {
+                            auto* previous = inserted.first->second;
+                            bool same = previous->resultType() == fn->resultType() && previous->nparams == fn->nparams;
+                            for (size_t i = 0; same && i < fn->nparams; ++i)
+                                same = previous->paramType(i) == fn->paramType(i);
+                            if (!same) throw ParseException(parser->lexer, fn->name(), "跨模块 extern 符号签名冲突: " + key);
+                        }
+                    }
+                }
                 node->semanticAnalysis(parser, nullptr);
             } catch (const ParseException& e) {
                 sem::emitError(parser, e);

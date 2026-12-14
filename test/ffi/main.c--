@@ -1,0 +1,69 @@
+import @std.io;
+import @std.cabi;
+import @std.exception;
+import @std.time;
+import @std.gc;
+extern int ffi_stack(int value);
+extern int ffi_abs(int value);
+extern cptr ffi_new();
+extern void ffi_drop(cptr pointer);
+extern cptr ffi_null();
+extern float ffi_float(float a, float b);
+extern double ffi_mixed(int a, double b, int c, float d);
+extern int64 ffi_many(int64 a,int64 b,int64 c,int64 d,int64 e,int64 f,int64 g,int64 h);
+extern double ffi_floats(double a,double b,double c,double d,double e,double f,double g,double h,double i,double j);
+extern int ffi_bytes(char buffer[], uint64 length);
+extern int ffi_fail(int code);
+extern int ffi_duplicate(char a[], char b[]);
+extern int ffi_increment(char bytes[]);
+extern int8 ffi_i8(int8 x);
+extern uint8 ffi_u8(uint8 x);
+extern int16 ffi_i16(int16 x);
+extern bool ffi_bool(bool x);
+
+cptr globalPointer;
+class Holder { public cptr value; }
+void increment(char buffer[]) { ffi_increment(buffer); }
+int errorCode(int code) {
+    ffi_fail(code);
+    sleep(2);
+    return lastErrno();
+}
+int main() {
+    if (globalPointer != null) { return 1; }
+    cptr p = ffi_new();
+    if (p == null || ffi_null() != null) { return 2; }
+    Holder holder = new Holder(); holder.value = p;
+    if (holder.value != p) { return 3; }
+    cptr pointers[] = [p, null];
+    if (pointers[0] != p || pointers[1] != null) { return 15; }
+    ffi_drop(p);
+    if (ffi_stack(3) != 5) { return 16; }
+    if (ffi_abs(-42) != 42 || ffi_float(1.25,2.5) != 3.75 || ffi_mixed(1,2.5,3,4.25) != 10.75) { return 4; }
+    if (ffi_many(1,2,3,4,5,6,7,8) != 204) { return 5; }
+    if (ffi_floats(1,2,3,4,5,6,7,8,9,10) != 385) { return 6; }
+    if (ffi_i8(-123) != -123 || ffi_u8(250) != 250 || ffi_i16(-12345) != -12345 || ffi_bool(true)) { return 7; }
+    char bytes[] = [(char)0, (char)255, (char)128, 'A'];
+    if (ffi_bytes(bytes, 4) != -1 || lastErrno() == 0) { return 8; }
+    if (bytes[0] != (char)255 || bytes[1] != (char)0 || bytes[2] != (char)128 || bytes[3] != 'X') { return 9; }
+    char empty[] = [];
+    if (ffi_bytes(empty, 0) != 7) { return 10; }
+    bool rejected = false;
+    try { ffi_duplicate(bytes, bytes); } catch (RuntimeError e) { rejected = true; }
+    if (!rejected) { return 11; }
+    char shared[] = [(char)0];
+    await {
+        go increment(shared); go increment(shared); go increment(shared); go increment(shared);
+        go increment(shared); go increment(shared); go increment(shared); go increment(shared);
+    }
+    if (shared[0] != (char)8) { return 13; }
+    int first = 0; int second = 0;
+    await { first = go errorCode(37); second = go errorCode(71); }
+    if (first != 37 || second != 71) { return 14; }
+    int direct = await ffi_abs(-73);
+    if (direct != 73) { return 17; }
+    await { go ffi_increment(shared); go ffi_increment(shared); }
+    if (shared[0] != (char)10) { return 18; }
+    println("ffi PASS");
+    return 0;
+}

@@ -62,3 +62,8 @@
 ## 示例
 
 见 [examples/](examples/README.md)。编译命令见 [命令行指南](guides/command-line.md)。
+
+## C ABI 与后续提案
+
+- [C ABI 使用说明](language/10-c-abi.md)：已实现的固定参数 `extern`、`cptr`、`char[]` 与 errno。
+- [C ABI 与 TUN 接入](impl/c-abi.md)：后续平台变参、结构体布局及 TUN 验收路线。

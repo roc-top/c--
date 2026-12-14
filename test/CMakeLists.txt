@@ -371,6 +371,14 @@ add_custom_command(TARGET cminus_rt POST_BUILD
     COMMENT "放置 libcminus_rt.a 到构建目录")
 
 enable_testing()
+if(UNIX)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
+    add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/ffi/run.py --compiler $<TARGET_FILE:c-->
+        --cc ${CMINUS_FFI_CC})
+    set_tests_properties(ffi_native PROPERTIES TIMEOUT 180 LABELS "ffi;e2e" DEPENDS c--)
+endif()
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure DEPENDS c--)
 
 # ---- e2e ----

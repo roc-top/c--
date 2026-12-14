@@ -334,6 +334,7 @@ struct GroupCtx {
 };
 
 struct TaskCtx {
+    int ffiErrno = 0;
     CmTaskFn fn = nullptr;
     void* arg = nullptr;
     const CmSrcLoc* createdAt = nullptr;
@@ -2805,6 +2806,94 @@ void cm_shared_array_write(void* arr, int64_t index, const void* inBuf, uint32_t
         if (index >= a->length) a->length = index + 1;
     });
     if (ok && oob) cm_panic(CM_ERR_BOUNDS, loc);
+}
+
+// Synchronous foreign calls use native temporary buffers, never expose managed
+// array headers/storage to C, and retain atomic ownership until copy-back.
+int64_t cm_ffi_errno(void) {
+    if (auto* task = currentTask()) return task->ffiErrno;
+    return 0;
+}
+
+void cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* packed,
+                 int count, uint64_t arrayMask, const CmSrcLoc* loc) {
+    struct CallState {
+        std::vector<uint64_t> slots;
+        std::vector<ArrayObject*> arrays;
+        std::vector<void*> buffers;
+        std::vector<size_t> lengths;
+        int savedErrno = 0;
+        ~CallState() { for (void* buffer : buffers) std::free(buffer); }
+    };
+    CallState* state = nullptr;
+    onSystem([&] {
+        auto* task = currentTask();
+        if (!task || count < 0 || count > 32 || !thunk || !packed) {
+            raiseRuntimeError("invalid foreign call", loc); return;
+        }
+        if (arrayMask && task->atomicRegion && task->atomicRegion->entered) {
+            raiseRuntimeError("extern char[] cannot be borrowed inside atomic", loc); return;
+        }
+        std::unique_ptr<CallState> created(new CallState());
+        created->slots.assign(packed, packed + count + 1);
+        for (int i = 0; i < count; ++i) {
+            if (!(arrayMask & (uint64_t{1} << i))) continue;
+            auto* arr = reinterpret_cast<ArrayObject*>(packed[i + 1]);
+            if (!arr) { raiseRuntimeError("null extern array; use an empty char[]", loc); return; }
+            if (std::find(created->arrays.begin(), created->arrays.end(), arr) != created->arrays.end()) {
+                raiseRuntimeError("overlapping extern array arguments", loc); return;
+            }
+            created->arrays.push_back(arr);
+        }
+        state = created.release();
+    });
+    if (!state) return;
+    bool entered = false;
+    if (arrayMask) {
+        cm_atomic_begin();
+        for (auto* arr : state->arrays) cm_atomic_target_array(arr, loc);
+        if (!pending().primary.exception) entered = cm_atomic_enter(loc) == 1;
+        if (!entered) {
+            cm_atomic_leave();
+            onSystem([&] { delete state; });
+            return;
+        }
+    }
+    onSystem([&] {
+        // atomic admission drained ordinary accesses; all array readers/writers
+        // use the shared access path in programs containing extern declarations.
+        size_t index = 0;
+        for (int i = 0; i < count; ++i) {
+            if (!(arrayMask & (uint64_t{1} << i))) continue;
+            auto* arr = state->arrays[index++];
+            if (arr->length < 0 || arr->capacity < arr->length || (arr->length && !arr->data))
+                throw std::runtime_error("invalid extern array storage");
+            size_t length = static_cast<size_t>(arr->length);
+            for (size_t previous = 0; previous + 1 < index; ++previous) {
+                auto* other = state->arrays[previous];
+                uintptr_t a = reinterpret_cast<uintptr_t>(arr->data);
+                uintptr_t b = reinterpret_cast<uintptr_t>(other->data);
+                if (length && other->length && (a <= b ? b - a < length : a - b < static_cast<size_t>(other->length)))
+                    throw std::runtime_error("overlapping extern array storage");
+            }
+            void* buffer = length ? std::malloc(length) : nullptr;
+            if (length && !buffer) throw std::bad_alloc();
+            try { state->buffers.push_back(buffer); }
+            catch (...) { std::free(buffer); throw; }
+            state->lengths.push_back(length);
+            if (length) std::memcpy(buffer, arr->data, length);
+            state->slots[i + 1] = reinterpret_cast<uintptr_t>(buffer);
+        }
+        thunk(state->slots.data());
+        state->savedErrno = errno; // before copy-back, allocation or scheduling
+        currentTask()->ffiErrno = state->savedErrno;
+        for (size_t i = 0; i < state->arrays.size(); ++i) {
+            if (state->lengths[i]) std::memcpy(state->arrays[i]->data, state->buffers[i], state->lengths[i]);
+        }
+        packed[0] = state->slots[0];
+    });
+    if (entered) cm_atomic_leave();
+    onSystem([&] { delete state; });
 }
 
 void cm_var_root_register(CmVar* slot) {
