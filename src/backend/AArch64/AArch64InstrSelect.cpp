@@ -115,11 +115,40 @@ class Selector final : private MCCodeEmitter {
     }
 
     void epilogue(const std::vector<MO>& ops) {
+        const size_t n = ops.size() / 2;
+        // 溢出值在 Ret 之前被装进 x12–x15。cm_frame_pop 会冲掉这些调用者保存寄存器，
+        // 所以先按 16 字节对齐暂存到栈上，调用后再取回，最后才写入 x0/x1。
+        unsigned parkBytes = 0;
+        std::vector<unsigned> parked;
         if (fn.hasFrameGcBitmap()) {
-            access(true, 64, 0, 31, handle);
+            for (size_t i = 0; i < n; ++i) {
+                const MO& src = ops[i];
+                if (!src.isReg() || vectorReg(src))
+                    continue;
+                unsigned r = reg(src);
+                if (r > 18)
+                    continue;
+                bool seen = false;
+                for (unsigned p : parked)
+                    if (p == r)
+                        seen = true;
+                if (!seen)
+                    parked.push_back(r);
+            }
+            if (!parked.empty()) {
+                parkBytes = static_cast<unsigned>((parked.size() * 8u + 15u) & ~15u);
+                op(0xd1000000u | (parkBytes << 10), 31, 31); // sub sp, sp, #parkBytes
+                for (size_t i = 0; i < parked.size(); ++i)
+                    access(false, 64, parked[i], 31, static_cast<int64_t>(8 * i));
+            }
+            access(true, 64, 0, 31, handle + static_cast<int>(parkBytes));
             call("cm_frame_pop");
+            if (!parked.empty()) {
+                for (size_t i = 0; i < parked.size(); ++i)
+                    access(true, 64, parked[i], 31, static_cast<int64_t>(8 * i));
+                op(0x91000000u | (parkBytes << 10), 31, 31); // add sp, sp, #parkBytes
+            }
         }
-        size_t n = ops.size() / 2;
         for (size_t i = 0; i < n; ++i)
             transfer(MO::reg(ops[n + i].reg()), ops[i], ops[i].valueWidth());
         int pos = fn.frameSize();

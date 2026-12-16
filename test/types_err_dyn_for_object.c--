@@ -1,5 +1,5 @@
 int main() {
     var u = {a: 1};
-    for (var v : u) { }
+    for (int v : u) { }
     return 0;
 }
