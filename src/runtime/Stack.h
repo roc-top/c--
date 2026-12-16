@@ -68,7 +68,10 @@ struct StackBlock {
     uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
     // 预留的地址空间字节数。窗口永远不超过它；超过就要搬迁。
     size_t reserved = 0;
+    // next 只串空闲块。所有权链和退休链分开，避免和空闲链互相覆盖。
     StackBlock* next = nullptr;
+    StackBlock* allNext = nullptr;
+    StackBlock* retiredNext = nullptr;
 };
 
 // 语言栈池。每块栈预留 mem..hi 的地址空间，可写窗口是栈顶的 bytes 字节
@@ -78,10 +81,14 @@ struct StackPool {
     std::mutex mu;
     StackBlock* free_ = nullptr;
     size_t freeBlocks_ = 0;
-    std::vector<StackBlock*> all;
+    // 全部还没销毁的块。增长路径（relocateStack → alloc/retire）跑在语言栈上，
+    // 只留了 kGrowReserve。这里不能用会扩容的 vector：第一次扩容会进分配器和
+    // 动态链接器，2048 字节放不下那一帧（linux-x64 的 gc_stack 单工人会 SIGSEGV）。
+    StackBlock* all_ = nullptr;
+    size_t allCount_ = 0;
     // 已经被搬迁掉的旧块。搬迁那一刻还在这块栈上执行，所以不能当场释放；
     // 由 drainRetired()（任务结束、或下一次搬迁）真正归还。
-    std::vector<StackBlock*> retired;
+    StackBlock* retired_ = nullptr;
 
     static size_t roundReserved(size_t bytes) {
         size_t size = kStackWindow;
@@ -155,9 +162,12 @@ struct StackPool {
         }
         if (!block) {
             block = create(reserved);
-            std::lock_guard<std::mutex> lock(mu);
-            try { all.push_back(block); }
-            catch (...) {
+            try {
+                std::lock_guard<std::mutex> lock(mu);
+                block->allNext = all_;
+                all_ = block;
+                ++allCount_;
+            } catch (...) {
                 destroy(block);
                 throw;
             }
@@ -170,16 +180,22 @@ struct StackPool {
     void retire(StackBlock* block) {
         if (!block) return;
         std::lock_guard<std::mutex> lock(mu);
-        retired.push_back(block);
+        block->retiredNext = retired_;
+        retired_ = block;
     }
     void drainRetired() {
-        std::vector<StackBlock*> pending;
+        StackBlock* pending = nullptr;
         {
             std::lock_guard<std::mutex> lock(mu);
-            if (retired.empty()) return;
-            pending.swap(retired);
+            pending = retired_;
+            retired_ = nullptr;
         }
-        for (StackBlock* block : pending) release(block);
+        while (pending) {
+            StackBlock* block = pending;
+            pending = block->retiredNext;
+            block->retiredNext = nullptr;
+            release(block);
+        }
     }
     void release(StackBlock* block) {
         if (!block) return;
@@ -193,8 +209,12 @@ struct StackPool {
         free_ = block->next;
         --freeBlocks_;
         block->next = nullptr;
-        for (auto it = all.begin(); it != all.end(); ++it) {
-            if (*it == block) { all.erase(it); break; }
+        for (StackBlock** link = &all_; *link; link = &(*link)->allNext) {
+            if (*link != block) continue;
+            *link = block->allNext;
+            block->allNext = nullptr;
+            --allCount_;
+            break;
         }
         destroy(block);
     }
@@ -205,14 +225,19 @@ struct StackPool {
     Stats stats() {
         std::lock_guard<std::mutex> lock(mu);
         Stats s;
-        s.spans = all.size();
-        for (StackBlock* block : all) s.reservedBytes += block->reserved;
+        s.spans = allCount_;
+        for (StackBlock* block = all_; block; block = block->allNext)
+            s.reservedBytes += block->reserved;
         for (StackBlock* block = free_; block; block = block->next) s.freeBytes += block->reserved;
         s.liveBytes = s.reservedBytes > s.freeBytes ? s.reservedBytes - s.freeBytes : 0;
         return s;
     }
     ~StackPool() {
-        for (StackBlock* block : all) destroy(block);
+        while (all_) {
+            StackBlock* block = all_;
+            all_ = block->allNext;
+            destroy(block);
+        }
     }
 };
 

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 #if defined(_WIN32)
@@ -25,7 +26,9 @@
 
 namespace runtime_edges {
 
-#define EDGE_CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
+#define EDGE_CHECK(x) do { \
+    if (!(x)) throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) + " " #x); \
+} while (0)
 
 // waitFd 在 Windows 上走 WSAPoll，只能等套接字；用环回 TCP 对模拟 pipe。
 inline int edgeMakePipe(int fds[2]) {
