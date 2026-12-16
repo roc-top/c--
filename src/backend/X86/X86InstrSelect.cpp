@@ -1171,6 +1171,17 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     }
                     if (values.size() > returnRegs.size())
                         return fail(error, "指令选择: 返回值与固定返回寄存器数量不一致");
+                    // 小聚合返回是一组并行拷贝：字段 0 在 rax、字段 1 在 rdx。
+                    // 长度常常已经被分到 rax。若先把指针写进 rax，再从 rax 搬长度，
+                    // 读到的是指针，string 的长度就变成一个地址，拼接时按超大长度溢出。
+                    struct RetCopy {
+                        X86Reg src;
+                        X86Reg dst;
+                        bool xmm = false;
+                        bool wide = true;
+                        unsigned width = 64;
+                    };
+                    std::vector<RetCopy> copies;
                     for (size_t vi = 0; vi < values.size(); ++vi) {
                         const MachineOperand* value = values[vi];
                         if (!value->isPhysicalReg()) continue;
@@ -1180,18 +1191,63 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                             continue;
                         const unsigned fieldWidth = value->valueWidth() ? value->valueWidth()
                                                                         : inst.width();
-                        const bool fieldWide = fieldWidth == 64;
+                        RetCopy copy;
+                        copy.src = src;
+                        copy.dst = dst;
+                        copy.xmm = x86IsXMMRegister(src) || x86IsXMMRegister(dst);
+                        copy.wide = fieldWidth == 64;
+                        copy.width = fieldWidth;
+                        copies.push_back(copy);
+                    }
+                    auto sameGpr = [](X86Reg a, X86Reg b) {
+                        return !x86IsXMMRegister(a) && !x86IsXMMRegister(b) &&
+                               x86As64(a) == x86As64(b);
+                    };
+                    auto emitCopy = [&](const RetCopy& copy) {
                         MCInst mov;
-                        if (x86IsXMMRegister(src) || x86IsXMMRegister(dst)) {
-                            mov.opcode = fieldWidth == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
-                            mov.operands = {MCOperand::reg(dst), MCOperand::reg(src)};
+                        if (copy.xmm) {
+                            mov.opcode = copy.width == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
+                            mov.operands = {MCOperand::reg(copy.dst), MCOperand::reg(copy.src)};
                         } else {
-                            mov.opcode = fieldWide ? MCOpcode::MOV64rr : MCOpcode::MOV32rr;
+                            mov.opcode = copy.wide ? MCOpcode::MOV64rr : MCOpcode::MOV32rr;
                             mov.operands = {
-                                MCOperand::reg(fieldWide ? x86As64(dst) : x86As32(dst)),
-                                MCOperand::reg(fieldWide ? x86As64(src) : x86As32(src))};
+                                MCOperand::reg(copy.wide ? x86As64(copy.dst) : x86As32(copy.dst)),
+                                MCOperand::reg(copy.wide ? x86As64(copy.src) : x86As32(copy.src))};
                         }
                         out.instrs.push_back(mov);
+                    };
+                    std::vector<char> emitted(copies.size(), 0);
+                    for (int spin = 0; spin < 4 && !copies.empty(); ++spin) {
+                        bool all = true;
+                        bool moved = false;
+                        for (size_t i = 0; i < copies.size(); ++i) {
+                            if (emitted[i]) continue;
+                            all = false;
+                            bool clobber = false;
+                            if (!copies[i].xmm) {
+                                for (size_t j = 0; j < copies.size(); ++j) {
+                                    if (i == j || emitted[j] || copies[j].xmm) continue;
+                                    if (sameGpr(copies[i].dst, copies[j].src)) clobber = true;
+                                }
+                            }
+                            if (clobber) continue;
+                            emitCopy(copies[i]);
+                            emitted[i] = 1;
+                            moved = true;
+                        }
+                        if (all) break;
+                        if (moved) continue;
+                        // 环：rax→rdx、rdx→rax。先把其中一个源寄到空闲寄存器。
+                        for (size_t i = 0; i < copies.size(); ++i) {
+                            if (emitted[i] || copies[i].xmm) continue;
+                            X86Reg scratch = X86Reg::R11;
+                            for (const RetCopy& other : copies) {
+                                if (sameGpr(other.src, scratch)) scratch = X86Reg::R10;
+                            }
+                            emitRegMove(out.instrs, scratch, copies[i].src, copies[i].wide);
+                            copies[i].src = scratch;
+                            break;
+                        }
                     }
                     for (const MCInst& mc : function.epilogue()) out.instrs.push_back(mc);
                     MCInst ret;

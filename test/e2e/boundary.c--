@@ -1,0 +1,380 @@
+// 语言规则里的端点：位宽、回绕、除零、移位、浮点、字符、数组、var、
+// 空引用、const、控制流、异常和转换。失败抛 RuntimeError，消息带编号。
+
+int bumps = 0;
+int bump(int x) {
+    bumps = bumps + 1;
+    return x;
+}
+
+int deferReturn(int x) {
+    defer {
+        x = x + 50;
+    }
+    return x;
+}
+
+int sq(int x) { return x * x; }
+int codeD800() { return 55296; }
+int codePast() { return 1114112; }
+
+class Animal {
+    public int legs;
+    public int speak() { return 1; }
+}
+class Dog : Animal {
+    public int tag;
+    public int speak() { return 2; }
+}
+class MyError : RuntimeError {
+    public int code;
+}
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("boundary " ~ id);
+    }
+}
+
+int main() {
+    // ---- 整数提升、回绕、窄化 ----
+    int8 i8 = 127;
+    check(1, i8 + 1 == 128);
+    i8 += 1;
+    check(2, i8 == -128);
+    uint8 u8 = 255;
+    check(3, u8 + 1 == 256);
+    u8 += 1;
+    check(4, u8 == 0);
+    int16 i16 = 32767;
+    check(5, i16 + 1 == 32768);
+    i16 += 1;
+    check(6, i16 == -32768);
+    uint16 u16 = 65535;
+    u16 += 1;
+    check(7, u16 == 0);
+    uint u = 4294967295;
+    uint oneLater = 1;
+    check(8, u + 1 == 0 && -oneLater == 4294967295);
+    int64 big = 3000000000;
+    int64 i64min = -9223372036854775808;
+    uint64 u64max = 18446744073709551615;
+    check(9, big == 3000000000 && i64min < 0 && u64max + 1 == 0);
+    check(10, (int8)256 == 0 && (int8)(-1) == -1 && (uint8)(-1) == 255 && (int8)128 == -128);
+    char raw = '\xFF';
+    check(11, raw < 0 && raw + 1 == 0 && (int)true == 1 && (int)false == 0);
+
+    int neg = -1;
+    uint oneU = 1;
+    int64 neg64 = -1;
+    check(12, (neg < oneU) == false && neg64 < oneU);
+
+    // ---- 除零、最小负数、向零截断 ----
+    int zero = 0;
+    check(20, 17 / zero == 0 && 17 % zero == 0 && -17 / 5 == -3 && -17 % 5 == -2);
+    int q = 8;
+    q /= zero;
+    q = 8;
+    q %= zero;
+    check(21, q == 0);
+    int64 minQ = i64min / -1;
+    int64 minR = i64min % -1;
+    check(22, minQ == i64min && minR == 0);
+
+    // ---- 移位：算术、逻辑、动态负数量被掩码 ----
+    int shiftN = -1;
+    int shift31 = 31;
+    int64 shift64 = 1;
+    int64 negShift = -1;
+    uint64 logical = u64max;
+    check(30, (1 << shift31) == -2147483648 && (1 << shiftN) == -2147483648);
+    check(31, (shift64 << 63) == i64min && (negShift >> 1) == -1 && (logical >> 1) == 9223372036854775807);
+    negShift = -1;
+    check(32, (negShift << 1) == -2);
+
+    // ---- 浮点端点 ----
+    check(40, (int)3.9 == 3 && (int)(-3.9) == -3);
+    double posZero = 0.0;
+    double negZero = -0.0;
+    bool posTrue = false;
+    bool negTrue = false;
+    if (posZero) {
+        posTrue = true;
+    }
+    if (negZero) {
+        negTrue = true;
+    }
+    double huge = 1.0e308;
+    double inf = huge * 10.0;
+    double nan = inf - inf;
+    bool nanTrue = false;
+    if (nan) {
+        nanTrue = true;
+    }
+    double fz = 0.0;
+    double fneg = -0.0;
+    check(41, !posTrue && !negTrue && negZero == 0.0 && nanTrue && nan != nan && !(nan < 1.0) && !(nan > 1.0));
+    check(42, (1.0 / fz) == 0.0 && (1.0 / fneg) == 0.0 && (fz / fz) == 0.0 && (nan / fz) == 0.0);
+    check(43, inf > 1.0 && inf == inf);
+    double tiny = 1.0e-300 * 1.0e-20;
+    check(44, tiny != 0.0 && tiny < 1.0e-300);
+    double wideF = 5.0;
+    wideF /= fz;
+    check(45, wideF == 0.0);
+    // 超出 int 的有限值在 x86 上得到不定值 INT_MIN，不抛异常。
+    check(46, (int)huge == -2147483648);
+
+    // ---- char / wchar 端点 ----
+    check(50, (int)(wchar)'\x7F' == 127 && (int)(wchar)'\x80' == 0 && (int)(wchar)'\xFF' == 0);
+    check(51, (int)'\u0000' == 0 && (int)'\u00FF' == 255 && (int)'\u007F' == 127 && '\101' == 'A');
+    int top = 0x10FFFF;
+    int below = 0xD7FF;
+    wchar topCh = (wchar)top;
+    wchar belowCh = (wchar)below;
+    check(52, (int)topCh == 1114111 && (int)belowCh == 55295);
+    int badScalar = 0;
+    try {
+        wchar surrogate = (wchar)codeD800();
+        badScalar = (int)surrogate == 0 ? 2 : 3;
+    } catch (RuntimeError e) {
+        badScalar = 1;
+    }
+    try {
+        wchar past = (wchar)codePast();
+        badScalar = badScalar == 1 && (int)past == 0 ? 1 : 4;
+    } catch (RuntimeError e) {
+        badScalar = badScalar == 1 ? 1 : 5;
+    }
+    check(53, badScalar == 1);
+    wchar zeroCh;
+    check(54, (int)zeroCh == 0);
+
+    // ---- 字符串端点 ----
+    string blank;
+    string nul = "\0";
+    string esc = "a\nb\t";
+    string mixed = "甲😀乙";
+    check(60, !blank && blank == "" && nul && nul.length == 1 && nul.byteLength == 1);
+    check(61, esc.length == 4 && mixed.length == 3 && mixed.byteLength == 10);
+    check(62, mixed[0] == '甲' && mixed[-1] == '\u0000' && mixed[99] == '\u0000');
+    check(63, mixed[0:1] == "甲" && mixed[:1] == "甲" && mixed[2:] == "乙" && mixed[:] == mixed);
+    check(64, mixed[3:1] == "" && mixed[-5:1] == "甲" && "z" < "aa" && "A" < "a" && "a" == "a");
+    string grown = "x";
+    grown ~= 7;
+    grown ~= true;
+    check(65, grown == "x7true" && "n=" ~ 3 == "n=3" && "" ~ '中' == "中");
+
+    // ---- 数组端点 ----
+    int absent[];
+    int explicitNull[] = null;
+    int empty[] = [];
+    int buf[4] = [1];
+    check(70, absent != null && absent.length == 0 && absent.capacity == 32 && explicitNull == null);
+    check(71, empty != null && empty.length == 0 && buf.capacity == 4 && buf.length == 1);
+    check(69, buf[9] == 0 && buf[-1] == 0);
+    buf[2] = 9;
+    check(72, buf.length == 3 && buf[1] == 0 && buf[2] == 9);
+    int guarded[2] = [4, 5];
+    int wrote = 0;
+    try {
+        guarded[2] = 6;
+        wrote = 1;
+    } catch (RuntimeError e) {
+        wrote = 2;
+    }
+    check(73, wrote == 2 && guarded.length == 2 && guarded[0] == 4 && guarded[1] == 5);
+    int seq[] = [1, 2, 3, 4, 5];
+    int head[] = seq[:2];
+    int tail[] = seq[3:];
+    int all[] = seq[:];
+    int none[] = seq[4:1];
+    int clamped[] = seq[-5:99];
+    head[0] = 20;
+    check(74, head.length == 2 && tail.length == 2 && tail[0] == 4 && all.length == 5 && none.length == 0);
+    check(75, clamped.length == 5 && seq[0] == 1);
+    int repl[] = [1, 2, 3, 4];
+    repl[1:3] = [20, 30];
+    check(76, repl[0] == 1 && repl[1] == 20 && repl[2] == 30 && repl[3] == 4);
+    int ov[] = [1, 2, 3, 4];
+    ov[0:2] = ov[1:3];
+    check(77, ov[0] == 2 && ov[1] == 3 && ov[2] == 3 && ov[3] == 4);
+    int keep[] = [1, 2, 3, 4];
+    int mismatch = 0;
+    try {
+        keep[1:3] = [9];
+        mismatch = 1;
+    } catch (RuntimeError e) {
+        mismatch = 2;
+    }
+    check(78, mismatch == 2 && keep[1] == 2);
+    int loop[] = [1, 2, 3];
+    int seen = 0;
+    for (int v : loop) {
+        loop[] = v;
+        seen++;
+    }
+    check(79, seen == 3 && loop.length == 6);
+    int left[] = [1, 2];
+    int right[] = [3];
+    int joined[] = left ~ right;
+    int matrix[2][2] = [[1, 2], [3, 4]];
+    int copy[][] = matrix.dup();
+    copy[0][0] = 10;
+    check(80, joined.length == 3 && joined[2] == 3 && matrix[0][0] == 10 && matrix[1][1] == 4);
+
+    // ---- var 的种类、空值、运算端点 ----
+    var slot;
+    check(90, slot is null && slot == null);
+    var i8v = (int8)(-128);
+    var u8v = (uint8)255;
+    var u64v = u64max;
+    var fv = (float)1.5;
+    var dv = 1.5;
+    var cv = 'A';
+    var wv = '中';
+    check(91, i8v is int8 && !(i8v is int) && (int8)i8v == -128);
+    check(92, u8v is uint8 && (uint8)u8v == 255 && u64v is uint64 && (uint64)u64v == u64max);
+    check(93, fv is float && !(fv is double) && dv is double && (double)dv == 1.5);
+    check(94, cv is char && !(cv is int8) && wv is wchar && (wchar)wv == '中');
+    var a = 17;
+    var b = 5;
+    var z = 0;
+    var negOne = -1;
+    var one = 1;
+    check(95, (int)(a / b) == 3 && (int)(a % b) == 2 && (int)(a / z) == 0 && (int)(a % z) == 0);
+    check(96, (int)(negOne << one) == -2 && (int)(negOne >> one) == -1);
+    check(97, (bool)(a > b) && (bool)(a < b) == false && a == 17 && a != 5);
+    var num = 3;
+    var flag = false;
+    check(98, num ~ "x" == "3x" && flag ~ "" == "false");
+    int rejected = 0;
+    try {
+        if ((cv ~ "x").length >= 0) {
+            rejected = 2;
+        }
+    } catch (RuntimeError e) {
+        rejected = 1;
+    }
+    check(99, rejected == 1);
+
+    var box = {name: "小明", age: 20};
+    int values = 0;
+    for (string key : box.keys()) {
+        values++;
+    }
+    check(100, values == 2 && (string)box.keys()[0] == "name");
+    box["age"] = null;
+    check(101, box.age is null && box.keys().length == 2);
+    int missing = 0;
+    try {
+        var gone = box["nope"];
+        missing = gone is null ? 2 : 3;
+    } catch (RuntimeError e) {
+        missing = 1;
+    }
+    box.remove("name");
+    check(102, missing == 1 && box.keys().length == 1);
+
+    // ---- 空引用、const 写入被忽略、控制流端点 ----
+    Animal missingAnimal;
+    Dog fromNull = (Dog)missingAnimal;
+    check(110, missingAnimal == null && fromNull == null && !(missingAnimal is Dog));
+    Animal up = new Dog();
+    check(111, up is Dog && up is Animal && up.speak() == 2);
+    int badCast = 0;
+    Animal plain = new Animal();
+    try {
+        Dog down = (Dog)plain;
+        badCast = down == null ? 2 : 3;
+    } catch (RuntimeError e) {
+        badCast = 1;
+    }
+    check(112, badCast == 1);
+
+    const int frozen = 1;
+    frozen = 2;
+    frozen += bump(4);
+    check(113, frozen == 1 && bumps == 1 && deferReturn(3) == 3);
+
+    int once = 0;
+    do {
+        once++;
+    } while (false);
+    int range = 0;
+    for (int k : 0..0) {
+        range = range + k + 1;
+    }
+    for (int k : 2..2) {
+        range = range + k;
+    }
+    check(114, once == 1 && range == 3);
+    int skipped = 0;
+    for (int k = 0; k < 4; k++) {
+        if (k == 1) {
+            continue;
+        }
+        skipped = skipped + k;
+    }
+    int sw = 0;
+    switch (0) {
+        case 0..0 {
+            sw = 1;
+            break;
+        }
+        default {
+            sw = 2;
+            break;
+        }
+    }
+    int untouched = 0;
+    switch (5) {
+        case 1 {
+            untouched = 1;
+            break;
+        }
+    }
+    check(115, skipped == 5 && sw == 1 && untouched == 0);
+
+    // ---- 异常、defer、await 清单 ----
+    int which = 0;
+    try {
+        MyError err = new MyError("mine");
+        err.code = 7;
+        throw err;
+    } catch (MyError e) {
+        which = e.code == 7 && e.message == "mine" ? 1 : 2;
+    } catch (RuntimeError e) {
+        which = 3;
+    }
+    check(116, which == 1);
+    int re = 0;
+    try {
+        try {
+            throw new RuntimeError("re");
+        } catch (Exception e) {
+            throw;
+        }
+    } catch (RuntimeError e) {
+        re = e.message == "re" ? 1 : 2;
+    }
+    check(117, re == 1);
+    int cleaned = 0;
+    try {
+        defer {
+            cleaned = 1;
+        }
+        throw new Exception("x");
+    } catch (Exception e) {
+        check(118, cleaned == 1 && e.message == "x");
+    }
+    int ga = 0;
+    int gb = 0;
+    await {
+        ga = go sq(3);
+        gb = go sq(4);
+    }
+    check(119, ga == 9 && gb == 16);
+
+    println("boundary ok");
+    return 0;
+}

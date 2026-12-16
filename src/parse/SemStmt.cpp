@@ -120,9 +120,13 @@ bool RangeForStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
                     "字符串范围遍历的绑定类型应为 wchar 或整数");
             // 码点以 wchar 交付；绑定类型按可赋值检查。
             checkAssignable(p, rangeName(), var, Type::wideChar(), "范围遍历");
+        } else if (src.isVar()) {
+            // for (var v : 动态对象)：绑定的是插入顺序上的浅值快照。
+            require(p, rangeName(), var.isVar() && dims == 0,
+                    "动态对象范围遍历的绑定类型应为 var");
         } else {
             require(p, rangeName(), src.isArray() && src.dimensions >= 1,
-                    "范围遍历只支持数组、string 或整数区间");
+                    "范围遍历只支持数组、string、整数区间或动态对象");
             // 多维只扫最外维：元素类型为少一维的数组，或一维时的元素类型。
             checkAssignable(p, rangeName(), var, src.element(), "范围遍历");
         }

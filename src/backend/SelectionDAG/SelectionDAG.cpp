@@ -91,7 +91,9 @@ unsigned widthOf(const cminus::ir::Type* type) {
 // 可按 SysV 整数类八字节拆进通用寄存器的小聚合（string={ptr,i64} 等）。
 // 字段须为指针或 ≤64 位整数，最多两个八字节。
 bool isRegisterAggregate(const cminus::ir::Type* type) {
-    if (!type || !type->isStruct()) return false;
+    // var 在 IR 里是独立种类，但布局就是 {i64, i64}，和 string 一样走 rax/rdx。
+    // 若当成一个 128 位值，调用方的 store 会留下位宽 0，指令选择直接失败。
+    if (!type || !(type->isStruct() || type->isVar())) return false;
     const auto& fields = type->fields();
     if (fields.empty() || fields.size() > 2) return false;
     for (const cminus::ir::Type* field : fields) {

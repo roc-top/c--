@@ -1,0 +1,251 @@
+// 分支汇合后的字符串、二维字符串表、空数组和协程里的虚函数叠在一起。
+// 失败抛 RuntimeError，消息里的编号是检查点。
+
+int hits = 0;
+int leaked = 0;
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("cross " ~ id);
+    }
+}
+
+string han() { return "汉"; }
+string abc() { return "abc"; }
+string side() {
+    hits = hits + 1;
+    throw new Exception("side");
+}
+
+string[] words() {
+    string a[] = [han(), abc()];
+    return a;
+}
+
+string[][] grid() {
+    string top[] = [han(), "a"];
+    string bot[] = [abc(), "b"];
+    string rows[][] = [top, bot];
+    return rows;
+}
+
+string[] maybe(bool yes) {
+    if (yes) {
+        return words();
+    }
+    string none[];
+    return none;
+}
+
+var boxF(double x) { return x; }
+var boxStr(string s) { return s; }
+
+string touch(string s) {
+    hits = hits + 1;
+    return s;
+}
+
+void eat(string a, string b) {
+    hits = hits + 10;
+}
+
+string mix(int a, string b, var c, string d[], int e, string f) {
+    string extra = han();
+    return b ~ a ~ (string)c ~ d[0] ~ e ~ f ~ extra;
+}
+
+class Box {
+    public string name = "盒";
+    public string[] items() { return words(); }
+}
+class Big : Box {
+    public string[] items() {
+        string a[] = [abc(), han()];
+        return a;
+    }
+}
+
+int leave() {
+    defer {
+        leaked = leaked + 1;
+    }
+    try {
+        defer {
+            leaked = leaked + 10;
+        }
+        throw new Exception("x");
+    } catch (Exception e) {
+        return leaked;
+    }
+}
+
+string pick(bool c) {
+    string s = "";
+    if (c) {
+        s = han();
+    } else {
+        s = abc();
+    }
+    return s ~ "!";
+}
+
+int main() {
+    // if/else 各自写入字符串，汇合后再拼接、做 switch。
+    string yes = pick(true);
+    string no = pick(false);
+    string kind = "no";
+    switch (yes) {
+        case "汉!" {
+            kind = "yes";
+            break;
+        }
+        default {
+            kind = yes;
+            break;
+        }
+    }
+    check(1, yes == "汉!" && no == "abc!" && kind == "yes" && (yes ~ no) == "汉!abc!");
+
+    // 只有实际进入的分支登记 defer。
+    string branch = "";
+    if (false) {
+        defer {
+            branch ~= "L";
+        }
+        branch ~= "l";
+    } else {
+        defer {
+            branch ~= "R";
+        }
+        branch ~= "r";
+    }
+    check(2, branch == "rR");
+
+    // 二维字符串表：切片赋值交换的是行引用，改元素能从另一行看到。
+    string rows[][] = grid();
+    string flat = "";
+    for (string row[] : rows) {
+        for (string s : row) {
+            flat ~= s;
+        }
+    }
+    string alias[][] = rows.dup();
+    alias[0][0] = "z";
+    alias[0:1] = alias[1:2];
+    alias[0][0] = "q";
+    check(3, flat == "汉aabcb" && rows[0][0] == "z" && rows[1][0] == "q" &&
+        rows.length == 2 && rows[0].length == 2 && alias[0][1] == "b");
+
+    // 函数返回的未初始化数组是空表而不是 null；显式 null 再按下标会抛，已有字符串留下。
+    string hole[] = maybe(false);
+    string live[] = maybe(true);
+    string explicit[] = null;
+    int saw = 0;
+    string kept = flat;
+    try {
+        kept = explicit[0];
+        saw = 2;
+    } catch (RuntimeError e) {
+        saw = 1;
+    }
+    check(4, hole != null && hole.length == 0 && live.length == 2 && live[0] == "汉" &&
+        saw == 1 && kept == flat);
+
+    // 浮点装进 var 再返回；两个 var 相加仍是数。
+    var f = boxF(1.5);
+    var g = boxF(2.5);
+    check(5, (double)f == 1.5 && (double)(f + g) == 4.0 && ("n" ~ (double)f) == "n1.5");
+
+    // 实参从左到右求值；后面的参数抛出时，前面的副作用留下，函数本体不跑。
+    hits = 0;
+    int ate = 0;
+    try {
+        eat(touch(han()), side());
+        ate = 2;
+    } catch (Exception e) {
+        ate = e.message == "side" ? 1 : 3;
+    }
+    check(6, ate == 1 && hits == 2);
+
+    hits = 0;
+    bool gate = han() == "汉" && abc() == "abc" || side() == "x";
+    bool cut = false && side() == "x";
+    check(7, gate && !cut && hits == 0);
+
+    string packed = mix(1, han(), boxStr("中"), words(), 2, abc());
+    check(8, packed == "汉1中汉2abc汉");
+
+    // 虚函数返回字符串数组，协程里仍按动态类型选实现。
+    Box big = new Big();
+    string got[] = ["old"];
+    await {
+        got = go big.items();
+    }
+    check(9, got.length == 2 && got[0] == "abc" && got[1] == "汉" && big.name == "盒");
+
+    Box same = big;
+    Box other = new Big();
+    var boxed = big;
+    check(10, same == big && same == (Box)boxed && same != other && same != null);
+
+    // catch 里 continue 仍会跑本轮循环体的 defer。多变量 for 的更新都执行。
+    string acc = "";
+    for (int i = 0; i < 3; i++) {
+        defer {
+            acc ~= "d";
+        }
+        try {
+            if (i == 1) {
+                throw new Exception("skip");
+            }
+            acc ~= i;
+        } catch (Exception e) {
+            continue;
+        }
+    }
+    string span = "";
+    for (int i = 0, j = 3; i < j; i++, j--) {
+        span ~= i;
+        span ~= j;
+    }
+    check(11, acc == "0dd2d" && span == "0312");
+
+    // try 里嵌套的 defer 按离开顺序都要跑；try 外面的要等真的离开。
+    // 内层 catch 类型不对时，外层 try 里的 defer 在到达外层 catch 之前跑。
+    string nest = "";
+    try {
+        defer {
+            nest ~= "A";
+        }
+        {
+            defer {
+                nest ~= "B";
+            }
+            throw new Exception("x");
+        }
+    } catch (Exception e) {
+        nest ~= "C";
+    }
+    string hop = "";
+    try {
+        defer {
+            hop ~= "A";
+        }
+        try {
+            defer {
+                hop ~= "B";
+            }
+            throw new Exception("x");
+        } catch (RuntimeError e) {
+            hop ~= "R";
+        }
+    } catch (Exception e) {
+        hop ~= "C";
+    }
+    leaked = 0;
+    int seen = leave();
+    check(12, nest == "BAC" && hop == "BAC" && seen == 10 && leaked == 11);
+
+    println("cross ok");
+    return 0;
+}

@@ -1,0 +1,220 @@
+// 二维数组只复制最外层，var 数组按 16 字节搬运，协程可以交还整张数组。
+// 失败抛 RuntimeError，消息里的编号是检查点。
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("wide " ~ id);
+    }
+}
+
+string han() { return "汉"; }
+string abc() { return "abc"; }
+int sq(int n) { return n * n; }
+
+int[][] sheet() {
+    int g[2][2] = [[1, 2], [3, 4]];
+    return g;
+}
+
+string[] words() {
+    string a[] = [han(), abc()];
+    return a;
+}
+
+string[] failWords() {
+    throw new Exception("no");
+}
+
+var box(int n) { return n; }
+var boxStr(string s) { return s; }
+
+var[] pair(var a, var b) {
+    var out[] = [a, b];
+    return out;
+}
+
+class Bag {
+    public string items[];
+}
+
+class Shape {
+    public string name = "形";
+    public string describe(string prefix) { return prefix ~ this.name; }
+}
+class Square : Shape {
+    public string describe(string prefix) { return prefix ~ "方"; }
+}
+class Cube : Square {
+    public string describe(string prefix) { return prefix ~ "块"; }
+}
+
+string nest(int n) {
+    if (n <= 0) {
+        return han();
+    }
+    string row[] = words();
+    int at = 0;
+    if (n == 1) {
+        at = 1;
+    }
+    return "(" ~ nest(n - 1) ~ row[at] ~ ")";
+}
+
+int main() {
+    // 返回的二维数组：dup 只复制外层，改内层行两边都看得到；追加新行只影响副本。
+    int g[][] = sheet();
+    string show = "";
+    for (int row[] : g) {
+        for (int v : row) {
+            show ~= v;
+        }
+    }
+    int copy[][] = g.dup();
+    copy[0][0] = 9;
+    copy[0][] = 8;
+    int extra[] = [5];
+    copy[] = extra;
+    check(1, show == "1234" && g[0][0] == 9 && g[0].length == 3 && g[0][2] == 8 &&
+        g.length == 2 && copy.length == 3 && copy[1][0] == 3 && copy[2][0] == 5 &&
+        g[1][1] == 4);
+
+    // var 数组拼接后，字符串和整数仍能按原来的标签取出来。
+    var both[] = pair(box(1), boxStr(han())) ~ pair(box(2), boxStr(abc()));
+    string flat = "";
+    for (var item : both) {
+        if (item is int) {
+            flat ~= (int)item;
+        }
+        if (item is string) {
+            flat ~= (string)item;
+        }
+    }
+    var slot[] = [1, "bb", "ccc", true];
+    slot[0:2] = slot[1:3];
+    check(2, flat == "1汉2abc" && both.length == 4 &&
+        (string)slot[0] == "bb" && (string)slot[1] == "ccc" &&
+        (string)slot[2] == "ccc" && (bool)slot[3]);
+
+    string keep[] = ["a", "bb"];
+    int bad = 0;
+    try {
+        string one[] = ["z"];
+        keep[0:2] = one;
+        bad = 2;
+    } catch (RuntimeError e) {
+        bad = 1;
+    }
+    check(3, bad == 1 && keep[0] == "a" && keep[1] == "bb" && keep.length == 2);
+
+    // 动态对象里的值是对象，对象里的数组仍是同一张：循环中新增的键不增加本轮。
+    Bag bag = new Bag();
+    bag.items = words();
+    var table = {w: bag, n: 7};
+    int seen = 0;
+    string head = "";
+    for (var v : table) {
+        seen = seen + 1;
+        if (seen > 5) {
+            break;
+        }
+        table["extra"] = han();
+        if (seen == 1) {
+            Bag b = (Bag)v;
+            b.items[] = "z";
+            head = b.items[0];
+        }
+        if (seen == 2) {
+            head ~= (int)v;
+        }
+    }
+    check(4, seen == 2 && head == "汉7" && bag.items.length == 3 && bag.items[2] == "z" &&
+        table.keys().length == 3);
+
+    // 三层覆写的字符串，装进 var 再取出来，既能做 switch 也能当键。
+    Shape cube = new Cube();
+    var boxed = cube;
+    string label = ((Shape)boxed).describe(han());
+    string kind = "no";
+    switch (label) {
+        case "汉块" {
+            kind = "yes";
+            break;
+        }
+        default {
+            kind = label;
+            break;
+        }
+    }
+    var named = {};
+    named[label] = 4;
+    check(5, kind == "yes" && (int)named[label] == 4 && (int)named["汉块"] == 4 &&
+        ((Cube)boxed).describe(abc()) == "abc块");
+
+    // 协程交还字符串数组；失败的一组不换掉已经拿到的那张。
+    string got[] = ["old"];
+    await {
+        got = go words();
+    }
+    string joined = "";
+    for (string s : got) {
+        joined ~= s;
+    }
+    string kept[] = got;
+    int failed = 0;
+    try {
+        await {
+            kept = go failWords();
+        }
+        failed = 2;
+    } catch (Exception e) {
+        failed = e.message == "no" ? 1 : 3;
+    }
+    check(6, joined == "汉abc" && failed == 1 && kept.length == 2 && kept[0] == "汉" && kept[1] == "abc");
+
+    int acc = 0;
+    for (int i : 1..2) {
+        int part = 0;
+        await {
+            part = go sq(i);
+        }
+        acc = acc + part;
+    }
+    check(7, acc == 5 && nest(2) == "((汉abc)汉)");
+
+    // 内层 break 先跑本轮 defer，外层 defer 等到这一轮外层结束。重抛保留原来的消息。
+    string log = "";
+    for (int i = 0; i < 2; i++) {
+        defer {
+            log ~= "A";
+        }
+        for (int j = 0; j < 3; j++) {
+            defer {
+                log ~= "B";
+            }
+            if (j == 1) {
+                break;
+            }
+        }
+    }
+    string again = "";
+    string msg = "";
+    try {
+        try {
+            defer {
+                again ~= han();
+            }
+            throw new RuntimeError(abc());
+        } catch (Exception e) {
+            defer {
+                again ~= "x";
+            }
+            throw;
+        }
+    } catch (RuntimeError e) {
+        msg = e.message;
+    }
+    check(8, log == "BBABBA" && again == "汉x" && msg == "abc");
+
+    println("wide ok");
+    return 0;
+}

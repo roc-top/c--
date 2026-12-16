@@ -129,6 +129,7 @@ void CM_LANG_ABI cm_dyn_set(void* obj, const uint8_t* key, int64_t keyLen, uint6
 void CM_LANG_ABI cm_dyn_get(CmVar* out, void* obj, const uint8_t* key, int64_t keyLen, const CmSrcLoc* loc);
 void CM_LANG_ABI cm_dyn_remove(void* obj, const uint8_t* key, int64_t keyLen);
 void* CM_LANG_ABI cm_dyn_keys(void* obj); // 返回 string[]（ArrayObject*）
+void* CM_LANG_ABI cm_dyn_values(void* obj); // 返回 var[]，插入顺序的浅值快照
 // var 二元运算：两侧皆为数值类时按通常算术写回 out；失败抛 CM_ERR_VAR_TYPE。
 // op：0+ 1- 2* 3/ 4% 5& 6| 7^ 8<< 9>> 10< 11<= 12> 13>= 14== 15!=；比较结果为 bool。
 void CM_LANG_ABI cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint64_t rpay,
@@ -362,6 +363,8 @@ void CM_LANG_ABI cm_str_from_u64(CmStr* out, uint64_t value);
 void CM_LANG_ABI cm_str_from_f64(CmStr* out, double value);
 void CM_LANG_ABI cm_str_from_bool(CmStr* out, int value);
 void CM_LANG_ABI cm_str_from_wchar(CmStr* out, uint32_t codepoint);
+// 按 var 的运行时种类转成文本。数值、bool、wchar、string 可以；char、null、对象、数组失败。
+void CM_LANG_ABI cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc);
 // 复制字节得到独立存储；空串不分配。
 void CM_LANG_ABI cm_str_dup(CmStr* out, const uint8_t* data, int64_t length);
 // 按码点切片 [lo, hi)：端点截到 [0, 码点数]，终点不大于起点得到空串；结果与原缓冲共享。

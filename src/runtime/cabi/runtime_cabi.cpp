@@ -3088,6 +3088,31 @@ void* cm_dyn_keys(void* obj) {
     return result;
 }
 
+void* cm_dyn_values(void* obj) {
+    void* result = nullptr;
+    onSystem([&] {
+        auto* d = static_cast<DynObject*>(obj);
+        // var 元素：两个字。reserved 最低位表示后面还有条件引用位图，
+        // 位图第 0 位标在 tag 字上，引用类载荷才进 GC。
+        static const uint8_t varBits[] = {0, 1};
+        static const CmTypeDesc varElem{2, 1, varBits};
+        static const uint8_t arrBits[] = {1};
+        static const CmTypeDesc arrDesc{3, 0, arrBits};
+        const int64_t n = d ? d->length : 0;
+        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
+        void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmVar)),
+                                      arrayScanner(sizeof(CmVar), static_cast<uint64_t>(n ? n : 1), &varElem));
+        auto* a = static_cast<ArrayObject*>(hdr);
+        a->data = data;
+        a->length = n;
+        a->capacity = n;
+        auto* slots = static_cast<CmVar*>(data);
+        for (int64_t i = 0; i < n; ++i) slots[i] = d->entries[i].value;
+        result = hdr;
+    });
+    return result;
+}
+
 void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint64_t rpay,
                   int32_t op, const CmSrcLoc* loc) {
     onSystem([&] {
@@ -3142,8 +3167,13 @@ void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint6
             case 5: r = li & ri; break;
             case 6: r = li | ri; break;
             case 7: r = li ^ ri; break;
-            case 8: r = li << (ri & 63); break;
-            case 9: r = li >> (ri & 63); break;
+            case 8: {
+                // 有符号左移在负数或溢出时是 C++ 未定义行为；按位宽回绕。
+                const unsigned sh = static_cast<unsigned>(ri) & 63u;
+                r = static_cast<int64_t>(static_cast<uint64_t>(li) << sh);
+                break;
+            }
+            case 9: r = li >> (static_cast<unsigned>(ri) & 63u); break;
             default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
         }
         boxI64(r);
@@ -3248,6 +3278,71 @@ void cm_str_from_wchar(CmStr* out, uint32_t cp) {
         length = 4;
     }
     makeText(out, text, length);
+}
+
+void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
+    onSystem([&] {
+        if (!out) return;
+        runtime::value::Value value{tag, payload};
+        using K = runtime::value::Kind;
+        switch (value.kind()) {
+            case K::Bool:
+                cm_str_from_bool(out, payload ? 1 : 0);
+                return;
+            case K::Wchar:
+                cm_str_from_wchar(out, static_cast<uint32_t>(payload));
+                return;
+            case K::I8:
+            case K::I16:
+            case K::I32:
+            case K::I64: {
+                char text[32];
+                int length = std::snprintf(text, sizeof(text), "%" PRId64, static_cast<int64_t>(payload));
+                makeText(out, text, static_cast<size_t>(length > 0 ? length : 0));
+                return;
+            }
+            case K::U8:
+            case K::U16:
+            case K::U32:
+            case K::U64: {
+                char text[32];
+                int length = std::snprintf(text, sizeof(text), "%" PRIu64, payload);
+                makeText(out, text, static_cast<size_t>(length > 0 ? length : 0));
+                return;
+            }
+            case K::F32: {
+                uint32_t bits = static_cast<uint32_t>(payload);
+                float f;
+                std::memcpy(&f, &bits, sizeof(f));
+                char text[64];
+                int length = std::snprintf(text, sizeof(text), "%.17g", static_cast<double>(f));
+                makeText(out, text, static_cast<size_t>(length > 0 ? length : 0));
+                return;
+            }
+            case K::F64: {
+                double d;
+                std::memcpy(&d, &payload, sizeof(d));
+                char text[64];
+                int length = std::snprintf(text, sizeof(text), "%.17g", d);
+                makeText(out, text, static_cast<size_t>(length > 0 ? length : 0));
+                return;
+            }
+            case K::String:
+                if (value.hasReference()) {
+                    auto* text = static_cast<const CmStr*>(value.reference());
+                    *out = text ? *text : CmStr{};
+                } else {
+                    uint8_t bytes[14];
+                    size_t n = value.copyShortString(bytes);
+                    cm_str_dup(out, bytes, static_cast<int64_t>(n));
+                }
+                return;
+            default:
+                // char、null、对象、数组没有约定的文本形式。
+                cm_panic(CM_ERR_VAR_TYPE, loc);
+                return;
+        }
+    });
 }
 
 void cm_str_dup(CmStr* out, const uint8_t* data, int64_t length) {

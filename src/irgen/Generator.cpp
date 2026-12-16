@@ -489,8 +489,10 @@ private:
         // atomic 块：退出（return/break/异常/落空）时调用 cm_atomic_leave。
         // defer 不能写在 atomic 里，所以本标志与 defers 不会同时有效。
         bool atomicLeave = false;
-        // 异常从本作用域向外传时先到哪。build 时按栈序惰性构造。
+        // 异常离开本作用域时的清理块，以及它跳去的下一块。
+        // 同一作用域可能对应不同后继（内层 try 接住，或继续向外），后继不同就另建一块。
         lir::BasicBlock* excTarget = nullptr;
+        lir::BasicBlock* excSucc = nullptr;
         bool excTargetBuilt = false;
     };
     std::vector<ScopeRec> scopes_;
@@ -498,8 +500,13 @@ private:
     bool hasDefers_ = false;
     // 整程序是否出现过 atomic：有则全局/字段/数组走 cm_shared_*。
     bool hasAtomicInProgram_ = false;
-    // 进入 try 体时登记它的分派块；异常检查跳到最内层。
-    std::vector<lir::BasicBlock*> tryDispatch_;
+    // 进入 try 体时登记分派块，以及当时的作用域下标。
+    // 下标以内（含）才是这次 throw 会离开的范围；更外层要等 catch 没接住才清理。
+    struct TryFrame {
+        lir::BasicBlock* block = nullptr;
+        size_t scopeIndex = 0;
+    };
+    std::vector<TryFrame> tryDispatch_;
     // 正在执行的 catch 体里，被接管的异常值。`throw;` 重新抛出它，
     // 保留原对象身份与原始调用链。
     std::vector<lir::Value*> catchHeld_;
@@ -845,36 +852,20 @@ private:
         return unwindBlock_;
     }
 
-    // 作用域 i 的异常出口。有 defer / atomic 时先跑本层清理，再交给外层；
-    // 没有就直接继承外层。try 体把目标换成自己的分派块。
-    lir::BasicBlock* excTargetFor(size_t index) {
-        if (index >= scopes_.size()) return unwindBlock();
-        // 注意：下面会调用 lowerBlock / addBlock，它们可能往 scopes_ 里压栈
-        // 导致 vector 重新分配。因此这里不持有 ScopeRec 的引用，defer 表先
-        // 拷出来，写回时再按下标访问。
-        if (scopes_[index].excTargetBuilt) return scopes_[index].excTarget;
+    // 作用域 index 的清理块：先跑本层 defer，再跳到 succ。
+    // toUnwind 为真表示 succ 是函数的不处理出口，要先收束隐式子任务。
+    // lowerBlock 会往 scopes_ 压栈，所以 defer 表先拷出来，写回时再用下标。
+    lir::BasicBlock* cleanupFor(size_t index, lir::BasicBlock* succ, bool toUnwind) {
+        if (scopes_[index].excTargetBuilt && scopes_[index].excSucc == succ)
+            return scopes_[index].excTarget;
         const std::vector<DeferStatement*> defers = scopes_[index].defers;
         const bool atomicLeave = scopes_[index].atomicLeave;
-        // 外层目标需要先算，内层清理块要跳到它。
-        lir::BasicBlock* outer;
-        if (index + 1 < scopes_.size())
-            outer = excTargetFor(index + 1);
-        else if (!tryDispatch_.empty())
-            outer = tryDispatch_.back();
-        else
-            outer = nullptr;   // 由调用方决定（winding 时是 unwindBlock）
-        if (defers.empty() && !atomicLeave) {
-            scopes_[index].excTarget = outer;
-            scopes_[index].excTargetBuilt = true;
-            return outer;
-        }
         lir::BasicBlock* saved = cur_;
         lir::BasicBlock* cleanup = addBlock("cleanup");
         cur_ = cleanup;
         bool savedBuilding = buildingCleanup_;
         buildingCleanup_ = true;
-        // 最外层清理（之后进函数 unwind）：先收束隐式子任务，再跑入口 defer。
-        if (!outer) emitJoinImplicitChildren();
+        if (toUnwind) emitJoinImplicitChildren();
         // 先释放 atomic，再跑 defer（atomic 内本来就不能登记 defer）。
         if (atomicLeave) callRuntime(atomicLeaveFn(), {});
         for (size_t d = defers.size(); d-- > 0;) {
@@ -884,24 +875,28 @@ private:
             callRuntime(deferLeaveFn(), {});
         }
         buildingCleanup_ = savedBuilding;
-        jumpTo(outer ? outer : unwindBlock());
+        jumpTo(succ);
         cur_ = saved;
         scopes_[index].excTarget = cleanup;
+        scopes_[index].excSucc = succ;
         scopes_[index].excTargetBuilt = true;
         return cleanup;
     }
 
     // 当前点的异常出口。
+    // 只清理这次 throw 真正离开的作用域：有 try 时停在该 try 的下标，
+    // 更外层的 defer 要等这个 catch 没接住才跑。内层先于外层。
     lir::BasicBlock* currentExcTarget() {
-        if (!scopes_.empty()) {
-            // 从最内层找第一个需要清理的作用域（defer 或 atomic）。
-            for (size_t i = scopes_.size(); i-- > 0;) {
-                if (!scopeNeedsCleanup(scopes_[i])) continue;
-                return excTargetFor(i);
-            }
+        const size_t floor = tryDispatch_.empty() ? 0 : tryDispatch_.back().scopeIndex;
+        lir::BasicBlock* target = tryDispatch_.empty() ? unwindBlock() : tryDispatch_.back().block;
+        const bool baseUnwind = tryDispatch_.empty();
+        const size_t n = scopes_.size();
+        for (size_t i = floor; i < n; ++i) {
+            if (!scopeNeedsCleanup(scopes_[i])) continue;
+            const bool toUnwind = baseUnwind && target == unwindBlock_;
+            target = cleanupFor(i, target, toUnwind);
         }
-        if (!tryDispatch_.empty()) return tryDispatch_.back();
-        return unwindBlock();
+        return target;
     }
 
     // 调用点后的异常检查：pending 非空就跳到当前出口。
@@ -1340,6 +1335,7 @@ private:
         return rtDecl("cm_dyn_remove", voidTy(), {ptr0(), ptr0(), i64Ty()});
     }
     lir::Function* dynKeysFn() { return rtDecl("cm_dyn_keys", ptr1(), {ptr0()}); }
+    lir::Function* dynValuesFn() { return rtDecl("cm_dyn_values", ptr1(), {ptr0()}); }
     lir::Function* varBinopFn() {
         return rtDecl("cm_var_binop", voidTy(),
                       {ptr0(), i64Ty(), i64Ty(), i64Ty(), i64Ty(), i32Ty(), ptr0()});
@@ -1392,9 +1388,10 @@ private:
             lir::Value* as0 = addSpaceCast(v, ptr0());
             payload = emit(lir::Opcode::PtrToInt, i64Ty(), {as0});
         } else if (from.isFloat()) {
+            // double 的位型已经是 i64，再 ZExt 到 i64 会让 IR 校验失败。
             lir::Value* bits = castTo(lir::Opcode::BitCast, v,
                                       from.kind == TokEnum::type_float ? i32Ty() : i64Ty());
-            payload = castTo(lir::Opcode::ZExt, bits, i64Ty());
+            payload = bits->type() == i64Ty() ? bits : castTo(lir::Opcode::ZExt, bits, i64Ty());
         } else {
             payload = intCast(v, from, i64Ty());
         }
@@ -1454,7 +1451,9 @@ private:
         if (from.isVar()) return unboxVar(v, to);
         lir::Type* irFrom = v->type();
         lir::Type* irTo = lirType(to);
-        if (irFrom == irTo) return v;
+        // int 和 wchar 都是 i32。位宽相同不能跳过标量检查，否则
+        // (wchar)0xD800 这种运行时值会原样留下。
+        if (irFrom == irTo && !(to.isWchar() && !from.isWchar())) return v;
 
         if (from.isNull()) return zeroVal(to);
         if (to.isBool()) return truth(v, from);
@@ -1462,11 +1461,13 @@ private:
             // bool → 整数：0/1 零扩展。
             return castTo(lir::Opcode::ZExt, v, irTo);
         }
-        // char → wchar：只有 ASCII 保留，其余为 U+0000（与旧后端一致）。
+        // char → wchar：只有 ASCII（0..127）保留，其余为 U+0000。
+        // 用无符号上界判断。i8 的符号位在 32 位比较里经常已经被零扩展，
+        // 再写 slt 0 会把 0xFF 当成 255，非 ASCII 字节就漏过去了。
         if (to.isWchar() && from.isChar()) {
-            lir::Value* neg = icmp(lir::IPred::SLT, v, ci(i8Ty(), 0));
+            lir::Value* ascii = icmp(lir::IPred::ULE, v, ci(i8Ty(), 127));
             lir::Value* wide = castTo(lir::Opcode::ZExt, v, i32Ty());
-            return selectValue(neg, ci(i32Ty(), 0), wide);
+            return selectValue(ascii, wide, ci(i32Ty(), 0));
         }
         if (to.isWchar() && from.isInteger()) {
             lir::Value* w = intCast(v, from, i32Ty());
@@ -1566,6 +1567,9 @@ private:
     lir::Function* strFromF64Fn() { return rtDecl("cm_str_from_f64", voidTy(), {ptr0(), f64Ty()}); }
     lir::Function* strFromBoolFn() { return rtDecl("cm_str_from_bool", voidTy(), {ptr0(), i32Ty()}); }
     lir::Function* strFromWcharFn() { return rtDecl("cm_str_from_wchar", voidTy(), {ptr0(), i32Ty()}); }
+    lir::Function* strFromVarFn() {
+        return rtDecl("cm_str_from_var", voidTy(), {ptr0(), i64Ty(), i64Ty(), ptr0()});
+    }
     lir::Function* allocFn() { return rtDecl("cm_alloc", ptr1(), {i64Ty(), ptr0()}); }
     lir::Function* allocArrayFn() {
         return rtDecl("cm_alloc_array", ptr1(), {i64Ty(), i64Ty(), ptr0()});
@@ -4303,7 +4307,11 @@ private:
                          srcLocFor(curLoc_)});
             noteStackRootWrite(buf);
             lir::Value* boxed = loadValue(ctx_.varTy(), buf);
-            return icmp(lir::IPred::NE, varPayload(boxed), ci(i64Ty(), 0));
+            lir::Value* bit = icmp(lir::IPred::NE, varPayload(boxed), ci(i64Ty(), 0));
+            // 两侧都是 var 时语义类型是 var（里面装着 bool）。直接交回 i1
+            // 会让 (bool)(a < b) 按 var 去拆一个布尔值，IR 对不上。
+            if (x->semType().isVar()) return boxVar(bit, Type::boolean());
+            return bit;
         }
         if (lt.isFloat() || rt.isFloat()) {
             Type ct = usualArithmetic(lt, rt);
@@ -4418,7 +4426,9 @@ private:
         }
         const Type& lt = x->left->semType();
         const Type& rt = x->right->semType();
-        if (op == TokEnum::SH_L || op == TokEnum::SH_R) {
+        // 两侧都是 var 时结果类型仍是 var，必须交给 cm_var_binop（opcode 8/9）。
+        // 在这里按整数截断会把 var 结构体当成整数，IR 验证报位宽错误。
+        if ((op == TokEnum::SH_L || op == TokEnum::SH_R) && !x->semType().isVar()) {
             const Type& ct = x->semType();
             lir::Value* a = convert(lowerExpr(x->left), lt, ct);
             lir::Value* amount = convert(lowerExpr(x->right), rt, Type::integer64());
@@ -4499,8 +4509,8 @@ private:
     lir::Value* pieceToString(lir::Value* v, const Type& t) {
         if (isStr(t)) return v;
         if (t.isVar()) {
-            // 拼接前按 string 断言取出。
-            return unboxVar(v, Type::str());
+            // 语义允许任意 var 参与拼接，文本由载荷种类决定，不能一律按 string 拆箱。
+            return callStrOut(strFromVarFn(), {varTag(v), varPayload(v), srcLocFor(curLoc_)});
         }
         if (t.isBool()) {
             lir::Value* i = castTo(lir::Opcode::ZExt, v, i32Ty());
@@ -4916,7 +4926,7 @@ private:
         auto savedPanic = panicBlocks_;
         bool savedInsidePanic = insidePanic_;
         std::vector<ScopeRec> savedScopes = scopes_;
-        std::vector<lir::BasicBlock*> savedTry = tryDispatch_;
+        auto savedTry = tryDispatch_;
         std::vector<lir::Value*> savedCatch = catchHeld_;
         std::vector<lir::BasicBlock*> savedGroupTargets = groupCleanupTargets_;
         bool savedBuilding = buildingCleanup_;
@@ -5509,8 +5519,8 @@ private:
         std::vector<lir::BasicBlock*> bodies;
         for (size_t i = 0; i < x->catches.size(); ++i) bodies.push_back(addBlock("catch"));
 
-        // try 体的异常目标就是分派块。
-        tryDispatch_.push_back(dispatch);
+        // try 体的异常目标就是分派块。scopeIndex 把「try 里面」和更外层隔开。
+        tryDispatch_.push_back(TryFrame{dispatch, scopes_.size()});
         scopes_.push_back(ScopeRec{});
         lowerBlock(x->body);
         bool bodyFellThrough = !currentTerminated();
@@ -5536,14 +5546,10 @@ private:
             condBrTo(hit, bodies[i], next);
             start(next);
         }
-        // 一个都不匹配：把异常放回待处理槽，继续向外展开。
+        // 一个都不匹配：把异常放回待处理槽。try 里面的 defer 已经跑过；
+        // 这里再清理更外层真正被离开的作用域，然后到外层 try 或函数出口。
         callRuntime(restoreFn(), {held});
-        lir::BasicBlock* outer = tryDispatch_.empty()
-            ? unwindBlock() : tryDispatch_.back();
-        if (anyDefers()) {
-            // 外层作用域的 defer 属于更外层，交给它们自己的清理块。
-        }
-        jumpTo(outer);
+        jumpTo(currentExcTarget());
 
         for (size_t i = 0; i < x->catches.size(); ++i) {
             const CatchClause& c = x->catches[i];
@@ -5731,15 +5737,22 @@ private:
             return;
         }
 
-        if (!isArr(srcT)) throw errorAt(f->rangeName(), "范围 for 只能遍历数组、string 或整数区间");
-        // 一维或多维：只扫最外维（元素类型为 srcT.element()）。
-        StackArray* stackRange = stackArrayOf(f->rangeExpr);
+        if (!isArr(srcT) && !srcT.isVar())
+            throw errorAt(f->rangeName(), "范围 for 只能遍历数组、string、整数区间或动态对象");
+        // 一维或多维只扫最外维。动态对象先做成 var[] 浅值快照，循环里再改对象不会增减本轮次数。
+        const Type elemT = srcT.isVar() ? Type::primitive(TokEnum::type_var) : srcT.element();
+        StackArray* stackRange = srcT.isVar() ? nullptr : stackArrayOf(f->rangeExpr);
         lir::Value* arr = nullptr;
         lir::Value* len = nullptr;
         if (stackRange) {
             len = loadValue(i64Ty(), stackRange->length);
         } else {
-            arr = lowerExpr(f->rangeExpr);
+            if (srcT.isVar()) {
+                lir::Value* boxed = lowerExpr(f->rangeExpr);
+                arr = pinHeapRef(callRuntime(dynValuesFn(), {dynObjPtr(boxed)}));
+            } else {
+                arr = lowerExpr(f->rangeExpr);
+            }
             if (hasAtomicInProgram_) {
                 len = sharedArrayLen(arr, false, f->rangeName());
             } else {
@@ -5757,17 +5770,19 @@ private:
         start(body);
         lir::Value* elemVal = nullptr;
         if (stackRange) {
-            lir::Type* elemTy = lirType(srcT.element());
+            lir::Type* elemTy = lirType(elemT);
             elemVal = loadValue(elemTy, gep(stackRange->data, elemTy, {i}));
         } else if (hasAtomicInProgram_) {
-            elemVal = sharedArrayElemRead(arr, i, srcT.element(), f->rangeName());
+            elemVal = sharedArrayElemRead(arr, i, elemT, f->rangeName());
         } else {
-            lir::Type* elemTy = lirType(srcT.element());
+            lir::Type* elemTy = lirType(elemT);
             lir::Value* data = loadValue(ptr1(), gep(arr, arrayObjTy(),
                                                     {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
             elemVal = loadValue(elemTy, gep(data, elemTy, {i}));
         }
-        storeValue(convert(elemVal, srcT.element(), varDecl->semType()), varSlot);
+        // 快照里的元素已经是 var，再包一次会把标签当成整数。
+        if (elemT.isVar() && varDecl->semType().isVar()) storeValue(elemVal, varSlot);
+        else storeValue(convert(elemVal, elemT, varDecl->semType()), varSlot);
         loops_.push_back({done, step});
         lowerLoopBody(f->body, false);
         loops_.pop_back();

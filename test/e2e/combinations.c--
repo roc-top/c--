@@ -1,0 +1,292 @@
+// 把控制流、副作用、var、数组和对象叠在同一段逻辑里核对结果。
+// 失败抛 RuntimeError，消息里的编号对应检查点。
+
+int hits = 0;
+int mark(int x) {
+    hits = hits + x;
+    return x;
+}
+
+int pick(int x) { return x; }
+int pick(int x, int y) { return x + y; }
+int sq(int n) { return n * n; }
+
+int boom() {
+    throw new Exception("no");
+}
+int touch() {
+    hits = hits + 100;
+    throw new Exception("side");
+}
+
+int sumDef(int n, int acc) {
+    defer {
+        acc = acc + 1;
+    }
+    if (n <= 0) {
+        return acc;
+    }
+    return sumDef(n - 1, acc + n);
+}
+
+int[] sharedBack() {
+    int a[] = [1, 2];
+    defer {
+        a[0] = 9;
+    }
+    return a;
+}
+
+class Unit {
+    public int n;
+    public int speak() { return 1; }
+}
+class Child : Unit {
+    public int extra;
+    public int speak() { return this.n + this.extra; }
+}
+
+string classify(wchar ch) {
+    switch (ch) {
+        case 'a'..'z' {
+            return "" ~ ch;
+        }
+        case Unicode.Script.Han {
+            return "汉";
+        }
+        default {
+            return "?";
+        }
+    }
+}
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("combo " ~ id);
+    }
+}
+
+int main() {
+    // ---- 优先级和短路叠在同一表达式里 ----
+    hits = 0;
+    bool gate = false && mark(1) == 1 || mark(2) == 2;
+    int chosen = false ? mark(10) : (true ? mark(1) : mark(4));
+    check(1, gate && hits == 3 && chosen == 1);
+    check(2, (1 + 2 * 3 << 2) == 28 && (1 + 2 << 2 == 12) && (false ? 1 : 2 + 3 * 4) == 14);
+    check(3, true ? pick(1, 2) : pick(3) == 3);
+
+    // ---- 三元、var 运算同时驱动下标和拼接 ----
+    var x = 2;
+    var y = 3;
+    int xs[] = [0, 1, 2, 3, 4, 5, 6];
+    string built = "v" ~ (x + y) ~ "i" ~ (int)(x * y);
+    int at = false ? mark(9) : (int)(x + y);
+    check(10, built == "v5i6" && xs[at] == 5 && hits == 3);
+
+    // ---- 循环里追加，和范围遍历的快照对着看 ----
+    int grow[] = [1, 2];
+    int live = 0;
+    for (int i = 0; i < grow.length; i++) {
+        if (i == 0) {
+            grow[] = 3;
+        }
+        live = live + grow[i];
+    }
+    int snapSrc[] = [1, 2, 3];
+    int snap = 0;
+    for (int v : snapSrc) {
+        snapSrc[] = v;
+        snap = snap + 1;
+    }
+    check(11, live == 6 && snap == 3 && snapSrc.length == 6);
+
+    // ---- 多层数组、var 下标、切片 ----
+    int grid[2][3] = [[1, 2, 3], [4, 5, 6]];
+    var row = 1;
+    int part[] = grid[(int)row][1:3];
+    grid[0][] = 7;
+    check(12, part.length == 2 && part[0] == 5 && part[1] == 6 && grid[0].length == 4 && grid[1].length == 3);
+
+    // ---- switch 只求值一次；break 只结束 switch；continue 留给外层循环 ----
+    hits = 0;
+    int once = 0;
+    switch (mark(2)) {
+        case 1, 2..3 {
+            once = 1;
+            break;
+        }
+        default {
+            once = 2;
+            break;
+        }
+    }
+    int mixed = 0;
+    for (int i = 0; i < 5; i++) {
+        switch (i) {
+            case 2 {
+                break;
+            }
+            default {
+                mixed = mixed + i;
+                break;
+            }
+        }
+        if (i == 3) {
+            break;
+        }
+    }
+    int skipped = 0;
+    for (int i = 0; i < 4; i++) {
+        switch (i) {
+            case 1 {
+                continue;
+            }
+            default {
+                skipped = skipped + i;
+                break;
+            }
+        }
+    }
+    check(20, hits == 2 && once == 1 && mixed == 4 && skipped == 5);
+
+    string word = "";
+    for (wchar ch : "a中b") {
+        word ~= classify(ch);
+    }
+    check(21, word == "a汉b");
+
+    // ---- do-while 的 continue 仍会检查末尾条件 ----
+    int n = 0;
+    int acc = 0;
+    do {
+        n++;
+        if (n == 1) {
+            continue;
+        }
+        acc = acc + n;
+    } while (n < 3);
+    check(22, n == 3 && acc == 5);
+
+    // ---- defer：break / continue 离开的层次、返回值先求值、数组引用仍共享 ----
+    int brk = 0;
+    for (int i = 0; i < 3; i++) {
+        defer {
+            brk = brk * 10 + 1;
+        }
+        if (i == 1) {
+            defer {
+                brk = brk * 10 + 2;
+            }
+            break;
+        }
+    }
+    int cont = 0;
+    for (int i = 0; i < 3; i++) {
+        defer {
+            cont = cont * 10 + 1;
+        }
+        if (i == 1) {
+            defer {
+                cont = cont * 10 + 2;
+            }
+            continue;
+        }
+    }
+    check(30, brk == 121 && cont == 1211 && sumDef(3, 0) == 6 && sharedBack()[0] == 9);
+
+    // ---- 异常穿过 defer 和重抛；派生类先匹配 ----
+    int order = 0;
+    try {
+        try {
+            defer {
+                order = order * 10 + 1;
+            }
+            throw new RuntimeError("re");
+        } catch (Exception e) {
+            defer {
+                order = order * 10 + 2;
+            }
+            throw;
+        }
+    } catch (RuntimeError e) {
+        order = order * 10 + 3;
+        check(40, e.message == "re");
+    }
+    check(41, order == 123);
+
+    Child kid = new Child();
+    kid.n = 4;
+    kid.extra = 5;
+    int which = 0;
+    try {
+        defer {
+            which = which + kid.speak();
+        }
+        throw new RuntimeError("boom");
+    } catch (RuntimeError e) {
+        check(42, which == 9 && e.message == "boom");
+    }
+
+    // ---- 继承放进数组和 var，调用仍走动态分派 ----
+    Unit zoo[2];
+    zoo[] = new Child();
+    ((Child)zoo[0]).n = 1;
+    ((Child)zoo[0]).extra = 2;
+    zoo[] = new Unit();
+    zoo[1].n = 8;
+    var boxed = zoo[0];
+    Unit back = (Child)boxed;
+    check(50, zoo[0].speak() == 3 && zoo[1].speak() == 1 && back.speak() == 3 && ((Child)boxed).extra == 2);
+
+    var bag[] = [1, "x", 2, true];
+    int ints = 0;
+    for (var item : bag) {
+        if (item is int) {
+            ints = ints + (int)item;
+        }
+    }
+    var slice[] = bag[1:3];
+    bag[1] = "z";
+    check(51, ints == 3 && slice.length == 2 && (string)slice[0] == "x" && (int)slice[1] == 2);
+
+    // ---- await：后一批能用前一批的结果；失败不提交接收变量，但任务里的副作用留下 ----
+    int a = 0;
+    int b = 0;
+    await {
+        a = go sq(3);
+    }
+    await {
+        b = go sq(a);
+    }
+    check(60, a == 9 && b == 81);
+
+    int keptA = 7;
+    int keptB = 8;
+    int failed = 0;
+    try {
+        await {
+            keptA = go sq(5);
+            keptB = go boom();
+        }
+        failed = 2;
+    } catch (Exception e) {
+        failed = e.message == "no" ? 1 : 3;
+    }
+    check(61, failed == 1 && keptA == 7 && keptB == 8);
+
+    hits = 0;
+    int kept = 4;
+    int sided = 0;
+    try {
+        await {
+            kept = go touch();
+        }
+        sided = 2;
+    } catch (Exception e) {
+        sided = e.message == "side" ? 1 : 3;
+    }
+    check(62, sided == 1 && kept == 4 && hits == 100);
+
+    println("combo ok");
+    return 0;
+}

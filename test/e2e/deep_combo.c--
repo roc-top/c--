@@ -1,0 +1,350 @@
+// 多个返回值同时活着：既要当实参，又要进循环、对象、异常和 await。
+// 失败抛 RuntimeError，消息里的编号是检查点。
+
+int hits = 0;
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("deep " ~ id);
+    }
+}
+
+int mark(int x) {
+    hits = hits + x;
+    return x;
+}
+
+string han() { return "汉"; }
+string abc() { return "abc"; }
+string mix() { return "a中"; }
+string echo(string s) { return s; }
+string second(string a, string b) { return b; }
+string join2(string a, string b) { return a ~ b; }
+string join3(string a, string b, string c) { return a ~ b ~ c; }
+
+string glue6(string a, string b, string c, string d, string e, string f) {
+    string left = a ~ b ~ c;
+    string right = d ~ e ~ f;
+    return left ~ right;
+}
+
+string mixArgs(int a, string b, int c, string d) {
+    return b ~ a ~ d ~ c;
+}
+
+string choose(bool c) {
+    return c ? han() : abc();
+}
+
+string retThen(string s) {
+    defer {
+        s ~= "!";
+    }
+    return s;
+}
+
+string nest(int n) {
+    if (n <= 0) {
+        return "汉";
+    }
+    return "(" ~ nest(n - 1) ~ ")";
+}
+
+string twice(string s) { return s ~ s; }
+
+string recv() {
+    hits = hits + 1;
+    return "a";
+}
+
+var box(int n) { return n; }
+var boxStr(string s) { return s; }
+var wrap(int n) { return box(n); }
+
+int step(int n) { return n + 1; }
+
+string show(int a[]) {
+    string s = "";
+    for (int v : a) {
+        s ~= v;
+    }
+    return s;
+}
+
+class Animal {
+    public static int born;
+    public string name = "兽";
+    public int age;
+    public Animal(string name, int age) {
+        this.name = name;
+        this.age = age;
+        Animal::born = Animal::born + 1;
+    }
+    public string speak() { return "..."; }
+    public string tag() { return this.name ~ this.age; }
+}
+
+class Dog : Animal {
+    public string cry = "汪";
+    public Dog(string name) : Animal(name, 3) {}
+    public string speak() { return this.cry ~ this.name; }
+}
+
+string label(Animal a) { return "[" ~ a.tag() ~ "]"; }
+
+string[] pair() {
+    string a[] = [han(), abc()];
+    return a;
+}
+
+string side() {
+    hits = hits + 100;
+    throw new Exception("side");
+}
+
+class MyError : RuntimeError {
+    public int code;
+}
+
+int main() {
+    // 多个字符串返回值同时活着，再作为下一次调用的实参。
+    check(1, join2(han(), abc()) == "汉abc");
+    check(2, second(han(), abc()) == "abc" && echo(echo(han())) == "汉");
+    check(3, join3(choose(true), choose(false), mix()) == "汉abca中");
+    check(4, glue6(han(), abc(), mix(), "x", han(), abc()) == "汉abca中x汉abc");
+    check(5, glue6("1", "2", "3", "4", "5", "6") == "123456");
+    check(6, mixArgs(1, han(), 2, abc()) == "汉1abc2");
+    check(7, han().length == 1 && han().byteLength == 3);
+
+    // 三元两边都是调用；返回值先复制，defer 再改形参。
+    check(10, choose(false) == "abc" && retThen("ab") == "ab" && retThen(han()) == "汉");
+
+    // 递归拼接，再按码点走一遍返回值。
+    string nested = nest(3);
+    string back = "";
+    for (wchar ch : nested) {
+        back ~= ch;
+    }
+    check(11, nested == "(((汉)))" && nested.length == 7 && back == nested);
+
+    // UFCS 的接收者是调用结果，且只求值一次。
+    hits = 0;
+    check(12, han().twice() == "汉汉" && recv().twice() == "aa" && hits == 1);
+
+    string got[] = pair();
+    check(13, got[0] == "汉" && got[1] == "abc" && (got[0] ~ got[1][1:3]) == "汉bc");
+
+    // var 从函数返回：下标、移位、比较、再装箱成字符串。
+    var n = box(5);
+    var s = boxStr(han());
+    int xs[] = [0, 1, 2, 3, 4, 5, 6];
+    check(20, xs[(int)n] == 5 && (string)s ~ (int)n == "汉5");
+    check(21, (int)(box(-1) << box(1)) == -2 && (int)(box(-1) >> box(1)) == -1);
+    check(22, (bool)(box(3) > box(1)) && !(bool)(box(1) > box(3)));
+    check(23, (int)wrap(4) == 4 && (string)boxStr(han()) ~ (string)boxStr(abc()) == "汉abc");
+
+    // 字段初始化、基类构造、静态计数、虚函数返回的字符串再当实参。
+    Animal a = new Dog("旺");
+    Dog d = (Dog)a;
+    check(30, Animal::born == 1 && a.speak() == "汪旺" && d.cry == "汪" && a.tag() == "旺3");
+    check(31, a.label() == "[旺3]" && a.speak().twice() == "汪旺汪旺");
+    check(32, join3(a.speak(), han(), a.tag()) == "汪旺汉旺3");
+
+    Animal zoo[] = [new Dog("甲"), new Animal("乙", 1)];
+    var boxed = zoo[0];
+    check(33, zoo[0].speak() == "汪甲" && zoo[1].speak() == "..." &&
+        ((Dog)boxed).speak() == "汪甲" && Animal::born == 3);
+
+    // 返回的字符串再做 switch；切片按码点。
+    string word = join2(classifyReady(), "b");
+    string kind = "no";
+    switch (word) {
+        case "a汉b" {
+            kind = "yes";
+            break;
+        }
+        default {
+            kind = "no";
+            break;
+        }
+    }
+    string h = han() ~ mix();
+    check(40, kind == "yes" && word[1] == '汉' && h.length == 3 && h.byteLength == 7 &&
+        h[0] == '汉' && h[1:3] == "a中" && h[-1:1] == "汉" && h[3] == '\0');
+
+    // 区间两端各调用一次；循环体里还有调用，不能把上界冲掉。
+    hits = 0;
+    int rounds = 0;
+    string seq = "";
+    for (int i : mark(1)..mark(4)) {
+        rounds = rounds + 1;
+        if (rounds > 6) {
+            break;
+        }
+        if (i == 2) {
+            continue;
+        }
+        seq ~= i;
+    }
+    int emptyN = 0;
+    for (int i : 5..4) {
+        emptyN = emptyN + 1;
+        if (emptyN > 3) {
+            break;
+        }
+    }
+    check(41, rounds == 4 && seq == "134" && hits == 5 && emptyN == 0);
+
+    string acc = "";
+    for (int i = 0; i < 3; i = step(i)) {
+        acc ~= choose(i == 1);
+    }
+    check(42, acc == "abc汉abc");
+
+    // defer 离开的层次用字符串记下来；返回数组的切片重叠后再走一遍。
+    string log = "";
+    for (int i = 0; i < 3; i++) {
+        defer {
+            log ~= i;
+        }
+        if (i == 1) {
+            break;
+        }
+    }
+    string brk = "";
+    for (int i = 0; i < 3; i++) {
+        defer {
+            brk ~= "a";
+        }
+        if (i == 1) {
+            defer {
+                brk ~= "b";
+            }
+            break;
+        }
+    }
+    int ov[] = [1, 2, 3, 4];
+    ov[0:2] = ov[1:3];
+    check(43, log == "01" && brk == "aba" && show(ov) == "2334");
+
+    // 拼接的右侧抛出；左边已经算出的字符串不写回，副作用留下。
+    hits = 0;
+    string kept = "z";
+    int caught = 0;
+    try {
+        kept = han() ~ side();
+        caught = 2;
+    } catch (Exception e) {
+        caught = e.message == "side" ? 1 : 3;
+    }
+    check(50, caught == 1 && kept == "z" && hits == 100);
+
+    string note = "";
+    int which = 0;
+    try {
+        defer {
+            note ~= "d";
+        }
+        MyError err = new MyError();
+        err.code = 7;
+        throw err;
+    } catch (MyError e) {
+        which = e.code;
+        note ~= "mine";
+    } catch (RuntimeError e) {
+        which = 9;
+        note ~= "rt";
+    }
+    string blown = "";
+    try {
+        throw new RuntimeError(han() ~ "!");
+    } catch (RuntimeError e) {
+        blown = e.message;
+    }
+    check(51, which == 7 && note == "dmine" && blown == "汉!");
+
+    // await 接收字符串；失败的一组不提交，方法调用仍走动态分派。
+    string sa = "oldA";
+    string sb = "oldB";
+    await {
+        sa = go han();
+        sb = go abc();
+    }
+    check(60, sa == "汉" && sb == "abc");
+
+    string sc = sa;
+    string sd = sb;
+    int failed = 0;
+    try {
+        await {
+            sc = go mix();
+            sd = go side();
+        }
+        failed = 2;
+    } catch (Exception e) {
+        failed = e.message == "side" ? 1 : 3;
+    }
+    check(61, failed == 1 && sc == "汉" && sd == "abc" && hits == 200);
+
+    string se = await join2(sa, sb);
+    string said = await a.speak();
+    check(62, se == "汉abc" && said == "汪旺");
+
+    var count = 0;
+    int add = (int)box(2);
+    atomic(count) {
+        count = (int)count + add;
+    }
+    var user = {name: han(), n: 3};
+    check(70, (int)count == 2 && (string)user.name == "汉" && (int)user.n == 3);
+    user.remove("n");
+    check(71, user.keys().length == 1 && ("n" ~ (int)count ~ han()) == "n2汉");
+
+    var table = {};
+    table[a.speak()] = 1;
+    table[han()] = 2;
+    check(72, (int)table["汪旺"] == 1 && (int)table["汉"] == 2);
+
+    string fromArr = "";
+    for (string item : got) {
+        fromArr ~= item;
+    }
+    int hops = 0;
+    string walked = "";
+    for (int i = 0; i < 4; i = step(i)) {
+        hops = hops + 1;
+        if (hops > 6) {
+            break;
+        }
+        if (i == 1) {
+            continue;
+        }
+        walked ~= i;
+    }
+    check(73, fromArr == "汉abc" && walked == "023");
+
+    println("deep ok");
+    return 0;
+}
+
+string classifyReady() {
+    string word = "";
+    for (wchar ch : "a中") {
+        word ~= classify(ch);
+    }
+    return word;
+}
+
+string classify(wchar ch) {
+    switch (ch) {
+        case 'a'..'z' {
+            return "" ~ ch;
+        }
+        case Unicode.Script.Han {
+            return "汉";
+        }
+        default {
+            return "?";
+        }
+    }
+}

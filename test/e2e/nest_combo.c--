@@ -1,0 +1,289 @@
+// 嵌套动态对象、var 返回值进 await、虚函数和数组切片叠在一起。
+// 失败抛 RuntimeError，消息里的编号是检查点。
+
+int hits = 0;
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("nest " ~ id);
+    }
+}
+
+int mark(int x) {
+    hits = hits + x;
+    return x;
+}
+
+string han() { return "汉"; }
+string abc() { return "abc"; }
+
+var box(int n) { return n; }
+var boxStr(string s) { return s; }
+
+string side() {
+    hits = hits + 100;
+    throw new Exception("side");
+}
+
+int failInit() {
+    hits = hits + 50;
+    throw new Exception("init");
+}
+
+int take(var v) {
+    if (v is int) {
+        return (int)v;
+    }
+    throw new RuntimeError("want int");
+}
+
+class Cell {
+    public var v = 1;
+    public string label = "格";
+    public var get() { return this.v; }
+    public string name() { return this.label; }
+}
+
+class Tag : Cell {
+    public string mark = "签";
+    public var get() { return this.mark; }
+    public string name() { return this.mark ~ this.label; }
+}
+
+class Unit {
+    public static int born;
+    protected string name;
+    public Unit(string name) {
+        this.name = name;
+        Unit::born = Unit::born + 1;
+    }
+    public string speak() { return this.name; }
+}
+
+class Kid : Unit {
+    public Kid(string name) : Unit(name) {}
+    public string speak() { return "子" ~ this.name; }
+}
+
+class Boom : Unit {
+    public int extra = failInit();
+    public Boom(string name) : Unit(name) {}
+}
+
+var poke(Cell c) {
+    c.v = 5;
+    return 5;
+}
+
+string[] duo(string a, string b) {
+    string out[] = [a, b];
+    return out;
+}
+
+var[] mixed() {
+    var a[] = [1, han(), true];
+    return a;
+}
+
+int main() {
+    // 嵌套动态对象共享内层；keys() 是快照，之后增删不影响已取出的键。
+    var home = {city: "沪", n: 1};
+    var person = {name: han(), home: home};
+    person.home.city = "京";
+    string snap = "";
+    string ks[] = person.keys();
+    for (string k : ks) {
+        snap ~= k;
+    }
+    person["extra"] = abc();
+    person.remove("name");
+    check(1, (string)home.city == "京" && (string)person.home.city == "京" &&
+        (int)person.home.n == 1 && snap == "namehome");
+    check(2, ks.length == 2 && person.keys().length == 2 && (string)person.extra == "abc");
+
+    var obj = {甲: 1, 乙: han()};
+    string seen = "";
+    int nums = 0;
+    for (string k : obj.keys()) {
+        seen ~= k;
+        var val = obj[k];
+        if (val is int) {
+            nums = nums + (int)val;
+        }
+        if (val is string) {
+            seen ~= (string)val;
+        }
+    }
+    obj.remove("甲");
+    obj["丙"] = 3;
+    check(3, seen == "甲乙汉" && nums == 1 && obj.keys().length == 2 && (int)obj["丙"] == 3);
+
+    // 虚函数返回 var：子类返回字符串，基类返回整数。受保护字段只在子类方法里拼。
+    Cell row[] = [new Tag(), new Cell()];
+    string kinds = "";
+    for (Cell c : row) {
+        var g = c.get();
+        if (g is string) {
+            kinds ~= (string)g;
+        }
+        if (g is int) {
+            kinds ~= (int)g;
+        }
+        kinds ~= c.name();
+    }
+    Unit kid = new Kid("旺");
+    check(10, kinds == "签签格1格" && kid.speak() == "子旺" && Unit::born == 1);
+
+    // 基类构造已经计数，派生字段初始化再抛出；接收变量保持原值。
+    Unit slot = null;
+    hits = 0;
+    int init = 0;
+    try {
+        slot = new Boom("甲");
+        init = 2;
+    } catch (Exception e) {
+        init = e.message == "init" ? 1 : 3;
+    }
+    check(11, init == 1 && slot == null && Unit::born == 2 && hits == 50);
+
+    // 字符串数组：函数返回值拼接，重叠切片复制两个字段而不是只复制指针。
+    string cat[] = duo(han(), "b") ~ duo("c", abc());
+    string flat = "";
+    for (string s : cat) {
+        flat ~= s;
+    }
+    string w[] = ["a", "bb", "ccc", "dddd"];
+    w[0:2] = w[1:3];
+    check(20, flat == "汉bcabc" && cat.length == 4 &&
+        w[0] == "bb" && w[1] == "ccc" && w[2] == "ccc" && w[3] == "dddd");
+
+    var bag[] = mixed();
+    int sum = 0;
+    string text = "";
+    for (var item : bag) {
+        if (item is int) {
+            sum = sum + (int)item;
+        }
+        if (item is string) {
+            text ~= (string)item;
+        }
+        if (item is bool && (bool)item) {
+            text ~= "T";
+        }
+    }
+    int denied = 0;
+    try {
+        int bad = (int)bag[1];
+        denied = bad;
+    } catch (RuntimeError e) {
+        denied = 1;
+    }
+    check(21, sum == 1 && text == "汉T" && denied == 1 && bag.length == 3);
+    check(22, take(box(3)) == 3 && take(box(box(4) is int ? 8 : 1)) == 8);
+
+    int want = 0;
+    try {
+        want = take(boxStr(han()));
+    } catch (RuntimeError e) {
+        want = e.message == "want int" ? 1 : 3;
+    }
+    check(23, want == 1);
+
+    // await 接收 var；失败组不提交，任务里改过的对象字段留下。
+    var keptA = box(0);
+    var keptB = boxStr("old");
+    await {
+        keptA = go box(9);
+        keptB = go boxStr(han());
+    }
+    check(30, (int)keptA == 9 && (string)keptB == "汉");
+
+    Cell cell = new Cell();
+    cell.v = 1;
+    var rollA = keptA;
+    var rollB = keptB;
+    hits = 0;
+    int failed = 0;
+    try {
+        await {
+            rollA = go poke(cell);
+            rollB = go side();
+        }
+        failed = 2;
+    } catch (Exception e) {
+        failed = e.message == "side" ? 1 : 3;
+    }
+    check(31, failed == 1 && (int)rollA == 9 && (string)rollB == "汉" &&
+        (int)cell.v == 5 && hits == 100);
+
+    // do-while 里 continue 仍检查条件；未选中的三元分支不执行。
+    var n = box(0);
+    string acc = "";
+    int guard = 0;
+    do {
+        guard = guard + 1;
+        if (guard > 6) {
+            break;
+        }
+        n = box((int)n + 1);
+        switch ((int)n) {
+            case 1 {
+                continue;
+            }
+            default {
+                acc ~= (int)n;
+                break;
+            }
+        }
+    } while ((int)n < 3);
+    hits = 0;
+    string picked = true ? han() : side();
+    string other = false ? side() : abc();
+    check(40, acc == "23" && (int)n == 3 && guard == 3 &&
+        picked == "汉" && other == "abc" && hits == 0);
+
+    int grid[2][3] = [[1, 2, 3], [4, 5, 6]];
+    var r = box(1);
+    var c = box(2);
+    grid[(int)r][] = 7;
+    check(41, grid[(int)r][(int)c] == 6 && grid[1].length == 4 &&
+        grid[1][3] == 7 && grid[0].length == 3);
+
+    const var frozen = box(1);
+    hits = 0;
+    frozen = box(mark(4));
+    check(42, frozen is int && (int)frozen == 1 && hits == 4);
+
+    // 动态对象按插入顺序交出浅值快照：循环中新增的键不增加本轮，内层对象仍共享。
+    var inner = {k: 1};
+    var outer = {box: inner, n: han()};
+    string walked = "";
+    int rounds = 0;
+    for (var v : outer) {
+        rounds = rounds + 1;
+        if (rounds > 6) {
+            break;
+        }
+        outer["more"] = 9;
+        if (v is string) {
+            walked ~= (string)v;
+        } else if (v is int) {
+            walked ~= (int)v;
+        } else {
+            v.k = 2;
+        }
+    }
+    int emptyN = 0;
+    var none = {};
+    for (var v : none) {
+        emptyN = emptyN + 1;
+        if (emptyN > 3) {
+            break;
+        }
+    }
+    check(50, rounds == 2 && walked == "汉" && (int)inner.k == 2 &&
+        outer.keys().length == 3 && emptyN == 0);
+
+    println("nest ok");
+    return 0;
+}

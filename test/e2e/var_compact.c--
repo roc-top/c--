@@ -14,9 +14,10 @@ int main() {
     a = "switched";
     check(a is string && (string)a == "switched");
 
-    // float-into-var is fine; double-into-var currently breaks native IR.
     var f32 = (float)1.5;
     check(f32 is float && !(f32 is double));
+    var f64 = 1.5;
+    check(f64 is double && (double)f64 == 1.5);
 
     var values[64] = [1, "two", true];
     for (int i = 0; i < 40; i++) {

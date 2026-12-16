@@ -1,0 +1,26 @@
+void check(bool ok) {
+    if (!ok) {
+        throw new RuntimeError("var shift failed");
+    }
+}
+
+int main() {
+    var a = 8;
+    var b = 1;
+    var left = a << b;
+    var right = a >> b;
+    check(left is int64 && (int)left == 16);
+    check(right is int64 && (int)right == 4);
+
+    var neg = -16;
+    var two = 2;
+    check((int)(neg >> two) == -4);
+
+    // 一侧仍是静态整数时，结果按整数移位，不装箱成 var。
+    check(a << 1 == 16);
+    check(1 << b == 2);
+    check(a >> 1 == 4);
+
+    println("var shift ok");
+    return 0;
+}
