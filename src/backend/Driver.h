@@ -27,11 +27,10 @@ struct Options {
     // 整程序目标文件缓存：非空时写入该路径；objectCacheHit 为真且文件可读时直接使用缓存，跳过降级与代码生成。
     std::string objectCache;
     bool objectCacheHit = false;
-    // 默认不在循环插安全点，只靠函数入口协作；poll/always 仅作对照。
     // 调试元数据开关：-1 默认（输出，CM_NO_DEBUG_INFO 可关闭），0 关闭，1 开启。
     irgen::DebugInfo debugInfo = irgen::DebugInfo::Default;
-    // 默认开启循环安全点：取消/抢占依赖协作点；空转 while 否则会饿死。
-    bool loopSafepoints = true;
+    // 默认不在循环头插安全点，只靠函数入口协作。空转 while 要响应取消时用 --safepoints=poll|always。
+    bool loopSafepoints = false;
     // 深度优化：mid-end 内联/化简 + SelectionDAG 位运算惯用法（ror/rol…）；前端不碰。
     bool deepOptimize = false;
     bool pollSafepoints = true; // loopSafepoints 时：true=Poll，false=每轮 cm_safepoint

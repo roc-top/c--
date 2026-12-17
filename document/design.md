@@ -96,7 +96,7 @@ Helper::drive / semanticAnalysis
 
 每个语言函数入口生成对 `cm_function_enter(frameBytes)` 的调用（叶子小帧可用 `cm_cancel_enter`）。`frameBytes` 在函数体降级后回填：AS2 alloca 合计 + 固定余量。
 
-CLI 默认启用循环安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 可关闭循环检查，此时没有函数调用的循环可能无法响应取消。
+CLI 默认不在循环头插安全点，只靠函数入口协作。`--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。没有函数调用的循环要响应取消时需要显式打开；`--safepoints=off` 与默认相同。
 
 任务：`cm_go` / `cm_go_awaited` / `cm_await` 与任务组辅助。异常：`cm_throw`、`cm_catch_match`、`cm_defer_*`（软 pending，见 [异常模型](#exceptions)）。原子区：`cm_atomic_*`。引用写：`cm_store_ref` 等以配合 GC 屏障。
 

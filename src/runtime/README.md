@@ -105,7 +105,7 @@ GC 分为两个阶段：先标记仍然可达的对象，再分批清扫不可�
 
 默认构建只在函数入口生成检查：`cm_function_enter` 依次执行栈检查、执行门闩检查、GC 交帧、10 ms 时间片检查和取消检查；叶函数使用不带栈检查的 `cm_cancel_enter`。时间片到期时以 `Action::Preempted` 挂起，任务排到本地环尾部。
 
-CLI 默认启用循环安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 可关闭循环检查，此时没有函数调用的循环可能无法响应取消。
+CLI 默认不在循环头插安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 与默认相同，此时没有函数调用的循环可能无法响应取消。
 
 没有信号处理、监控线程或 `SuspendThread` 抢占。安全点之间的直线代码会先执行完；如果 G 在原生代码或 FFI 中无限循环，始终不抵达函数入口，就无法被这套机制切换。
 

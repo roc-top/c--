@@ -69,7 +69,7 @@
 
 - 函数入口和循环安全点检查是否有其他任务等待执行。检查范围包括全局队列、当前 P 的收件箱和待分发批次、`runnext`、本地环以及当前 M 的 `pinned` 队列。Windows 上绑定到当前 M 的续体只有在当前任务让出后才能恢复。
 - 出现竞争时按需启用 10 ms 时间片。时间片到期时任务以 `Action::Preempted` 挂起并排到本地环尾部。若栈指针距保护区不足 `CM_ASYNC_LANDING_MIN`（2 KiB），先尝试扩栈。
-- CLI 默认启用循环安全点。`--safepoints=poll` 和 `--safepoints=always` 当前均在循环头调用 `cm_safepoint`。`--safepoints=off` 会关闭循环安全点，无调用的循环可能无法响应取消。
+- CLI 默认不在循环头插安全点。`--safepoints=poll` 和 `--safepoints=always` 当前均在循环头调用 `cm_safepoint`。`--safepoints=off` 与默认相同，无调用的循环可能无法响应取消。
 
 - 没有信号处理、没有监控线程、没有 `SuspendThread`。`AsyncPreempt.h` 中的异步宏已固定为 0，共享跳板只作为链接兼容保留。
 
