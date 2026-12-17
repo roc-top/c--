@@ -1,0 +1,292 @@
+// 把短路、除零、defer 与返回值、循环退出、switch 只求值一次、
+// 范围遍历快照、动态对象浅值、字符串码点和重抛叠在同一次运行里。
+// 失败抛 RuntimeError，消息里的编号是检查点。
+
+int hits = 0;
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("probe " ~ id);
+    }
+}
+
+bool yes() {
+    hits = hits + 1;
+    return true;
+}
+
+bool no() {
+    hits = hits + 10;
+    return false;
+}
+
+int side(int n) {
+    hits = hits + n;
+    return n;
+}
+
+int calls = 0;
+int once() {
+    calls = calls + 1;
+    return 4;
+}
+
+class Cell {
+    public int n = 0;
+}
+
+class Base {
+    public int kind = 1;
+}
+
+class Child : Base {
+    public int extra = 2;
+}
+
+int scalarLeave() {
+    int value = 3;
+    defer {
+        value = 9;
+        hits = hits + 100;
+    }
+    return value + 1;
+}
+
+Cell sharedLeave() {
+    Cell cell = new Cell();
+    cell.n = 1;
+    defer {
+        cell.n = 7;
+    }
+    return cell;
+}
+
+string rethrow() {
+    string msg = "";
+    try {
+        try {
+            throw new Exception("orig");
+        } catch (Exception e) {
+            throw;
+        }
+    } catch (Exception e) {
+        msg = e.message;
+    }
+    return msg;
+}
+
+int main() {
+    hits = 0;
+    check(1, (no() && yes()) == false && hits == 10);
+    check(2, (yes() || no()) == true && hits == 11);
+    check(3, (true ? side(2) : side(4)) == 2 && hits == 13);
+
+    check(4, 7 / 0 == 0 && 7 % 0 == 0);
+    check(5, (int)3.9 == 3 && (int)(0.0 - 3.9) == -3);
+    check(6, (int)(1.0 / 0.0) == 0);
+
+    uint64 wrapped = 0;
+    wrapped = wrapped - 1;
+    check(7, wrapped == 18446744073709551615);
+
+    string trail = "";
+    int seen = 1;
+    {
+        defer {
+            trail = trail ~ "A" ~ seen;
+        }
+        defer {
+            trail = trail ~ "B";
+        }
+        seen = 2;
+    }
+    check(8, trail == "BA2");
+
+    int before = hits;
+    check(9, scalarLeave() == 4 && hits == before + 100);
+
+    Cell shared = sharedLeave();
+    check(10, shared.n == 7);
+
+    string rounds = "";
+    for (int i = 0; i < 3; i++) {
+        defer {
+            rounds = rounds ~ i;
+        }
+        if (i == 1) {
+            continue;
+        }
+    }
+    check(11, rounds == "012");
+
+    string stopped = "";
+    int k = 0;
+    while (k < 5) {
+        defer {
+            stopped = stopped ~ "D";
+        }
+        defer {
+            stopped = stopped ~ k;
+        }
+        k = k + 1;
+        if (k == 2) {
+            break;
+        }
+    }
+    check(12, stopped == "1D2D");
+
+    int spun = 0;
+    do {
+        spun = spun + 1;
+    } while (false);
+    check(13, spun == 1);
+
+    int pair = 0;
+    for (int i = 0, j = 10; i < 3; i++, j = j - 1) {
+        pair = pair + j;
+    }
+    check(14, pair == 27);
+
+    calls = 0;
+    int bucket = 0;
+    int walked = 0;
+    for (int i = 0; i < 3; i++) {
+        switch (once()) {
+            case 0..3 {
+                bucket = 1;
+                break;
+            }
+            case 4 {
+                walked = walked + 1;
+                continue;
+            }
+            default {
+                bucket = 9;
+                break;
+            }
+        }
+        walked = walked + 10;
+    }
+    check(15, calls == 3 && walked == 3 && bucket == 0);
+
+    int nums[] = [1, 2, 3];
+    for (int v : nums) {
+        v = v + 10;
+    }
+    check(16, nums[0] == 1 && nums[2] == 3);
+
+    int grow[] = [1];
+    int visits = 0;
+    for (int v : grow) {
+        visits = visits + 1;
+        grow[] = 9;
+    }
+    check(17, visits == 1 && (int)grow.length == 2 && grow[1] == 9);
+
+    Cell row[] = [new Cell()];
+    row[0].n = 1;
+    for (Cell item : row) {
+        item.n = 4;
+    }
+    check(18, row[0].n == 4);
+
+    int top[] = [1, 2];
+    int bot[] = [3];
+    int grid[][] = [top, bot];
+    int rows = 0;
+    int cells = 0;
+    for (int line[] : grid) {
+        rows = rows + 1;
+        cells = cells + (int)line.length;
+    }
+    check(19, rows == 2 && cells == 3);
+
+    string text = "汉字ab";
+    check(20, (int)text.length == 4 && (int)text.byteLength == 8);
+    check(21, text[0:2] == "汉字" && text[2:] == "ab");
+    check(22, (int)text[4] == 0 && (int)text[-1] == 0);
+    string piece = text[1:3];
+    check(23, piece == "字a" && text == "汉字ab");
+
+    string blank = "";
+    int cond = 0;
+    if (blank) {
+        cond = 1;
+    }
+    if ("x") {
+        cond = cond + 2;
+    }
+    Base none = null;
+    if (none) {
+        cond = cond + 4;
+    }
+    Child kid = new Child();
+    Base parent = kid;
+    if (parent) {
+        cond = cond + 8;
+    }
+    check(24, cond == 10);
+    check(25, parent is Child && parent == kid && !(parent is null));
+    check(26, none is null && none == null);
+    Base other = new Base();
+    check(27, parent != other);
+
+    var table = {a: 1, b: "z"};
+    string bag = "";
+    int fields = 0;
+    for (var v : table) {
+        table["c"] = 5;
+        table.remove("b");
+        fields = fields + 1;
+        if (v is int) {
+            bag = bag ~ (int)v;
+        }
+        if (v is string) {
+            bag = bag ~ (string)v;
+        }
+    }
+    check(28, fields == 2 && bag == "1z");
+    check(29, (int)table.keys().length == 2);
+    table["b"] = null;
+    check(30, table.b is null && (int)table.keys().length == 3);
+
+    bool missing = false;
+    try {
+        var gone = table.nope;
+        hits = hits + (gone is null ? 1 : 2);
+    } catch (Exception e) {
+        missing = true;
+    }
+    check(31, missing);
+
+    var left = 8;
+    var right = 1;
+    check(32, (int)(left << right) == 16 && (int)(left >> right) == 4);
+    check(33, ("n" ~ left) == "n8");
+
+    check(34, rethrow() == "orig");
+
+    int cleaned = 0;
+    try {
+        defer {
+            cleaned = cleaned + 1;
+        }
+        try {
+            defer {
+                cleaned = cleaned + 10;
+            }
+            defer {
+                cleaned = cleaned + 100;
+            }
+            throw new Exception("in");
+        } catch (Exception e) {
+            cleaned = cleaned + 1000;
+        }
+    } catch (Exception e) {
+        cleaned = cleaned + 10000;
+    }
+    check(35, cleaned == 1111);
+
+    println("probe ok");
+    return 0;
+}

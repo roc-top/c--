@@ -1,0 +1,133 @@
+void check(bool ok) {
+    if (!ok) {
+        throw new RuntimeError("cond failed");
+    }
+}
+
+int touched = 0;
+
+int touch() {
+    touched = 1;
+    return 1;
+}
+
+class Box {
+    public int n = 1;
+}
+
+int main() {
+    int n = 0;
+    var z = 0;
+    if (z) {
+        n = 1;
+    }
+    check(n == 0 && !(bool)z);
+    var two = 2;
+    if (two) {
+        n = 1;
+    }
+    check(n == 1 && (bool)two);
+    var neg = -1;
+    if (neg) {
+        n = 2;
+    }
+    check(n == 2);
+    var i8 = (int8)2;
+    if (i8 && (bool)i8) {
+        n = 3;
+    }
+    check(n == 3);
+    var flag = false;
+    if (!flag && two) {
+        n = 4;
+    }
+    check(n == 4);
+
+    var f0 = 0.0;
+    var fn = -0.0;
+    int fz = 0;
+    if (f0 || fn) {
+        fz = 1;
+    }
+    check(fz == 0 && !(bool)f0 && !(bool)fn);
+    double huge = 1.0e308;
+    double nan = huge * 10.0 - huge * 10.0;
+    var vn = nan;
+    int nt = 0;
+    if (vn) {
+        nt = 1;
+    }
+    check(nt == 1 && (bool)vn);
+
+    var empty = "";
+    var text = "a";
+    var longText = "0123456789abcdef";
+    int st = 0;
+    if (empty) {
+        st = 1;
+    }
+    if (text && longText) {
+        st = 2;
+    }
+    check(st == 2 && !(bool)empty && (bool)text && (bool)longText);
+
+    var nil;
+    int nt2 = 0;
+    if (nil) {
+        nt2 = 1;
+    }
+    if (!nil) {
+        nt2 = 2;
+    }
+    check(nt2 == 2);
+
+    Box b = new Box();
+    var held = b;
+    Box gone = null;
+    var missing = gone;
+    int ot = 0;
+    if (held) {
+        ot = 1;
+    }
+    if (missing) {
+        ot = 2;
+    }
+    check(ot == 1 && (bool)held && !(bool)missing);
+
+    var arr = [1, 2];
+    int at = 0;
+    try {
+        if (arr) {
+            at = 1;
+        }
+    } catch (RuntimeError e) {
+        at = 2;
+    }
+    check(at == 2);
+
+    if (z && touch()) {
+        n = 9;
+    }
+    check(touched == 0);
+    if (two || touch()) {
+        n = n;
+    }
+    check(touched == 0);
+    if (!z && touch()) {
+        n = n;
+    }
+    check(touched == 1);
+
+    int q = two ? 7 : 8;
+    check(q == 7);
+    var i = 3;
+    int c = 0;
+    while (i) {
+        i = i - 1;
+        c = c + 1;
+    }
+    check(c == 3 && (int)i == 0);
+
+    println("cond ok");
+    return 0;
+}

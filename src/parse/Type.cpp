@@ -455,11 +455,13 @@ bool assignable(Parser* p, const Type& dst, const Type& src) {
 }
 
 // 能不能放在 if / while 的括号里。数组不行，见 checkCondition。
+// var 可以：编译期只看见 var，真假按运行时里面的值判断。
 bool isConditionType(const Type& type) {
     if (type.isVoid() || type.isNone() || type.isArray()) {
         return false;
     }
-    return type.isNumeric() || type.isBool() || type.isWchar() || type.isString() || type.isClass();
+    return type.isVar() || type.isNumeric() || type.isBool() || type.isWchar() ||
+           type.isString() || type.isClass();
 }
 
 // 能不能用 ~ 接到字符串后面。数值、布尔、wchar、string 可以。

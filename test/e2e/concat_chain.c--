@@ -1,0 +1,36 @@
+// a ~ b ~ c 从左到右求值，结果一次成形。
+int hits = 0;
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("concat " ~ id);
+    }
+}
+
+string side(string s) {
+    hits = hits + 1;
+    return s;
+}
+
+int main() {
+    string a = "a";
+    string b = "b";
+    string c = "c";
+    check(1, a ~ b ~ c == "abc");
+    check(2, "" ~ a ~ "" == "a");
+    check(3, "" ~ "" ~ "" == "");
+    check(4, a ~ 1 ~ b == "a1b");
+    check(5, "n" ~ 1.5 == "n1.5");
+    check(6, "" ~ true == "true" && false ~ "" == "false");
+    check(7, "x" ~ "汉"[0] == "x汉");
+
+    hits = 0;
+    check(8, side("A") ~ side("B") ~ side("C") == "ABC" && hits == 3);
+
+    string s = "a";
+    s ~= "b" ~ "c";
+    check(9, s == "abc");
+
+    println("concat chain");
+    return 0;
+}

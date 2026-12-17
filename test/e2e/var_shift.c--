@@ -9,8 +9,8 @@ int main() {
     var b = 1;
     var left = a << b;
     var right = a >> b;
-    check(left is int64 && (int)left == 16);
-    check(right is int64 && (int)right == 4);
+    check(left is int && (int)left == 16);
+    check(right is int && (int)right == 4);
 
     var neg = -16;
     var two = 2;

@@ -25,11 +25,22 @@ int main() {
 
 规则：
 
-- `value is T`：按**保存时的真实类型**判断，不按数值范围猜（`var x = (int8)65` 是 `int8`，不是 `int`）。
-- `(T)value`：类型必须精确匹配，否则抛 `RuntimeError`（可用 `try/catch`）。
+- `value is T`：按保存时的具体类型判断。`var x = (int8)65` 时 `x is int8` 成立，`x is int` 不成立。
+- `value is integer`：`int8`、`uint8`、`int16`、`uint16`、`int`、`uint`、`int64`、`uint64` 都成立。
+- `value is floating`：`float` 和 `double` 都成立。
+- `value is numeric`：整数或浮点。`bool`、`char`、`wchar`、`string`、`null` 只匹配自己的 `is`。
+- 这三个名字出现在 `var` 左边时是分类。同名类仍用在对象引用上，例如有 `class integer` 时写 `obj is integer`。
+- 转到整数时接受任意整数标签，再按目标宽度截断或扩展。
+- 算术、按位、移位和一元 `+` `-` `~` 按 C 的整数提升做。比 `int` 窄的先提升成 `int`：两个 `int8` 相加得到 `int`，`100 + 100` 是 `200`。`int` 与 `uint` 得到 `uint`，`int64` 与 `uint` 得到 `int64`，`int64` 与 `uint64` 得到 `uint64`。`float` 与 `float` 得到 `float`，有 `double` 则得到 `double`。有符号溢出按补码回绕。
+- `(float)` 和 `(double)` 接受这两种浮点标签，再转换成目标精度。
+- 其他 `(T)value` 要求标签一致，否则抛 `RuntimeError`（可用 `try/catch`）。
 - 静态值可以隐式装进 `var`；`var` **不会**隐式拆成静态类型。
 - 未初始化的 `var` 是 `null`；也可写 `value = null`。
-- 除了与 `null` 比较外，两个 `var` 不能直接 `==`；算术、比较、当条件用之前，先断言成静态类型。数值运算场景下，与静态数混合时按实现支持的规则处理——拿不准就先 `(int)value`。
+- 比较的结果是 `bool`，可以直接写进 `if`：`if (a < b)`、`if (a == b)`、`if (a == 1)`、`if (a == null)`。
+- 数值按值比较，整数和浮点互通：`1`、`(int64)1` 和 `1.0` 相等。字符串按内容比较，顺序与字符串本身的 `<` 相同。对象和数组按引用比较。种类对不上时 `==` 为假，例如数和字符串。对象、数组没有大小顺序，`a < b` 会抛 `RuntimeError`。
+- 只要有一侧是 `var`，算术、按位和一元运算的静态类型仍是 `var`，运行时再按双方的实际类型做上面的转换。移位结果只看提升后的左边：左边是 `var` 时结果是 `var`，左边是 `int8` 时结果是 `int`。
+- 写回看左边的静态类型。`int8 a += 100` 先算出 `int` 的 `200`，再写回 `int8`，值是 `-56`。`var a += 100` 留下这个 `int`，`a` 变成 `int`，值是 `200`。`++`、`--` 同样。
+- `var` 可以直接当 `if` / `while` / `for` 的条件，也可以参加 `&&`、`||`、`!`。真假和里面的值相同：整数非零为真，`±0.0` 为假，`NaN` 为真，空字符串为假，对象非空为真，`null` 为假。`(bool)value` 用同一套规则。里面是数组时，运行时抛 `RuntimeError`。`int a[] = null; var v = a` 里的 `v` 仍是空数组引用：`v is null` 和 `v == null` 为真，`if (v)` 抛 `RuntimeError`。`if (a)` 编译失败。空对象引用同样 `is null`，但当条件为假。
 
 ## var 数组：`var a[]` 与 `var a = [...]`
 

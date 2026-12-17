@@ -1,0 +1,119 @@
+void check(bool ok) {
+    if (!ok) {
+        throw new RuntimeError("numeric assertion failed");
+    }
+}
+
+class integer {
+    public int n = 1;
+}
+
+int main() {
+    var a = 1;
+    var b = 2;
+    var c = a + b;
+    check(a is int && a is integer && a is numeric && !(a is floating));
+    check(c is int && !(c is int64) && c is integer && c is numeric);
+    var i8a = (int8)100;
+    var i8b = (int8)100;
+    var i8s = i8a + i8b;
+    check(i8s is int && (int)i8s == 200);
+    var i32 = (int)50;
+    var widened = i8a + i32;
+    check(widened is int && (int)widened == 150);
+    var u8a = (uint8)200;
+    var u8b = (uint8)100;
+    check((u8a + u8b) is int && (int)(u8a + u8b) == 300);
+    var neg8 = (int8)(-1);
+    var oneu = (uint8)1;
+    check((neg8 + oneu) is int && (int)(neg8 + oneu) == 0);
+    var big = 2147483647;
+    check((big + 1) is int && (int)(big + 1) == -2147483648);
+    var wide64 = (int64)5000000000;
+    var plus8 = wide64 + (int8)1;
+    check(plus8 is int64 && (int64)plus8 == 5000000001);
+    var sh = (int8)1 << (int8)7;
+    check(sh is int && (int)sh == 128);
+    var bit1 = (int8)1;
+    var bit7 = (int8)7;
+    check((bit1 << bit7) is int && (int)(bit1 << bit7) == 128);
+    var flipped = ~(uint8)1;
+    check(flipped is int && (int)flipped == -2);
+    var min8 = (int8)(-128);
+    check((-min8) is int && (int)(-min8) == 128);
+    i8a += 100;
+    check(i8a is int && (int)i8a == 200);
+    var step = (int8)127;
+    step++;
+    check(step is int && (int)step == 128);
+    var below = -1;
+    var uzero = (uint)0;
+    check(!(below < uzero));
+    var f1 = (float)1.5;
+    var f2 = (float)0.5;
+    var fs = f1 + f2;
+    check(fs is float && !(fs is double) && (float)fs == 2.0);
+    check((int)c == 3 && (int64)c == 3);
+    check(a < b && b > a && a <= a && a != b && !(a == b));
+    var one64 = (int64)1;
+    check(a == one64 && a == 1.0 && c == 3);
+    if (a < b && c == (b + a)) {
+        check(true);
+    } else {
+        check(false);
+    }
+
+    var i8 = (int8)65;
+    var u64 = 18446744073709551615;
+    check(i8 is int8 && i8 is integer && !(i8 is int) && (int)i8 == 65);
+    check(u64 is uint64 && u64 is integer && !(u64 is int64));
+
+    var f = 3.5;
+    var h = (float)1.5;
+    check(f is double && f is floating && f is numeric && !(f is integer) && !(f is float));
+    check(h is float && h is floating && !(h is double));
+    check((double)h == 1.5);
+    check((float)f == 3.5);
+    var g = h + 1.0;
+    check(g is double && g is floating && !(g is float));
+    check((double)g == 2.5 && (float)g == 2.5);
+
+    var flag = true;
+    var ch = 'A';
+    var wide = '中';
+    var text = "x";
+    var nil;
+    check(flag is bool && !(flag is numeric) && !(flag is integer));
+    check(ch is char && !(ch is integer) && !(ch is numeric));
+    check(wide is wchar && !(wide is numeric));
+    check(text is string && !(text is numeric));
+    check(nil is null && !(nil is numeric) && !(nil is integer) && !(nil is floating));
+
+    integer obj = new integer();
+    check(obj is integer && obj.n == 1);
+    var held = obj;
+    check(!(held is integer) && !(held is numeric) && !(held is floating));
+    var again = held;
+    integer other = new integer();
+    var otherHeld = other;
+    check(held == again && held == obj && held != otherHeld && !(held == a));
+    int ordered = 0;
+    try {
+        if (held < otherHeld) { ordered = 1; }
+        else { ordered = 1; }
+    } catch (RuntimeError e) {
+        ordered = 2;
+    }
+    check(ordered == 2);
+
+    var s1 = "ab";
+    var s2 = "ab";
+    var s3 = "b";
+    check(s1 == s2 && s1 == "ab" && s1 != s3 && s3 < s1 && !(s1 == a));
+    var empty1;
+    var empty2;
+    check(empty1 == empty2 && empty1 == null && !(empty1 == a));
+
+    println("numeric ok");
+    return 0;
+}

@@ -357,6 +357,18 @@ void CM_LANG_ABI cm_print_str(const uint8_t* data, int64_t length);
 void CM_LANG_ABI cm_print_nl(void);
 
 void CM_LANG_ABI cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen);
+
+// 一条拼接链的片段。words 每 4 个 uint64 一组：data、length、kind、bits。
+// kind 为 CM_STR_PIECE_STR 时用 data/length；其余 kind 用 bits 现场格式化。
+enum {
+    CM_STR_PIECE_STR = 0,
+    CM_STR_PIECE_I64 = 1,
+    CM_STR_PIECE_U64 = 2,
+    CM_STR_PIECE_F64 = 3,
+    CM_STR_PIECE_BOOL = 4,
+    CM_STR_PIECE_WCHAR = 5,
+};
+void CM_LANG_ABI cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* loc);
 int CM_LANG_ABI cm_str_eq(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen);
 void CM_LANG_ABI cm_str_from_i64(CmStr* out, int64_t value);
 void CM_LANG_ABI cm_str_from_u64(CmStr* out, uint64_t value);

@@ -1,4 +1,0 @@
-int main() {
-    int a = 65536 * 65536;
-    return 0;
-}

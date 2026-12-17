@@ -1,0 +1,1 @@
+int main() { bool ok = 1 is numeric; return 0; }

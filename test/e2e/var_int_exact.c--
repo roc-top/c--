@@ -1,0 +1,33 @@
+// 两个 var 的整数运算必须保留 64 位载荷。
+// 2^53+1 经 double 会舍成 2^53，这里必须仍然比 2^53 大 1。
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("var int " ~ id);
+    }
+}
+
+int main() {
+    var base = 9007199254740992;
+    var big = 9007199254740993;
+    var one = 1;
+    var sum = big + one;
+    check(1, (int64)sum == 9007199254740994);
+    check(2, (bool)(big == 9007199254740992) == false);
+    check(3, (bool)(big > base) && (bool)(big != 9007199254740992));
+    check(4, (int64)(big - one) == 9007199254740992);
+    check(5, (int64)(big * one) == 9007199254740993);
+
+    var neg = -16;
+    var two = 2;
+    check(6, (int)(neg >> two) == -4);
+    check(7, (int64)(big / one) == 9007199254740993);
+    var zero = 0;
+    check(8, (int)(one / zero) == 0 && (int)(one % zero) == 0);
+
+    var half = 0.5;
+    var three = 6;
+    check(9, (double)(half * three) == 3.0);
+
+    println("var int exact");
+    return 0;
+}

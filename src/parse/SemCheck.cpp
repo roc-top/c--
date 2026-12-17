@@ -338,8 +338,9 @@ Loc exprToken(Node* expr) {
     return expr->loc();
 }
 
-// if / while / for 的条件。数值、布尔、对象、字符串可以，void 和数组不行。
+// if / while / for 的条件。数值、布尔、对象、字符串、var 可以，void 和数组不行。
 // 数组既不是「空不空」，也不是「长度是不是 0」，所以这里直接拒绝。
+// var 里如果装的是数组，编译期看不见，运行时再报错。
 void checkCondition(Parser* p, BlockExprNode* b, ExprNode* cond, Loc at, const std::string& what) {
     Type t = cond->keepType(p, b);
     requireIf(p, at ? at : exprToken(cond), isConditionType(t),
@@ -496,9 +497,9 @@ bool applyConstBinary(Parser* p, Loc at, TokEnum op, const ConstInt& left, const
         case TokEnum::ADD:
         case TokEnum::MIN:
         case TokEnum::MUL:
+            // 有符号溢出按补码回绕，和常见 C 编译器给出的结果一样。
             if (isSigned) {
                 res = op == TokEnum::ADD ? a + b : op == TokEnum::MIN ? a - b : a * b;
-                if (!fitsType(res, t)) constOverflow(p, at);
             } else {
                 const std::uint64_t ua = static_cast<std::uint64_t>(a), ub = static_cast<std::uint64_t>(b);
                 const std::uint64_t ur = op == TokEnum::ADD ? ua + ub : op == TokEnum::MIN ? ua - ub : ua * ub;
@@ -522,13 +523,14 @@ bool applyConstBinary(Parser* p, Loc at, TokEnum op, const ConstInt& left, const
 
 // 整数常量的一元运算。只处理 + - ~，其余返回 false。
 bool applyConstUnary(Parser* p, Loc at, TokEnum op, const ConstInt& in, ConstInt& out) {
+    (void)p;
+    (void)at;
     if (op != TokEnum::MIN && op != TokEnum::ADD && op != TokEnum::TILDE) return false;
     Type t = integerPromote(in.t);
     const i128 value = wrapTo(in.v, t);
     i128 result = value;
     if (op == TokEnum::MIN) {
         result = -value;
-        if (!t.isUnsigned() && !fitsType(result, t)) constOverflow(p, at);
     } else if (op == TokEnum::TILDE) {
         result = ~value;
     }
@@ -543,7 +545,7 @@ bool applyConstUnary(Parser* p, Loc at, TokEnum op, const ConstInt& in, ConstInt
 //   1 + 2 * 3          能算，结果 7
 //   x + 1              有变量，放弃
 //   1 / 0              结果是 0，语言规定除零得 0，这里不报错
-//   int 上限 + 1       有符号放不下，报溢出
+//   int 上限 + 1       有符号按补码回绕，得到 int 最小值
 //   uint 上限 + 1      无符号回绕，不报错
 //   1 << -1            移位量为负，报错
 //   1 << 32            移位量达到 int 的位宽，报错

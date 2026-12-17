@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2989,6 +2990,21 @@ void dynEnsure(DynObject* d, int64_t need) {
     d->capacity = cap;
 }
 
+// 整数标签的载荷已经是位型，直接取，不经 double。
+// 有符号与无符号都按二进制补码解释，和装箱时写入的 64 位载荷一致。
+bool integerPayload(const runtime::value::Value& v, int64_t& bits) {
+    using K = runtime::value::Kind;
+    switch (v.kind()) {
+        case K::Bool: case K::Char: case K::Wchar:
+        case K::I8: case K::U8: case K::I16: case K::U16:
+        case K::I32: case K::U32: case K::I64: case K::U64:
+            bits = static_cast<int64_t>(v.payload);
+            return true;
+        default:
+            return false;
+    }
+}
+
 double varAsNumber(const runtime::value::Value& v, bool& ok) {
     ok = true;
     using K = runtime::value::Kind;
@@ -3115,37 +3131,208 @@ void* cm_dyn_values(void* obj) {
 
 void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint64_t rpay,
                   int32_t op, const CmSrcLoc* loc) {
-    onSystem([&] {
-        if (!out) return;
-        runtime::value::Value L{ltag, lpay}, R{rtag, rpay};
-        bool lok = false, rok = false;
-        double ld = varAsNumber(L, lok), rd = varAsNumber(R, rok);
-        if (!lok || !rok) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
-        auto boxBool = [&](bool v) {
-            *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), v ? 1ull : 0ull};
+    // 不切系统栈：这里只有标签判断、数值运算和字符串比较，没有分配、锁或 stdio。
+    // 类型错误仍由 cm_panic 自己切到系统栈再报告。
+    if (!out) return;
+    runtime::value::Value L{ltag, lpay}, R{rtag, rpay};
+    if (op >= 10 && op <= 15) {
+        using K = runtime::value::Kind;
+        const K lk = L.kind();
+        const K rk = R.kind();
+        const bool equality = op == 14 || op == 15;
+        auto storeBool = [&](bool bit) {
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), bit ? 1ull : 0ull};
         };
-        auto boxI64 = [&](int64_t v) {
-            *out = CmVar{static_cast<uint64_t>(CM_VAR_I64), static_cast<uint64_t>(v)};
+        auto stringView = [](const runtime::value::Value& v, const uint8_t*& data, int64_t& length,
+                             uint8_t buf[14]) {
+            using Rep = runtime::value::Representation;
+            if (v.representation() == Rep::ShortString) {
+                length = static_cast<int64_t>(v.copyShortString(buf));
+                data = length > 0 ? buf : nullptr;
+                return true;
+            }
+            if (v.hasReference()) {
+                auto* text = static_cast<const CmStr*>(v.reference());
+                if (!text || text->length <= 0) {
+                    data = nullptr;
+                    length = 0;
+                    return true;
+                }
+                data = text->data;
+                length = text->length;
+                return true;
+            }
+            data = nullptr;
+            length = 0;
+            return false;
         };
-        auto boxF64 = [&](double v) {
-            uint64_t bits;
-            std::memcpy(&bits, &v, sizeof(bits));
-            *out = CmVar{static_cast<uint64_t>(CM_VAR_F64), bits};
-        };
-        const bool useFloat = L.kind() == runtime::value::Kind::F32 ||
-                              L.kind() == runtime::value::Kind::F64 ||
-                              R.kind() == runtime::value::Kind::F32 ||
-                              R.kind() == runtime::value::Kind::F64;
-        switch (op) {
-            case 10: boxBool(ld < rd); return;
-            case 11: boxBool(ld <= rd); return;
-            case 12: boxBool(ld > rd); return;
-            case 13: boxBool(ld >= rd); return;
-            case 14: boxBool(ld == rd); return;
-            case 15: boxBool(ld != rd); return;
-            default: break;
+        if (lk == K::String && rk == K::String) {
+            uint8_t lb[14], rb[14];
+            const uint8_t *ld = nullptr, *rd = nullptr;
+            int64_t ln = 0, rn = 0;
+            if (!stringView(L, ld, ln, lb) || !stringView(R, rd, rn, rb)) {
+                cm_panic(CM_ERR_VAR_TYPE, loc);
+                return;
+            }
+            const int cmp = cm_str_cmp(ld, ln, rd, rn);
+            bool bit = false;
+            switch (op) {
+                case 10: bit = cmp < 0; break;
+                case 11: bit = cmp <= 0; break;
+                case 12: bit = cmp > 0; break;
+                case 13: bit = cmp >= 0; break;
+                case 14: bit = cmp == 0; break;
+                default: bit = cmp != 0; break;
+            }
+            storeBool(bit);
+            return;
         }
-        if (useFloat) {
+        if (equality && lk == rk && (lk == K::Null || lk == K::Object || lk == K::Array)) {
+            const bool same = lk == K::Null || L.payload == R.payload;
+            storeBool(op == 14 ? same : !same);
+            return;
+        }
+        // null 字面量装进 var 后是 Null。空对象、空数组引用标签不同，但同样没有指向。
+        if (equality) {
+            auto nullRef = [](const runtime::value::Value& v, K k) {
+                return k == K::Null ||
+                       ((k == K::Object || k == K::Array) && v.payload == 0);
+            };
+            if (nullRef(L, lk) && nullRef(R, rk)) {
+                storeBool(op == 14);
+                return;
+            }
+        }
+        const auto kn = [](K k) {
+            const auto n = static_cast<uint8_t>(k);
+            return n >= static_cast<uint8_t>(K::Bool) && n <= static_cast<uint8_t>(K::F64);
+        };
+        if (!kn(lk) || !kn(rk)) {
+            // 种类对不上：相等比较为假，大小比较没有顺序。
+            if (equality) {
+                storeBool(op == 15);
+                return;
+            }
+            cm_panic(CM_ERR_VAR_TYPE, loc);
+            return;
+        }
+    }
+    // 原始宽度只用来读出数值。真正的运算类型在后面按 C 的整数提升再选。
+    struct VarInt {
+        int bits = 0;
+        bool uns = false;
+        uint8_t tag = 0;
+        bool ok = false;
+    };
+    auto asInt = [](runtime::value::Kind k) -> VarInt {
+        using K = runtime::value::Kind;
+        switch (k) {
+            case K::Bool: case K::Char: case K::I8: return {8, false, CM_VAR_I8, true};
+            case K::U8: return {8, true, CM_VAR_U8, true};
+            case K::I16: return {16, false, CM_VAR_I16, true};
+            case K::U16: return {16, true, CM_VAR_U16, true};
+            case K::I32: return {32, false, CM_VAR_I32, true};
+            case K::U32: return {32, true, CM_VAR_U32, true};
+            case K::I64: return {64, false, CM_VAR_I64, true};
+            case K::U64: return {64, true, CM_VAR_U64, true};
+            default: return {};
+        }
+    };
+    // bool、char、int8、uint8、int16、uint16 先提升成 int。int 及以上保持原类型。
+    auto promote = [](runtime::value::Kind k) -> VarInt {
+        using K = runtime::value::Kind;
+        switch (k) {
+            case K::Bool: case K::Char:
+            case K::I8: case K::U8: case K::I16: case K::U16:
+            case K::I32:
+                return {32, false, CM_VAR_I32, true};
+            case K::U32: return {32, true, CM_VAR_U32, true};
+            case K::I64: return {64, false, CM_VAR_I64, true};
+            case K::U64: return {64, true, CM_VAR_U64, true};
+            default: return {};
+        }
+    };
+    // 提升之后的通常算术转换。无符号等级不低于有符号时用无符号；
+    // int64 装得下全部 uint，所以 int64 配 uint 仍是 int64。
+    auto usual = [](VarInt a, VarInt b) -> VarInt {
+        if (a.bits == b.bits && a.uns == b.uns) return a;
+        if (a.uns == b.uns) return a.bits >= b.bits ? a : b;
+        const VarInt u = a.uns ? a : b;
+        const VarInt s = a.uns ? b : a;
+        if (u.bits >= s.bits) return u;
+        if (s.bits == 64 && u.bits <= 32) return s;
+        return {64, true, CM_VAR_U64, true};
+    };
+    const VarInt ls = asInt(L.kind());
+    const VarInt rs = asInt(R.kind());
+    const bool useFloat = L.kind() == runtime::value::Kind::F32 ||
+                          L.kind() == runtime::value::Kind::F64 ||
+                          R.kind() == runtime::value::Kind::F32 ||
+                          R.kind() == runtime::value::Kind::F64;
+    if (useFloat) {
+        if (!ls.ok && L.kind() != runtime::value::Kind::F32 && L.kind() != runtime::value::Kind::F64) {
+            cm_panic(CM_ERR_VAR_TYPE, loc);
+            return;
+        }
+        if (!rs.ok && R.kind() != runtime::value::Kind::F32 && R.kind() != runtime::value::Kind::F64) {
+            cm_panic(CM_ERR_VAR_TYPE, loc);
+            return;
+        }
+        const bool asDouble = L.kind() == runtime::value::Kind::F64 ||
+                              R.kind() == runtime::value::Kind::F64;
+        auto asFloat = [](const runtime::value::Value& v, const VarInt& spec, bool wide, bool& ok) -> double {
+            using K = runtime::value::Kind;
+            ok = true;
+            if (v.kind() == K::F64) {
+                double d;
+                std::memcpy(&d, &v.payload, sizeof(d));
+                return d;
+            }
+            if (v.kind() == K::F32) {
+                uint32_t bits = static_cast<uint32_t>(v.payload);
+                float f;
+                std::memcpy(&f, &bits, sizeof(f));
+                return wide ? static_cast<double>(f) : f;
+            }
+            if (!spec.ok) { ok = false; return 0; }
+            if (wide) {
+                return spec.uns ? static_cast<double>(v.payload)
+                                : static_cast<double>(static_cast<int64_t>(v.payload));
+            }
+            return spec.uns ? static_cast<float>(v.payload)
+                            : static_cast<float>(static_cast<int64_t>(v.payload));
+        };
+        bool lok = false, rok = false;
+        const double ld = asFloat(L, ls, true, lok);
+        const double rd = asFloat(R, rs, true, rok);
+        if (!lok || !rok) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
+        const float lf = static_cast<float>(asFloat(L, ls, false, lok));
+        const float rf = static_cast<float>(asFloat(R, rs, false, rok));
+        if (op >= 10 && op <= 15) {
+            bool bit = false;
+            if (asDouble) {
+                switch (op) {
+                    case 10: bit = ld < rd; break;
+                    case 11: bit = ld <= rd; break;
+                    case 12: bit = ld > rd; break;
+                    case 13: bit = ld >= rd; break;
+                    case 14: bit = ld == rd; break;
+                    default: bit = ld != rd; break;
+                }
+            } else {
+                switch (op) {
+                    case 10: bit = lf < rf; break;
+                    case 11: bit = lf <= rf; break;
+                    case 12: bit = lf > rf; break;
+                    case 13: bit = lf >= rf; break;
+                    case 14: bit = lf == rf; break;
+                    default: bit = lf != rf; break;
+                }
+            }
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), bit ? 1ull : 0ull};
+            return;
+        }
+        if (asDouble) {
             double r = 0;
             switch (op) {
                 case 0: r = ld + rd; break;
@@ -3154,30 +3341,164 @@ void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint6
                 case 3: r = rd == 0.0 ? 0.0 : ld / rd; break;
                 default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
             }
-            boxF64(r);
+            uint64_t bits = 0;
+            std::memcpy(&bits, &r, sizeof(bits));
+            *out = CmVar{static_cast<uint64_t>(CM_VAR_F64), bits};
             return;
         }
-        int64_t li = static_cast<int64_t>(ld), ri = static_cast<int64_t>(rd), r = 0;
+        float r = 0;
         switch (op) {
-            case 0: r = li + ri; break;
-            case 1: r = li - ri; break;
-            case 2: r = li * ri; break;
-            case 3: r = ri == 0 ? 0 : li / ri; break;
-            case 4: r = ri == 0 ? 0 : li % ri; break;
-            case 5: r = li & ri; break;
-            case 6: r = li | ri; break;
-            case 7: r = li ^ ri; break;
-            case 8: {
-                // 有符号左移在负数或溢出时是 C++ 未定义行为；按位宽回绕。
-                const unsigned sh = static_cast<unsigned>(ri) & 63u;
-                r = static_cast<int64_t>(static_cast<uint64_t>(li) << sh);
-                break;
-            }
-            case 9: r = li >> (static_cast<unsigned>(ri) & 63u); break;
+            case 0: r = lf + rf; break;
+            case 1: r = lf - rf; break;
+            case 2: r = lf * rf; break;
+            case 3: r = rf == 0.f ? 0.f : lf / rf; break;
             default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
         }
-        boxI64(r);
-    });
+        uint32_t bits = 0;
+        std::memcpy(&bits, &r, sizeof(bits));
+        *out = CmVar{static_cast<uint64_t>(CM_VAR_F32), bits};
+        return;
+    }
+    if (L.kind() == runtime::value::Kind::Wchar || R.kind() == runtime::value::Kind::Wchar) {
+        // wchar 不参与算术和移位。比较只接受 wchar 与 wchar、char。
+        if (op < 10 || op > 15) {
+            cm_panic(CM_ERR_VAR_TYPE, loc);
+            return;
+        }
+        const auto charish = [](runtime::value::Kind k) {
+            return k == runtime::value::Kind::Wchar || k == runtime::value::Kind::Char;
+        };
+        if (!charish(L.kind()) || !charish(R.kind())) {
+            cm_panic(CM_ERR_VAR_TYPE, loc);
+            return;
+        }
+        const auto low32 = [](const runtime::value::Value& v) -> uint32_t {
+            if (v.kind() == runtime::value::Kind::Char) {
+                return static_cast<uint32_t>(static_cast<int32_t>(
+                    static_cast<int8_t>(static_cast<uint8_t>(v.payload))));
+            }
+            return static_cast<uint32_t>(v.payload);
+        };
+        const uint32_t luw = low32(L);
+        const uint32_t ruw = low32(R);
+        const bool bothWchar = L.kind() == runtime::value::Kind::Wchar &&
+                               R.kind() == runtime::value::Kind::Wchar;
+        bool bit = false;
+        if (bothWchar) {
+            switch (op) {
+                case 10: bit = luw < ruw; break;
+                case 11: bit = luw <= ruw; break;
+                case 12: bit = luw > ruw; break;
+                case 13: bit = luw >= ruw; break;
+                case 14: bit = luw == ruw; break;
+                default: bit = luw != ruw; break;
+            }
+        } else {
+            const int32_t a = static_cast<int32_t>(luw);
+            const int32_t b = static_cast<int32_t>(ruw);
+            switch (op) {
+                case 10: bit = a < b; break;
+                case 11: bit = a <= b; break;
+                case 12: bit = a > b; break;
+                case 13: bit = a >= b; break;
+                case 14: bit = a == b; break;
+                default: bit = a != b; break;
+            }
+        }
+        *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), bit ? 1ull : 0ull};
+        return;
+    }
+    if (!ls.ok || !rs.ok) {
+        cm_panic(CM_ERR_VAR_TYPE, loc);
+        return;
+    }
+    const VarInt lp = promote(L.kind());
+    const VarInt rp = promote(R.kind());
+    if (!lp.ok || !rp.ok) {
+        cm_panic(CM_ERR_VAR_TYPE, loc);
+        return;
+    }
+    // 移位结果只看提升后的左边。其余运算做通常算术转换。
+    const VarInt spec = (op == 8 || op == 9) ? lp : usual(lp, rp);
+    const int64_t li = static_cast<int64_t>(L.payload);
+    const int64_t ri = static_cast<int64_t>(R.payload);
+    auto widthMask = [](int bits) -> uint64_t {
+        return bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+    };
+    auto signExtend = [&](uint64_t v, int bits) -> int64_t {
+        v &= widthMask(bits);
+        if (bits >= 64) return static_cast<int64_t>(v);
+        if (v & (uint64_t{1} << (bits - 1))) v |= ~widthMask(bits);
+        return static_cast<int64_t>(v);
+    };
+    auto valueBits = [&](int64_t payload, const VarInt& from) -> uint64_t {
+        if (from.uns) return static_cast<uint64_t>(payload) & widthMask(from.bits);
+        return static_cast<uint64_t>(signExtend(static_cast<uint64_t>(payload), from.bits));
+    };
+    const uint64_t mask = widthMask(spec.bits);
+    const uint64_t lu = valueBits(li, ls) & mask;
+    const uint64_t ru = valueBits(ri, rs) & mask;
+    auto storeInt = [&](uint64_t bits) {
+        bits &= mask;
+        if (!spec.uns) bits = static_cast<uint64_t>(signExtend(bits, spec.bits));
+        *out = CmVar{spec.tag, bits};
+    };
+    if (op >= 10 && op <= 15) {
+        bool bit = false;
+        if (spec.uns) {
+            switch (op) {
+                case 10: bit = lu < ru; break;
+                case 11: bit = lu <= ru; break;
+                case 12: bit = lu > ru; break;
+                case 13: bit = lu >= ru; break;
+                case 14: bit = lu == ru; break;
+                default: bit = lu != ru; break;
+            }
+        } else {
+            const int64_t a = signExtend(lu, spec.bits);
+            const int64_t b = signExtend(ru, spec.bits);
+            switch (op) {
+                case 10: bit = a < b; break;
+                case 11: bit = a <= b; break;
+                case 12: bit = a > b; break;
+                case 13: bit = a >= b; break;
+                case 14: bit = a == b; break;
+                default: bit = a != b; break;
+            }
+        }
+        *out = CmVar{static_cast<uint64_t>(CM_VAR_BOOL), bit ? 1ull : 0ull};
+        return;
+    }
+    const int64_t signedMin = spec.bits >= 64 ? INT64_MIN : -(int64_t{1} << (spec.bits - 1));
+    const int64_t a = signExtend(lu, spec.bits);
+    const int64_t b = signExtend(ru, spec.bits);
+    uint64_t r = 0;
+    switch (op) {
+        case 0: r = lu + ru; break;
+        case 1: r = lu - ru; break;
+        case 2: r = lu * ru; break;
+        case 3:
+            if (ru == 0) r = 0;
+            else if (!spec.uns && a == signedMin && b == -1) r = static_cast<uint64_t>(a);
+            else if (spec.uns) r = lu / ru;
+            else r = static_cast<uint64_t>(a / b);
+            break;
+        case 4:
+            if (ru == 0 || (!spec.uns && a == signedMin && b == -1)) r = 0;
+            else if (spec.uns) r = lu % ru;
+            else r = static_cast<uint64_t>(a % b);
+            break;
+        case 5: r = lu & ru; break;
+        case 6: r = lu | ru; break;
+        case 7: r = lu ^ ru; break;
+        case 8: r = lu << (ru & static_cast<uint64_t>(spec.bits - 1)); break;
+        case 9:
+            if (spec.uns) r = lu >> (ru & static_cast<uint64_t>(spec.bits - 1));
+            else r = static_cast<uint64_t>(a >> (ru & static_cast<uint64_t>(spec.bits - 1)));
+            break;
+        default: cm_panic(CM_ERR_VAR_TYPE, loc); return;
+    }
+    storeInt(r);
 }
 
 // ---------------------------------------------------------------------------
@@ -3235,6 +3556,55 @@ void makeText(CmStr* out, const char* text, size_t length) {
     out->data = buffer;
     out->length = static_cast<int64_t>(length);
 }
+
+size_t encodeWchar(uint32_t cp, char text[4]) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0;
+    if (cp < 0x80) { text[0] = static_cast<char>(cp); return 1; }
+    if (cp < 0x800) {
+        text[0] = static_cast<char>(0xC0 | (cp >> 6));
+        text[1] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        text[0] = static_cast<char>(0xE0 | (cp >> 12));
+        text[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        text[2] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    text[0] = static_cast<char>(0xF0 | (cp >> 18));
+    text[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    text[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    text[3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// 把标量格式化进 tmp。文本与 cm_str_from_* 一致。返回字节数，失败返回 -1。
+int formatScalar(int64_t kind, uint64_t bits, char* tmp, size_t cap) {
+    int n = 0;
+    switch (kind) {
+        case CM_STR_PIECE_I64:
+            n = std::snprintf(tmp, cap, "%" PRId64, static_cast<int64_t>(bits));
+            break;
+        case CM_STR_PIECE_U64:
+            n = std::snprintf(tmp, cap, "%" PRIu64, bits);
+            break;
+        case CM_STR_PIECE_F64: {
+            double value;
+            std::memcpy(&value, &bits, sizeof(value));
+            n = std::snprintf(tmp, cap, "%.17g", value);
+            break;
+        }
+        case CM_STR_PIECE_BOOL:
+            if (bits) { std::memcpy(tmp, "true", 4); return 4; }
+            std::memcpy(tmp, "false", 5); return 5;
+        case CM_STR_PIECE_WCHAR:
+            return static_cast<int>(encodeWchar(static_cast<uint32_t>(bits), tmp));
+        default:
+            return -1;
+    }
+    if (n < 0 || static_cast<size_t>(n) >= cap) return -1;
+    return n;
+}
 } // 结束匿名命名空间
 
 void cm_str_from_u64(CmStr* out, uint64_t value) {
@@ -3258,26 +3628,82 @@ void cm_str_from_bool(CmStr* out, int value) {
 
 void cm_str_from_wchar(CmStr* out, uint32_t cp) {
     char text[4];
-    size_t length = 0;
-    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0;
-    if (cp < 0x80) { text[0] = static_cast<char>(cp); length = 1; }
-    else if (cp < 0x800) {
-        text[0] = static_cast<char>(0xC0 | (cp >> 6));
-        text[1] = static_cast<char>(0x80 | (cp & 0x3F));
-        length = 2;
-    } else if (cp < 0x10000) {
-        text[0] = static_cast<char>(0xE0 | (cp >> 12));
-        text[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        text[2] = static_cast<char>(0x80 | (cp & 0x3F));
-        length = 3;
-    } else {
-        text[0] = static_cast<char>(0xF0 | (cp >> 18));
-        text[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        text[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        text[3] = static_cast<char>(0x80 | (cp & 0x3F));
-        length = 4;
+    makeText(out, text, encodeWchar(cp, text));
+}
+
+void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* loc) {
+    if (!out) return;
+    if (n <= 0 || !words) { out->data = nullptr; out->length = 0; return; }
+    int64_t total = 0;
+    int64_t contributors = 0;
+    int64_t only = -1;
+    bool badKind = false;
+    bool overflow = false;
+    onSystem([&] {
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t* w = words + i * 4;
+            const int64_t kind = static_cast<int64_t>(w[2]);
+            int64_t add = 0;
+            if (kind == CM_STR_PIECE_STR) {
+                const int64_t len = static_cast<int64_t>(w[1]);
+                if (len <= 0 || w[0] == 0) continue;
+                add = len;
+            } else {
+                char tmp[64];
+                const int got = formatScalar(kind, w[3], tmp, sizeof(tmp));
+                if (got < 0) { badKind = true; return; }
+                if (got == 0) continue;
+                add = got;
+            }
+            if (total > INT64_MAX - add) { overflow = true; return; }
+            total += add;
+            only = contributors == 0 ? i : -1;
+            ++contributors;
+        }
+    });
+    if (badKind) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
+    if (overflow || total > static_cast<int64_t>(UINT32_MAX)) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+        return;
     }
-    makeText(out, text, length);
+    if (contributors == 0) { out->data = nullptr; out->length = 0; return; }
+    if (contributors == 1 && only >= 0) {
+        const uint64_t* w = words + only * 4;
+        const int64_t kind = static_cast<int64_t>(w[2]);
+        if (kind == CM_STR_PIECE_STR) {
+            out->data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w[0]));
+            out->length = static_cast<int64_t>(w[1]);
+            return;
+        }
+        if (kind == CM_STR_PIECE_BOOL) {
+            cm_str_from_bool(out, w[3] ? 1 : 0);
+            return;
+        }
+    }
+    auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(total), nullptr));
+    onSystem([&] {
+        int64_t at = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t* w = words + i * 4;
+            const int64_t kind = static_cast<int64_t>(w[2]);
+            if (kind == CM_STR_PIECE_STR) {
+                const int64_t len = static_cast<int64_t>(w[1]);
+                if (len <= 0 || w[0] == 0) continue;
+                std::memcpy(buffer + at, reinterpret_cast<const void*>(static_cast<uintptr_t>(w[0])),
+                            static_cast<size_t>(len));
+                at += len;
+            } else {
+                char tmp[64];
+                const int got = formatScalar(kind, w[3], tmp, sizeof(tmp));
+                if (got > 0) {
+                    std::memcpy(buffer + at, tmp, static_cast<size_t>(got));
+                    at += got;
+                }
+            }
+        }
+    });
+    out->data = buffer;
+    out->length = total;
 }
 
 void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {

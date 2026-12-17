@@ -1214,6 +1214,7 @@ private:
     }
 
     lir::Value* truth(lir::Value* v, const Type& t) {
+        if (t.isVar()) return varTruth(v);
         if (t.isBool()) return v;
         if (t.isString()) {
             // 空字符串按设计是 {null, 0}；用长度判定最稳，
@@ -1294,6 +1295,10 @@ private:
     }
 
     static uint64_t varKindTag(const Type& t) {
+        // int[] 的 kind 仍是 int。先看维数，否则装箱标签会变成元素种类，载荷却是数组指针。
+        // 与 runtime::value::Kind 对齐：Object=15、Array=16；引用表示在 meta 高位置位。
+        if (t.isArray()) return 16 | (1ull << 8);
+        if (t.isClass()) return 15 | (1ull << 8);
         if (t.isNull()) return 0;
         if (t.isBool()) return 1;
         if (t.isChar()) return 2;
@@ -1309,10 +1314,128 @@ private:
         if (t.kind == TokEnum::type_float) return 12;
         if (t.kind == TokEnum::type_double) return 13;
         if (t.isString()) return 14;
-        // 与 runtime::value::Kind 对齐：Object=15、Array=16；引用表示在 meta 高位置位。
-        if (t.isClass()) return 15 | (1ull << 8);
-        if (t.isArray()) return 16 | (1ull << 8);
         return UINT64_MAX;
+    }
+
+    // 与上面的 Kind 编号对齐：I8..U64 是整数，F32..F64 是浮点。
+    static constexpr uint64_t kKindI8 = 4;
+    static constexpr uint64_t kKindU64 = 11;
+    static constexpr uint64_t kKindF32 = 12;
+    static constexpr uint64_t kKindF64 = 13;
+
+    // is integer / is floating / is numeric。0 表示按具体类型比较。
+    static int varCategoryName(Loc target) {
+        if (!target || target.tokenType() != TokEnum::IDENTIFIER) return 0;
+        if (target.spell() == "integer") return 1;
+        if (target.spell() == "floating") return 2;
+        if (target.spell() == "numeric") return 3;
+        return 0;
+    }
+
+    lir::Value* varKindBits(lir::Value* tag) {
+        return binOp(lir::Opcode::And, tag, ci(i64Ty(), 0xff));
+    }
+
+    // 没有装值，或装的是空对象 / 空数组引用。空数组引用仍然是数组，不能当条件。
+    lir::Value* varIsNull(lir::Value* v) {
+        lir::Value* tag = varTag(v);
+        lir::Value* kind = varKindBits(tag);
+        lir::Value* payload = varPayload(v);
+        lir::Value* bare = icmp(lir::IPred::EQ, tag, ci(i64Ty(), 0));
+        lir::Value* object = icmp(lir::IPred::EQ, kind, ci(i64Ty(), 15));
+        lir::Value* array = icmp(lir::IPred::EQ, kind, ci(i64Ty(), 16));
+        lir::Value* reference = binOp(lir::Opcode::Or, object, array);
+        lir::Value* empty = icmp(lir::IPred::EQ, payload, ci(i64Ty(), 0));
+        return binOp(lir::Opcode::Or, bare, binOp(lir::Opcode::And, reference, empty));
+    }
+
+    lir::Value* varKindBetween(lir::Value* kind, uint64_t lo, uint64_t hi) {
+        lir::Value* ge = icmp(lir::IPred::UGE, kind, ci(i64Ty(), lo));
+        lir::Value* le = icmp(lir::IPred::ULE, kind, ci(i64Ty(), hi));
+        return binOp(lir::Opcode::And, ge, le);
+    }
+
+    // var 当条件，和里面那个静态值的规则一样。
+    // 整数、bool、char、wchar：非零为真。浮点：±0 为假，NaN 为真。
+    // 字符串：空串为假。对象：非空为真。null 为假。数组在运行时报错。
+    lir::Value* varTruth(lir::Value* v) {
+        lir::Value* slot = entryAlloca(i1Ty());
+        lir::Value* tag = varTag(v);
+        lir::Value* kind = varKindBits(tag);
+        lir::Value* payload = varPayload(v);
+        lir::BasicBlock* join = addBlock("vtruth");
+        auto finish = [&](lir::Value* bit) {
+            storeValue(bit, slot);
+            jumpTo(join);
+        };
+        auto isKind = [&](uint64_t k) {
+            return icmp(lir::IPred::EQ, kind, ci(i64Ty(), k));
+        };
+
+        lir::BasicBlock* afterArr = addBlock("vtnarr");
+        condBrTo(isKind(16), panicBlock(CM_ERR_VAR_TYPE), afterArr);
+
+        start(afterArr);
+        lir::BasicBlock* afterNull = addBlock("vtnnull");
+        lir::BasicBlock* asNull = addBlock("vtnull");
+        condBrTo(isKind(0), asNull, afterNull);
+        start(asNull);
+        finish(ci(i1Ty(), 0));
+
+        start(afterNull);
+        lir::BasicBlock* asStr = addBlock("vtstr");
+        lir::BasicBlock* afterStr = addBlock("vtnstr");
+        condBrTo(isKind(14), asStr, afterStr);
+        start(asStr);
+        lir::Value* rep = binOp(lir::Opcode::And,
+                                binOp(lir::Opcode::LShr, tag, ci(i64Ty(), 8)),
+                                ci(i64Ty(), 0xf));
+        lir::BasicBlock* heap = addBlock("vtstrh");
+        lir::BasicBlock* inl = addBlock("vtstri");
+        condBrTo(icmp(lir::IPred::EQ, rep, ci(i64Ty(), 2)), heap, inl);
+        start(heap);
+        lir::Value* raw = emit(lir::Opcode::IntToPtr, ptr0(), {payload});
+        lir::Value* lenPtr = gep(raw, i8Ty(), {ci(i64Ty(), 8)});
+        lir::Value* heapLen = loadValue(i64Ty(), lenPtr);
+        finish(icmp(lir::IPred::NE, heapLen, ci(i64Ty(), 0)));
+        start(inl);
+        lir::Value* shortLen = binOp(lir::Opcode::And,
+                                     binOp(lir::Opcode::LShr, tag, ci(i64Ty(), 12)),
+                                     ci(i64Ty(), 0xf));
+        finish(icmp(lir::IPred::NE, shortLen, ci(i64Ty(), 0)));
+
+        start(afterStr);
+        lir::BasicBlock* asObj = addBlock("vtobj");
+        lir::BasicBlock* afterObj = addBlock("vtnobj");
+        condBrTo(isKind(15), asObj, afterObj);
+        start(asObj);
+        finish(icmp(lir::IPred::NE, payload, ci(i64Ty(), 0)));
+
+        start(afterObj);
+        lir::BasicBlock* asF32 = addBlock("vtf32");
+        lir::BasicBlock* afterF32 = addBlock("vtnf32");
+        condBrTo(isKind(12), asF32, afterF32);
+        start(asF32);
+        lir::Value* f32 = castTo(lir::Opcode::BitCast,
+                                 castTo(lir::Opcode::Trunc, payload, i32Ty()), f32Ty());
+        finish(fcmp(lir::FPred::UNE, f32, ctx_.getFpBits(f32Ty(), 0)));
+
+        start(afterF32);
+        lir::BasicBlock* asF64 = addBlock("vtf64");
+        lir::BasicBlock* afterF64 = addBlock("vtnf64");
+        condBrTo(isKind(13), asF64, afterF64);
+        start(asF64);
+        lir::Value* f64 = castTo(lir::Opcode::BitCast, payload, f64Ty());
+        finish(fcmp(lir::FPred::UNE, f64, cf64(0.0)));
+
+        start(afterF64);
+        lir::BasicBlock* asInt = addBlock("vtint");
+        condBrTo(varKindBetween(kind, 1, kKindU64), asInt, panicBlock(CM_ERR_VAR_TYPE));
+        start(asInt);
+        finish(icmp(lir::IPred::NE, payload, ci(i64Ty(), 0)));
+
+        start(join);
+        return loadValue(i1Ty(), slot);
     }
 
     lir::Function* varBoxStringFn() {
@@ -1415,15 +1538,37 @@ private:
         lir::Type* tt = lirType(to);
         // 整数目标：接受任意整数种类（含 var+var 产出的 i64），再截断/扩展到目标宽度。
         if (to.isInteger() || to.isWchar()) {
-            lir::Value* kind = binOp(lir::Opcode::And, tag, ci(i64Ty(), 0xff));
+            lir::Value* kind = varKindBits(tag);
             lir::Value* ok = binOp(
                 lir::Opcode::And,
                 icmp(lir::IPred::UGE, kind, ci(i64Ty(), 1)),  // Bool
-                icmp(lir::IPred::ULE, kind, ci(i64Ty(), 11))); // U64
+                icmp(lir::IPred::ULE, kind, ci(i64Ty(), kKindU64)));
             lir::BasicBlock* good = addBlock("vint");
             condBrTo(ok, good, panicBlock(CM_ERR_VAR_TYPE));
             start(good);
             return intCast(p, Type::integer64(), tt);
+        }
+        // 浮点目标：float 与 double 两种标签都可以，再扩展或截断到目标精度。
+        if (to.isFloat()) {
+            lir::Value* kind = varKindBits(tag);
+            lir::BasicBlock* good = addBlock("vflt");
+            condBrTo(varKindBetween(kind, kKindF32, kKindF64), good, panicBlock(CM_ERR_VAR_TYPE));
+            start(good);
+            lir::Value* slot = entryAlloca(tt);
+            lir::BasicBlock* as64 = addBlock("vf64");
+            lir::BasicBlock* as32 = addBlock("vf32");
+            lir::BasicBlock* join = addBlock("vfdone");
+            condBrTo(icmp(lir::IPred::EQ, kind, ci(i64Ty(), kKindF64)), as64, as32);
+            start(as64);
+            lir::Value* f64 = castTo(lir::Opcode::BitCast, p, f64Ty());
+            storeValue(tt == f64Ty() ? f64 : castTo(lir::Opcode::FPTrunc, f64, f32Ty()), slot);
+            jumpTo(join);
+            start(as32);
+            lir::Value* f32 = castTo(lir::Opcode::BitCast, castTo(lir::Opcode::Trunc, p, i32Ty()), f32Ty());
+            storeValue(tt == f32Ty() ? f32 : castTo(lir::Opcode::FPExt, f32, f64Ty()), slot);
+            jumpTo(join);
+            start(join);
+            return loadValue(tt, slot);
         }
         const uint64_t expect = varKindTag(to);
         lir::Value* ok = icmp(lir::IPred::EQ, tag, ci(i64Ty(), expect));
@@ -1434,13 +1579,6 @@ private:
             lir::Value* ptr = emit(lir::Opcode::IntToPtr, ptr0(), {p});
             return addSpaceCast(ptr, ptr1());
         }
-        if (to.isFloat()) {
-            if (tt == f32Ty()) {
-                lir::Value* bits = castTo(lir::Opcode::Trunc, p, i32Ty());
-                return castTo(lir::Opcode::BitCast, bits, f32Ty());
-            }
-            return castTo(lir::Opcode::BitCast, p, f64Ty());
-        }
         return intCast(p, to, tt);
     }
 
@@ -1448,6 +1586,8 @@ private:
         if (!v) return nullptr;
         if (from == to) return v;
         if (to.isVar()) return boxVar(v, from);
+        // (bool)var 与 if (var) 用同一套真假，不用低位截断。
+        if (to.isBool() && from.isVar()) return truth(v, from);
         if (from.isVar()) return unboxVar(v, to);
         lir::Type* irFrom = v->type();
         lir::Type* irTo = lirType(to);
@@ -1547,8 +1687,8 @@ private:
 
     lir::Function* printStrFn() { return rtDecl("cm_print_str", voidTy(), {ptr0(), i64Ty()}); }
     lir::Function* printNlFn() { return rtDecl("cm_print_nl", voidTy(), {}); }
-    lir::Function* strConcatFn() {
-        return rtDecl("cm_str_concat", voidTy(), {ptr0(), ptr0(), i64Ty(), ptr0(), i64Ty()});
+    lir::Function* strBuildFn() {
+        return rtDecl("cm_str_build", voidTy(), {ptr0(), ptr0(), i64Ty(), ptr0()});
     }
     lir::Function* strEqFn() {
         return rtDecl("cm_str_eq", i32Ty(), {ptr0(), i64Ty(), ptr0(), i64Ty()});
@@ -3822,12 +3962,17 @@ private:
         if (src.isVar()) {
             lir::Value* tag = varTag(v);
             if (x->target().tokenType() == TokEnum::NULL_VALUE)
-                return icmp(lir::IPred::EQ, tag, ci(i64Ty(), 0));
-            const uint64_t kind = varKindTag(target);
-            if (kind == UINT64_MAX) throw errorAt(x, "is 仅支持标量、string 或 null");
+                return varIsNull(v);
             // meta 低 8 位是 Kind；string 还会带 ShortString/Reference 等表示位，
             // 不能拿整段 meta 和裸 kind 比。
-            lir::Value* kindBits = binOp(lir::Opcode::And, tag, ci(i64Ty(), 0xff));
+            lir::Value* kindBits = varKindBits(tag);
+            if (int category = varCategoryName(x->target())) {
+                if (category == 1) return varKindBetween(kindBits, kKindI8, kKindU64);
+                if (category == 2) return varKindBetween(kindBits, kKindF32, kKindF64);
+                return varKindBetween(kindBits, kKindI8, kKindF64);
+            }
+            const uint64_t kind = varKindTag(target);
+            if (kind == UINT64_MAX) throw errorAt(x, "is 仅支持标量、string 或 null");
             return icmp(lir::IPred::EQ, kindBits, ci(i64Ty(), kind & 0xff));
         }
         if (x->target().tokenType() == TokEnum::NULL_VALUE) {
@@ -4145,12 +4290,15 @@ private:
                 one = ctx_.getFpBits(f32Ty(), bits);
             }
             updated = binOp(increment ? lir::Opcode::FAdd : lir::Opcode::FSub, old, one);
+        } else if (lv.type.isVar()) {
+            // 加上 int 1，结果按 C 的提升规则留下。int8 的 var 自增后变成 int。
+            lir::Value* one = boxVar(ci(i32Ty(), 1), Type::integer());
+            updated = emitVarBinop(old, one, increment ? 0 : 1);
         } else {
             Type pt = integerPromote(lv.type);
             lir::Value* wide = convert(old, lv.type, pt);
-            bool nsw = !(pt.isUnsigned() || pt.isWchar());
             lir::Value* raw = binOp(increment ? lir::Opcode::Add : lir::Opcode::Sub, wide,
-                                    ci(lirType(pt), 1), nsw);
+                                    ci(lirType(pt), 1));
             updated = convert(raw, pt, lv.type);
         }
         writeLV(lv, updated);
@@ -4178,6 +4326,16 @@ private:
         }
         lir::Value* v = lowerExpr(x->operand);
         const Type& ot = x->operand->semType();
+        if (ot.isVar() && (op == TokEnum::ADD || op == TokEnum::MIN || op == TokEnum::TILDE)) {
+            // +v 是 v + 0，-v 是 0 - v，~v 是 v ^ -1。0 和 -1 都是 int，提升规则与 C 相同。
+            if (op == TokEnum::ADD) {
+                return emitVarBinop(v, boxVar(ci(i32Ty(), 0), Type::integer()), 0);
+            }
+            if (op == TokEnum::MIN) {
+                return emitVarBinop(boxVar(ci(i32Ty(), 0), Type::integer()), v, 1);
+            }
+            return emitVarBinop(v, boxVar(ci(i32Ty(), static_cast<uint64_t>(int32_t{-1})), Type::integer()), 7);
+        }
         switch (op) {
             case TokEnum::NOT: {
                 lir::Value* tr = truth(v, ot);
@@ -4195,8 +4353,7 @@ private:
                 if (t.isFloat()) {
                     return emit(lir::Opcode::FNeg, lirType(t), {a});
                 }
-                bool nsw = !(t.isUnsigned() || t.isWchar());
-                return binOp(lir::Opcode::Sub, ci(lirType(t), 0), a, nsw);
+                return binOp(lir::Opcode::Sub, ci(lirType(t), 0), a);
             }
             default:
                 throw errorAt(x, "暂不支持的一元运算");
@@ -4258,7 +4415,7 @@ private:
             lir::Value* p;
             if (isStr(objT)) p = strData(obj);
             else if (objT.isVar()) {
-                lir::Value* isNull = icmp(lir::IPred::EQ, varTag(obj), ci(i64Ty(), 0));
+                lir::Value* isNull = varIsNull(obj);
                 return op == TokEnum::EQ ? isNull
                                          : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
             }
@@ -4267,21 +4424,7 @@ private:
             lir::Value* isNull = icmp(lir::IPred::EQ, p, nullPtr(p->type()));
             return op == TokEnum::EQ ? isNull : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
         }
-        if (isArr(lt) || isArr(rt)) {
-            if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
-                throw errorAt(x, "数组只能比较相等性");
-            lir::Value* l = lowerExpr(x->left);
-            lir::Value* r = lowerExpr(x->right);
-            return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
-        }
-        // 类实例按引用身份比较，等价于指针相等。
-        if (lt.isClass() || rt.isClass() || lt.isCptr() || rt.isCptr()) {
-            if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
-                throw errorAt(x, "类实例只能比较相等性");
-            lir::Value* l = lowerExpr(x->left);
-            lir::Value* r = lowerExpr(x->right);
-            return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
-        }
+        // var 与对象、数组混比时要先装箱再按标签比较，不能把 var 当指针。
         if (lt.isVar() || rt.isVar()) {
             // var == 静态 / 关系比较：装箱后走 cm_var_binop，结果 bool。
             auto code = [&]() -> int32_t {
@@ -4300,18 +4443,26 @@ private:
             lir::Value* rv = lowerExpr(x->right);
             if (!lt.isVar()) lv = boxVar(lv, lt);
             if (!rt.isVar()) rv = boxVar(rv, rt);
-            lir::Value* buf = entryAlloca(ctx_.varTy());
-            callRuntime(varBinopFn(),
-                        {addSpaceCast(buf, ptr0()), varTag(lv), varPayload(lv),
-                         varTag(rv), varPayload(rv), ci(i32Ty(), static_cast<uint64_t>(code)),
-                         srcLocFor(curLoc_)});
-            noteStackRootWrite(buf);
-            lir::Value* boxed = loadValue(ctx_.varTy(), buf);
+            lir::Value* boxed = emitVarBinop(lv, rv, code);
             lir::Value* bit = icmp(lir::IPred::NE, varPayload(boxed), ci(i64Ty(), 0));
-            // 两侧都是 var 时语义类型是 var（里面装着 bool）。直接交回 i1
-            // 会让 (bool)(a < b) 按 var 去拆一个布尔值，IR 对不上。
+            // 比较的语义类型是 bool，直接交回 i1。若语义层仍标成 var，再装箱。
             if (x->semType().isVar()) return boxVar(bit, Type::boolean());
             return bit;
+        }
+        if (isArr(lt) || isArr(rt)) {
+            if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
+                throw errorAt(x, "数组只能比较相等性");
+            lir::Value* l = lowerExpr(x->left);
+            lir::Value* r = lowerExpr(x->right);
+            return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
+        }
+        // 类实例按引用身份比较，等价于指针相等。
+        if (lt.isClass() || rt.isClass() || lt.isCptr() || rt.isCptr()) {
+            if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
+                throw errorAt(x, "类实例只能比较相等性");
+            lir::Value* l = lowerExpr(x->left);
+            lir::Value* r = lowerExpr(x->right);
+            return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
         }
         if (lt.isFloat() || rt.isFloat()) {
             Type ct = usualArithmetic(lt, rt);
@@ -4397,9 +4548,8 @@ private:
                 safe = selectValue(minusOne, binOp(lir::Opcode::Sub, zero, a), safe);
             return selectValue(divisorZero, zero, safe);
         }
-        bool nsw = !ct.isFloat() && !(ct.isUnsigned() || ct.isWchar()) &&
-                   (o == lir::Opcode::Add || o == lir::Opcode::Sub || o == lir::Opcode::Mul);
-        return binOp(o, a, b, nsw);
+        // 有符号溢出按补码回绕，不标 nsw。
+        return binOp(o, a, b);
     }
 
     lir::Value* shiftAmount(lir::Value* amt, const Type& ct) {
@@ -4410,6 +4560,16 @@ private:
         // 旧后端在 64 位槽里移位、硬件按 63 掩码。这里按目标位宽掩码，
         // 语义更明确，也避免 LLVM 对超宽位移产生 poison。
         return binOp(lir::Opcode::And, a, ci(opTy, opTy->bits() - 1));
+    }
+
+    lir::Value* emitVarBinop(lir::Value* lv, lir::Value* rv, int32_t code) {
+        lir::Value* buf = entryAlloca(ctx_.varTy());
+        callRuntime(varBinopFn(),
+                    {addSpaceCast(buf, ptr0()), varTag(lv), varPayload(lv),
+                     varTag(rv), varPayload(rv), ci(i32Ty(), static_cast<uint64_t>(code)),
+                     srcLocFor(curLoc_)});
+        noteStackRootWrite(buf);
+        return loadValue(ctx_.varTy(), buf);
     }
 
     lir::Value* lowerBinary(BinaryExpr* x) {
@@ -4465,13 +4625,7 @@ private:
                 lir::Value* rv = lowerExpr(x->right);
                 if (!lt.isVar()) lv = boxVar(lv, lt);
                 if (!rt.isVar()) rv = boxVar(rv, rt);
-                lir::Value* buf = entryAlloca(ctx_.varTy());
-                callRuntime(varBinopFn(),
-                            {addSpaceCast(buf, ptr0()), varTag(lv), varPayload(lv),
-                             varTag(rv), varPayload(rv), ci(i32Ty(), static_cast<uint64_t>(code)),
-                             srcLocFor(curLoc_)});
-                noteStackRootWrite(buf);
-                lir::Value* boxed = loadValue(ctx_.varTy(), buf);
+                lir::Value* boxed = emitVarBinop(lv, rv, code);
                 if (ct.isVar()) return boxed;
                 return unboxVar(boxed, ct);
             }
@@ -4532,6 +4686,93 @@ private:
         throw Error("", 0, 0, "不能拼接的类型: " + t.toString());
     }
 
+    // 一条 ~ 链的一个片段。kind 与运行时 CM_STR_PIECE_* 一致。
+    // 字符串片段的 Data* 留在根槽里，后面的分配才能保住它。
+    struct StrPiece {
+        int64_t kind = 0;
+        lir::Value* str = nullptr;
+        lir::Value* bits = nullptr;
+    };
+
+    StrPiece materializeConcatPiece(lir::Value* v, const Type& t) {
+        StrPiece piece;
+        piece.bits = ci(i64Ty(), 0);
+        if (isStr(t) || t.isVar()) {
+            if (t.isVar()) v = pieceToString(v, t);
+            lir::Value* slot = entryAlloca(stringTy());
+            storeValue(v, slot);
+            piece.kind = 0; // CM_STR_PIECE_STR
+            piece.str = loadString(slot);
+            return piece;
+        }
+        if (t.isBool()) {
+            piece.kind = 4;
+            piece.bits = castTo(lir::Opcode::ZExt, v, i64Ty());
+            return piece;
+        }
+        if (t.isWchar()) {
+            piece.kind = 5;
+            piece.bits = castTo(lir::Opcode::ZExt, v, i64Ty());
+            return piece;
+        }
+        if (t.isFloat()) {
+            lir::Value* d = t.kind == TokEnum::type_double
+                                ? v
+                                : castTo(lir::Opcode::FPExt, v, f64Ty());
+            piece.kind = 3;
+            piece.bits = castTo(lir::Opcode::BitCast, d, i64Ty());
+            return piece;
+        }
+        if (t.isUnsigned() && t.integerBits() == 64) {
+            piece.kind = 2;
+            piece.bits = v;
+            return piece;
+        }
+        if (t.isInteger() || t.isChar()) {
+            piece.kind = 1;
+            piece.bits = intCast(v, t, i64Ty());
+            return piece;
+        }
+        throw Error("", 0, 0, "不能拼接的类型: " + t.toString());
+    }
+
+    // 左结合的 a ~ b ~ c 收成一次分配。叶子从左到右求值，数字直接写入结果缓冲。
+    void gatherStringConcat(ExprNode* e, std::vector<ExprNode*>& out) {
+        if (auto* b = as<BinaryExpr>(e)) {
+            if (b->opKind() == TokEnum::TILDE &&
+                !isArr(b->left->semType()) && !isArr(b->right->semType())) {
+                gatherStringConcat(b->left, out);
+                gatherStringConcat(b->right, out);
+                return;
+            }
+        }
+        out.push_back(e);
+    }
+
+    lir::Value* emitStrBuild(const std::vector<StrPiece>& pieces) {
+        const int64_t n = static_cast<int64_t>(pieces.size());
+        lir::Value* words = entryAllocaN(i64Ty(), n * 4);
+        for (int64_t i = 0; i < n; ++i) {
+            const StrPiece& piece = pieces[static_cast<size_t>(i)];
+            auto storeAt = [&](int64_t slot, lir::Value* value) {
+                storeValue(value, gep(words, i64Ty(), {ci(i64Ty(), static_cast<uint64_t>(i * 4 + slot))}));
+            };
+            if (piece.kind == 0) {
+                lir::Value* data = emit(lir::Opcode::PtrToInt, i64Ty(), {strData0(piece.str)});
+                storeAt(0, data);
+                storeAt(1, strLen(piece.str));
+            } else {
+                storeAt(0, ci(i64Ty(), 0));
+                storeAt(1, ci(i64Ty(), 0));
+            }
+            storeAt(2, ci(i64Ty(), static_cast<uint64_t>(piece.kind)));
+            storeAt(3, piece.bits);
+        }
+        return callStrOut(strBuildFn(),
+                          {addSpaceCast(words, ptr0()), ci(i64Ty(), static_cast<uint64_t>(n)),
+                           srcLocFor(curLoc_)});
+    }
+
     lir::Value* lowerConcat(BinaryExpr* x) {
         const Type& lt = x->left->semType();
         const Type& rt = x->right->semType();
@@ -4545,9 +4786,13 @@ private:
                                {l, r, ci(i64Ty(), elementSize(lt.element())), elemDesc(lt.element()),
                                 arrayObjDesc()});
         }
-        lir::Value* l = pieceToString(lowerExpr(x->left), lt);
-        lir::Value* r = pieceToString(lowerExpr(x->right), rt);
-        return callStrOut(strConcatFn(), {strData0(l), strLen(l), strData0(r), strLen(r)});
+        std::vector<ExprNode*> leaves;
+        gatherStringConcat(x, leaves);
+        std::vector<StrPiece> pieces;
+        pieces.reserve(leaves.size());
+        for (ExprNode* leaf : leaves)
+            pieces.push_back(materializeConcatPiece(lowerExpr(leaf), leaf->semType()));
+        return emitStrBuild(pieces);
     }
 
     lir::Value* lowerConstWrite(ExprNode* target) {
@@ -4581,21 +4826,45 @@ private:
         lir::Value* cur = readLV(lv);
         const Type& lt = lv.type;
         const Type& rt = x->right->semType();
-        lir::Value* r = lowerExpr(x->right);
         lir::Value* result;
-        if (op == TokEnum::TILDE_ASS) {
-            if (isArr(lt)) {
-                lir::Value* rr = convert(r, rt, lt);
-                nullCheck(cur);
-                nullCheck(rr);
-                result = callRuntime(arrayConcatFn(),
-                                     {cur, rr, ci(i64Ty(), elementSize(lt.element())),
-                                      elemDesc(lt.element()), arrayObjDesc()});
-            } else {
-                lir::Value* l = pieceToString(cur, lt);
-                lir::Value* rr = pieceToString(r, rt);
-                result = callStrOut(strConcatFn(), {strData0(l), strLen(l), strData0(rr), strLen(rr)});
+        if (op == TokEnum::TILDE_ASS && !isArr(lt)) {
+            // 右侧链留到这里再求值，避免先被降成一段、再拼一次。
+            std::vector<StrPiece> pieces;
+            pieces.push_back(materializeConcatPiece(cur, lt));
+            std::vector<ExprNode*> leaves;
+            gatherStringConcat(x->right, leaves);
+            pieces.reserve(pieces.size() + leaves.size());
+            for (ExprNode* leaf : leaves)
+                pieces.push_back(materializeConcatPiece(lowerExpr(leaf), leaf->semType()));
+            result = emitStrBuild(pieces);
+        } else {
+        lir::Value* r = lowerExpr(x->right);
+        if (lt.isVar() || rt.isVar()) {
+            int32_t code = 0;
+            switch (op) {
+                case TokEnum::ADD_ASS: code = 0; break;
+                case TokEnum::MIN_ASS: code = 1; break;
+                case TokEnum::MUL_ASS: code = 2; break;
+                case TokEnum::DIV_ASS: code = 3; break;
+                case TokEnum::MOD_ASS: code = 4; break;
+                case TokEnum::AND_ASS: code = 5; break;
+                case TokEnum::OR_ASS: code = 6; break;
+                case TokEnum::XOR_ASS: code = 7; break;
+                case TokEnum::SHL_ASS: code = 8; break;
+                case TokEnum::SHR_ASS: code = 9; break;
+                default: throw errorAt(x, "var 不支持该复合赋值");
             }
+            lir::Value* a = lt.isVar() ? cur : boxVar(cur, lt);
+            lir::Value* b = rt.isVar() ? r : boxVar(r, rt);
+            lir::Value* boxed = emitVarBinop(a, b, code);
+            result = lt.isVar() ? boxed : unboxVar(boxed, lt);
+        } else if (op == TokEnum::TILDE_ASS) {
+            lir::Value* rr = convert(r, rt, lt);
+            nullCheck(cur);
+            nullCheck(rr);
+            result = callRuntime(arrayConcatFn(),
+                                 {cur, rr, ci(i64Ty(), elementSize(lt.element())),
+                                  elemDesc(lt.element()), arrayObjDesc()});
         } else if (op == TokEnum::SHL_ASS || op == TokEnum::SHR_ASS) {
             Type pt = integerPromote(lt);
             lir::Value* a = convert(cur, lt, pt);
@@ -4622,6 +4891,7 @@ private:
                 default: break;
             }
             result = convert(arith(base, a, b, ct), ct, lt);
+        }
         }
         writeLV(lv, result);
         return result;

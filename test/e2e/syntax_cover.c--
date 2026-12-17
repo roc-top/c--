@@ -132,7 +132,7 @@ int main() {
     var name = "ab";
     check(50, name ~ "c" == "abc" && "x" ~ name == "xab");
     a = a + one;
-    check(51, (int)a == 18 && a is int64);
+    check(51, (int)a == 18 && a is int);
 
     // ---- var 与静态整数混算（结果保持静态类型）----
     var m = 8;

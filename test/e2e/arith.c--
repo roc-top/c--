@@ -33,5 +33,15 @@ int main() {
     println("not " ~ (~a));
     bool t = a > b && b > 0 || false;
     println("bool " ~ t);
+    println("cadd " ~ (2147483647 + 1));
+    println("csub " ~ (-2147483647 - 2));
+    println("cmul " ~ (65536 * 65536));
+    println("cneg " ~ (-(-2147483647 - 1)));
+    println("c64 " ~ (9223372036854775807 + 1));
+    int8 x = 100;
+    int8 y = 100;
+    println("i8 " ~ (x + y));
+    int8 z = x + y;
+    println("i8z " ~ z);
     return 0;
 }

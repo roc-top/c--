@@ -1,0 +1,261 @@
+// 数组、对象装进 var 的边界：空引用、已分配空数组、实数组、条件与相等。
+// 失败抛 RuntimeError，消息里的编号对应该检查点。
+
+void check(int id, bool ok) {
+    if (!ok) {
+        throw new RuntimeError("var ref " ~ id);
+    }
+}
+
+int seen = 0;
+int mark() {
+    seen = seen + 1;
+    return 1;
+}
+
+class Box {
+    public int n = 1;
+    public int cells[];
+    public float samples[];
+}
+
+int globalCells[];
+float globalSamples[];
+int globalNull[] = null;
+
+int asCond(var v) {
+    try {
+        if (v) { return 1; }
+        return 0;
+    } catch (RuntimeError e) {
+        return 2;
+    }
+}
+
+int asBool(var v) {
+    try {
+        bool bit = (bool)v;
+        if (bit) { return 1; }
+        return 0;
+    } catch (RuntimeError e) {
+        return 2;
+    }
+}
+
+int asNot(var v) {
+    try {
+        if (!v) { return 0; }
+        return 1;
+    } catch (RuntimeError e) {
+        return 2;
+    }
+}
+
+int main() {
+    int8 n8[] = null;
+    uint8 nU8[] = null;
+    int16 n16[] = null;
+    uint16 nU16[] = null;
+    int n32[] = null;
+    uint nU32[] = null;
+    int64 n64[] = null;
+    uint64 nU64[] = null;
+    float nF[] = null;
+    double nD[] = null;
+    bool nB[] = null;
+    char nC[] = null;
+    wchar nW[] = null;
+    string nS[] = null;
+    Box nO[] = null;
+    int nGrid[][] = null;
+    var v8 = n8;
+    var vu8 = nU8;
+    var v16 = n16;
+    var vu16 = nU16;
+    var v32 = n32;
+    var vu32 = nU32;
+    var v64 = n64;
+    var vu64 = nU64;
+    var vf = nF;
+    var vd = nD;
+    var vb = nB;
+    var vc = nC;
+    var vw = nW;
+    var vs = nS;
+    var voa = nO;
+    var vgrid = nGrid;
+    check(1, v8 is null && v8 == null && asCond(v8) == 2 && asBool(v8) == 2 && asNot(v8) == 2 && !(v8 is int8) && !(v8 is integer));
+    check(2, vu8 is null && asCond(vu8) == 2 && !(vu8 is uint8) && !(vu8 is numeric));
+    check(3, v16 is null && asCond(v16) == 2 && !(v16 is int16));
+    check(4, vu16 is null && asCond(vu16) == 2 && !(vu16 is uint16));
+    check(5, v32 is null && asCond(v32) == 2 && asBool(v32) == 2 && !(v32 is int) && !(v32 is integer));
+    check(6, vu32 is null && asCond(vu32) == 2 && !(vu32 is uint));
+    check(7, v64 is null && asCond(v64) == 2 && !(v64 is int64));
+    check(8, vu64 is null && asCond(vu64) == 2 && !(vu64 is uint64));
+    check(9, vf is null && asCond(vf) == 2 && !(vf is float) && !(vf is floating) && !(vf is numeric));
+    check(10, vd is null && asCond(vd) == 2 && !(vd is double));
+    check(11, vb is null && asCond(vb) == 2 && !(vb is bool));
+    check(12, vc is null && asCond(vc) == 2 && !(vc is char));
+    check(13, vw is null && asCond(vw) == 2 && !(vw is wchar));
+    check(14, vs is null && asCond(vs) == 2 && !(vs is string));
+    check(15, voa is null && asCond(voa) == 2 && !(voa is integer));
+    check(16, vgrid is null && asCond(vgrid) == 2 && vgrid == v32);
+
+    int8 live8[] = [(int8)3];
+    uint8 liveU8[] = [9];
+    int16 live16[] = [300];
+    uint16 liveU16[] = [400];
+    int live32[] = [5, 6];
+    uint liveU32[] = [7];
+    int64 live64[] = [8];
+    uint64 liveU64[] = [9];
+    float liveF[] = [1.5];
+    double liveD[] = [2.5];
+    bool liveB[] = [true];
+    char liveC[] = ['a'];
+    wchar liveW[] = ['中'];
+    string liveS[] = ["ok"];
+    Box one = new Box();
+    Box liveO[] = [one];
+    int row[] = [4];
+    int liveGrid[][] = [row];
+    var b8 = live8;
+    var bu8 = liveU8;
+    var b16 = live16;
+    var bu16 = liveU16;
+    var b32 = live32;
+    var bu32 = liveU32;
+    var b64 = live64;
+    var bu64 = liveU64;
+    var bf = liveF;
+    var bd = liveD;
+    var bb = liveB;
+    var bc = liveC;
+    var bw = liveW;
+    var bs = liveS;
+    var bo = liveO;
+    var bgrid = liveGrid;
+    check(17, !(b8 is null) && asCond(b8) == 2 && !(b8 is int8) && !(b8 is integer));
+    check(18, !(bu8 is null) && asCond(bu8) == 2 && !(bu8 is uint8));
+    check(19, !(b16 is null) && asCond(b16) == 2 && !(b16 is int16));
+    check(20, !(bu16 is null) && asCond(bu16) == 2 && !(bu16 is uint16));
+    check(21, !(b32 is null) && asCond(b32) == 2 && asBool(b32) == 2 && asNot(b32) == 2 && !(b32 is int));
+    check(22, !(bu32 is null) && asCond(bu32) == 2 && !(bu32 is uint));
+    check(23, !(b64 is null) && asCond(b64) == 2 && !(b64 is int64));
+    check(24, !(bu64 is null) && asCond(bu64) == 2 && !(bu64 is uint64));
+    check(25, !(bf is null) && asCond(bf) == 2 && !(bf is float) && !(bf is floating));
+    check(26, !(bd is null) && asCond(bd) == 2 && !(bd is double));
+    check(27, !(bb is null) && asCond(bb) == 2 && !(bb is bool));
+    check(28, !(bc is null) && asCond(bc) == 2 && !(bc is char));
+    check(29, !(bw is null) && asCond(bw) == 2 && !(bw is wchar));
+    check(30, !(bs is null) && asCond(bs) == 2 && !(bs is string));
+    check(31, !(bo is null) && asCond(bo) == 2);
+    check(32, !(bgrid is null) && asCond(bgrid) == 2 && bgrid != vgrid);
+
+    int empty32[] = [];
+    float emptyF[] = [];
+    var e32 = empty32;
+    var eF = emptyF;
+    int emptyOther[] = [];
+    var eOther = emptyOther;
+    check(33, !(e32 is null) && asCond(e32) == 2 && e32 != v32 && e32 != eOther);
+    check(34, !(eF is null) && asCond(eF) == 2 && eF != vf);
+
+    var sameA = live32;
+    var sameB = live32;
+    int other32[] = [5, 6];
+    var other = other32;
+    check(35, sameA == sameB && sameA != other && sameA != v32);
+
+    int src[] = null;
+    var snap = src;
+    src = [1];
+    var after = src;
+    check(36, snap is null && asCond(snap) == 2 && !(after is null) && asCond(after) == 2 && snap != after);
+
+    Box gone = null;
+    var missing = gone;
+    var bare = null;
+    check(37, missing is null && missing == null && missing == v32 && missing == bare && asCond(missing) == 0 && asBool(missing) == 0 && asNot(missing) == 0);
+    Box live = new Box();
+    var held = live;
+    check(38, !(held is null) && held != missing && asCond(held) == 1 && asBool(held) == 1);
+
+    held = null;
+    check(39, held is null && held == bare && asCond(held) == 0);
+    held = live;
+    check(40, !(held is null) && asCond(held) == 2 ? false : asCond(held) == 1);
+
+    // 类字段和全局数组未写初值时会分配成长度 0 的数组，不是 null。
+    Box bag = new Box();
+    var fieldCells = bag.cells;
+    var fieldSamples = bag.samples;
+    check(41, !(fieldCells is null) && asCond(fieldCells) == 2 && !(fieldSamples is null) && asCond(fieldSamples) == 2 && fieldCells != fieldSamples);
+    bag.cells = [3];
+    var fieldLive = bag.cells;
+    check(42, !(fieldCells is null) && !(fieldLive is null) && asCond(fieldLive) == 2 && fieldCells != fieldLive);
+
+    var gCells = globalCells;
+    var gSamples = globalSamples;
+    check(43, !(gCells is null) && asCond(gCells) == 2 && !(gSamples is null) && asCond(gSamples) == 2 && gCells != gSamples);
+
+    var no = false;
+    var yes = true;
+    int side = 0;
+    if (no && v32 && mark()) { side = 1; }
+    if (yes || v32 || mark()) { side = side + 2; }
+    check(44, side == 2 && seen == 0);
+    int andAt = 0;
+    try {
+        if (yes && v32 && mark()) { andAt = 1; }
+    } catch (RuntimeError e) {
+        andAt = 2;
+    }
+    int orAt = 0;
+    try {
+        if (no || v32 || mark()) { orAt = 1; }
+    } catch (RuntimeError e) {
+        orAt = orAt + 4;
+    }
+    check(45, andAt == 2 && orAt == 4 && seen == 0);
+
+    int spins = 0;
+    try {
+        while (v32) {
+            spins = 1;
+        }
+    } catch (RuntimeError e) {
+        spins = spins + 2;
+    }
+    check(46, spins == 2);
+    int once = 0;
+    try {
+        do {
+            once = 1;
+        } while (v32);
+    } catch (RuntimeError e) {
+        once = once + 2;
+    }
+    check(47, once == 3);
+    int picked = 0;
+    try {
+        picked = v32 ? 1 : 0;
+    } catch (RuntimeError e) {
+        picked = 2;
+    }
+    check(48, picked == 2);
+    int pickedObj = missing ? 1 : 0;
+    check(49, pickedObj == 0);
+
+    // 没写初值的数组会分配成长度 0；只有显式 = null 才是空引用。
+    int localBare[];
+    var localVar = localBare;
+    var clearedGlobal = globalNull;
+    bag.cells = null;
+    var clearedField = bag.cells;
+    check(50, !(localVar is null) && asCond(localVar) == 2 && clearedGlobal is null && asCond(clearedGlobal) == 2);
+    check(51, clearedField is null && asCond(clearedField) == 2 && clearedField != fieldLive);
+
+    println("var ref ok");
+    return 0;
+}

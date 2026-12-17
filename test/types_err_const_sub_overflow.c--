@@ -1,4 +1,0 @@
-int main() {
-    int a = -2147483647 - 2;
-    return 0;
-}

@@ -107,6 +107,27 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
             }
             return leftType;
         }
+        // 有 var 时，运算在运行时按 C 的提升规则做，再按左边的静态类型写回。
+        // var 写回后留下提升结果；int8 写回时再截断成 int8。
+        if (leftType.isVar() || rightType.isVar()) {
+            const bool shift = op == TokEnum::SHL_ASS || op == TokEnum::SHR_ASS;
+            const bool bitwise = shift || op == TokEnum::AND_ASS || op == TokEnum::OR_ASS ||
+                                 op == TokEnum::XOR_ASS || op == TokEnum::MOD_ASS;
+            auto sideOk = [&](const Type& side, bool integerOnly) {
+                if (side.isVar()) return;
+                if (integerOnly) {
+                    require(p, opLoc(), side.isInteger() && !side.isWchar(),
+                            "位运算复合赋值需要整数类型");
+                } else {
+                    require(p, opLoc(), side.isNumeric() && !side.isArray() && !side.isWchar(),
+                            "算术复合赋值需要数值类型");
+                }
+            };
+            sideOk(leftType, bitwise);
+            sideOk(rightType, bitwise);
+            if (shift && !leftType.isVar()) checkShiftAmount(p, leftType, right);
+            return leftType;
+        }
         Type computed;
         if (op == TokEnum::ADD_ASS || op == TokEnum::MIN_ASS || op == TokEnum::MUL_ASS || op == TokEnum::DIV_ASS) {
             require(p, opLoc(), leftType.isNumeric() && rightType.isNumeric() && !leftType.isArray(),
@@ -133,21 +154,22 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
                 "null 只能与 var 或引用类型进行相等比较");
         return Type::boolean();
     }
-    // var 参与运算：不必先写 (T)v。两侧都是 var 时，==/!= 仍禁止（见 null.md）；
-    // 算术/比较/拼接的结果类型为 var，运行时按载荷种类取值。
+    // var 参与运算：不必先写 (T)v。
+    // 比较结果是 bool。算术、按位、一元运算的静态类型仍是 var，
+    // 具体标签在运行时按 C 的整数提升决定。移位结果只看左边：
+    // 左边是静态类型时，结果就是它提升后的类型。
     const bool leftVar = leftType.isVar();
     const bool rightVar = rightType.isVar();
     if (leftVar || rightVar) {
         if (op == TokEnum::EQ || op == TokEnum::NOT_EQ) {
-            require(p, opLoc(), !(leftVar && rightVar),
-                    "两个 var 不能直接做相等比较，请先断言为静态类型或与 null 比较");
-            // var == 静态值：允许，结果 bool（运行时先按右侧类型取出）。
-            require(p, opLoc(),
-                    (leftVar && (rightType.isNumeric() || rightType.isWchar() || rightType.isString() ||
-                                 rightType.isBool() || rightType.isClass() || rightType.isArray())) ||
-                    (rightVar && (leftType.isNumeric() || leftType.isWchar() || leftType.isString() ||
-                                  leftType.isBool() || leftType.isClass() || leftType.isArray())),
-                    "var 只能与标量、string、类或数组做相等比较");
+            if (!(leftVar && rightVar)) {
+                require(p, opLoc(),
+                        (leftVar && (rightType.isNumeric() || rightType.isWchar() || rightType.isString() ||
+                                     rightType.isBool() || rightType.isClass() || rightType.isArray())) ||
+                        (rightVar && (leftType.isNumeric() || leftType.isWchar() || leftType.isString() ||
+                                      leftType.isBool() || leftType.isClass() || leftType.isArray())),
+                        "var 只能与标量、string、类或数组做相等比较");
+            }
             return Type::boolean();
         }
         if (op == TokEnum::TILDE) {
@@ -157,18 +179,47 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
             return Type::str();
         }
         if (op == TokEnum::AND_AND || op == TokEnum::OR_OR) {
-            throw ParseException(p->lexer, opLoc(), "var 不能直接用作逻辑运算条件，请先断言");
-        }
-        // 算术与关系：至少一侧给出具体数值类型，或两侧皆 var（结果仍为 var）。
-        if (leftVar && rightVar) return Type::primitive(TokEnum::type_var);
-        Type concrete = leftVar ? rightType : leftType;
-        require(p, opLoc(), concrete.isNumeric() || concrete.isWchar(),
-                "var 与非数值类型的运算需要先断言");
-        if (op == TokEnum::SH_L || op == TokEnum::SH_R) return integerPromote(concrete);
-        if (op == TokEnum::LT || op == TokEnum::LE || op == TokEnum::GT || op == TokEnum::GE ||
-            op == TokEnum::EQ || op == TokEnum::NOT_EQ)
+            require(p, opLoc(), isConditionType(leftType) && isConditionType(rightType),
+                    "逻辑运算需要可判断真假的操作数");
             return Type::boolean();
-        return usualArithmetic(concrete, concrete);
+        }
+        if (op == TokEnum::LT || op == TokEnum::LE || op == TokEnum::GT || op == TokEnum::GE) {
+            if (!(leftVar && rightVar)) {
+                Type concrete = leftVar ? rightType : leftType;
+                require(p, opLoc(), concrete.isNumeric() || concrete.isWchar(),
+                        "var 与非数值类型的运算需要先断言");
+            }
+            return Type::boolean();
+        }
+        if (op == TokEnum::SH_L || op == TokEnum::SH_R) {
+            if (!leftType.isVar()) {
+                require(p, opLoc(), leftType.isInteger() && !leftType.isWchar(), "移位需要整数操作数");
+                if (!rightType.isVar()) {
+                    require(p, opLoc(), rightType.isInteger() && !rightType.isWchar(),
+                            "移位需要整数操作数");
+                }
+                checkShiftAmount(p, leftType, right);
+                return integerPromote(leftType);
+            }
+            if (!rightType.isVar()) {
+                require(p, opLoc(), rightType.isInteger() && !rightType.isWchar(),
+                        "移位需要整数操作数");
+            }
+            return Type::primitive(TokEnum::type_var);
+        }
+        if (!(leftVar && rightVar)) {
+            Type concrete = leftVar ? rightType : leftType;
+            const bool bitwise = op == TokEnum::AND || op == TokEnum::OR || op == TokEnum::XOR ||
+                                 op == TokEnum::MOD;
+            if (bitwise) {
+                require(p, opLoc(), concrete.isInteger() && !concrete.isWchar(),
+                        opSpell() + " 需要整数操作数");
+            } else {
+                require(p, opLoc(), concrete.isNumeric() && !concrete.isWchar() && !concrete.isArray(),
+                        "var 与非数值类型的运算需要先断言");
+            }
+        }
+        return Type::primitive(TokEnum::type_var);
     }
 
     if (op == TokEnum::TILDE) {
@@ -373,6 +424,9 @@ Type UnaryExpr::inferType(Parser* p, BlockExprNode* b) const {
         return t;
     }
     Type t = operand->keepType(p, b);
+    if (t.isVar() && (op == TokEnum::TILDE || op == TokEnum::ADD || op == TokEnum::MIN)) {
+        return Type::primitive(TokEnum::type_var);
+    }
     if (op == TokEnum::NOT) {
         require(p, opLoc(), isConditionType(t), "逻辑非需要可判断真假的操作数");
         return Type::boolean();
@@ -392,7 +446,7 @@ Type UnaryExpr::inferType(Parser* p, BlockExprNode* b) const {
     }
     if (op == TokEnum::ADD_ADD || op == TokEnum::MIN_MIN) {
         require(p, opLoc(), writableLocation(operand), "自增或自减需要可写变量");
-        require(p, opLoc(), t.isNumeric() && !t.isWchar(), "wchar 不支持自增减");
+        require(p, opLoc(), t.isVar() || (t.isNumeric() && !t.isWchar()), "wchar 不支持自增减");
         return t;
     }
     throw ParseException(p->lexer, opLoc(), "无法识别的一元运算");
@@ -661,7 +715,7 @@ bool MemberAccessExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     return true;
 }
 
-// a++ 和 a--。类型和 a 相同。要求和前缀自增一样：可写的数值，不包括 wchar。
+// a++ 和 a--。静态数值写回原类型。var 写回提升后的结果，标签可以变。
 Type PostfixExpr::inferType(Parser* p, BlockExprNode* b) const {
     Type t = left->keepType(p, b);
     require(p, opLoc(), writableLocation(left), "自增或自减需要可写位置");
@@ -669,7 +723,7 @@ Type PostfixExpr::inferType(Parser* p, BlockExprNode* b) const {
         Type arr = access->array->keepType(p, b);
         require(p, opLoc(), !arr.isString(), "字符串不支持按下标修改");
     }
-    require(p, opLoc(), t.isNumeric() && !t.isWchar(), "wchar 不支持自增减");
+    require(p, opLoc(), t.isVar() || (t.isNumeric() && !t.isWchar()), "wchar 不支持自增减");
     return t;
 }
 bool PostfixExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
@@ -859,10 +913,25 @@ bool TypeCastExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     keepType(p, b);
     return true;
 }
-// x is T。左边是 var 时可以测标量、string 或 null。
-// 类和数组只允许 is null，不能写成 obj is SomeClass。
+// var 左侧的分类名。同名类仍留给对象引用，例如 class integer 之后写 obj is integer。
+static int varCategoryName(Loc target) {
+    if (!target || target.tokenType() != TokEnum::IDENTIFIER) return 0;
+    if (target.spell() == "integer") return 1;
+    if (target.spell() == "floating") return 2;
+    if (target.spell() == "numeric") return 3;
+    return 0;
+}
+
+// x is T。左边是 var 时可以测标量、string、null，以及 integer / floating / numeric。
+// 类和数组只允许 is null，或 is 有继承关系的类名。
 Type TypeTestExpr::inferType(Parser* p, BlockExprNode* b) const {
     Type source = value->keepType(p,b);
+    if (varCategoryName(target())) {
+        if (source.isVar()) return Type::boolean();
+        if (!hasClass(p, target().spell())) {
+            requireFail(p, target(), "is " + target().spell().str() + " 的左侧必须是 var");
+        }
+    }
     Type t = Type::fromToken(target());
     // obj is 类名：运行时读对象 word 0 的类描述，沿 base 链核验动态类型。
     // 空引用为 false；两个类必须有继承关系，否则结果恒假，编译期直接拒绝。

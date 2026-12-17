@@ -347,7 +347,7 @@ ExprNode* Parser::parseTernary() {
 // 按优先级折叠二元运算。赋值是右结合，所以右边改走 parseTernary，并且不再继续向左折叠。
 //   a = b = c     先解析成 a = (b = c)
 //   a + b * c     * 更紧，得到 a + (b * c)
-//   a is int      is 的右边是类型或 null，不是普通表达式
+//   a is int      is 的右边是类型、类名、integer/floating/numeric 或 null
 ExprNode* Parser::parseBinOp(int minPrec) {
     ExprNode* left = parsePrimary();
     while (true) {
