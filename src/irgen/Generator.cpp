@@ -364,6 +364,7 @@ private:
     bool debugOn_ = false;
     LoopSafepoints loopSafepoints_{};
     FunctionDeclaration* curDecl_ = nullptr;
+    FunctionDeclaration* stdAppendBytes_ = nullptr;
     // 当前正在降级的类作用域。字段初始化器没有对应的 FunctionDeclaration，
     // 裸字段名（`int c = a + b;` 里的 a、b）要靠它解析到正确的类。
     ObjectDeclaration* curClass_ = nullptr;
@@ -5650,6 +5651,42 @@ private:
         }
     }
 
+    // 参数已按源码顺序求值并持根。成功路径没有分配、挂起或 GC 协作点。
+    void lowerAppendBytes(lir::Value* text, lir::Value* arr, lir::Value* at) {
+        nullCheck(arr);
+        auto* zero = ci(i64Ty(), 0);
+        auto* valid = addBlock("append.offset");
+        auto* nonempty = addBlock("append.nonempty");
+        auto* copy = addBlock("append.copy");
+        auto* extend = addBlock("append.extend");
+        auto* done = addBlock("append.done");
+        auto* bounds = panicBlock(CM_ERR_BOUNDS);
+        condBrTo(icmp(lir::IPred::SLT, at, zero), bounds, valid);
+        start(valid);
+        auto* n = strLen(text);
+        // 与运行时一致，空串只检查空引用和负偏移。
+        condBrTo(icmp(lir::IPred::EQ, n, zero), done, nonempty);
+        start(nonempty);
+        auto field = [&](unsigned i) {
+            return gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), i)});
+        };
+        auto* cap = loadValue(i64Ty(), field(2));
+        // 两个操作数都在 [0, INT64_MAX] 内，和按无符号数比较不会回绕。
+        auto* end = binOp(lir::Opcode::Add, at, n);
+        condBrTo(icmp(lir::IPred::ULE, end, cap), copy, bounds);
+        start(copy);
+        auto* data = loadValue(ptr1(), field(0));
+        auto* dst = asPtr0(gep(data, i8Ty(), {at}));
+        auto* fn = rtDecl("cm_copy_utf8_bytes", voidTy(), {ptr0(), ptr0(), i64Ty()});
+        emit(lir::Opcode::Call, voidTy(), {fn, dst, strData0(text), n});
+        auto* len = field(1);
+        condBrTo(icmp(lir::IPred::ULT, loadValue(i64Ty(), len), end), extend, done);
+        start(extend);
+        storeValue(end, len);
+        jumpTo(done);
+        start(done);
+    }
+
     lir::Value* lowerCall(CallExpr* c) {
         FunctionDeclaration* d = c->function;
         if (c->target == CallExpr::Target::Method) {
@@ -5699,8 +5736,8 @@ private:
             throw errorAt(c->parenToken(), "未知的内建函数: " + d->name().spell());
         }
 
-        lir::Function* f = calleeOf(d, c->parenToken());
-
+        const bool appendBytes = d == stdAppendBytes_ && !hasAtomicInProgram_;
+        lir::Function* f = appendBytes ? nullptr : calleeOf(d, c->parenToken());
         std::vector<lir::Value*> args;
         size_t argBase = 0;
         std::vector<ExprNode*> argExprs;
@@ -5719,6 +5756,11 @@ private:
             Type pt = d->paramType(i + argBase);
             if (pt.isVar()) args.push_back(varArgumentAddress(a));
             else args.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
+        }
+        if (appendBytes) {
+            LocScope callLoc(*this, callLocOf(c));
+            lowerAppendBytes(args[0], args[1], args[2]);
+            return nullptr;
         }
         lir::Type* ret = mod_->fnTypeOf(f)->returnType();
         std::vector<lir::Value*> ops;
@@ -6826,7 +6868,14 @@ void Generator::build() {
                     continue;
                 }
                 if (entryModule && bad) throw errorAt(bad, unsupportedReason(bad));
-                if (p->isStd) continue;     // 标准库函数按需声明
+                if (p->isStd) {
+                    if (fn->module() == "std.text" && fn->name().spell() == "appendBytes" &&
+                        fn->nparams == 3 && fn->paramType(0).isString() &&
+                        fn->paramType(1).isArray() && fn->paramType(1).element().isChar() &&
+                        fn->paramType(2) == Type::integer64() && fn->resultType().isVoid())
+                        stdAppendBytes_ = fn;
+                    continue;     // 标准库函数按需声明
+                }
                 predeclare(fn, !bad);
                 // 被导入模块里生成不了的函数只留声明；记下来，供调用点报错。
                 if (bad) bodylessDecls_[fn] = bad;

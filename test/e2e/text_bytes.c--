@@ -39,6 +39,24 @@ int main() {
     }
     println("bounds " ~ threw);
 
+    char target[32];
+    appendBytes("0123456789abcdef!", target, 0);
+    "报文".appendBytes(target, 1);
+    "12345678".appendBytes(target, 17);
+    "abcdefg".appendBytes(target, 25);
+    "".appendBytes(target, 32);
+    println("copy " ~ target.length ~ " " ~ target.decodeUTF8());
+    try {
+        "x".appendBytes(target, 9223372036854775807);
+    } catch (RuntimeError e) {
+        println("overflow " ~ target.length);
+    }
+    try {
+        "".appendBytes(target, -1);
+    } catch (RuntimeError e) {
+        println("negative");
+    }
+
     string mix = "a你😀";
     int count = 0;
     int sum = 0;

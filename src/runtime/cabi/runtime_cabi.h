@@ -388,6 +388,8 @@ int64_t CM_LANG_ABI cm_bytes_index_of(void* array, int64_t begin, int64_t byte);
 void CM_LANG_ABI cm_text_decode(CmStr* out, void* array, int64_t ignore);     // ignore 非零时跳过非法字节
 int64_t CM_LANG_ABI cm_text_byte_length(const uint8_t* data, int64_t length);
 int64_t CM_LANG_ABI cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index);
+// 编译器已检查范围。叶函数不得分配、挂起或触发 GC。
+void CM_LANG_ABI cm_copy_utf8_bytes(uint8_t* dst, const uint8_t* src, uint64_t length);
 // 把 [data, data+length) 拷进 char[] 的下标 at。区间必须落在容量内；超出当前 length 时把 length 伸到区间末尾。
 void CM_LANG_ABI cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc);
 void CM_LANG_ABI cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length);
