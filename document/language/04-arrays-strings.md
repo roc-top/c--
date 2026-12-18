@@ -123,6 +123,7 @@ int[] append(int values[], int value) {
 
 - `.length`：Unicode 标量（码点）个数，不是字节数
 - `.byteLength`：UTF-8 字节数
+- `.byteAt(i)`：第 i 个 UTF-8 字节，结果是 `char`；越界或负下标得到 0
 - 下标 `s[i]` 得到 `wchar`；**越界读返回 U+0000**
 - 切片 `s[lo:hi]` 得到新字符串（右值），规则与数组半开区间相同（按码点边界）
 - **不能**对字符串下标或切片赋值；复合赋值、自增、自减同样禁止（含字段与数组元素里的字符串）
@@ -172,7 +173,10 @@ int main() {
     string s = "你好";
     char bytes[] = s.encodeUTF8();
     string back = bytes.decodeUTF8();   // 非法 UTF-8 抛错；也可用 decodeUTF8Ignore
-    return back == s ? 0 : 1;
+    char copied[] = s.bytes();          // 新数组，内容与 encodeUTF8 相同，一次拷贝
+    char dest[16];
+    s.appendBytes(dest, 0);             // 拷进已有数组，不另分配
+    return back == s && copied.decodeUTF8() == s ? 0 : 1;
 }
 ```
 

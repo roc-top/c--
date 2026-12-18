@@ -1662,9 +1662,11 @@ void cm_exit(int status) {
 //
 // 生成代码在函数入口调用 cm_function_enter(frameBytes)。栈搬迁需要两个只有
 // 汇编才知道的量：调用处的语言栈 sp（返回地址就在那里）和生成帧的帧指针。
-// 因此真正的入口是下面这个裸函数：它把这两个量交给 C++ 实现。
+// 因此真正的入口是下面这个裸函数。
 //
-// 跳板必须在调用实现之前把被调用者保存寄存器压栈（见 CM_ENTER_SAVE）。
+// 常见路径先问 cm_enter_probe：栈还够、pollEpoch 没变、交帧/让出预算还在，就直接返回，
+// 不保存寄存器，也不进 C++ 实现。探针返回 1 时才压被调用者保存寄存器并调用实现
+// （见 CM_ENTER_SAVE）。
 // 搬迁发生在实现内部：它的 C++ 帧分配在 sp 之下，随旧栈整块丢弃，
 // cm_stack_relocated_return 只恢复 rsp/rbp。生成代码跨调用依赖 rbx/r12-r15
 // 被子调用者保存（ABI），若不在跳板里保存，搬迁后它们就是运行时的残留值，
@@ -1684,6 +1686,9 @@ extern "C" void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintp
                                         uintptr_t entry);
 extern "C" void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp,
                                     uintptr_t entry);
+// 返回 nullptr：这次入口什么都不用做。返回 (void*)1：栈可能不够，或该交帧/让出/响应取消，
+// 调用方必须保存被调用者寄存器再进 cm_function_enter_impl。探针本身不扩栈、不挂起。
+extern "C" void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry);
 extern "C" void* cm_function_enter(uint64_t frameBytes);
 
 #if defined(__x86_64__) && defined(_WIN32)
@@ -1693,6 +1698,13 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH "addq $32, %rsp\n\t"
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
+// 探针走 Win64。先留住 frameBytes，栈对齐后再把入口 sp / 返回地址传进去。
+#define CM_ENTER_FAST \
+    "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
+    "movq 8(%rsp), %rcx\n\t" "leaq 16(%rsp), %rdx\n\t" "movq %rbp, %r8\n\t" "movq 16(%rsp), %r9\n\t" \
+    "subq $40, %rsp\n\t" "call " CM_ASM_SYM("cm_enter_probe") "\n\t" "addq $40, %rsp\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
+#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
 #elif defined(__x86_64__)
 // SysV：rdi=frameBytes 已在位；保存区 40 字节紧贴返回地址下方。
 #define CM_ENTER_SAVE "pushq %rbx\n\t" "pushq %r12\n\t" "pushq %r13\n\t" "pushq %r14\n\t" "pushq %r15\n\t"
@@ -1700,6 +1712,12 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH ""
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
+#define CM_ENTER_FAST \
+    "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
+    "movq 16(%rsp), %rcx\n\t" "leaq 16(%rsp), %rsi\n\t" "movq %rbp, %rdx\n\t" "movq 8(%rsp), %rdi\n\t" \
+    "call " CM_ASM_SYM("cm_enter_probe") "\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
+#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
 #elif defined(__aarch64__)
 // AAPCS64：x0=frameBytes 已在位；保存 x19-x28 与 x30（96 字节，保持 16 对齐）。
 #define CM_ENTER_SAVE \
@@ -1714,10 +1732,17 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
     "ldp x23, x24, [sp, #32]\n\t" "ldp x25, x26, [sp, #48]\n\t" \
     "ldp x27, x28, [sp, #64]\n\t" "ldr x30, [sp, #80]\n\t" "add sp, sp, #96\n\t"
 #define CM_ENTER_CALL(target) "bl " target "\n\t"
+#define CM_ENTER_FAST \
+    "stp x0, x30, [sp, #-16]!\n\t" \
+    "add x1, sp, #16\n\t" "mov x2, x29\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
+    "bl " CM_ASM_SYM("cm_enter_probe") "\n\t" \
+    "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne .Lcm_enter_fast_ret\n\t"
+#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "mov x0, x1\n\t" "ret\n\t"
 #endif
 #if defined(CM_ENTER_SAVE)
-#define CM_ENTER_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
-    CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
+#define CM_ENTER_SHIM_BODY CM_ENTER_FAST CM_ENTER_SAVE CM_ENTER_ARGS \
+    CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE \
+    "ret\n\t" CM_ENTER_FAST_RET
 #define CM_CHECK_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
     CM_ENTER_CALL(CM_ASM_SYM("cm_stack_check_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
 #endif
@@ -1753,6 +1778,37 @@ extern "C" __attribute__((naked, noinline, used)) void cm_stack_check(uint64_t) 
 #endif
 #endif
 
+// 交帧和让出共用的跳过次数。取消、独占门闩靠 pollEpoch，不走这个计数。
+constexpr uint32_t kEnterBudget = 32;
+constexpr uintptr_t kEnterSlow = 1;
+
+static bool entryHasRoom(uint64_t frameBytes, uintptr_t sp) {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.stack || !thread.onLanguage) return true;
+    const uintptr_t limit = thread.stack->lo + runtime::kStackGuard;
+    return sp >= limit && frameBytes + runtime::kGrowReserve <= sp - limit;
+}
+
+// 栈够、pollEpoch 没变、预算还在：这次入口直接返回。预算只在这里减。
+static bool enterFastSkip() {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.onLanguage) return false;
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (!task) return false;
+    const uint64_t epoch = task->pollEpoch.load(std::memory_order_acquire);
+    if (epoch != task->seenPollEpoch || task->enterBudget == 0) return false;
+    --task->enterBudget;
+    return true;
+}
+
+static void enterAck() {
+    runtime::StackThread& thread = runtime::stackThread();
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (!task) return;
+    task->seenPollEpoch = task->pollEpoch.load(std::memory_order_acquire);
+    task->enterBudget = kEnterBudget;
+}
+
 // 生成代码入口的栈检查。sp/fp/entry 来自入口跳板；不足时扩窗，再不够就搬迁
 // （搬迁从这里长跳出去，不会返回）。
 static void ensureEntryRoom(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
@@ -1768,26 +1824,34 @@ void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintpt
     ensureEntryRoom(frameBytes, sp, fp, entry);
 }
 
-// 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
-void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
-    ensureEntryRoom(frameBytes, sp, fp, entry);
+void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t /*fp*/, uintptr_t /*entry*/) {
+    if (!entryHasRoom(frameBytes, sp) || !enterFastSkip())
+        return reinterpret_cast<void*>(kEnterSlow);
+    return nullptr;
+}
+
+static void* finishEnter() {
     Scheduler::checkpointGateIfNeeded();
     Scheduler::cooperateGcAtCall();
     Scheduler::yieldIfSliceExpired();
-    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    if (!Scheduler::currentTaskCancelledNow()) {
+        enterAck();
+        return nullptr;
+    }
     PendingState& state = pending();
     if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
     return cm_exc_pending();
 }
 
+// 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
+void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
+    ensureEntryRoom(frameBytes, sp, fp, entry);
+    return finishEnter();
+}
+
 void* cm_cancel_enter(void) {
-    Scheduler::checkpointGateIfNeeded();
-    Scheduler::cooperateGcAtCall();
-    Scheduler::yieldIfSliceExpired();
-    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
-    PendingState& state = pending();
-    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
-    return cm_exc_pending();
+    if (enterFastSkip()) return nullptr;
+    return finishEnter();
 }
 
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
@@ -1809,7 +1873,7 @@ void* cm_frame_push_values(uintptr_t base, uint32_t nbits, const uint8_t* bits, 
 }
 
 void cm_frame_pop(void* frame) {
-    Scheduler::noteCurrentFrames();
+    // 交帧改在入口预算、挂起前和分配点做。返回时只摘掉这一帧，不补扫。
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
 }
 
@@ -2907,6 +2971,18 @@ void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload) {
     CmVar value{tag,payload};
     cm_shared_write(slot,&value,sizeof(CmVar),3,nullptr);
 }
+// 长度词的符号位表示「整段都是 ASCII」。空串保持 0。调用方传来的长度是去掉标记后的字节数。
+static int64_t tagStringLen(const uint8_t* data, int64_t n) {
+    if (n <= 0) return 0;
+    for (int64_t i = 0; i < n; ++i) if (data[i] >= 0x80) return n;
+    return n | (int64_t(1) << 63);
+}
+static int64_t untagStringLen(int64_t stored) {
+    if (stored > 0) return stored;
+    if (stored == 0) return 0;
+    return stored & 0x7fffffffffffffffLL;
+}
+
 void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
     onSystem([&] {
         runtime::value::Value value;
@@ -2918,7 +2994,7 @@ void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
             if (pending().hasRealError()) return;
             auto* text = static_cast<CmStr*>(object);
             cm_store_ref(reinterpret_cast<void**>(const_cast<uint8_t**>(&text->data)),const_cast<uint8_t*>(data));
-            text->length = length;
+            text->length = tagStringLen(data, length);
             value = runtime::value::Value::reference(runtime::value::Kind::String,object);
         }
         std::memcpy(out,&value,sizeof(value));
@@ -3153,13 +3229,14 @@ void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint6
             }
             if (v.hasReference()) {
                 auto* text = static_cast<const CmStr*>(v.reference());
-                if (!text || text->length <= 0) {
+                const int64_t n = text ? untagStringLen(text->length) : 0;
+                if (n <= 0) {
                     data = nullptr;
                     length = 0;
                     return true;
                 }
                 data = text->data;
-                length = text->length;
+                length = n;
                 return true;
             }
             data = nullptr;
@@ -3516,8 +3593,8 @@ void cm_print_str(const uint8_t* data, int64_t length) {
 void cm_print_nl(void) { onSystem([&] { std::fputc('\n', stdout); }); }
 
 void cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
-    if (alen <= 0) { out->data = b; out->length = blen > 0 ? blen : 0; return; }
-    if (blen <= 0) { out->data = a; out->length = alen; return; }
+    if (alen <= 0) { out->data = b; out->length = tagStringLen(b, blen); return; }
+    if (blen <= 0) { out->data = a; out->length = tagStringLen(a, alen); return; }
     if (alen > INT64_MAX - blen) cm_panic(CM_ERR_OVERFLOW, nullptr);
     auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(alen + blen), nullptr));
     onSystem([&] {
@@ -3525,7 +3602,7 @@ void cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b,
         std::memcpy(buffer + alen, b, static_cast<size_t>(blen));
     });
     out->data = buffer;
-    out->length = alen + blen;
+    out->length = tagStringLen(buffer, alen + blen);
 }
 
 int cm_str_eq(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
@@ -3538,10 +3615,11 @@ void cm_str_from_i64(CmStr* out, int64_t value) {
     char text[32];
     int length = 0;
     onSystem([&] { length = std::snprintf(text, sizeof(text), "%" PRId64, value); });
+    if (length <= 0) { out->data = nullptr; out->length = 0; return; }
     auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(length), nullptr));
     std::memcpy(buffer, text, static_cast<size_t>(length));
     out->data = buffer;
-    out->length = length;
+    out->length = tagStringLen(buffer, length);
 }
 
 // ---------------------------------------------------------------------------
@@ -3554,7 +3632,7 @@ void makeText(CmStr* out, const char* text, size_t length) {
     auto* buffer = static_cast<uint8_t*>(cm_alloc(length, nullptr));
     std::memcpy(buffer, text, length);
     out->data = buffer;
-    out->length = static_cast<int64_t>(length);
+    out->length = tagStringLen(buffer, static_cast<int64_t>(length));
 }
 
 size_t encodeWchar(uint32_t cp, char text[4]) {
@@ -3622,8 +3700,9 @@ void cm_str_from_f64(CmStr* out, double value) {
 }
 
 void cm_str_from_bool(CmStr* out, int value) {
-    out->data = reinterpret_cast<const uint8_t*>(value ? "true" : "false");
-    out->length = value ? 4 : 5;
+    const char* word = value ? "true" : "false";
+    out->data = reinterpret_cast<const uint8_t*>(word);
+    out->length = tagStringLen(out->data, value ? 4 : 5);
 }
 
 void cm_str_from_wchar(CmStr* out, uint32_t cp) {
@@ -3672,7 +3751,7 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
         const int64_t kind = static_cast<int64_t>(w[2]);
         if (kind == CM_STR_PIECE_STR) {
             out->data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w[0]));
-            out->length = static_cast<int64_t>(w[1]);
+            out->length = tagStringLen(out->data, static_cast<int64_t>(w[1]));
             return;
         }
         if (kind == CM_STR_PIECE_BOOL) {
@@ -3703,7 +3782,7 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
         }
     });
     out->data = buffer;
-    out->length = total;
+    out->length = tagStringLen(buffer, total);
 }
 
 void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
@@ -3794,7 +3873,7 @@ void cm_str_slice(CmStr* out, const uint8_t* data, int64_t length, int64_t lo, i
     if (lo >= index && startByte == length) return;
     if (endByte <= startByte) return;
     out->data = data + startByte;
-    out->length = endByte - startByte;
+    out->length = tagStringLen(out->data, endByte - startByte);
 }
 
 int64_t cm_str_length(const uint8_t* data, int64_t length) {
@@ -3816,6 +3895,22 @@ uint32_t cm_str_at(const uint8_t* data, int64_t length, int64_t index) {
         return cp;
     }
     return 0;
+}
+
+int64_t cm_str_next(const uint8_t* data, int64_t length, int64_t offset, int64_t* cp, int64_t* next) {
+    if (!cp || !next) return 0;
+    if (offset < 0) offset = 0;
+    if (!data || length <= 0) { *cp = 0; *next = 0; return 0; }
+    while (offset < length && (data[offset] & 0xC0) == 0x80) ++offset;
+    if (offset >= length) { *cp = 0; *next = length; return 0; }
+    uint8_t lead = data[offset];
+    int extra = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+    uint32_t value = extra == 0 ? lead : (lead & (0x3F >> extra));
+    for (int k = 1; k <= extra && offset + k < length; ++k)
+        value = (value << 6) | (data[offset + k] & 0x3F);
+    *cp = value;
+    *next = offset + 1;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -3999,13 +4094,39 @@ int64_t cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index) {
     return data[index];
 }
 
+void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc) {
+    if (!array) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+    if (at < 0) { cm_panic(CM_ERR_BOUNDS, loc); return; }
+    if (length <= 0) return;
+    if (!data) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+    // 并发标记期间数组对象必须挂在精确根上，否则 data 缓冲可能被回收。
+    RootSet rs;
+    bool rooted = false;
+    if (g_heap) {
+        onSystem([&] { rs.add(array); });
+        rooted = true;
+        array = rs.get(0);
+    }
+    auto* a = static_cast<ArrayObject*>(array);
+    const bool oob = !a || a->capacity < at || length > a->capacity - at || !a->data;
+    if (oob) {
+        if (rooted) onSystem([&] { rs.release(); });
+        cm_panic(CM_ERR_BOUNDS, loc);
+        return;
+    }
+    std::memcpy(static_cast<uint8_t*>(a->data) + at, data, static_cast<size_t>(length));
+    const int64_t end = at + length;
+    if (end > a->length) a->length = end;
+    if (rooted) onSystem([&] { rs.release(); });
+}
+
 void cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length) {
     out->data = data;
     out->length = length > 0 ? length : 0;
     if (length <= 0) { out->data = nullptr; return; }
     bool ascii = true;
     for (int64_t i = 0; i < length; ++i) if (data[i] >= 0x80) { ascii = false; break; }
-    if (ascii) return;
+    if (ascii) { out->length = tagStringLen(data, length); return; }
 
     std::vector<uint32_t> chars;
     chars.reserve(static_cast<size_t>(length));

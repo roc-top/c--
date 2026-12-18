@@ -1163,7 +1163,12 @@ private:
         // 字面量字节在 AS0 只读段；string 槽位型是 AS1。常量聚合里直接放全局地址
         //（位型相同，GC 对非堆地址会丢掉），避免再引入常量 addrspacecast。
         lir::GlobalVariable* g = stringGlobal(text);
-        return ctx_.getAggregate(stringTy(), {g, ci(i64Ty(), text.size())});
+        uint64_t n = static_cast<uint64_t>(text.size());
+        for (unsigned char c : text) {
+            if (c >= 0x80) return ctx_.getAggregate(stringTy(), {g, ci(i64Ty(), n)});
+        }
+        // 符号位表示整段都是 ASCII：码点数等于字节数，下标不必再扫描。
+        return ctx_.getAggregate(stringTy(), {g, ci(i64Ty(), n | 0x8000000000000000ULL)});
     }
 
     lir::Constant* nullString() {
@@ -1180,7 +1185,14 @@ private:
     lir::Value* strData(lir::Value* s) { return extractField(s, 0, ptr1()); }
     // C ABI / 运行时网关要的是普通 ptr（AS0）。
     lir::Value* strData0(lir::Value* s) { return asPtr0(strData(s)); }
-    lir::Value* strLen(lir::Value* s) { return extractField(s, 1, i64Ty()); }
+    // 长度词原样。符号位为 1（或整个词为 0）表示不必扫描码点。
+    lir::Value* strRawLen(lir::Value* s) { return extractField(s, 1, i64Ty()); }
+    lir::Value* strLen(lir::Value* s) {
+        return binOp(lir::Opcode::And, strRawLen(s), ci(i64Ty(), 0x7fffffffffffffffULL));
+    }
+    lir::Value* strIsAscii(lir::Value* s) {
+        return icmp(lir::IPred::SLE, strRawLen(s), ci(i64Ty(), 0));
+    }
 
     // 运行时把字符串写进 CmStr（{data, len}）。缓冲建在语言栈上，调用边界用 addrspacecast。
     lir::Value* strOutBuffer() {
@@ -4917,16 +4929,41 @@ private:
         return v;
     }
 
+    // 第 idx 个字节。越界或空串得到 0，不读指针。
+    lir::Value* loadStringByte(lir::Value* s, lir::Value* idx) {
+        lir::Value* slot = entryAlloca(i8Ty());
+        storeValue(ci(i8Ty(), 0), slot);
+        lir::Value* inRange = icmp(lir::IPred::ULT, idx, strLen(s));
+        lir::BasicBlock* good = addBlock("byt");
+        lir::BasicBlock* done = addBlock("byd");
+        condBrTo(inRange, good, done);
+        start(good);
+        storeValue(loadValue(i8Ty(), gep(strData(s), i8Ty(), {idx})), slot);
+        jumpTo(done);
+        start(done);
+        return loadValue(i8Ty(), slot);
+    }
+
     lir::Value* lowerIndex(ArrayAccessExpr* x) {
         const Type& arrT = x->array->semType();
         if (isStr(arrT)) {
             lir::Value* s = lowerExpr(x->array);
             lir::Value* idx = convert(lowerExpr(x->index), x->index->semType(), Type::integer64());
-            // cm_str_at 返回 Unicode 码点（i32），与语义层的 wideChar 一致。
-            // 不能再截断到 i8：ArrayAccessExpr 的语义类型是 wchar，截断后值
-            // 的类型（i8）与类型标注（i32）不符，拼接时走 pieceToString 的
-            // wchar 分支就会产出参数类型错误的 call（LLVM 直接拒绝）。
-            return callRuntime(strAtFn(), {strData0(s), strLen(s), idx});
+            // ASCII 标记成立时，第 i 个码点就是第 i 个字节。否则仍从字节 0 数。
+            lir::Value* slot = entryAlloca(i32Ty());
+            storeValue(ci(i32Ty(), 0), slot);
+            lir::BasicBlock* fast = addBlock("cpa");
+            lir::BasicBlock* slow = addBlock("cps");
+            lir::BasicBlock* done = addBlock("cpd");
+            condBrTo(strIsAscii(s), fast, slow);
+            start(fast);
+            storeValue(castTo(lir::Opcode::ZExt, loadStringByte(s, idx), i32Ty()), slot);
+            jumpTo(done);
+            start(slow);
+            storeValue(callRuntime(strAtFn(), {strData0(s), strLen(s), idx}), slot);
+            jumpTo(done);
+            start(done);
+            return loadValue(i32Ty(), slot);
         }
         return readLV(lowerLValue(x));
     }
@@ -5004,8 +5041,19 @@ private:
             }
             case MemberAccessExpr::Kind::StringLength: {
                 lir::Value* s = lowerExpr(x->object);
-                lir::Value* n = callRuntime(strLengthFn(), {strData0(s), strLen(s)});
-                return intCast(n, Type::integer64(), i32Ty());
+                lir::Value* slot = entryAlloca(i64Ty());
+                lir::BasicBlock* fast = addBlock("lna");
+                lir::BasicBlock* slow = addBlock("lns");
+                lir::BasicBlock* done = addBlock("lnd");
+                condBrTo(strIsAscii(s), fast, slow);
+                start(fast);
+                storeValue(strLen(s), slot);
+                jumpTo(done);
+                start(slow);
+                storeValue(callRuntime(strLengthFn(), {strData0(s), strLen(s)}), slot);
+                jumpTo(done);
+                start(done);
+                return intCast(loadValue(i64Ty(), slot), Type::integer64(), i32Ty());
             }
             case MemberAccessExpr::Kind::DynField: {
                 lir::Value* boxed = lowerExpr(x->object);
@@ -5106,8 +5154,8 @@ private:
                 args.push_back(v);
             }
         }
-        // cm_canceller_cancel(void* canceller, const CmSrcLoc* loc)：多一个位置参数。
-        if (sym == "cm_canceller_cancel") {
+        // 这两个入口多一个 CmSrcLoc*，让运行时错误指向调用处。
+        if (sym == "cm_canceller_cancel" || sym == "cm_text_append_bytes") {
             params.push_back(ptr0());
             args.push_back(srcLocFor(callLocOf(c)));
         }
@@ -5610,6 +5658,14 @@ private:
             return lowerMethodCall(c, member);
         }
         if (c->target == CallExpr::Target::Dup) return lowerDup(c);
+        if (c->target == CallExpr::Target::StringByteAt) {
+            auto* member = as<MemberAccessExpr>(c->callee);
+            if (!member) throw errorAt(c, "无法解析的 byteAt 调用");
+            lir::Value* s = lowerExpr(member->object);
+            lir::Value* idx = convert(lowerExpr(c->arguments()[0]), c->arguments()[0]->semType(),
+                                      Type::integer64());
+            return loadStringByte(s, idx);
+        }
         if (c->target == CallExpr::Target::DynKeys) {
             auto* member = as<MemberAccessExpr>(c->callee);
             if (!member) throw errorAt(c, "无法解析的 keys 调用");
@@ -5984,25 +6040,52 @@ private:
 
         const Type& srcT = f->rangeExpr->semType();
         if (srcT.isString()) {
+            // ASCII 一字节一个码点。其他文本用 cm_str_next 沿字节向前解，不再对每个下标从头扫描。
             lir::Value* s = lowerExpr(f->rangeExpr);
-            lir::Value* len = callRuntime(strLengthFn(), {strData0(s), strLen(s)});
+            lir::Value* byteLen = strLen(s);
             storeValue(ci(i64Ty(), 0), counter);
-            jumpTo(head);
+            lir::BasicBlock* slow = addBlock("rslow");
+            condBrTo(strIsAscii(s), head, slow);
+
             start(head);
             emitSafepoint();
             lir::Value* i = loadValue(i64Ty(), counter);
-            lir::Value* more = icmp(lir::IPred::SLT, i, len);
-            condBrTo(more, body, done);
+            condBrTo(icmp(lir::IPred::SLT, i, byteLen), body, done);
             start(body);
-            lir::Value* cp = callRuntime(strAtFn(), {strData0(s), strLen(s), i});
-            storeValue(convert(cp, Type::wideChar(), varDecl->semType()), varSlot);
+            lir::Value* byte = loadStringByte(s, i);
+            storeValue(convert(castTo(lir::Opcode::ZExt, byte, i32Ty()), Type::wideChar(), varDecl->semType()), varSlot);
             loops_.push_back({done, step});
             lowerLoopBody(f->body, false);
             loops_.pop_back();
             jumpTo(step);
             start(step);
-            storeValue(binOp(lir::Opcode::Add, loadValue(i64Ty(), counter), ci(i64Ty(), 1)), counter);
+            storeValue(binOp(lir::Opcode::Add, i, ci(i64Ty(), 1)), counter);
             jumpTo(head);
+
+            lir::BasicBlock* shead = addBlock("rsh");
+            lir::BasicBlock* sbody = addBlock("rsb");
+            lir::BasicBlock* sstep = addBlock("rss");
+            lir::Value* cpSlot = entryAlloca(i64Ty());
+            lir::Value* nextSlot = entryAlloca(i64Ty());
+            lir::Function* nextFn = rtDecl("cm_str_next", i64Ty(), {ptr0(), i64Ty(), i64Ty(), ptr0(), ptr0()});
+            start(slow);
+            jumpTo(shead);
+            start(shead);
+            emitSafepoint();
+            lir::Value* off = loadValue(i64Ty(), counter);
+            lir::Value* yielded = callRuntime(nextFn, {strData0(s), byteLen, off, asPtr0(cpSlot), asPtr0(nextSlot)});
+            condBrTo(icmp(lir::IPred::NE, yielded, ci(i64Ty(), 0)), sbody, done);
+            start(sbody);
+            lir::Value* cp = castTo(lir::Opcode::Trunc, loadValue(i64Ty(), cpSlot), i32Ty());
+            storeValue(convert(cp, Type::wideChar(), varDecl->semType()), varSlot);
+            loops_.push_back({done, sstep});
+            lowerLoopBody(f->body, false);
+            loops_.pop_back();
+            jumpTo(sstep);
+            start(sstep);
+            storeValue(loadValue(i64Ty(), nextSlot), counter);
+            jumpTo(shead);
+
             start(done);
             return;
         }
@@ -6065,9 +6148,7 @@ private:
 
     lir::Value* switchMatchCond(lir::Value* v, const Type& vt, const SwitchMatch& m) {
         if (vt.isString()) {
-            lir::GlobalVariable* g = stringGlobal(m.stringValue);
-            lir::Constant* lit = ctx_.getAggregate(
-                stringTy(), {g, ci(i64Ty(), m.stringValue.size())});
+            lir::Constant* lit = stringAggregate(m.stringValue);
             lir::Value* eq = callRuntime(strEqFn(),
                                          {strData0(v), strLen(v), strData0(lit), strLen(lit)});
             return icmp(lir::IPred::NE, eq, ci(i32Ty(), 0));

@@ -505,7 +505,7 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 自动 GC：
 
 - 开始标记时只等待“已武装且正在写引用”的 mutator 完成，不要求全停在 safepoint。
-- 运行中的任务在 `cm_function_enter` 等路径 `noteCurrentFrames` / `cooperateGcAtCall`，给落后 epoch 的帧着色并倒空线程屏障。
+- 运行中的任务在 `cm_function_enter` 的慢路径 `cooperateGcAtCall`，给落后 epoch 的帧着色并倒空线程屏障。慢路径按调用预算触发；取消和独占门闩通过 `pollEpoch` 立刻触发。
 - 挂起任务的已发布帧由调度器在合适时机扫。
 - `tryFinishMark`：工作空且每任务帧 epoch 对齐后才 `enterSweep`。
 - 显式 `gcCollect()`：推进固定预算；预算不够或帧未齐则保留轮次，下次继续——不是经典 STW collect。

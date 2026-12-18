@@ -1,0 +1,54 @@
+import @std.text;
+import @std.exception { RuntimeError };
+
+int main() {
+    string hello = "Hello";
+    char copy[] = hello.bytes();
+    println("bytes " ~ copy.length ~ " " ~ copy.decodeUTF8());
+    copy[0] = 'J';
+    println("indep " ~ copy.decodeUTF8() ~ " " ~ hello);
+
+    string zh = "你";
+    char zhb[] = zh.bytes();
+    println("zh " ~ zhb.length ~ " " ~ (zhb.decodeUTF8() == zh) ~ " " ~ zh);
+
+    char empty[] = "".bytes();
+    println("empty " ~ empty.length);
+
+    string full = "Hello";
+    string part = full[1:4];
+    char pb[] = part.bytes();
+    pb[0] = 'X';
+    println("slice " ~ pb.decodeUTF8() ~ " " ~ full);
+
+    char buf[8];
+    "AB".appendBytes(buf, 0);
+    "你".appendBytes(buf, 2);
+    println("append " ~ buf.length ~ " " ~ buf.decodeUTF8());
+
+    char owned[] = "XY".bytes();
+    "ab".appendBytes(owned, 0);
+    println("overwrite " ~ owned.decodeUTF8());
+
+    char small[2];
+    bool threw = false;
+    try {
+        "abcd".appendBytes(small, 0);
+    } catch (RuntimeError e) {
+        threw = true;
+    }
+    println("bounds " ~ threw);
+
+    string mix = "a你😀";
+    int count = 0;
+    int sum = 0;
+    for (wchar c : mix) {
+        count = count + 1;
+        sum = sum + (int)c;
+    }
+    println("for " ~ count ~ " " ~ mix.length ~ " " ~ mix.byteLength);
+    println("byte " ~ (int)mix.byteAt(0) ~ " " ~ (int)mix.byteAt(1) ~ " " ~ (int)mix.byteAt(99) ~ " " ~ (int)mix.byteAt(-1));
+    println("at " ~ (int)mix[0] ~ " " ~ (int)mix[1] ~ " " ~ (int)mix[2] ~ " " ~ sum);
+    println("ascii " ~ "Hello".length ~ " " ~ "Hello".byteLength ~ " " ~ (int)"Hello"[4]);
+    return 0;
+}

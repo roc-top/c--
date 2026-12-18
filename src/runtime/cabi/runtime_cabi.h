@@ -388,9 +388,13 @@ int64_t CM_LANG_ABI cm_bytes_index_of(void* array, int64_t begin, int64_t byte);
 void CM_LANG_ABI cm_text_decode(CmStr* out, void* array, int64_t ignore);     // ignore 非零时跳过非法字节
 int64_t CM_LANG_ABI cm_text_byte_length(const uint8_t* data, int64_t length);
 int64_t CM_LANG_ABI cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index);
+// 把 [data, data+length) 拷进 char[] 的下标 at。区间必须落在容量内；超出当前 length 时把 length 伸到区间末尾。
+void CM_LANG_ABI cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc);
 void CM_LANG_ABI cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length);
 int64_t CM_LANG_ABI cm_str_length(const uint8_t* data, int64_t length);
 uint32_t CM_LANG_ABI cm_str_at(const uint8_t* data, int64_t length, int64_t index);
+// 从 offset 起跳过续字节，解出一个码点。产出时返回 1，并把下一轮要传入的字节偏移写入 *next。
+int64_t CM_LANG_ABI cm_str_next(const uint8_t* data, int64_t length, int64_t offset, int64_t* cp, int64_t* next);
 int CM_LANG_ABI cm_str_cmp(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen);
 
 // ---------------------------------------------------------------------------

@@ -75,6 +75,7 @@ static void registerBuiltins(Parser* p) {
         {"__text_decode",  "cm_text_decode",      "ai",  's', false},
         {"__text_byte_length", "cm_text_byte_length", "s", 'i', false},
         {"__text_byte_at", "cm_text_byte_at",     "si",  'i', false},
+        {"__text_append_bytes", "cm_text_append_bytes", "sai", 'v', false},
         {"__text_nfc",     "cm_text_nfc",         "s",   's', false},
         {"__bytes_index_of", "cm_bytes_index_of", "aii", 'i', false},
         {"__time_monotonic_ms", "cm_time_monotonic_ms", "", 'i', false},

@@ -1,0 +1,13 @@
+0
+bytes 5 Hello
+indep Jello Hello
+zh 3 true 你
+empty 0
+slice Xll Hello
+append 5 AB你
+overwrite ab
+bounds true
+for 3 3 8
+byte 97 -28 0 0
+at 97 20320 128512 148929
+ascii 5 5 111

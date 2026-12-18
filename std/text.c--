@@ -2,11 +2,30 @@
 //
 // 每个函数也可以写成方法形式：
 //   char bytes[] = text.encodeUTF8();
+//   char copied[] = text.bytes();
+//   text.appendBytes(dest, at);
 //   string decoded = bytes.decodeUTF8();
 //   string ignored = bytes.decodeUTF8Ignore();
 //   string normalized = text.normalizeNFC();
 //
 // 解码和规范化得到的内部零字节会保留。
+
+// 把文本的 UTF-8 字节拷进已有数组的下标 at。不分配新数组。
+// 区间 [at, at + byteLength) 必须落在容量内，否则抛 RuntimeError。
+// 区间末尾超过当前 length 时，把 length 伸到区间末尾。
+public void appendBytes(string text, char dst[], int64 at) {
+    __text_append_bytes(text, dst, at);
+}
+
+// 新分配一块 char[]，内容是文本的 UTF-8 字节。改返回值不影响原字符串。
+public char[] bytes(string text) {
+    int64 n = text.byteLength;
+    char out[n];
+    if (n > 0) {
+        text.appendBytes(out, 0);
+    }
+    return out;
+}
 
 // 把文本编码为 UTF-8 字节数组。结果是新的可修改数组，改它不影响原字符串。
 public char[] encodeUTF8(string text) {
