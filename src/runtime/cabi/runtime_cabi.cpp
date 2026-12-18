@@ -441,12 +441,18 @@ const char* errorName(int kind) {
     return "runtime error";
 }
 
+static int64_t untagStringLen(int64_t stored) {
+    if (stored > 0) return stored;
+    if (stored == 0) return 0;
+    return stored & 0x7fffffffffffffffLL;
+}
+
 void describeException(FILE* out, void* exception, const char* prefix = "uncaught ") {
     const auto* info = *static_cast<const CmClassInfo* const*>(exception);
     const auto* words = static_cast<void* const*>(exception);
     std::fprintf(out, "%s%s", prefix, info && info->name ? info->name : "exception");
     const char* text = static_cast<const char*>(words[1]);
-    auto length = reinterpret_cast<intptr_t>(words[2]);
+    auto length = untagStringLen(reinterpret_cast<intptr_t>(words[2]));
     if (text && length > 0) {
         std::fputs(": ", out);
         std::fwrite(text, 1, static_cast<size_t>(length), out);
@@ -1736,8 +1742,8 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
     "stp x0, x30, [sp, #-16]!\n\t" \
     "add x1, sp, #16\n\t" "mov x2, x29\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
     "bl " CM_ASM_SYM("cm_enter_probe") "\n\t" \
-    "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne .Lcm_enter_fast_ret\n\t"
-#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "mov x0, x1\n\t" "ret\n\t"
+    "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne 9f\n\t"
+#define CM_ENTER_FAST_RET "9:\n\t" "mov x0, x1\n\t" "ret\n\t"
 #endif
 #if defined(CM_ENTER_SAVE)
 #define CM_ENTER_SHIM_BODY CM_ENTER_FAST CM_ENTER_SAVE CM_ENTER_ARGS \
@@ -2977,11 +2983,6 @@ static int64_t tagStringLen(const uint8_t* data, int64_t n) {
     for (int64_t i = 0; i < n; ++i) if (data[i] >= 0x80) return n;
     return n | (int64_t(1) << 63);
 }
-static int64_t untagStringLen(int64_t stored) {
-    if (stored > 0) return stored;
-    if (stored == 0) return 0;
-    return stored & 0x7fffffffffffffffLL;
-}
 
 void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
     onSystem([&] {
@@ -4092,6 +4093,19 @@ int64_t cm_text_byte_length(const uint8_t*, int64_t length) { return length > 0 
 int64_t cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index) {
     if (index < 0 || index >= length) return 0;
     return data[index];
+}
+
+void cm_copy_utf8_bytes(uint8_t* dst, const uint8_t* src, uint64_t length) {
+    // 常见的短文本只需首尾两次定长复制，允许两个写入区间重叠。
+    if (length >= 8 && length <= 16) {
+        std::memcpy(dst, src, 8);
+        std::memcpy(dst + length - 8, src + length - 8, 8);
+    } else if (length >= 4 && length < 8) {
+        std::memcpy(dst, src, 4);
+        std::memcpy(dst + length - 4, src + length - 4, 4);
+    } else {
+        std::memcpy(dst, src, length);
+    }
 }
 
 void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc) {
