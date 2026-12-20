@@ -51,11 +51,11 @@ double max(double a, double b) {
 6. 纯语法阶段不能断定是否 UFCS。小数点词法歧义时，数值字面量建议写 `(1).square()` 而不是 `1.square()`。
 
 ```cpp
-import @std.text;
+import @std.string;
 
 int main() {
     string s = "你好";
-    char bytes[] = s.encodeUTF8();   // 实际是 encodeUTF8(s)
+    char bytes[] = s.toBytes();   // 实际是 toBytes(s)
     return bytes.length > 0 ? 0 : 1;
 }
 ```

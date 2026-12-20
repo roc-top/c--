@@ -1,6 +1,6 @@
 // @std.net：TCP 与 UDP 字节接口。
 //
-// 数据以 char[] 传递；文本请用 @std.text 的 encodeUTF8 / decodeUTF8 转换。
+// 数据以 char[] 传递；文本请用 @std.string 和 @std.array 的 toBytes / toUTF8 转换。
 // TCP 没有消息边界，read 允许短读，空数组表示对端已关闭写入。UDP 保留报文边界，没有 EOF。
 //
 // 期限参数是 @std.time 的 monotonicMilliseconds() 返回的绝对时间点；传入负数清除期限。
@@ -240,10 +240,17 @@ public class BufferedReader {
         }
     }
 
+    // fill 会移动、覆盖缓冲区。公开读取接口交付独立数组，不能泄漏借用视图。
+    char[] copyBuffered(int64 at, int64 count) {
+        char result[count];
+        __bytes_append(this.buffer, result, 0, at, count);
+        return result;
+    }
+
     // 返回独立的行副本，不含分隔符。
     public char[] readUntil(char delimiter, int64 maxLength) {
         int64 end = this.readUntilIndex(delimiter, maxLength);
-        return this.buffer[this.lineStart:end];
+        return this.copyBuffered(this.lineStart, end - this.lineStart);
     }
 
     // 最多读取 count 字节。缓冲为空时直接读流。
@@ -259,7 +266,7 @@ public class BufferedReader {
         if (take > available) {
             take = available;
         }
-        char out[] = this.buffer[this.start:this.start + take];
+        char out[] = this.copyBuffered(this.start, take);
         this.start = this.start + take;
         return out;
     }
@@ -274,7 +281,7 @@ public class BufferedReader {
                 throw new RuntimeError("readExactly: 需要 " ~ count ~ " 字节，对端已关闭");
             }
         }
-        char out[] = this.buffer[this.start:this.start + count];
+        char out[] = this.copyBuffered(this.start, count);
         this.start = this.start + count;
         return out;
     }

@@ -266,7 +266,7 @@ static_assert(sizeof(UnaryExpr) == 24, "一元运算节点是 24 字节");
 class CallExpr : public ExprNode {
 public:
     static constexpr NodeKind Tag = NodeKind::CallExpr;
-    enum class Target : uint8_t { Unresolved, Function, Method, Ufcs, Dup, DynKeys, DynRemove };
+    enum class Target : uint8_t { Unresolved, Function, Method, Ufcs, Dup, DynKeys, DynRemove, StringByteAt };
     mutable FunctionDeclaration* function = nullptr;
     ExprNode* callee = nullptr;
     uint32_t argc = 0;

@@ -51,17 +51,41 @@ int main() {
 
 流式读写仍用 `@std.io` 的 `open`。
 
-## @std.text — UTF-8
+## 字符串与数组扩展
+
+按接收类型显式导入。只操作字符串时用 `import @std.string;`，只操作数组时用 `import @std.array;`。同时导入时，同名函数按接收类型重载。业务模块的导入不会替调用方导入这些函数。
+
+- `@std.string` 提供 `string` 的编码、查找、切分、替换和规范化。
+- `@std.array` 提供 `char[]` 的字节操作与解码，以及 `string[]` 的 `join`。
 
 ```cpp
-import @std.text;
+import @std.string;
+import @std.array;
 
-char bytes[] = "你好".encodeUTF8();
-string s = bytes.decodeUTF8();
-string nfc = s.normalizeNFC();
+string s = " 甲,乙,😀 ".trim();
+string fields[] = s.split(",");
+string line = fields.join(" / ");     // 甲 / 乙 / 😀
+char data[] = line.toBytes();
+int64 pos = line.indexOf("乙");       // 4 个码点
+int64 offset = data.indexOf('/');     // 4 个字节
+string back = data.toUTF8();
 ```
 
-`decodeUTF8` 遇非法序列抛错；`decodeUTF8Ignore` 更宽松。
+这些是普通标准库函数。导入后可以写 `s.contains("乙")` 或 `contains(s, "乙")`。未导入时仍可使用语言内建的 [下标、切片、长度和 dup](04-arrays-strings.md)。
+
+| 接收类型 | 方法 | 语义 |
+| --- | --- | --- |
+| `string`、`char[]` | `indexOf(value)`、`indexOf(value, start)`、`lastIndexOf(value)`、`contains(value)` | 字符串查找子串，数组查找单个字节。位置从 0 开始，未找到返回 -1，负起点按 0 处理 |
+| `string`、`char[]` | `startsWith(prefix)`、`endsWith(suffix)` | 参数与接收类型相同，空前缀和空后缀都匹配 |
+| `string` | `trim()` | 去掉两端 ASCII 空白（空格和字节 9 至 13） |
+| `string` | `split(separator)`、`replace(part, replacement)` | 从左向右匹配，不重叠。切分保留空字段，替换所有匹配。空分隔符或空查找串抛出 `RuntimeError` |
+| `string[]` | `join(separator)` | 用分隔符连接各项，空数组得到空串 |
+| `char[]` | `equals(other)`、`compare(other)` | 比较字节内容。`compare` 按无符号字节字典序返回 -1、0 或 1 |
+| `string` | `toBytes()`、`normalizeNFC()` | 前者批量复制出独立的字节数组。后者返回 NFC 规范化文本 |
+| `char[]` | `toUTF8()`、`toUTF8Ignore()` | 前者遇非法序列抛错，后者跳过非法字节 |
+| `string`、`char[]` | `copyTo(dst)`、`copyTo(dst, at)` | 省略偏移时追加，指定偏移时覆盖，不自动扩容。数组还支持 `copyTo(dst, at, start, count)`，允许重叠 |
+
+字符串位置按 Unicode 码点计算，字节数组位置按字节计算。例如 `"你a".indexOf("a")` 为 1，`"你a".toBytes().indexOf('a')` 为 3。字符串查找区分大小写，不自动规范化。空串匹配起点到末尾之间的任一位置，`lastIndexOf("")` 返回字符串长度。字节查找接受有符号 `char` 或 0 到 255 的整数。
 
 ## @std.time — 休眠与单调时钟
 
@@ -97,7 +121,7 @@ int main() {
 
     TcpStream client = TcpStream::connect("127.0.0.1", port);
     defer client.close();
-    // 数据用 char[]；文本先 @std.text 编解码
+    // 数据用 char[]；文本先 @std.string 和 @std.array 编解码
     return 0;
 }
 ```

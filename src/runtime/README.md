@@ -103,9 +103,9 @@ GC 分为两个阶段：先标记仍然可达的对象，再分批清扫不可�
 
 ### 协作式时间片
 
-默认构建只在函数入口生成检查：`cm_function_enter` 依次执行栈检查、执行门闩检查、GC 交帧、10 ms 时间片检查和取消检查；叶函数使用不带栈检查的 `cm_cancel_enter`。时间片到期时以 `Action::Preempted` 挂起，任务排到本地环尾部。
+默认构建只在函数入口生成检查。`cm_function_enter` 先看栈余量、`pollEpoch` 和交帧/让出预算；三者都通过就返回。否则依次执行执行门闩检查、GC 交帧、10 ms 时间片检查和取消检查。叶函数使用不带栈检查的 `cm_cancel_enter`，快慢路径相同。时间片到期时以 `Action::Preempted` 挂起，任务排到本地环尾部。
 
-CLI 默认启用循环安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 可关闭循环检查，此时没有函数调用的循环可能无法响应取消。
+CLI 默认不在循环头插安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 与默认相同，此时没有函数调用的循环可能无法响应取消。
 
 没有信号处理、监控线程或 `SuspendThread` 抢占。安全点之间的直线代码会先执行完；如果 G 在原生代码或 FFI 中无限循环，始终不抵达函数入口，就无法被这套机制切换。
 
@@ -145,7 +145,7 @@ Linux epoll 分支已在 Fedora 42 容器中实机验证（`sched_event_waiters`
 
 ### 按帧协作，不暂停所有任务
 
-自动 GC 不停世界：开标时只等待“已武装且正在写引用”的 mutator 完成，不要求所有任务停在安全点。运行中的任务在函数入口调用 `noteCurrentFrames` / `cooperateGcAtCall`，把帧链上 `markEpoch` 落后的帧着色并倒空线程屏障；挂起任务的已发布帧由调度器在收尾时扫描。
+自动 GC 不停世界：开标时只等待“已武装且正在写引用”的 mutator 完成，不要求所有任务停在安全点。运行中的任务在函数入口的慢路径调用 `cooperateGcAtCall`，把帧链上 `markEpoch` 落后的帧着色并倒空线程屏障；挂起任务的已发布帧由调度器在收尾时扫描。
 
 标记工作栈为空后还不能清扫，必须等每个存活任务的已发布帧链在当前 `publishedEpoch_` 都读过（逐帧 `markEpoch` 或任务 `frameScanEpoch`）。调度循环每轮任务执行后调用 `tryFinishMark`；一直不到函数入口的任务会推迟收尾。显式 `gcCollect()` 先协作推进 10 万轮，仍有人未交帧时才退回 `Heap::collect()` 的短暂 STW 扫栈。
 

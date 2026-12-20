@@ -1,0 +1,27 @@
+import @std.string;
+import @std.array;
+
+int main() {
+    string s = "你😀ab你";
+    println("find " ~ s.indexOf("😀") ~ " " ~ s.indexOf("你", 1) ~ " " ~ s.lastIndexOf("你") ~ " " ~ s.indexOf("x"));
+    println("edge " ~ s.startsWith("你😀") ~ " " ~ s.endsWith("b你") ~ " " ~ s.contains("😀a") ~ " " ~ s.indexOf("", 6));
+    char a[] = [255, 0, 1, 255];
+    char b[] = [255, 0];
+    println("byte " ~ a.indexOf(255) ~ " " ~ a.indexOf((char)255, 1) ~ " " ~ a.lastIndexOf(255) ~ " " ~ a.contains(0));
+    println("cmp " ~ a.startsWith(b) ~ " " ~ a.endsWith(b) ~ " " ~ a.equals(a.dup()) ~ " " ~ b.compare(a));
+    println("trim [" ~ " \t你😀 \n".trim() ~ "] [" ~ "  ".trim() ~ "]");
+    string parts[] = "😀你😀😀a😀".split("😀");
+    println("split " ~ parts.length ~ " " ~ parts.join("|"));
+    println("replace " ~ "aaaa".replace("aa", "b") ~ " " ~ "你--好".replace("--", ""));
+    println("empty " ~ "".indexOf("") ~ " " ~ s.lastIndexOf("") ~ " " ~ s.indexOf("你", 5) ~ " " ~ "".endsWith(""));
+    println("binary " ~ "a\0b".indexOf("\0") ~ " " ~ a.indexOf(256) ~ " " ~ (s.toBytes().toUTF8() == s));
+    bool badSplit = false;
+    bool badReplace = false;
+    try { s.split(""); } catch (RuntimeError e) { badSplit = true; }
+    try { s.replace("", "a"); } catch (RuntimeError e) { badReplace = true; }
+    println("invalid " ~ badSplit ~ " " ~ badReplace);
+    println("more " ~ "a你a".replace("你", "😀😀") ~ " " ~ "aaa".replace("aa", "z") ~ " " ~ "abc".replace("x", "y"));
+    string none[] = [];
+    println("zero [" ~ none.join(",") ~ "] [" ~ "xx".replace("x", "") ~ "] " ~ "".split(",").length);
+    return 0;
+}

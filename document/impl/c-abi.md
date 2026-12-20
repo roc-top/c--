@@ -75,7 +75,7 @@ extern 形参 char[] 在 C ABI 上降为单个 void*/char* 指针，不传数组
 ## 4. 文本双向都使用 char[]
 
 ```cpp
-char path[] = encodeUTF8("/dev/net/tun");
+char path[] = toBytes("/dev/net/tun");
 path[] = '\0'; // 仅 C 字符串接口需要；不改变 string。
 ```
 

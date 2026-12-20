@@ -96,7 +96,7 @@ Helper::drive / semanticAnalysis
 
 每个语言函数入口生成对 `cm_function_enter(frameBytes)` 的调用（叶子小帧可用 `cm_cancel_enter`）。`frameBytes` 在函数体降级后回填：AS2 alloca 合计 + 固定余量。
 
-CLI 默认启用循环安全点。当前 `--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。`--safepoints=off` 可关闭循环检查，此时没有函数调用的循环可能无法响应取消。
+CLI 默认不在循环头插安全点，只靠函数入口协作。`--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。没有函数调用的循环要响应取消时需要显式打开；`--safepoints=off` 与默认相同。
 
 任务：`cm_go` / `cm_go_awaited` / `cm_await` 与任务组辅助。异常：`cm_throw`、`cm_catch_match`、`cm_defer_*`（软 pending，见 [异常模型](#exceptions)）。原子区：`cm_atomic_*`。引用写：`cm_store_ref` 等以配合 GC 屏障。
 
@@ -422,14 +422,14 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 - 堆上数组对象：元素存储、`length`、`capacity`；可扩容（触发分配与屏障）。  
 - 用户变量持有数组引用。  
 - **用法上优先定长**：容量编译期已知、不追加且不逃逸时，优化可将元素进帧/rodata，避免堆分配与扩容拷贝（见 [array.md](impl/array.md)、[frame-layout.md](impl/frame-layout.md)）。  
-- 追加 `a[] = x`、切片产生新数组、`dup`、`~` 拼接。  
+- 追加 `a[] = x`、切片共享存储且禁止追加、`dup`、`~` 拼接。
 - 越界读返回零值；越界写致命/运行时错误（以实现路径为准）。  
 - `atomic(arr)` 隔离整表（元素、长度、容量、扩容），不是单个下标。
 
 ### 字符串
 
 - ABI：`CmStr { data, length }`（字节长度）；语言层另有标量长度（码点）。  
-- 不可变；拼接/切片分配新串。  
+- 不可变；拼接产生新串，切片共享只读缓冲。
 - 内容比较 `==`。  
 - 与 GC：若 data 指向堆缓冲，则按引用/描述符扫描；短串策略以实现为准。
 
@@ -505,7 +505,7 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 自动 GC：
 
 - 开始标记时只等待“已武装且正在写引用”的 mutator 完成，不要求全停在 safepoint。
-- 运行中的任务在 `cm_function_enter` 等路径 `noteCurrentFrames` / `cooperateGcAtCall`，给落后 epoch 的帧着色并倒空线程屏障。
+- 运行中的任务在 `cm_function_enter` 的慢路径 `cooperateGcAtCall`，给落后 epoch 的帧着色并倒空线程屏障。慢路径按调用预算触发；取消和独占门闩通过 `pollEpoch` 立刻触发。
 - 挂起任务的已发布帧由调度器在合适时机扫。
 - `tryFinishMark`：工作空且每任务帧 epoch 对齐后才 `enterSweep`。
 - 显式 `gcCollect()`：推进固定预算；预算不够或帧未齐则保留轮次，下次继续——不是经典 STW collect。

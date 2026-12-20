@@ -72,9 +72,12 @@ static void registerBuiltins(Parser* p) {
         {"__gc_collect",   "cm_gc_collect",       "",    'v', false},
         {"__runtime_stat", "cm_runtime_stat",     "i",   'i', false},
         {"__text_check",   "cm_text_check",       "a",   'i', false},
+        {"__text_slice_valid", "cm_text_slice_valid", "aii", 's', false},
         {"__text_decode",  "cm_text_decode",      "ai",  's', false},
         {"__text_byte_length", "cm_text_byte_length", "s", 'i', false},
         {"__text_byte_at", "cm_text_byte_at",     "si",  'i', false},
+        {"__bytes_append", "cm_bytes_append", "aaiii", 'v', false},
+        {"__text_append_bytes", "cm_text_append_bytes", "sai", 'v', false},
         {"__text_nfc",     "cm_text_nfc",         "s",   's', false},
         {"__bytes_index_of", "cm_bytes_index_of", "aii", 'i', false},
         {"__time_monotonic_ms", "cm_time_monotonic_ms", "", 'i', false},
@@ -1609,13 +1612,18 @@ void Parser::resolveImport(ImportExpr* import) {
 
     if (std::find(imports.begin(), imports.end(), from) == imports.end()) imports.push_back(from);
 
+    // 业务模块不能隐式再导出标准库函数。保留标准库内部的组合导出（如 task 引入 time）。
+    auto exportedFunction = [&](FunctionDeclaration* fn) {
+        return !fn->isBuiltin && fn->isPublic &&
+               (from->isStd || fn->module().compare(0, 4, "std.") != 0);
+    };
     // 要引入的名字：别名 -> 原名。整包引入时是全部 public 成员，再叠加显式列出的改名。
     std::map<std::string, std::string> wanted;
     if (qualified) {
         // 整个模块起别名：全部 public 成员只以 别名$名 登记，源码里的 m.x 稍后改写成它。
         const std::string prefix = import->asName + "$";
         for (auto& entry : from->funcTable)
-            if (entry.first->find("::") == std::string::npos && !entry.second->isBuiltin && entry.second->isPublic)
+            if (entry.first->find("::") == std::string::npos && exportedFunction(entry.second))
                 wanted[prefix + *entry.first] = *entry.first;
         for (auto& entry : from->classTable)
             if (entry.second->isPublic && (!entry.second->isBuiltinClass || moduleName == "std.exception"))
@@ -1624,7 +1632,7 @@ void Parser::resolveImport(ImportExpr* import) {
             if (entry.second->isPublic) wanted[prefix + *entry.first] = *entry.first;
     } else if (import->importAll) {
         for (auto& entry : from->funcTable)
-            if (entry.first->find("::") == std::string::npos && !entry.second->isBuiltin && entry.second->isPublic)
+            if (entry.first->find("::") == std::string::npos && exportedFunction(entry.second))
                 wanted[*entry.first] = *entry.first;
         for (auto& entry : from->classTable)
             if (entry.second->isPublic && (!entry.second->isBuiltinClass || moduleName == "std.exception"))
@@ -1644,14 +1652,31 @@ void Parser::resolveImport(ImportExpr* import) {
             const std::string& name = entry.second;
             bool found = false;
             auto fn = from->funcTable.find(name);
-            if (fn != from->funcTable.end() && name.find("::") == std::string::npos && !fn->second->isBuiltin &&
-                fn->second->isPublic) {
+            if (fn != from->funcTable.end() && name.find("::") == std::string::npos && exportedFunction(fn->second)) {
                 found = true;
-                auto have = funcTable.find(alias);
-                if (have != funcTable.end() && have->second && have->second != fn->second) {
-                    throw std::runtime_error("导入冲突：函数 " + alias + " 已经存在于当前文件");
-                }
-                funcTable.put(alias, fn->second);
+                // 合并显式导入的标准库重载。不同接收类型可共用 UFCS 名字，
+                // 其他模块之间的同名冲突及重复签名仍然报错。
+                auto* existing = funcTable.get(alias);
+                auto& visible = overloads[alias];
+                if (existing && visible.empty()) visible.push_back(existing);
+                auto addPublic = [&](FunctionDeclaration* candidate) {
+                    if (!exportedFunction(candidate)) return;
+                    if (std::find(visible.begin(), visible.end(), candidate) != visible.end()) return;
+                    for (auto* other : visible) {
+                        if (other->module() == candidate->module() && other->name().spell() == candidate->name().spell()) continue;
+                        if (other->module().compare(0, 4, "std.") == 0 &&
+                            candidate->module().compare(0, 4, "std.") == 0 &&
+                            other->nparams && candidate->nparams &&
+                            (other->params[0].typeSpell() != candidate->params[0].typeSpell() ||
+                             other->params[0].dims != candidate->params[0].dims)) continue;
+                        throw std::runtime_error("导入冲突：函数 " + alias + " 已经存在于当前文件");
+                    }
+                    visible.push_back(candidate);
+                };
+                auto group = from->overloads.find(name);
+                if (group == from->overloads.end()) addPublic(fn->second);
+                else for (auto* candidate : group->second) addPublic(candidate);
+                if (!existing) funcTable.put(alias, fn->second);
             }
             auto cls = from->classTable.find(name);
             if (cls != from->classTable.end() && cls->second->isPublic &&
@@ -1687,7 +1712,7 @@ void Parser::resolveImport(ImportExpr* import) {
         ImportedModule mod;
         mod.alias = import->asName;
         for (auto& entry : from->funcTable)
-            if (entry.first->find("::") == std::string::npos && !entry.second->isBuiltin && entry.second->isPublic)
+            if (entry.first->find("::") == std::string::npos && exportedFunction(entry.second))
                 mod.funcs.insert(*entry.first);
         for (auto& entry : from->varTable)
             if (entry.second->isPublic) mod.vars.insert(*entry.first);

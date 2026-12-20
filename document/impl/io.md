@@ -176,7 +176,7 @@ int64 port = server.localPort();
 
 UdpSocket client = UdpSocket::listen("127.0.0.1", 0);
 defer client.close();
-client.sendTo("127.0.0.1", port, encodeUTF8("你好"));
+client.sendTo("127.0.0.1", port, toBytes("你好"));
 
 server.setReadDeadline(monotonicMilliseconds() + 1000);
 UdpPacket packet = server.receiveFrom(65507);
@@ -286,7 +286,7 @@ server.sendTo(packet.host, packet.port, packet.data);
 3. **类型**：端口与期限使用 `int64`，不是 `uint64`。`remoteAddress()` 返回 `"IP:端口"`，IPv6 为 `"[IP]:端口"`。
 4. **域名解析**：数字 IP 直接解析；域名通过 `blocking()` 在系统栈上调用 `getaddrinfo`，无法中途终止。
 5. **截断**：超过 `maxBytes` 的报文抛出 `RuntimeError` 并丢弃，与上文一致。
-6. **UFCS / 方法式字符串转换**：示例改为函数形式 `encodeUTF8("...")`，因为方法式调用依赖尚未完成的 UFCS 规则。
+6. **UFCS / 方法式字符串转换**：示例改为函数形式 `toBytes("...")`，因为方法式调用依赖尚未完成的 UFCS 规则。
 
 ### 语言栈预算
 

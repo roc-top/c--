@@ -2,11 +2,17 @@
 
 面向使用者的数组语法、定长优先、切片赋值、多维浅复制、参数书写、并发与 `atomic(a)` 等语言规则见 **[数组与字符串](../language/04-arrays-strings.md)**。
 
-本文件保留与实现相关的约定：共享堆上数组对象 `{data, length, capacity}`、扩容与写屏障、GC 与别名刷新。帧布局与进栈优化见 [frame-layout.md](frame-layout.md)、[optimize.md](optimize.md)；原生 lowering 摘要见 [native-backend.md](native-backend.md)。
+本文件保留与实现相关的约定：共享堆上数组对象 `{data, length, capacity, identity}`、扩容与写屏障、GC 与别名刷新。帧布局与进栈优化见 [frame-layout.md](frame-layout.md)、[optimize.md](optimize.md)；原生 lowering 摘要见 [native-backend.md](native-backend.md)。
 
 ## 定长为何更快
 
 容量为编译期常数、本函数可证不扩容、且引用按逃逸规则不逃逸时，元素可进当前栈帧或只读段，避免堆上数组头与元素缓冲；同时少掉翻倍扩容的分配/拷贝，以及部分可证多余的下标与 `.length` / `.capacity` 读。这是表示优化，不改变“数组仍可增长”的语言语义。
+
+## 固定长度视图
+
+切片的数组头单独分配。非空视图用写屏障发布指向首元素的内部指针，空视图的 `data` 为空，避免把尾后地址交给 GC。切片的源数组按逃逸处理，不把栈上元素地址交给视图。GC 的 `headerOf` 会从内部指针找到原始分配，按整个分配的元素描述扫描，包括对象、字符串、子数组和 `var`。持有小切片也可能保留整个大缓冲。
+
+`identity` 的低位标记视图，其余位保存惰性分配的共享协调编号。普通数组和派生视图即使扩容后也保留同一协调编号；编号不是堆指针。扩容只更新原数组头，视图继续读写原来的缓冲。视图的容量固定为长度，追加在运行时抛出异常。`dup()` 和拼接返回可以增长的新数组。
 
 ## 扩容与 GC
 

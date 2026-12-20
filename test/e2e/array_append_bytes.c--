@@ -1,0 +1,39 @@
+import @std.array;
+import @std.string;
+import @std.exception { RuntimeError };
+
+bool rejects(char src[], char dst[], int64 at, int64 start, int64 count) {
+    try {
+        src.copyTo(dst, at, start, count);
+    } catch (RuntimeError e) {
+        return true;
+    }
+    return false;
+}
+
+int main() {
+    char src[32];
+    "0123456789abcdef!".copyTo(src, 0);
+    char dst[20];
+    src.copyTo(dst, 0);
+    copyTo(src, dst, dst.length, 1, 3);
+    println(dst.toUTF8());
+    dst.copyTo(dst, 2, 0, 8);
+    println(dst.toUTF8());
+    dst.copyTo(dst, 0, 2, 8);
+    dst.copyTo(dst, 20, 20, 0);
+    println(dst.toUTF8());
+    println("bounds " ~ rejects(src, dst, 0, 17, 1) ~ rejects(src, dst, 20, 0, 1)
+        ~ rejects(src, dst, -1, 0, 0) ~ rejects(src, dst, 0, -1, 1)
+        ~ rejects(src, dst, 0, 0, -1) ~ rejects(src, dst, 1, 1, 9223372036854775807));
+    println(dst.toUTF8());
+    char buf[12];
+    "你".copyTo(buf);
+    char part[] = "ab".toBytes();
+    part.copyTo(buf);
+    copyTo(buf, buf);
+    println("append " ~ buf.toUTF8());
+    try { "xyz".copyTo(buf); }
+    catch (RuntimeError e) { println("unchanged " ~ buf.toUTF8()); }
+    return 0;
+}

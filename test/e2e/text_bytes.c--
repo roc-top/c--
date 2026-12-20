@@ -1,0 +1,73 @@
+import @std.string;
+import @std.array;
+import @std.exception { RuntimeError };
+
+int main() {
+    string hello = "Hello";
+    char copy[] = hello.toBytes();
+    println("bytes " ~ copy.length ~ " " ~ copy.toUTF8());
+    copy[0] = 'J';
+    println("indep " ~ copy.toUTF8() ~ " " ~ hello);
+
+    string zh = "你";
+    char zhb[] = zh.toBytes();
+    println("zh " ~ zhb.length ~ " " ~ (zhb.toUTF8() == zh) ~ " " ~ zh);
+
+    char empty[] = "".toBytes();
+    println("empty " ~ empty.length);
+
+    string full = "Hello";
+    string part = full[1:4];
+    char pb[] = part.toBytes();
+    pb[0] = 'X';
+    println("slice " ~ pb.toUTF8() ~ " " ~ full);
+
+    char buf[8];
+    "AB".copyTo(buf, 0);
+    "你".copyTo(buf, 2);
+    println("append " ~ buf.length ~ " " ~ buf.toUTF8());
+
+    char owned[] = "XY".toBytes();
+    "ab".copyTo(owned, 0);
+    println("overwrite " ~ owned.toUTF8());
+
+    char small[2];
+    bool threw = false;
+    try {
+        "abcd".copyTo(small, 0);
+    } catch (RuntimeError e) {
+        threw = true;
+    }
+    println("bounds " ~ threw);
+
+    char target[32];
+    copyTo("0123456789abcdef!", target, 0);
+    "报文".copyTo(target, 1);
+    "12345678".copyTo(target, 17);
+    "abcdefg".copyTo(target, 25);
+    "".copyTo(target, 32);
+    println("copy " ~ target.length ~ " " ~ target.toUTF8());
+    try {
+        "x".copyTo(target, 9223372036854775807);
+    } catch (RuntimeError e) {
+        println("overflow " ~ target.length);
+    }
+    try {
+        "".copyTo(target, -1);
+    } catch (RuntimeError e) {
+        println("negative");
+    }
+
+    string mix = "a你😀";
+    int count = 0;
+    int sum = 0;
+    for (wchar c : mix) {
+        count = count + 1;
+        sum = sum + (int)c;
+    }
+    println("for " ~ count ~ " " ~ mix.length ~ " " ~ mix.byteLength);
+    println("byte " ~ (int)mix.byteAt(0) ~ " " ~ (int)mix.byteAt(1) ~ " " ~ (int)mix.byteAt(99) ~ " " ~ (int)mix.byteAt(-1));
+    println("at " ~ (int)mix[0] ~ " " ~ (int)mix[1] ~ " " ~ (int)mix[2] ~ " " ~ sum);
+    println("ascii " ~ "Hello".length ~ " " ~ "Hello".byteLength ~ " " ~ (int)"Hello"[4]);
+    return 0;
+}

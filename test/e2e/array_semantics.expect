@@ -11,7 +11,7 @@ alias 6 60
 h 7 12
 oob 0 0
 write oob caught
-slice 2 20 3 2
+slice 2 20 3 20
 sl 2 2 5 0 5
 repl 1 20 30 4
 overlap 20 30 30 4

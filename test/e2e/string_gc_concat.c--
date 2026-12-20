@@ -1,7 +1,8 @@
-import @std.text;
+import @std.string;
+import @std.array;
 
 int main() {
-    string roundtrip = decodeUTF8Ignore(encodeUTF8("hello"));
+    string roundtrip = toUTF8Ignore(toBytes("hello"));
     println("eq " ~ (roundtrip == "hello"));
     println(roundtrip);
 

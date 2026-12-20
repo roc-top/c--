@@ -45,12 +45,12 @@ GC 不访问或释放 cptr 指向的内存；由调用者使用配对 C API 管�
 extern 中的 char[] 在 C 侧是单个缓冲区指针，不是数组对象，不隐含长度。调用方用额外参数显式传长度；输出数据也由 C 写入调用方提供的数组。
 
 ```cpp
-import @std.text;
+import @std.string;
 extern int puts(char message[]);
 extern uint64 fread(char buffer[], uint64 size, uint64 count, cptr stream);
 
 void show() {
-    char message[] = encodeUTF8("hello");
+    char message[] = toBytes("hello");
     message[] = '\0';
     puts(message);
 }

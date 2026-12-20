@@ -10,6 +10,12 @@ void appender(int base) {
     }
 }
 
+void bump(int data[], int index) {
+    for (int i = 0; i < 300; i++) {
+        atomic (data) { data[index]++; }
+    }
+}
+
 int main() {
     // 多协程在 atomic 内追加：不丢失，扩容保持同一个数组
     await {
@@ -41,5 +47,15 @@ int main() {
     } catch (RuntimeError err) {
         println("write oob caught");
     }
+    int base[] = [0, 0, 0];
+    int tail[] = base[1:];
+    int one[] = tail[:1];
+    await {
+        go bump(base, 1);
+        go bump(tail, 0);
+        go bump(one, 0);
+    }
+    atomic (base, one) { tail[0]++; }
+    println("views " ~ base[1] ~ " " ~ one[0]);
     return 0;
 }

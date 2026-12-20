@@ -100,6 +100,12 @@ if(CMINUS_RUN_E2E)
     if(CMINUS_EXTRA_ARGS)
         separate_arguments(_e2e_extra UNIX_COMMAND "${CMINUS_EXTRA_ARGS}")
     endif()
+    if(EXISTS "${_dir}/${_name}.args")
+        file(READ "${_dir}/${_name}.args" _file_args)
+        string(STRIP "${_file_args}" _file_args)
+        separate_arguments(_from_file UNIX_COMMAND "${_file_args}")
+        list(APPEND _e2e_extra ${_from_file})
+    endif()
     execute_process(
         COMMAND "${CMINUS_COMPILER}" --type=cli ${_e2e_extra} "${CMINUS_SOURCE}" -o "${_exe}"
         RESULT_VARIABLE _crv OUTPUT_VARIABLE _cout ERROR_VARIABLE _cerr
@@ -483,6 +489,14 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
             -P "${CMINUS_ROOT}/test/cli_expect.cmake")
         set_tests_properties(${_name} PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
     endforeach()
+
+    add_test(NAME cli_require_explicit_std_import COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        -DCMINUS_CLI_OPT=--check
+        "-DCMINUS_CLI_EXPECT=未找到方法 contains"
+        -DCMINUS_CLI_SOURCE=${CMINUS_ROOT}/test/modules/imp_no_transitive.c--
+        -P "${CMINUS_ROOT}/test/cli_expect.cmake")
+    set_tests_properties(cli_require_explicit_std_import PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
 
     if(EXISTS "${CMINUS_ROOT}/test/lexer_err_column_cjk.c--")
         add_test(NAME diag_column_codepoint COMMAND ${CMAKE_COMMAND}

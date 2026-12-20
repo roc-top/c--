@@ -836,7 +836,7 @@ std::string hostOs() {
 // 编译选项集合：args 与直接编译的选项相同。路径选项保留原文，由调用方按规则解析。
 struct OptionSet {
     bool check = false;
-    bool loopSafepoints = true;
+    bool loopSafepoints = false;
     bool pollSafepoints = true;
     bool deepOptimize = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启
@@ -921,7 +921,7 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
 
 // 目标经过字段与 args 解析后的结果，构建时直接使用。
 struct ResolvedTarget {
-    bool loopSafepoints = true;
+    bool loopSafepoints = false;
     bool pollSafepoints = true;
     bool deepOptimize = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启

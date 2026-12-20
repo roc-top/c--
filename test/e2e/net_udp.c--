@@ -1,6 +1,7 @@
 import @std.io;
 import @std.net;
-import @std.text;
+import @std.string;
+import @std.array;
 import @std.time;
 
 // 回显：收到报文后原样发回给来源地址。
@@ -10,9 +11,9 @@ void udpEcho(UdpSocket server) {
 }
 
 void udpPing(UdpSocket client, int64 port) {
-    client.sendTo("127.0.0.1", port, encodeUTF8("ping"));
+    client.sendTo("127.0.0.1", port, toBytes("ping"));
     char reply[] = client.receive(64);
-    println("reply " ~ decodeUTF8(reply));
+    println("reply " ~ toUTF8(reply));
 }
 
 // 报文长于 maxBytes：该报文被丢弃并报错，下一个报文照常收到。
@@ -24,12 +25,12 @@ void truncServer(UdpSocket server) {
         println("truncated");
     }
     char d[] = server.receive(3);
-    println("got " ~ decodeUTF8(d));
+    println("got " ~ toUTF8(d));
 }
 
 void truncSender(UdpSocket client, int64 port) {
-    client.sendTo("127.0.0.1", port, encodeUTF8("toolong"));
-    client.sendTo("127.0.0.1", port, encodeUTF8("ok"));
+    client.sendTo("127.0.0.1", port, toBytes("toolong"));
+    client.sendTo("127.0.0.1", port, toBytes("ok"));
 }
 
 // 关闭套接字唤醒正在等待的接收者。
@@ -74,11 +75,11 @@ int main() {
     UdpSocket peer = UdpSocket::listen("127.0.0.1", 0);
     int64 peerPort = peer.localPort();
     UdpSocket connected = UdpSocket::connect("127.0.0.1", peerPort);
-    connected.send(encodeUTF8("hi"));
+    connected.send(toBytes("hi"));
     UdpPacket got = peer.receiveFrom(16);
-    println("connected " ~ decodeUTF8(got.data));
+    println("connected " ~ toUTF8(got.data));
     try {
-        peer.send(encodeUTF8("x"));
+        peer.send(toBytes("x"));
         println("unexpected");
     } catch (RuntimeError e) {
         println("send needs connect");

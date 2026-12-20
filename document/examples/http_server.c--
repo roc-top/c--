@@ -33,7 +33,7 @@
 
 import @std.io;
 import @std.net;
-import @std.text;
+import @std.string;
 import @std.time;
 import @std.exception { Exception, RuntimeError };
 
@@ -127,13 +127,13 @@ char[] makeResponse(string status, string contentType, char body[], bool close) 
         head = head ~ "Connection: close\r\n";
     }
     head = head ~ "\r\n";
-    char out[] = encodeUTF8(head);
+    char out[] = toBytes(head);
     return out ~ body;
 }
 
 char[] makeLargeBody() {
     string unit = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    char one[] = encodeUTF8(unit);
+    char one[] = toBytes(unit);
     char body[] = [];
     while (body.length < 16384) {
         body = body ~ one;
@@ -166,23 +166,23 @@ class Shared {
 
 Shared buildShared() {
     Shared s = new Shared();
-    s.getHealth = encodeUTF8("GET /health ");
-    s.getPlain = encodeUTF8("GET /plain ");
-    s.getLarge = encodeUTF8("GET /large ");
-    s.postEcho = encodeUTF8("POST /echo ");
-    s.hdrLength = encodeUTF8("content-length:");
-    s.hdrConnection = encodeUTF8("connection:");
-    s.word = encodeUTF8("close");
-    s.health = makeResponse("200 OK", "application/json", encodeUTF8("{\"status\":\"ok\"}"), false);
-    s.plain = makeResponse("200 OK", "text/plain", encodeUTF8("Hello, World!\n"), false);
+    s.getHealth = toBytes("GET /health ");
+    s.getPlain = toBytes("GET /plain ");
+    s.getLarge = toBytes("GET /large ");
+    s.postEcho = toBytes("POST /echo ");
+    s.hdrLength = toBytes("content-length:");
+    s.hdrConnection = toBytes("connection:");
+    s.word = toBytes("close");
+    s.health = makeResponse("200 OK", "application/json", toBytes("{\"status\":\"ok\"}"), false);
+    s.plain = makeResponse("200 OK", "text/plain", toBytes("Hello, World!\n"), false);
     s.large = makeResponse("200 OK", "text/plain", makeLargeBody(), false);
-    s.notFound = makeResponse("404 Not Found", "text/plain", encodeUTF8("not found\n"), false);
-    s.healthClose = makeResponse("200 OK", "application/json", encodeUTF8("{\"status\":\"ok\"}"), true);
-    s.plainClose = makeResponse("200 OK", "text/plain", encodeUTF8("Hello, World!\n"), true);
+    s.notFound = makeResponse("404 Not Found", "text/plain", toBytes("not found\n"), false);
+    s.healthClose = makeResponse("200 OK", "application/json", toBytes("{\"status\":\"ok\"}"), true);
+    s.plainClose = makeResponse("200 OK", "text/plain", toBytes("Hello, World!\n"), true);
     s.largeClose = makeResponse("200 OK", "text/plain", makeLargeBody(), true);
-    s.notFoundClose = makeResponse("404 Not Found", "text/plain", encodeUTF8("not found\n"), true);
-    s.tooLarge = makeResponse("413 Payload Too Large", "text/plain", encodeUTF8("too large\n"), true);
-    s.badRequest = makeResponse("400 Bad Request", "text/plain", encodeUTF8("bad request\n"), true);
+    s.notFoundClose = makeResponse("404 Not Found", "text/plain", toBytes("not found\n"), true);
+    s.tooLarge = makeResponse("413 Payload Too Large", "text/plain", toBytes("too large\n"), true);
+    s.badRequest = makeResponse("400 Bad Request", "text/plain", toBytes("bad request\n"), true);
     return s;
 }
 

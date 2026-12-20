@@ -1,0 +1,169 @@
+// @std.string：按码点查找文本、编码 UTF-8 和处理字符串。
+
+// 把文本的 UTF-8 字节拷进已有数组的下标 at。不分配新数组。
+// 区间 [at, at + byteLength) 必须落在容量内，否则抛 RuntimeError。
+// 区间末尾超过当前 length 时，把 length 伸到区间末尾。
+public void copyTo(string text, char dst[], int64 at) {
+    __text_append_bytes(text, dst, at);
+}
+
+// 省略偏移时，追加到目标的已用区间之后，不自动扩容。
+public void copyTo(string text, char dst[]) {
+    copyTo(text, dst, dst.length);
+}
+
+// 新分配一块 char[]，内容是文本的 UTF-8 字节。改返回值不影响原字符串。
+public char[] toBytes(string text) {
+    int64 n = text.byteLength;
+    char out[n];
+    if (n > 0) {
+        text.copyTo(out, 0);
+    }
+    return out;
+}
+
+// 返回规范组合形式(NFC)的新字符串，不改变输入。
+public string normalizeNFC(string text) {
+    return __text_nfc(text);
+}
+
+// UTF-8 文本按字节比较，公开的起点和结果按码点计。
+bool textMatchAt(string text, string part, int64 at) {
+    int64 n = part.byteLength;
+    if (at < 0 || at + n > text.byteLength) { return false; }
+    for (int64 i = 0; i < n; i++) {
+        if (text.byteAt(at + i) != part.byteAt(i)) { return false; }
+    }
+    return true;
+}
+
+public bool startsWith(string text, string prefix) {
+    return textMatchAt(text, prefix, 0);
+}
+
+public bool endsWith(string text, string suffix) {
+    return textMatchAt(text, suffix, (int64)text.byteLength - suffix.byteLength);
+}
+
+int64 findText(string text, string part, int64 start, bool last) {
+    if (start < 0) { start = 0; }
+    if (part.byteLength == 0) {
+        if (last) { return text.length; }
+        return start <= text.length ? start : -1;
+    }
+    int64 end = (int64)text.byteLength - part.byteLength;
+    int64 result = -1;
+    int64 pos = 0;
+    char first = part.byteAt(0);
+    for (int64 i = 0; i <= end; i++) {
+        char b = text.byteAt(i);
+        if (((int)b & 192) == 128) { continue; }
+        if (pos >= start && b == first && textMatchAt(text, part, i)) {
+            if (!last) { return pos; }
+            result = pos;
+        }
+        pos = pos + 1;
+    }
+    return result;
+}
+
+public int64 indexOf(string text, string part, int64 start) {
+    return findText(text, part, start, false);
+}
+
+public int64 indexOf(string text, string part) {
+    return findText(text, part, 0, false);
+}
+
+public int64 lastIndexOf(string text, string part) {
+    return findText(text, part, 0, true);
+}
+
+public bool contains(string text, string part) {
+    return indexOf(text, part) >= 0;
+}
+
+bool asciiSpace(char b) {
+    return b == 32 || (b >= 9 && b <= 13);
+}
+
+public string trim(string text) {
+    int64 n = text.byteLength;
+    int64 start = 0;
+    int64 end = n;
+    while (start < end && asciiSpace(text.byteAt(start))) { start = start + 1; }
+    while (end > start && asciiSpace(text.byteAt(end - 1))) { end = end - 1; }
+    if (start == 0 && end == n) { return text; }
+    if (start == end) { return ""; }
+    return text[start:(int64)text.length - (n - end)];
+}
+
+// 按完整分隔符切分，保留开头、末尾及相邻分隔符之间的空字段。
+// 分隔符和文本均为合法 UTF-8，匹配位置一定在码点边界。
+public string[] split(string text, string separator) {
+    string parts[];
+    int64 width = separator.byteLength;
+    if (width == 0) { throw new RuntimeError("split: 分隔符不能为空"); }
+    int64 n = text.byteLength;
+    int64 start = 0;
+    int64 i = 0;
+    char first = separator.byteAt(0);
+    char source[];
+    while (i <= n - width) {
+        if (text.byteAt(i) == first && textMatchAt(text, separator, i)) {
+            if (start == 0) { source = toBytes(text); }
+            parts[] = __text_slice_valid(source, start, i);
+            i = i + width;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (start == 0) {
+        parts[] = text;
+    } else {
+        parts[] = __text_slice_valid(source, start, n);
+    }
+    return parts;
+}
+
+public string replace(string text, string part, string replacement) {
+    if (part.byteLength == 0) { throw new RuntimeError("replace: 查找文本不能为空"); }
+    if (part == replacement) { return text; }
+    // 先计算输出长度，再复制不匹配的连续区间。不为每个字段构造字符串。
+    int64 width = part.byteLength;
+    int64 n = text.byteLength;
+    int64 delta = (int64)replacement.byteLength - width;
+    int64 total = n;
+    int64 matches = 0;
+    char first = part.byteAt(0);
+    int64 i = 0;
+    while (i <= n - width) {
+        if (text.byteAt(i) == first && textMatchAt(text, part, i)) {
+            total = total + delta;
+            if (total > 2147483647) { throw new RuntimeError("replace: 字符串过长"); }
+            matches = matches + 1;
+            i = i + width;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (matches == 0) { return text; }
+    if (total == 0) { return ""; }
+    char source[] = toBytes(text);
+    char out[total];
+    int64 start = 0;
+    i = 0;
+    while (i <= n - width) {
+        if (source[i] == first && textMatchAt(text, part, i)) {
+            if (i > start) { __bytes_append(source, out, out.length, start, i - start); }
+            replacement.copyTo(out, out.length);
+            i = i + width;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (start < n) { __bytes_append(source, out, out.length, start, n - start); }
+    return __text_slice_valid(out, 0, total);
+}
