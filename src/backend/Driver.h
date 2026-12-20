@@ -34,6 +34,8 @@ struct Options {
     // 深度优化：mid-end 内联/化简 + SelectionDAG 位运算惯用法（ror/rol…）；前端不碰。
     bool deepOptimize = false;
     bool pollSafepoints = true; // loopSafepoints 时：true=Poll，false=每轮 cm_safepoint
+    // iOS / iOS 模拟器：链完后打成没有窗口的 .app。
+    bool bundleApp = false;
 };
 
 // 由 --platform 与 --arch 合成内部目标名（如 linux-x64）。两者都为空时 target 留空，表示宿主。

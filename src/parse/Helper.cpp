@@ -48,7 +48,7 @@ static void printUsage(std::ostream& out) {
         << "  --no-debug-info        不输出调试元数据（产物更小、编译更快）\n"
         << "  --check                只做前端检查（语法、语义），不生成产物\n"
         << "  -o 路径                指定输出路径，默认按输出类型选用扩展名\n"
-        << "  --platform=平台        目标系统：macos、linux、windows；默认宿主系统\n"
+        << "  --platform=平台        目标系统：macos、linux、windows、android、ios、ios-simulator；默认宿主系统\n"
         << "  --arch=架构            目标架构：x86_64、arm64；默认宿主架构\n"
         << "  --link=文件            添加目标文件或静态库，可重复指定\n"
         << "  --deep-optimize        深度优化（mid-end 内联 + DAG 惯用法→ror/rol 等；前端不碰）\n"
@@ -58,12 +58,16 @@ static void printUsage(std::ostream& out) {
         << "  --                     后续参数全部作为文件名\n"
         << "  -h, --help             显示本帮助\n"
         << "\n"
-        << "尚未实现（android、ios、ipados、riscv64 调用时报错）：\n"
-        << "  --platform=android|ios|ipados  移动平台目标\n"
+        << "尚未实现（调用时报错）：\n"
+        << "  --platform=ipados              不单列，iPhone/iPad 用 ios\n"
         << "  --arch=riscv64                 RISC-V 目标架构\n"
-        << "  --type=desktop|app|web         桌面应用、移动应用、H5\n"
+        << "  --type=desktop|web             桌面应用、H5\n"
         << "\n"
-        << "未指定 --type 时默认生成可执行文件（cli）。输出 LLVM IR 请使用 --emit-llvm。原生产物支持 macOS、Linux、Windows 的 x86-64 和 ARM64。\n"
+        << "移动目标不带界面：\n"
+        << "  Android 用 --type=cli，得到可执行文件，用 adb 推进设备运行，不打 APK。\n"
+        << "  iOS 没有命令行程序，用 --type=app 打一个没有窗口的 .app。真机还要开发者签名。\n"
+        << "\n"
+        << "未指定 --type 时，桌面和 Android 默认生成可执行文件（cli）。输出 LLVM IR 请使用 --emit-llvm。\n"
         << "\n"
         << "环境变量：\n"
         << "  CMINUS_HUB_ROOT      依赖包 Hub 目录，默认 ~/.cminus/hub（仅 c-- build）\n"
@@ -115,9 +119,13 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
             endOfOptions = true;
         } else if (arg.rfind("--type=", 0) == 0) {
             std::string value = arg.substr(sizeof("--type=") - 1);
-            if (value == "desktop" || value == "app" || value == "web") {
+            if (value == "desktop" || value == "web") {
                 exitCode = reservedOption(arg);
                 return false;
+            }
+            if (value == "app") {
+                type = value;
+                continue;
             }
             if (value != "cli" && value != "obj") {
                 std::cerr << "错误: 未知的构建类型: " << value << "\n"
@@ -185,7 +193,7 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
     std::string target, targetError;
     if (!backend::composeTarget(platform, arch, target, targetError)) {
         std::cerr << "错误: " << targetError << "\n"
-                  << "  处理: 目标平台使用 windows、linux、macos，架构使用 x86_64、arm64\n";
+                  << "  处理: 桌面平台使用 windows、linux、macos。移动平台使用 android、ios、ios-simulator，并且必须写 --arch。架构使用 x86_64、arm64。ios 真机只支持 arm64。\n";
         exitCode = 1;
         return false;
     }
@@ -219,6 +227,25 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
         exitCode = 1;
         return false;
     }
+    const bool ios = platform == "ios" || platform == "ios-simulator";
+    if (type == "app" && !ios) {
+        if (platform == "android") {
+            std::cerr << "错误: Android 没有界面时不打 APK\n"
+                      << "  处理: 使用 --type=cli。产物是可执行文件，用 adb push 推进设备后在 adb shell 里运行。\n";
+        } else {
+            std::cerr << "错误: --type=app 目前只用于 ios 和 ios-simulator\n"
+                      << "  处理: 桌面程序用 --type=cli。iOS 用 --platform=ios 或 ios-simulator，再加 --type=app。\n";
+        }
+        exitCode = 1;
+        return false;
+    }
+    if (ios && type != "app" && type != "obj") {
+        std::cerr << "错误: iOS 没有命令行程序\n"
+                  << "  处理: 用 --type=app 打一个没有窗口的 .app，或用 --type=obj 只生成目标文件。\n";
+        exitCode = 1;
+        return false;
+    }
+
     const char* suffix = "";
     if (checkOnly) {
         options.emit = backend::Emit::None;
@@ -228,6 +255,10 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
     } else if (type == "obj") {
         options.emit = backend::Emit::Object;
         suffix = ".o";
+    } else if (type == "app") {
+        options.emit = backend::Emit::Executable;
+        options.bundleApp = true;
+        suffix = ".app";
     } else {
         // 未指定 --type 时默认 cli；文本 IR 仅由 --emit-llvm 产出。
         options.emit = backend::Emit::Executable;

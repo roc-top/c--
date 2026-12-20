@@ -187,6 +187,13 @@ endif()
 #   <prefix>/libcminus_rt.a   语言运行时
 #   <prefix>/std/             标准库源码
 # ---------------------------------------------------------------------------
+include("${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/cabi/mobile.cmake")
+
+install(CODE "
+  if(EXISTS \"${CMAKE_BINARY_DIR}/rt\")
+    file(COPY \"${CMAKE_BINARY_DIR}/rt/\" DESTINATION \"\${CMAKE_INSTALL_PREFIX}/rt\")
+  endif()
+")
 install(TARGETS ${CMAKE_PROJECT_NAME} RUNTIME DESTINATION .)
 install(TARGETS cminus_rt ARCHIVE DESTINATION .)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/std/" DESTINATION std)

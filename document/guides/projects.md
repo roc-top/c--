@@ -41,7 +41,7 @@ import common.math; 引入公开成员；as math 建立限定别名；{add,squar
 
 严格 JSON，不写注释、尾逗号或重复键。其他字段（例如 `output`、`platform`、`link`、`type`、`check`）会报未知字段。
 
-`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj`、`--check`、`--safepoints=poll|always`、`-o 路径`、`--platform=windows|linux|macos`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
+`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj|app`、`--check`、`--safepoints=poll|always`、`-o 路径`、`--platform=windows|linux|macos|android|ios|ios-simulator`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。`--type=app` 只用于 iOS，打没有窗口的 `.app`。Android 用 `--type=cli`。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
 
 ```sh
 c-- build app

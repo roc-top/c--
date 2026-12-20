@@ -10,11 +10,16 @@ function(cminus_add_rt_library root)
     find_package(Threads REQUIRED)
     set(_cminus_rt_sources
         "${root}/src/runtime/cabi/runtime_cabi.cpp"
-        "${root}/src/runtime/cabi/runtime_main.cpp"
         "${root}/src/runtime/cabi/runtime_async_defaults.cpp"
         "${root}/src/runtime/cabi/runtime_async_entry.cpp"
         "${root}/src/runtime/HeapTls.cpp"
     )
+    # iOS 应用入口是 UIKit 的 main，不能再链 runtime_main.cpp 里的那个 main。
+    if(CMINUS_RT_IOS_MAIN)
+        list(APPEND _cminus_rt_sources "${root}/src/runtime/cabi/ios_main.mm")
+    else()
+        list(APPEND _cminus_rt_sources "${root}/src/runtime/cabi/runtime_main.cpp")
+    endif()
     if(WIN32)
         list(APPEND _cminus_rt_sources "${root}/src/runtime/chkstk_win.cpp")
     endif()

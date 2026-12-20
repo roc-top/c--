@@ -50,7 +50,7 @@ Linux、macOS、Windows 三个平台的 ARM64 均已在 GitHub Actions 原生 AR
 
 Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具链。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
 
-目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。Android/iOS/iPadOS 与移动打包尚未实现，`--platform=android|ios|ipados` 会报错。跨平台链接需要匹配目标的运行时、系统库和可在宿主执行的链接器；选择 `--platform` 不会自动下载这些资源。移动真机交互与 RISC-V 等架构的运行时验收仍有待办。
+目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。没有界面时，Android 用 `--platform=android --arch=arm64` 或 `x86_64` 得到可执行文件，用 adb 运行，不打 APK；iOS 真机和模拟器用 `--type=app` 得到没有窗口的 `.app`。`--platform=ipados`、`--type=desktop`、`--type=web` 仍会报错。交叉链接需要本机的 Android NDK 或 Xcode，以及对应的 `rt/<目标>/libcminus_rt.a`。移动真机交互与 RISC-V 等架构的运行时验收仍有待办。
 
 发行时分发 `cmake --install` 生成的完整目录，保留标准库和链接资源。普通用户编译源码不依赖仓库的 Python 脚本；移动打包仍需对应 SDK、JDK 和签名工具。详情见 [构建与发行指南](document/guides/build-from-source.md)。
 

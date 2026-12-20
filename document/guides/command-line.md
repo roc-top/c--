@@ -68,7 +68,7 @@ c-- --type=obj main.c-- mathx.c--    # 生成 main.o，内含两个文件
 
 `--type=obj` 不能与 `--check` 同时使用。
 
-以下类型已预留，调用时报“尚未实现”：`--type=desktop`（桌面应用）、`--type=app`（移动应用）、`--type=web`（H5）。
+以下类型已预留，调用时报“尚未实现”：`--type=desktop`（桌面应用）、`--type=web`（H5）。`--type=app` 目前只用于 `ios` 和 `ios-simulator`，打一个没有窗口的 `.app`。Android 没有界面时用 `--type=cli`，不打 APK。
 
 ## 目标系统与架构
 
@@ -78,14 +78,14 @@ c-- app.c-- --platform=macos --arch=x86_64 -o app
 
 | 参数 | 说明 |
 | --- | --- |
-| `--platform=macos\|linux\|windows` | 目标系统，默认宿主系统 |
-| `--arch=x86_64\|arm64` | 目标架构，默认宿主架构 |
+| `--platform=macos\|linux\|windows\|android\|ios\|ios-simulator` | 目标系统，默认宿主系统。移动平台必须同时写 `--arch` |
+| `--arch=x86_64\|arm64` | 目标架构，默认宿主架构。`ios` 真机只支持 `arm64` |
 
 `--deep-optimize` 会跑值域分析和循环优化，并在默认优化之后把常量旋转、漏斗移位、字节交换、位域提取和 `a & ~b` 收成一条指令。值域和循环在大模块上要几十到上百秒，默认编译不做。过程间优化、向量化、PGO 和 LTO 仍未实现。
 
-以下选项已预留，调用时报“尚未实现”：`--platform=android`、`--platform=ios`、`--platform=ipados`、`--arch=riscv64`。
+以下选项已预留，调用时报“尚未实现”：`--platform=ipados`、`--arch=riscv64`。
 
-当前原生对象格式为 macOS x86-64 Mach-O。其他原生目标会明确报错。链接需要匹配目标的运行时、系统库和链接器；可使用 `--type=obj` 跳过链接。
+Android 产物是可执行文件，用 adb 运行。iOS 产物是没有窗口的 `.app`。这两类链接需要本机的 Android NDK 或 Xcode，以及对应的 `rt/<目标>/libcminus_rt.a`。可使用 `--type=obj` 跳过链接。
 
 编译器宿主与目标程序的区别见 [源码构建指南](build-from-source.md#原生构建与交叉编译的区别)。
 

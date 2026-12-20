@@ -19,6 +19,8 @@ public:
         std::string runtimeLib;    // libcminus_rt.a 的路径
         std::string outputPath;    // 最终可执行文件（临时路径，成功后改名）
         std::string arch = "x86_64";
+        // 空或 macos/linux/windows 走宿主链接。android、ios、ios-simulator 走交叉链接。
+        std::string platform;
         // macOS：最低部署版本与 SDK。空则由 xcrun 查询。
         std::string minVersion;
         std::string sdkVersion;

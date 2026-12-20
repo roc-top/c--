@@ -38,7 +38,11 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <unistd.h>
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+// iOS SDK 没有 sys/random.h。真机和模拟器用 arc4random_buf。
+#if (defined(__APPLE__) && !TARGET_OS_IPHONE) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
 #include <sys/random.h>
 #endif
 #endif
@@ -1577,9 +1581,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         mainCtx->implicitGroup = std::make_shared<GroupCtx>();
         mainCtx->implicitGroup->owner = mainCtx.get();
 
-        // main 钉在调用 cm_rt_run 的线程上。这条线程自己进入调度循环，
-        // 挂起、时间片和 await 之后也不会把 main 交到别的工人上。
-        auto task = scheduler.submitPinned([&]() -> Scheduler::Action {
+        auto task = scheduler.submit([&]() -> Scheduler::Action {
             mainCtx->handle = Scheduler::Handle{};
             Scheduler::setCurrentTaskContext(mainCtx.get());
             if (!Scheduler::languageReturned()) {
@@ -1605,11 +1607,6 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             return Scheduler::Action{Scheduler::Action::Done};
         });
         mainCtx->handle = task;
-        if (!task) {
-            std::fprintf(stderr, "uncaught RuntimeError: main coroutine creation failed\n");
-            std::_Exit(1);
-        }
-        scheduler.runOnCaller(task);
         auto outcome = scheduler.join(task);
         if (outcome.status == Scheduler::ResumeStatus::Failed ||
             outcome.status == Scheduler::ResumeStatus::InvalidContext)
@@ -5604,7 +5601,11 @@ bool fillOsRandom(unsigned char* buf, size_t len) {
     CryptReleaseContext(prov, 0);
     return ok == TRUE;
 #else
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    ::arc4random_buf(buf, len);
+    return true;
+#elif (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)) && !defined(__ANDROID__)
+    // Android API 24 的 bionic 没有 getentropy，下面用 /dev/urandom。
     if (::getentropy(buf, len) == 0) return true;
 #endif
     int fd = ::open("/dev/urandom", O_RDONLY);

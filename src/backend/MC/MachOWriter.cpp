@@ -16,8 +16,11 @@ constexpr uint32_t kLC_SYMTAB = 0x02;
 constexpr uint32_t kLC_DYSYMTAB = 0x0B;
 constexpr uint32_t kLC_BUILD_VERSION = 0x32;
 constexpr uint32_t kPlatformMacOS = 1;
-// 14.0.0 编码为 X<<16 | Y<<8 | Z
-constexpr uint32_t kMinOS = (14u << 16);
+constexpr uint32_t kPlatformIOS = 2;
+constexpr uint32_t kPlatformIOSSimulator = 7;
+// X.Y.Z 编码为 X<<16 | Y<<8 | Z
+constexpr uint32_t kMinMacOS = (14u << 16);
+constexpr uint32_t kMinIOS = (15u << 16);
 
 constexpr uint32_t kSymbolSize = 16;       // nlist_64
 
@@ -45,7 +48,8 @@ namespace {
 
 template <typename Sink>
 bool writeObject(const std::vector<MCSection>& sections,
-                 const std::vector<MCSymbol>& symbols, Sink emit, std::string& error, bool arm_) {
+                 const std::vector<MCSymbol>& symbols, Sink emit, std::string& error, bool arm_,
+                 MachOPlatform platform) {
     std::vector<uint8_t> out;
     error.clear();
 
@@ -188,8 +192,17 @@ bool writeObject(const std::vector<MCSection>& sections,
     // ---- LC_BUILD_VERSION ----
     putU32(out, kLC_BUILD_VERSION);
     putU32(out, buildVersionCmdSize);
-    putU32(out, kPlatformMacOS);
-    putU32(out, kMinOS);
+    uint32_t platformId = kPlatformMacOS;
+    uint32_t minVersion = kMinMacOS;
+    if (platform == MachOPlatform::IOS) {
+        platformId = kPlatformIOS;
+        minVersion = kMinIOS;
+    } else if (platform == MachOPlatform::IOSSimulator) {
+        platformId = kPlatformIOSSimulator;
+        minVersion = kMinIOS;
+    }
+    putU32(out, platformId);
+    putU32(out, minVersion);
     putU32(out, 0);              // sdk n/a
     putU32(out, 0);              // ntools
 
@@ -313,7 +326,7 @@ bool MachOWriter::write(const std::vector<MCSection>& sections,
     return writeObject(sections, symbols, [&](const uint8_t* bytes, size_t size) {
         out.insert(out.end(), bytes, bytes + size);
         return true;
-    }, error, arm_);
+    }, error, arm_, platform_);
 }
 
 bool MachOWriter::write(const std::vector<MCSection>& sections,
@@ -322,7 +335,7 @@ bool MachOWriter::write(const std::vector<MCSection>& sections,
     return writeObject(sections, symbols, [&](const uint8_t* bytes, size_t size) {
         return static_cast<bool>(out.write(reinterpret_cast<const char*>(bytes),
                                            static_cast<std::streamsize>(size)));
-    }, error, arm_);
+    }, error, arm_, platform_);
 }
 
 } // namespace backend

@@ -463,7 +463,10 @@ endforeach()
 if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
     set(_cli_cases
         "cli_bad_safepoints|--safepoints=invalid|仅支持 poll、always 或 off|-"
-        "cli_reserved_platform_android|--platform=android|尚未实现|-"
+        "cli_android_needs_arch|--platform=android|必须指定 --arch|-"
+        "cli_android_rejects_app|--platform=android~--arch=arm64~--type=app|不打 APK|-"
+        "cli_ios_rejects_cli|--platform=ios~--arch=arm64|没有命令行程序|-"
+        "cli_reserved_platform_ipados|--platform=ipados|尚未实现|-"
         "cli_reserved_arch_riscv64|--arch=riscv64|尚未实现|-"
         "cli_reserved_type_desktop|--type=desktop|尚未实现|-"
         "cli_reserved_type_web|--type=web|尚未实现|-"

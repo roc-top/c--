@@ -31,7 +31,10 @@
 #include <windows.h>
 #else
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 namespace backend {
@@ -113,7 +116,13 @@ private:
     std::string product_;
 };
 
-enum class NativeFamily { Unsupported, MacOS, Linux, Windows };
+enum class NativeFamily { Unsupported, MacOS, Linux, Windows, Android, IOS, IOSSimulator };
+
+std::string targetOs(const std::string& target) {
+    const auto dash = target.find_last_of('-');
+    if (dash == std::string::npos) return target;
+    return target.substr(0, dash);
+}
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 constexpr bool hostArm64 = true;
@@ -128,14 +137,16 @@ bool useArm64(const std::string& target) {
 }
 
 NativeFamily nativeFamily(const std::string& target) {
-    auto dash = target.find('-');
-    const auto os = target.substr(0, dash);
-    const auto cpu = target.empty() ? "host" : target.substr(dash + 1);
+    const auto os = target.empty() ? std::string("host") : targetOs(target);
+    const auto cpu = target.empty() ? std::string("host") : target.substr(target.find_last_of('-') + 1);
     if (cpu != "host" && cpu != "x86_64" && cpu != "x64" && cpu != "arm64")
         return NativeFamily::Unsupported;
     if (os == "macos") return NativeFamily::MacOS;
     if (os == "linux") return NativeFamily::Linux;
     if (os == "windows") return NativeFamily::Windows;
+    if (os == "android") return NativeFamily::Android;
+    if (os == "ios") return NativeFamily::IOS;
+    if (os == "ios-simulator") return NativeFamily::IOSSimulator;
     if (!os.empty() && os != "host") return NativeFamily::Unsupported;
 #if defined(__APPLE__)
     return NativeFamily::MacOS;
@@ -148,17 +159,129 @@ NativeFamily nativeFamily(const std::string& target) {
 
 bool supportsNativeOutput(const std::string& target, bool objectOnly) {
     const auto family = nativeFamily(target);
-    return family != NativeFamily::Unsupported &&
-        (objectOnly || (family == nativeFamily("") && useArm64(target) == useArm64("")));
+    if (family == NativeFamily::Unsupported) return false;
+    // Android / iOS 用 NDK 或 Xcode 交叉链接，不要求和编译器宿主是同一系统。
+    if (family == NativeFamily::Android || family == NativeFamily::IOS ||
+        family == NativeFamily::IOSSimulator)
+        return true;
+    return objectOnly || (family == nativeFamily("") && useArm64(target) == useArm64(""));
 }
 
 const char* codegenTriple(NativeFamily family) {
     switch (family) {
         case NativeFamily::Linux: return "x86_64-unknown-linux-gnu";
+        case NativeFamily::Android: return "x86_64-linux-android";
         case NativeFamily::Windows: return "x86_64-pc-windows-gnu";
+        case NativeFamily::IOS: return "aarch64-apple-ios";
+        case NativeFamily::IOSSimulator: return "x86_64-apple-ios-simulator";
         case NativeFamily::MacOS:
         default: return "x86_64-apple-macos";
     }
+}
+
+std::string normalizeArch(std::string arch) {
+    if (arch == "aarch64") return "arm64";
+    if (arch == "x64") return "x86_64";
+    return arch;
+}
+
+// 交叉目标的运行时不和宿主 libcminus_rt.a 混用。
+std::string runtimeLibrary(const std::string& exeDir, NativeFamily family, bool arm) {
+    const char* sub = nullptr;
+    if (family == NativeFamily::Android) sub = arm ? "android-arm64" : "android-x86_64";
+    else if (family == NativeFamily::IOS) sub = "ios-arm64";
+    else if (family == NativeFamily::IOSSimulator)
+        sub = arm ? "ios-simulator-arm64" : "ios-simulator-x86_64";
+    if (!sub)
+        return exeDir.empty() ? std::string("libcminus_rt.a") : exeDir + "/libcminus_rt.a";
+    const std::string base = exeDir.empty() ? std::string(".") : exeDir;
+    return base + "/rt/" + sub + "/libcminus_rt.a";
+}
+
+std::string bundleExecutableName(const std::string& bundlePath) {
+    std::string name = bundlePath;
+    auto slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".app") == 0)
+        name.resize(name.size() - 4);
+    if (name.empty()) name = "App";
+    return name;
+}
+
+std::string bundleIdentifier(const std::string& name) {
+    std::string id = "top.roc.cminus.";
+    for (unsigned char c : name) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            id.push_back(static_cast<char>(c));
+        else
+            id.push_back('-');
+    }
+    return id;
+}
+
+// 没有窗口的 .app：Info.plist 加可执行文件。签名用 ad-hoc，模拟器能装。
+bool writeHeadlessIosApp(const std::string& executable, const std::string& bundlePath, bool simulator) {
+#ifdef _WIN32
+    (void)executable;
+    (void)bundlePath;
+    (void)simulator;
+    std::cerr << "iOS 应用包需要在 macOS 上签名\n";
+    return false;
+#else
+    if (mkdir(bundlePath.c_str(), 0755) != 0 && errno != EEXIST) {
+        std::cerr << "无法建立 " << bundlePath << "\n";
+        return false;
+    }
+    const std::string name = bundleExecutableName(bundlePath);
+    const std::string dest = bundlePath + "/" + name;
+    if (std::remove(dest.c_str()) != 0 && errno != ENOENT) {
+        std::cerr << "无法替换 " << dest << "\n";
+        return false;
+    }
+    if (std::rename(executable.c_str(), dest.c_str()) != 0) {
+        std::cerr << "无法把可执行文件放进 " << bundlePath << "\n";
+        return false;
+    }
+    std::ofstream plist(bundlePath + "/Info.plist");
+    if (!plist) {
+        std::cerr << "无法写入 Info.plist\n";
+        return false;
+    }
+    plist << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+          << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+          << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+          << "<plist version=\"1.0\"><dict>\n"
+          << "<key>CFBundlePackageType</key><string>APPL</string>\n"
+          << "<key>CFBundleExecutable</key><string>" << name << "</string>\n"
+          << "<key>CFBundleIdentifier</key><string>" << bundleIdentifier(name) << "</string>\n"
+          << "<key>CFBundleName</key><string>" << name << "</string>\n"
+          << "<key>CFBundleVersion</key><string>1</string>\n"
+          << "<key>CFBundleShortVersionString</key><string>1.0</string>\n"
+          << "<key>MinimumOSVersion</key><string>15.0</string>\n"
+          << "<key>CFBundleSupportedPlatforms</key><array><string>"
+          << (simulator ? "iPhoneSimulator" : "iPhoneOS") << "</string></array>\n"
+          << "<key>LSRequiresIPhoneOS</key><true/>\n"
+          << "<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n"
+          << "</dict></plist>\n";
+    plist.close();
+    if (!plist) {
+        std::cerr << "无法写完 Info.plist\n";
+        return false;
+    }
+    const char* args[] = {"codesign", "--force", "--sign", "-", bundlePath.c_str(), nullptr};
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/usr/bin/codesign", nullptr, nullptr, const_cast<char**>(args), environ) != 0) {
+        std::cerr << "无法运行 codesign\n";
+        return false;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::cerr << "codesign 失败: " << bundlePath << "\n"
+                  << "  处理: 模拟器使用本机 ad-hoc 签名。真机还需要开发者证书。\n";
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool copyFile(const std::string& from, const std::string& to) {
@@ -208,9 +331,26 @@ bool composeTarget(const std::string& platform, const std::string& arch,
                    std::string& target, std::string& error) {
     target.clear();
     if (platform.empty() && arch.empty()) return true;
-    if (platform == "android" || platform == "ios" || platform == "ipados") {
+    if (platform == "ipados") {
         error = "平台 " + platform + " 尚未实现";
         return false;
+    }
+    if (platform == "android" || platform == "ios" || platform == "ios-simulator") {
+        if (arch.empty()) {
+            error = "目标 " + platform + " 必须指定 --arch";
+            return false;
+        }
+        const std::string cpu = normalizeArch(arch);
+        if (cpu != "arm64" && cpu != "x86_64") {
+            error = "未知架构: " + arch;
+            return false;
+        }
+        if (platform == "ios" && cpu != "arm64") {
+            error = "ios 真机只支持 arm64";
+            return false;
+        }
+        target = platform + "-" + cpu;
+        return true;
     }
     if (!platform.empty() && platform != "windows" && platform != "linux" && platform != "macos") {
         error = "未知平台: " + platform;
@@ -347,7 +487,7 @@ int compile(const Options& options) {
                     std::ofstream stream(objectPath, std::ios::binary | std::ios::trunc);
                     if (!stream) throw irgen::Error("", 0, 0, "无法打开目标文件: " + objectPath);
                     bool wrote = false;
-                    if (family == NativeFamily::Linux) {
+                    if (family == NativeFamily::Linux || family == NativeFamily::Android) {
                         ELFWriter writer(arm);
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
@@ -356,7 +496,11 @@ int compile(const Options& options) {
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
                     } else {
-                        MachOWriter writer(arm);
+                        MachOPlatform machoPlatform = MachOPlatform::MacOS;
+                        if (family == NativeFamily::IOS) machoPlatform = MachOPlatform::IOS;
+                        else if (family == NativeFamily::IOSSimulator)
+                            machoPlatform = MachOPlatform::IOSSimulator;
+                        MachOWriter writer(arm, machoPlatform);
                         wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
                                              stream, error);
                     }
@@ -377,19 +521,33 @@ int compile(const Options& options) {
 
             if (wantObject) return staged->publish() ? 0 : 1;
 
+            const bool arm = useArm64(options.target);
             Linker::Input linkInput;
             linkInput.objectPath = staged->object();
-            linkInput.runtimeLib = options.exeDir.empty()
-                ? std::string("libcminus_rt.a")
-                : options.exeDir + "/libcminus_rt.a";
+            linkInput.runtimeLib = runtimeLibrary(options.exeDir, family, arm);
             linkInput.outputPath = staged->product();
-            linkInput.arch = useArm64(options.target) ? "arm64" : "x86_64";
+            linkInput.arch = arm ? "arm64" : "x86_64";
             linkInput.extraObjects = options.links;
+            if (family == NativeFamily::Android) linkInput.platform = "android";
+            else if (family == NativeFamily::IOS) linkInput.platform = "ios";
+            else if (family == NativeFamily::IOSSimulator) linkInput.platform = "ios-simulator";
+
+            if (!linkInput.platform.empty() && !std::ifstream(linkInput.runtimeLib).good()) {
+                std::cerr << "找不到 " << linkInput.runtimeLib << "\n"
+                          << "  原因: 这个目标的运行时还没编出来。\n"
+                          << "  处理: 重新配置并编译 c--。Android 需要 ANDROID_NDK_HOME 或 "
+                          << "~/Library/Android/sdk/ndk。iOS 需要 Xcode。\n";
+                return 1;
+            }
 
             Linker linker;
             int linkRc = linker.link(linkInput);
 
             if (linkRc != 0) return linkRc;
+            if (options.bundleApp) {
+                const bool simulator = family == NativeFamily::IOSSimulator;
+                return writeHeadlessIosApp(staged->product(), output, simulator) ? 0 : 1;
+            }
             return staged->publish() ? 0 : 1;
         }
 

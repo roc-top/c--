@@ -8,8 +8,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <vector>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -261,6 +265,67 @@ std::string findMingwDriver() {
 }
 #endif
 
+std::string newestNdkUnder(const std::string& root) {
+#ifndef _WIN32
+    DIR* dir = opendir(root.c_str());
+    if (!dir) return {};
+    std::string best;
+    while (dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string path = root + "/" + ent->d_name;
+        if (path > best) best = path;
+    }
+    closedir(dir);
+    return best;
+#else
+    (void)root;
+    return {};
+#endif
+}
+
+std::string findAndroidNdk() {
+    if (const char* env = std::getenv("ANDROID_NDK_HOME"))
+        if (*env) return env;
+    if (const char* env = std::getenv("ANDROID_NDK_ROOT"))
+        if (*env) return env;
+    const char* home = std::getenv("HOME");
+    const char* androidHome = std::getenv("ANDROID_HOME");
+    std::string best;
+    auto consider = [&](const std::string& path) {
+        if (!path.empty() && path > best) best = path;
+    };
+    if (androidHome && *androidHome) consider(newestNdkUnder(std::string(androidHome) + "/ndk"));
+    if (home && *home) {
+        consider(newestNdkUnder(std::string(home) + "/Library/Android/sdk/ndk"));
+        consider(newestNdkUnder(std::string(home) + "/Android/Sdk/ndk"));
+    }
+    return best;
+}
+
+std::string ndkClang(const std::string& ndk) {
+    const char* tags[] = {
+#if defined(__APPLE__) && defined(__aarch64__)
+        "darwin-arm64", "darwin-x86_64",
+#elif defined(__APPLE__)
+        "darwin-x86_64", "darwin-arm64",
+#elif defined(_WIN32)
+        "windows-x86_64",
+#elif defined(__aarch64__)
+        "linux-aarch64", "linux-x86_64",
+#else
+        "linux-x86_64", "linux-aarch64",
+#endif
+    };
+    for (const char* tag : tags) {
+        std::string path = ndk + "/toolchains/llvm/prebuilt/" + tag + "/bin/clang++";
+#ifdef _WIN32
+        path += ".exe";
+#endif
+        if (std::ifstream(path).good()) return path;
+    }
+    return {};
+}
+
 int Linker::link(const Input& input) {
     std::vector<std::string> extraObjects;
     for (const auto& path : input.extraObjects) {
@@ -269,6 +334,76 @@ int Linker::link(const Input& input) {
             return 1;
         }
         extraObjects.push_back(path.front() == '-' || path.front() == '@' ? "./" + path : path);
+    }
+
+    auto capture = [](const std::vector<std::string>& argv, std::string& err) {
+#ifdef _WIN32
+        return runCaptureWin(argv, err);
+#else
+        return runCapture(argv, err);
+#endif
+    };
+    auto report = [](int rc, const std::string& err, const char* missing) {
+        std::cerr << "链接失败（退出码 " << rc << "）\n";
+        if (!err.empty()) std::cerr << err;
+        else std::cerr << missing;
+        return 1;
+    };
+
+    if (input.platform == "ios" || input.platform == "ios-simulator") {
+#ifndef __APPLE__
+        std::cerr << "iOS 链接需要在 macOS 上运行\n"
+                  << "  原因: 要用 Xcode 的 iphoneos 或 iphonesimulator SDK。\n";
+        return 1;
+#else
+        const bool device = input.platform == "ios";
+        const char* sdk = device ? "iphoneos" : "iphonesimulator";
+        const char* minFlag = device ? "-miphoneos-version-min=15.0" : "-mios-simulator-version-min=15.0";
+        std::vector<std::string> argv = {
+            "xcrun", "--sdk", sdk, "clang++",
+            "-arch", input.arch,
+            minFlag,
+            "-fno-stack-check",
+            "-o", input.outputPath,
+            input.objectPath,
+            input.runtimeLib,
+        };
+        argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
+        argv.insert(argv.end(), {"-lc++", "-framework", "Foundation", "-framework", "UIKit"});
+        std::string err;
+        const int rc = capture(argv, err);
+        if (rc != 0)
+            return report(rc, err, "  原因: xcrun 或对应的 iOS SDK 不可用。\n  处理: 安装 Xcode。\n");
+        return 0;
+#endif
+    }
+
+    if (input.platform == "android") {
+        const std::string ndk = findAndroidNdk();
+        const std::string clang = ndk.empty() ? std::string() : ndkClang(ndk);
+        if (clang.empty()) {
+            std::cerr << "找不到 Android NDK\n"
+                      << "  原因: 交叉链接需要 NDK 里的 clang++。\n"
+                      << "  处理: 安装 NDK，或设置 ANDROID_NDK_HOME。\n";
+            return 1;
+        }
+        const std::string triple = input.arch == "arm64"
+            ? "aarch64-linux-android24" : "x86_64-linux-android24";
+        std::vector<std::string> argv = {
+            clang,
+            "--target=" + triple,
+            "-fPIE", "-pie",
+            "-static-libstdc++",
+            "-o", input.outputPath,
+            input.objectPath,
+            input.runtimeLib,
+        };
+        argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
+        std::string err;
+        const int rc = capture(argv, err);
+        if (rc != 0)
+            return report(rc, err, "  原因: NDK clang++ 链接失败。\n");
+        return 0;
     }
 
 #ifdef _WIN32

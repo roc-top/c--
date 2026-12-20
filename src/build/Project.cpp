@@ -940,14 +940,21 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
     ResolvedTarget r;
     std::string error;
     if (!backend::composeTarget(o.platform, o.arch, r.target, error)) {
-        fail("目标 " + t.name + ": " + error + note("目标平台使用 windows、linux、macos，架构使用 x86_64、arm64", "修改 args 中的 --platform 或 --arch"));
+        fail("目标 " + t.name + ": " + error + note("桌面平台使用 windows、linux、macos。移动平台使用 android、ios、ios-simulator，并且要写 --arch。ios 真机只支持 arm64", "修改 args 中的 --platform 或 --arch"));
     }
 
     std::string type = o.type.empty() ? "cli" : o.type;
-    if (type == "desktop" || type == "app" || type == "web") {
-        fail("目标 " + t.name + " 的 --type=" + type + " 尚未实现" + note("该类型已预留，当前版本只支持 cli 与 obj", "把 args 中的 --type 改为 cli 或 obj"));
+    const bool ios = o.platform == "ios" || o.platform == "ios-simulator";
+    if (type == "app" && o.platform == "android") {
+        fail("目标 " + t.name + " 的 Android 包不是 APK" + note("没有界面时用 --type=cli，产物是可执行文件，用 adb 运行", "把 args 中的 --type=app 改成 --type=cli"));
     }
-    if (type != "cli" && type != "obj") {
+    if (ios && type != "app" && type != "obj") {
+        fail("目标 " + t.name + " 不能把 iOS 打成命令行程序" + note("iOS 用 --type=app 打没有窗口的 .app，或用 --type=obj 只生成目标文件", "修改 args 中的 --type"));
+    }
+    if (type == "desktop" || type == "web" || (type == "app" && !ios)) {
+        fail("目标 " + t.name + " 的 --type=" + type + " 尚未实现" + note("桌面和 Android 用 cli 或 obj。iOS 可以用 app", "修改 args 中的 --type"));
+    }
+    if (type != "cli" && type != "obj" && type != "app") {
         fail("目标 " + t.name + " 的 --type 未知: " + type + note("--type 可取 cli 或 obj", "修改 args 中的 --type"));
     }
     if (o.check && o.type == "obj") {
@@ -970,7 +977,7 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
         r.output = absolutePath(project.root, o.output);
     } else {
         std::string os = r.target.empty() ? hostOs() : r.target.substr(0, r.target.find('-'));
-        std::string suffix = type == "obj" ? ".o" : (os == "windows" ? ".exe" : "");
+        std::string suffix = type == "obj" ? ".o" : (type == "app" ? ".app" : (os == "windows" ? ".exe" : ""));
         r.output = project.root + "/build/bin/" + t.name + suffix;
     }
     return r;
@@ -983,7 +990,8 @@ void checkOutput(const ProjectConfig& project, const std::string& entryAbs, cons
                          (output.size() > 4 && output.compare(output.size() - 4, 4, ".c--") == 0) ||
                          std::find(links.begin(), links.end(), output) != links.end();
     if (protectedFile) fail("输出路径 " + output + " 会覆盖源文件或构建输入" + note("输出会覆盖源文件、config.json、cminus.lock 或链接输入", "把 output 改为 build/bin/<目标名> 之类的路径"));
-    if (isDirectory(output)) fail("输出路径是一个目录: " + output + note("输出必须是文件名，不能是已存在的目录", "在 output 中写出完整的文件名"));
+    const bool appBundle = output.size() > 4 && output.compare(output.size() - 4, 4, ".app") == 0;
+    if (isDirectory(output) && !appBundle) fail("输出路径是一个目录: " + output + note("输出必须是文件名，不能是已存在的目录", "在 output 中写出完整的文件名"));
 }
 
 // ---------- 构建缓存 ----------
@@ -1179,6 +1187,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     backend::Options opts = base;
     opts.emit = checkOnly ? backend::Emit::None
                           : (r.type == "obj" ? backend::Emit::Object : backend::Emit::Executable);
+    opts.bundleApp = r.type == "app";
     opts.output = output;
     opts.target = r.target;
     opts.links = r.links;

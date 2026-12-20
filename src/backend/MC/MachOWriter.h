@@ -20,10 +20,14 @@ namespace backend {
 //
 // 每个 section 有自己的重定位表；符号分已定义（N_SECT）与未定义（N_UNDF），
 // 未定义符号由链接器从运行时库或系统库解析。
+enum class MachOPlatform { MacOS, IOS, IOSSimulator };
+
 class MachOWriter {
     bool arm_;
+    MachOPlatform platform_;
 public:
-    explicit MachOWriter(bool arm = false) : arm_(arm) {}
+    explicit MachOWriter(bool arm = false, MachOPlatform platform = MachOPlatform::MacOS)
+        : arm_(arm), platform_(platform) {}
     // cpuType/cpuSubType 取 Mach-O 的 CPU_TYPE_X86_64 / CPU_SUBTYPE_X86_64_ALL。
     static constexpr uint32_t kCpuTypeX86_64 = 0x01000007;
     static constexpr uint32_t kCpuSubtypeX86_64All = 3;
