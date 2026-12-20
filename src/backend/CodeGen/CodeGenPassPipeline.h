@@ -14,6 +14,7 @@ public:
     void setTarget(const TargetMachine& target) {
         arm_ = target.name() == "AArch64";
         darwin_ = target.triple().find("apple") != std::string::npos;
+        windowsX64_ = !arm_ && target.triple().find("windows") != std::string::npos;
     }
     void setDeepOptimize(bool enabled) { deepOptimize_ = enabled; }
 
@@ -23,7 +24,7 @@ public:
              std::string& error);
 
 private:
-    bool arm_ = false, darwin_ = false;
+    bool arm_ = false, darwin_ = false, windowsX64_ = false;
     bool deepOptimize_ = false;
 };
 

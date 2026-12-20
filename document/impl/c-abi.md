@@ -43,7 +43,7 @@ extern 是顶层函数修饰符，声明以分号结尾，无函数体。支持 
 
 char 标量的有符号性不自动等同平台 C char；跨平台单字节整数应使用显式位宽类型。bool 对应 C _Bool，不能替代 int 或 Win32 BOOL。
 
-C 的 long、size_t、ssize_t、socklen_t 宽度必须来自目标绑定；首批只验收 Linux/macOS x86_64/arm64，不能把 LP64 规则套到 Windows LLP64。后续 Windows 独立验收。
+C 的 long、size_t、ssize_t、socklen_t 宽度必须来自目标绑定；固定宽度整数、float/double、bool、cptr、char[] 已在 Linux/macOS x86_64/arm64 与 Windows x64 上按各目标 C ABI 调用。不能把 LP64 的 `long` 套到 Windows LLP64。变参与结构体按值仍未做。
 
 ## 3. char[]：调用期间借用字节缓冲区
 
@@ -146,7 +146,7 @@ utun 帧含 4 字节网络序地址族头；读取时拆头，写入时补头，
 
 具体回归：拒绝 extern string、数组返回及非法 cptr 操作；一致/冲突的跨模块声明；0/255/内嵌零；零长度缓冲；C 错误返回后部分写入；重叠借用拒绝；GC 与任务迁移后 errno 仍正确；不会泄漏临时缓冲；变参整数提升；空指针；取消中资源释放。缺少系统权限的集成测试必须报告 skip，不能报告成功。
 
-当前 A/B 已有真实 C ABI 回归，macOS x86_64 实机通过，四种 Linux/macOS 目标文件生成通过；其余平台实机尚待验收。A/B 可先临时用 C 包装函数验证设备能力；只有 C/D 通过后，才宣称直接通过 libc 打通 TUN。动态库运行时加载、任意 C 回调、结构体按值、C++ ABI、零拷贝均不属于本轮。
+当前 A/B 已有真实 C ABI 回归：macOS x86_64 与 Windows x64 实机通过，Linux/macOS/Windows 的 x86_64 与 arm64 目标文件可以生成。Windows arm64 标量调用与 AAPCS64 相同，尚未在 arm64 硬件上跑过。A/B 可先临时用 C 包装函数验证设备能力；只有 C/D 通过后，才宣称直接通过 libc 打通 TUN。动态库运行时加载、任意 C 回调、结构体按值、C++ ABI、零拷贝均不属于本轮。
 
 ## 10. 实现落点
 

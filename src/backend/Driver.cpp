@@ -295,11 +295,6 @@ int compile(const Options& options) {
                     // mid-end deep：内联+化简；惯用法收指令在 SelectionDAG（setDeepOptimize）。
                     if (options.deepOptimize) runDeepOptimize(module);
                     const bool arm = useArm64(options.target);
-                    if (emitNative && family == NativeFamily::Windows) {
-                        for (const auto& function : module.functions())
-                            if (function->name().rfind("cm_ffi_thunk_", 0) == 0)
-                                throw std::runtime_error("用户 extern 当前仅支持 Linux/macOS，Windows C ABI 尚未验收");
-                    }
                     if (emitNative && !checkNativeABI(module, error))
                         throw irgen::Error("", 0, 0, error);
                     std::string triple = codegenTriple(family);

@@ -92,7 +92,10 @@ int cm_rt_run_with_policy(int (*entry)(void), const struct CmAsyncPreemptSite* s
 // 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
 int CM_LANG_ABI cm_main(void);
 
-void CM_LANG_ABI cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* slots, int count, uint64_t arrays, const CmSrcLoc* loc);
+// thunk 入口与语言代码一样走 SysV。Win64 上未标注的函数指针默认是 ms_abi，
+// 那样 cm_ffi_call 会把 slots 放进 rcx，而生成的 thunk 从 rdi 读取。
+typedef void (CM_LANG_ABI *CmFfiThunk)(uint64_t*);
+void CM_LANG_ABI cm_ffi_call(CmFfiThunk thunk, uint64_t* slots, int count, uint64_t arrays, const CmSrcLoc* loc);
 int64_t CM_LANG_ABI cm_ffi_errno(void);
 
 // 立即终止进程(先刷新输出)。

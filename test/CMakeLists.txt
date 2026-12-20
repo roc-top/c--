@@ -377,7 +377,7 @@ add_custom_command(TARGET cminus_rt POST_BUILD
     COMMENT "放置 libcminus_rt.a 到构建目录")
 
 enable_testing()
-if(UNIX)
+if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
     add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}

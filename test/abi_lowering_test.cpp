@@ -132,7 +132,10 @@ void testPreRegallocCallIR() {
     for (const backend::MachineOperand& op : call->operands()) {
         if (op.isFixedArg()) ++fixedArgs;
         if (op.isFixedReturn()) ++fixedReturns;
-        if (op.isPhysicalReg() && op.isDef() && op.isImplicit()) ++clobbers;
+        if (op.isPhysicalReg() && op.isDef() && op.isImplicit() &&
+            op.reg() >= backend::MachineRegisterInfo::PHYS_RAX &&
+            op.reg() <= backend::MachineRegisterInfo::PHYS_R15)
+            ++clobbers;
     }
     CHECK(fixedArgs == 6);
     CHECK(fixedReturns == 1);
@@ -206,6 +209,71 @@ void testFrameOutgoingArea() {
     CHECK(leftoverVregs == 0);
     CHECK(leftoverOutgoing == 0);
     CHECK(leftoverFrameIndex == 0);
+}
+
+void testWin64ExternThunk() {
+    backend::MachineFunction fn("cm_ffi_thunk_0");
+    backend::MachineBasicBlock& block = fn.addBlock("entry");
+    backend::MachineInstr call(backend::MachineInstr::Opcode::Call, 64);
+    backend::MachineOperand dest = backend::MachineOperand::reg(1);
+    dest.setDef();
+    call.addOperand(dest);
+    call.addOperand(backend::MachineOperand::functionAddress("ffi_mixed"));
+    // int, double, int, float, int64, int64：前四槽寄存器，后两个在 shadow 之后。
+    for (unsigned i = 0; i < 6; ++i) {
+        backend::MachineOperand arg = backend::MachineOperand::reg(10 + i);
+        const bool floating = i == 1 || i == 3;
+        arg.setValueWidth(i == 3 ? 32 : 64);
+        if (floating) arg.setFloat();
+        call.addOperand(arg);
+    }
+    block.push(call);
+
+    backend::X86CallLowering lowering(true);
+    std::string error;
+    CHECK(lowering.run(fn, error));
+    CHECK(error.empty());
+    CHECK(fn.win64Shadow() == 32);
+
+    const std::string dump = backend::formatMachineFunction(fn);
+    CHECK(dump.find("arg0:rcx") != std::string::npos);
+    CHECK(dump.find("arg2:r8") != std::string::npos);
+    CHECK(dump.find("arg4:r9") == std::string::npos);
+    CHECK(dump.find("outgoing(0)") != std::string::npos);
+    CHECK(dump.find("outgoing(1)") != std::string::npos);
+
+    const backend::MachineInstr* lowered = findCall(fn);
+    CHECK(lowered != nullptr);
+    if (!lowered) return;
+    unsigned xmm1 = 0, xmm3 = 0, stack = 0;
+    for (const backend::MachineOperand& op : lowered->operands()) {
+        if (!op.isFixedArg()) continue;
+        if (op.fixedArgIndex() == 1 && op.reg() == backend::MachineRegisterInfo::PHYS_XMM1) ++xmm1;
+        if (op.fixedArgIndex() == 3 && op.reg() == backend::MachineRegisterInfo::PHYS_XMM3) ++xmm3;
+    }
+    CHECK(xmm1 == 1);
+    CHECK(xmm3 == 1);
+    for (const backend::MachineBasicBlock& b : fn.blocks())
+        for (const backend::MachineInstr& inst : b.instrs())
+            for (const backend::MachineOperand& op : inst.operands())
+                if (op.isOutgoingArg()) ++stack;
+    CHECK(stack == 2);
+
+    backend::X86FrameLowering frames;
+    CHECK(frames.run(fn, error));
+    CHECK(error.empty());
+    CHECK(fn.frameSize() % 16 == 0);
+    CHECK(fn.frameSize() >= 48);
+    CHECK(fn.outgoingArgOffset(0) == -static_cast<int32_t>(fn.frameSize()) + 32);
+    CHECK(fn.outgoingArgOffset(1) == -static_cast<int32_t>(fn.frameSize()) + 40);
+
+    // 同目标上的普通函数仍走 SysV，不预留 shadow。
+    cminus::ir::Context ctx;
+    backend::MachineFunction plain = buildMachineFunction(ctx);
+    backend::X86CallLowering sysv(true);
+    CHECK(sysv.run(plain, error));
+    CHECK(plain.win64Shadow() == 0);
+    CHECK(backend::formatMachineFunction(plain).find("arg0:rdi") != std::string::npos);
 }
 
 void testUnsupportedArgumentKeepsDiagnostic() {
@@ -292,6 +360,7 @@ int main() {
     testPreRegallocCallIR();
     testArgumentLiveAcrossCall();
     testFrameOutgoingArea();
+    testWin64ExternThunk();
     testUnsupportedArgumentKeepsDiagnostic();
     testLargeFunctionKeepsVirtualSpace();
 

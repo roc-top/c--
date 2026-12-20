@@ -1577,7 +1577,9 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         mainCtx->implicitGroup = std::make_shared<GroupCtx>();
         mainCtx->implicitGroup->owner = mainCtx.get();
 
-        auto task = scheduler.submit([&]() -> Scheduler::Action {
+        // main 钉在调用 cm_rt_run 的线程上。这条线程自己进入调度循环，
+        // 挂起、时间片和 await 之后也不会把 main 交到别的工人上。
+        auto task = scheduler.submitPinned([&]() -> Scheduler::Action {
             mainCtx->handle = Scheduler::Handle{};
             Scheduler::setCurrentTaskContext(mainCtx.get());
             if (!Scheduler::languageReturned()) {
@@ -1603,6 +1605,11 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             return Scheduler::Action{Scheduler::Action::Done};
         });
         mainCtx->handle = task;
+        if (!task) {
+            std::fprintf(stderr, "uncaught RuntimeError: main coroutine creation failed\n");
+            std::_Exit(1);
+        }
+        scheduler.runOnCaller(task);
         auto outcome = scheduler.join(task);
         if (outcome.status == Scheduler::ResumeStatus::Failed ||
             outcome.status == Scheduler::ResumeStatus::InvalidContext)
@@ -2880,7 +2887,7 @@ int64_t cm_ffi_errno(void) {
     return 0;
 }
 
-void cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* packed,
+void cm_ffi_call(CmFfiThunk thunk, uint64_t* packed,
                  int count, uint64_t arrayMask, const CmSrcLoc* loc) {
     struct CallState {
         std::vector<uint64_t> slots;

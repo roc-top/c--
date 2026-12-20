@@ -39,6 +39,7 @@ bool operator!=(const PoolAlloc<T>& a, const PoolAlloc<U>& b) { return !(a == b)
 // 本地运行队列、全局队列与半队列窃取共同分担工作。
 // 原生调用会释放 P，使其他 M 能继续运行；调用者
 // 在续体返回调度循环之前重新获取一个 P。
+// submitPinned 把任务钉在随后 runOnCaller 的那条线程上，挂起后也不迁走。
 class Scheduler {
 public:
     struct Task;
@@ -316,6 +317,9 @@ public:
         enum State { Queued, Running, Waiting, Completed };
         std::atomic<bool> capacityPending{false};
         std::atomic<void*> boundMachine{nullptr};
+        // 为真时 boundMachine 在任务整个生命周期内有效，语言栈返回后也不解除。
+        // 别的 M 拿到它时交回那台机器的 pinned 队列。
+        bool pinMachine = false;
         std::atomic<uint64_t> pollEpoch{1};
         // 入口快路径：上次处理过的 pollEpoch，以及还能跳过多少次交帧/让出。
         // 只由正在跑这个任务的工人写。取消和独占门闩会抬 pollEpoch，下一次入口走慢路径。
@@ -722,6 +726,9 @@ private:
         bool searching = false;
         std::deque<Task*> pinned;
         std::atomic<size_t> pinnedCount{0};
+        // 调用 runOnCaller 的线程，不另起 G0Thread。钉在它上面的任务只在这里恢复；
+        // 这些任务挂起时，这条线程也运行别的任务。
+        bool adopted = false;
         StackBlock* cached = nullptr;
         HostBlock* hostCache = nullptr;
         uintptr_t g0Sp = 0;
@@ -798,6 +805,9 @@ private:
     std::atomic<bool> release_{false};
     std::atomic<int> busy_{0};
     std::atomic<size_t> joiners_{0};
+    Machine* adopted_ = nullptr;
+    std::atomic<Task*> adoptedUntil_{nullptr};
+    std::atomic<bool> adoptedRunning_{false};
     std::mutex stopMutex_;
     std::atomic<size_t> submitCursor_{0};
     // 宿主提交的任务交给已在轮询的工作线程，使其他
@@ -969,9 +979,49 @@ private:
         try { created->thread.start([this, created] { run(created); }); }
         catch (...) {
             std::lock_guard<std::mutex> list(sleepListMu_);
-            machines_.pop_back();
+            // 失败窗口里可能又登记了调用线程，不能把队尾的另一台机器弹掉。
+            if (!machines_.empty() && &machines_.back() == created) {
+                if (adopted_ == created) adopted_ = nullptr;
+                machines_.pop_back();
+            }
             throw;
         }
+    }
+    // 调用线程自己成为一台 M。不创建 G0Thread，g0 就是这条线程的系统栈。
+    Machine* ensureAdopted() {
+        if (adopted_) return adopted_;
+        std::lock_guard<std::mutex> list(sleepListMu_);
+        if (adopted_) return adopted_;
+        machines_.emplace_back();
+        Machine* created = &machines_.back();
+        created->owner = this;
+        created->adopted = true;
+        adopted_ = created;
+        return created;
+    }
+    // 没有 P 时借一个。普通工人只试一次；钉住 main 的线程会叫醒持有 P 的工人，等他们交出来。
+    bool takeP(Machine* self) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!self->p) acquireP(self);
+        if (self->p || !self->adopted || stopping_.load(std::memory_order_acquire))
+            return self->p != nullptr;
+        nativeWaiters_.push_back(self);
+        nativeReturnPending_.store(true, std::memory_order_release);
+        lock.unlock();
+        for (auto& processor : processors_) {
+            if (Machine* owner = processor.bound.load(std::memory_order_acquire))
+                wakeMachine(owner);
+        }
+        lock.lock();
+        changed_.wait(lock, [&] {
+            return self->p != nullptr || stopping_.load(std::memory_order_acquire);
+        });
+        if (!self->p) {
+            auto waiter = std::find(nativeWaiters_.begin(), nativeWaiters_.end(), self);
+            if (waiter != nativeWaiters_.end()) nativeWaiters_.erase(waiter);
+            nativeReturnPending_.store(!nativeWaiters_.empty(), std::memory_order_release);
+        }
+        return self->p != nullptr;
     }
     size_t pollGroup(size_t processorIndex) const {
         if (pollShards_.empty()) return 0;
@@ -2738,13 +2788,26 @@ private:
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
         if (owner && owner != self) {
+            Machine* dest = nullptr;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                owner->pinned.push_back(task);
-                owner->pinnedCount.fetch_add(1, std::memory_order_release);
+                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+                // 调用线程已经离开调度循环时，不能再把任务送回没人收的 pinned 队列。
+                bool ownerGone = owner && owner->adopted &&
+                    !adoptedRunning_.load(std::memory_order_acquire);
+                if (owner && owner != self && !ownerGone) {
+                    owner->pinned.push_back(task);
+                    owner->pinnedCount.fetch_add(1, std::memory_order_release);
+                    dest = owner;
+                } else if (task->pinMachine && (!owner || ownerGone)) {
+                    task->pinMachine = false;
+                    task->boundMachine.store(nullptr, std::memory_order_release);
+                }
             }
-            wakeMachine(owner);
-            return;
+            if (dest) {
+                wakeMachine(dest);
+                return;
+            }
         }
         unsigned queued = Task::Queued;
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
@@ -2816,7 +2879,8 @@ private:
 #endif
                         driveLanguage(self, task, resumeLang, action, error, yielded);
                         if (yielded) break;
-                        if (!error) task->boundMachine = nullptr;
+                        // 钉住的任务在语言栈返回后仍要留在原线程上，接着跑 g0 续体和之后的挂起。
+                        if (!error && !task->pinMachine) task->boundMachine.store(nullptr, std::memory_order_release);
                         retireLanguage(self, task);
                         resumeParked = false;
                         if (error || action.kind == Action::Failed) {
@@ -2888,19 +2952,26 @@ private:
         prepareSystemStack();
 #endif
         tls() = self;
-        interruptSetupDone_.fetch_add(1, std::memory_order_release);
+        if (!self->adopted)
+            interruptSetupDone_.fetch_add(1, std::memory_order_release);
         // 离开循环时解除本线程的 P 绑定，使之后的存储无法记录到 P 缓冲区。
         struct Unbind { Scheduler* owner; ~Unbind() { if (Heap* heap = owner->heapPtr()) heap->unbindBarrier(); } } unbind{this};
         for (;;) {
+            if (self->adopted) {
+                if (Task* until = adoptedUntil_.load(std::memory_order_acquire)) {
+                    if (until->done.load(std::memory_order_acquire)) break;
+                }
+            }
             if (self->p && nativeReturnPending_.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!nativeWaiters_.empty()) releaseP(self);
             }
-            if (!self->p) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!self->p) acquireP(self);
-            }
-            if (!self->p) {
+            if (!self->p && !takeP(self)) {
+                if (self->adopted) {
+                    if (Task* until = adoptedUntil_.load(std::memory_order_acquire)) {
+                        if (until->done.load(std::memory_order_acquire)) break;
+                    }
+                }
                 if (shouldExit()) break;
                 parkIdle(self);
                 if (shouldExit()) break;
@@ -3136,7 +3207,10 @@ public:
             }
 #if defined(_WIN32)
             Task* boundTask = static_cast<Task*>(stackThread().task);
-            void* savedBound = boundTask ? boundTask->boundMachine.exchange(nullptr, std::memory_order_acq_rel) : nullptr;
+            // 钉住的任务在阻塞调用期间也不能丢掉线程归属，否则返回后会被别的 M 接走。
+            void* savedBound = nullptr;
+            if (boundTask && !boundTask->pinMachine)
+                savedBound = boundTask->boundMachine.exchange(nullptr, std::memory_order_acq_rel);
 #endif
             enterNative();
             try { fn(); } catch (...) { error = std::current_exception(); operationFailed = true; }
@@ -3225,8 +3299,29 @@ public:
         }
         return out;
     }
+    // 钉在调用 runOnCaller 的线程上。必须先于 runOnCaller，并且两者在同一条线程上。
+    Handle submitPinned(Continuation resume, std::function<void()> cleanup = {},
+                        std::function<void(std::exception_ptr, bool)> completed = {}) {
+        return submit(std::move(resume), std::move(cleanup), std::move(completed), false, true);
+    }
+    // 在当前线程上进入调度循环，直到 task 结束。task 须由 submitPinned 提交。
+    void runOnCaller(const Handle& task) {
+        if (!validate(task) || !adopted_ || !task->pinMachine) return;
+        adoptedUntil_.store(task.get(), std::memory_order_release);
+        adoptedRunning_.store(true, std::memory_order_release);
+        struct StopAdopted {
+            Scheduler* scheduler;
+            ~StopAdopted() {
+                scheduler->adoptedRunning_.store(false, std::memory_order_release);
+                scheduler->adoptedUntil_.store(nullptr, std::memory_order_release);
+            }
+        } stopAdopted{this};
+        run(adopted_);
+    }
     Handle submit(Continuation resume, std::function<void()> cleanup = {},
-                  std::function<void(std::exception_ptr, bool)> completed = {}, bool capacityPending = false) {
+                  std::function<void(std::exception_ptr, bool)> completed = {},
+                  bool capacityPending = false, bool pinToCaller = false) {
+        Machine* pinHome = pinToCaller ? ensureAdopted() : nullptr;
         auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
         task->capacityPending.store(capacityPending);
         task->resume = std::move(resume);
@@ -3240,6 +3335,17 @@ public:
             drainRetired();
             task->liveIndex = live_.size();
             live_.push_back(task);
+        }
+        if (pinHome) {
+            task->pinMachine = true;
+            task->boundMachine.store(pinHome, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                pinHome->pinned.push_back(task.get());
+                pinHome->pinnedCount.fetch_add(1, std::memory_order_release);
+            }
+            wakeMachine(pinHome);
+            return task;
         }
         if (worker && worker->p) {
             if (worker->p->runq.push_back(task.get())) {
@@ -3336,6 +3442,21 @@ public:
         std::lock_guard<std::mutex> stopLock(stopMutex_);
         std::vector<Handle> alive;
         stopping_.store(true, std::memory_order_seq_cst);
+        // 调用线程已经不在调度循环里时，钉住的任务没有人再从 pinned 取。交回全局队列，让工人把它跑完。
+        if (adopted_ && !adoptedRunning_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!adopted_->pinned.empty()) {
+                Task* queued = adopted_->pinned.front();
+                adopted_->pinned.pop_front();
+                adopted_->pinnedCount.fetch_sub(1, std::memory_order_release);
+                queued->pinMachine = false;
+                queued->boundMachine.store(nullptr, std::memory_order_release);
+                if (queued->state.load(std::memory_order_acquire) == Task::Queued) {
+                    global_.push_back(queued);
+                    globalSize_.fetch_add(1, std::memory_order_release);
+                }
+            }
+        }
         std::vector<Task*> sleeping = takeAllSleepers();
         {
             std::lock_guard<std::mutex> lock(mutex_);

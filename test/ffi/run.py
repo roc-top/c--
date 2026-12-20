@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 parser=argparse.ArgumentParser()
@@ -26,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='cminus-ffi-') as directory:
     tmp=Path(directory)
     obj=tmp/'helper.o'
     checked([args.cc,'-std=c11','-D_POSIX_C_SOURCE=200809L','-c',str(root/'helper.c'),'-o',str(obj)])
-    binary=tmp/'test'
+    binary=tmp/('test.exe' if sys.platform=='win32' else 'test')
     checked([compiler,str(root/'main.c--'),'--link='+str(obj),'-o',str(binary)])
     for workers in ['1','4']:
         result=checked([str(binary)],env={**os.environ,'CMINUS_WORKERS':workers,'CMINUS_GC_BUDGET':'4096'})
@@ -67,6 +68,6 @@ with tempfile.TemporaryDirectory(prefix='cminus-ffi-') as directory:
             checked([compiler,'--type=obj','--platform='+platform,'--arch='+arch,
                      str(root/'main.c--'),'-o',str(tmp/(platform+'-'+arch+'.o'))])
     for arch in ['x86_64','arm64']:
-        assert run([compiler,'--type=obj','--platform=windows','--arch='+arch,
-                    str(root/'main.c--'),'-o',str(tmp/'windows.o')]).returncode != 0
-    print('PASS: native C ABI, 18 rejected programs, modules, unused symbols, four object targets')
+        checked([compiler,'--type=obj','--platform=windows','--arch='+arch,
+                 str(root/'main.c--'),'-o',str(tmp/('windows-'+arch+'.o'))])
+    print('PASS: native C ABI, 18 rejected programs, modules, unused symbols, six object targets')

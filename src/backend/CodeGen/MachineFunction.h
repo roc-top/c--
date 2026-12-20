@@ -94,8 +94,12 @@ public:
         hasOutgoingArgBase_ = true;
     }
     bool hasOutgoingArgBase() const { return hasOutgoingArgBase_; }
+    // Win64 用户 extern 的 shadow。非 0 时栈上实参从 [rsp+shadow] 起，
+    // 语言调用保持 0，第 7 个实参仍在 [rsp+0]。
+    void setWin64Shadow(unsigned bytes) { win64Shadow_ = bytes; }
+    unsigned win64Shadow() const { return win64Shadow_; }
     int32_t outgoingArgOffset(unsigned index) const {
-        return outgoingArgBase_ + static_cast<int32_t>(8 * index);
+        return outgoingArgBase_ + static_cast<int32_t>(win64Shadow_ + 8 * index);
     }
 
     // 尾声：恢复被调用者保存寄存器 + leave。
@@ -142,6 +146,7 @@ private:
     unsigned frameSize_ = 0;
     int32_t outgoingArgBase_ = 0;
     bool hasOutgoingArgBase_ = false;
+    unsigned win64Shadow_ = 0;
     std::vector<MCInst> epilogue_;
     std::vector<uint8_t> ehFrameSavedRegs_;
     std::string frameGcBitsName_;

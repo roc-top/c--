@@ -352,7 +352,7 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     // 和调用破坏集合，否则跨调用值和实参搬移都只能靠事后猜测。
     // 帧布局要等分配完，才知道用到哪些被调用者保存寄存器、有多少栈槽，
     // 以及出参区要预留多少字节。
-    X86CallLowering callLowering;
+    X86CallLowering callLowering(windowsX64_);
     X86TwoAddressLowering twoAddressLowering;
     AllocaAddressFold allocaFold;
     RAGreedy registerAllocation;

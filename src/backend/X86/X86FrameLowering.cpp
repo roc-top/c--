@@ -160,6 +160,7 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
     // 栈上实参必须落在调用时的 [rsp+0], [rsp+8]......。整帧底部留出
     // 8 * (最大栈上实参个数) 字节，帧对齐后第一个栈上实参的地址正好是
     // rbp - frameSize = rsp。对齐产生的填充落在局部槽与出参区之间。
+    // Win64 用户 extern 额外在最底部留 32 字节 shadow，栈上实参从 [rsp+32] 起。
     unsigned outgoingCount = 0;
     for (const MachineBasicBlock& block : function.blocks())
         for (const MachineInstr& inst : block.instrs())
@@ -168,11 +169,12 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
                     const unsigned index = static_cast<unsigned>(op.imm());
                     if (index + 1 > outgoingCount) outgoingCount = index + 1;
                 }
-    if (usedBytes + uint64_t(outgoingCount) * 8 > frameLimit) {
+    const unsigned shadow = function.win64Shadow();
+    if (usedBytes + uint64_t(outgoingCount) * 8 + shadow > frameLimit) {
         error = "帧布局: 出参区超出 x86 位移范围";
         return false;
     }
-    layout_.outgoingBytes = outgoingCount * 8;
+    layout_.outgoingBytes = outgoingCount * 8 + shadow;
 
     // 序言里 sub rsp,N 之后 rsp 必须 16 字节对齐：
     //   进入函数时 rsp % 16 == 8（call 压了返回地址）
