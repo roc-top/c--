@@ -441,12 +441,18 @@ const char* errorName(int kind) {
     return "runtime error";
 }
 
+static int64_t untagStringLen(int64_t stored) {
+    if (stored > 0) return stored;
+    if (stored == 0) return 0;
+    return stored & 0x7fffffffffffffffLL;
+}
+
 void describeException(FILE* out, void* exception, const char* prefix = "uncaught ") {
     const auto* info = *static_cast<const CmClassInfo* const*>(exception);
     const auto* words = static_cast<void* const*>(exception);
     std::fprintf(out, "%s%s", prefix, info && info->name ? info->name : "exception");
     const char* text = static_cast<const char*>(words[1]);
-    auto length = reinterpret_cast<intptr_t>(words[2]);
+    auto length = untagStringLen(reinterpret_cast<intptr_t>(words[2]));
     if (text && length > 0) {
         std::fputs(": ", out);
         std::fwrite(text, 1, static_cast<size_t>(length), out);
@@ -1027,7 +1033,26 @@ struct ArrayObject {
     void* data;
     int64_t length;
     int64_t capacity;
+    uintptr_t identity; // 堆分配时清零。最低位为固定视图标志，其余位为共享的 atomic 资源号。
 };
+static_assert(sizeof(ArrayObject) == 32, "array header layout");
+constexpr uintptr_t kArrayView = 1;
+
+// 数组与所有子视图共用稳定的协调身份，扩容也不改变已持有的锁。
+// 使用非地址编号，避免为了锁而保留原数组头及其扩容后的新缓冲。
+uintptr_t arrayTarget(void* array) {
+    if (!array) return 0;
+    auto* a = static_cast<ArrayObject*>(array);
+    uintptr_t id = __atomic_load_n(&a->identity, __ATOMIC_ACQUIRE);
+    if (!id) {
+        // 最高位区分用户空间的标量槽地址，步长 8 与 atomicShardOf 对齐。
+        static std::atomic<uintptr_t> next{uintptr_t{1} << 63};
+        uintptr_t fresh = next.fetch_add(8, std::memory_order_relaxed);
+        if (__atomic_compare_exchange_n(&a->identity, &id, fresh, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            id = fresh;
+    }
+    return id & ~kArrayView;
+}
 
 void copyElements(char* dst, const char* src, uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
     if (count == 0 || elemSize == 0) return;
@@ -1191,7 +1216,7 @@ void* buildArray(void* left, void* right, uint64_t elemSize, const CmTypeDesc* e
     });
     if (fastDone) return fastOut;
     if (left && na > 0) {
-        if (!runCoordinated(reinterpret_cast<uintptr_t>(left), [&] {
+        if (!runCoordinated(arrayTarget(left), [&] {
                 auto* la = static_cast<ArrayObject*>(rs.get(0));
                 copyElements(static_cast<char*>(rs.get(3)), static_cast<char*>(la->data), elemSize, na, elem);
             })) {
@@ -1200,7 +1225,7 @@ void* buildArray(void* left, void* right, uint64_t elemSize, const CmTypeDesc* e
         }
     }
     if (right && nb > 0) {
-        if (!runCoordinated(reinterpret_cast<uintptr_t>(right), [&] {
+        if (!runCoordinated(arrayTarget(right), [&] {
                 auto* lb = static_cast<ArrayObject*>(rs.get(1));
                 copyElements(static_cast<char*>(rs.get(3)) + na * elemSize,
                              static_cast<char*>(lb->data), elemSize, nb, elem);
@@ -1264,6 +1289,10 @@ bool appendIfRoom(void* arr, const unsigned char* value, uint32_t elemSize, int 
 void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                  const CmSrcLoc* loc) {
     if (!g_heap) fatal("allocation outside a running program");
+    if (__atomic_load_n(&static_cast<ArrayObject*>(arr)->identity, __ATOMIC_RELAXED) & kArrayView) {
+        onSystem([&] { raiseRuntimeError("cannot append to an array slice", loc); });
+        return;
+    }
     alignas(8) unsigned char value[16] = {0};
     std::memcpy(value, inBuf, elemSize > sizeof(value) ? sizeof(value) : elemSize);
     // 快路径：没有原子域活动且容量足够；标量直接在语言栈写入，引用经一次写屏障写入。
@@ -1289,7 +1318,7 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
     uint64_t freshCap = 0;
     for (;;) {
         bool done = false, full = false;
-        bool ok = runCoordinated(reinterpret_cast<uintptr_t>(arr), [&] {
+        bool ok = runCoordinated(arrayTarget(arr), [&] {
             auto* a = static_cast<ArrayObject*>(rs.get(0));
             if (a->length >= a->capacity) {
                 if (rs.get(2) && freshCap > static_cast<uint64_t>(a->capacity)) {
@@ -1330,59 +1359,30 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
     onSystem([&] { rs.release(); });
 }
 
-void* arraySlice(void* arr, int64_t lo, int64_t hi, uint64_t elemSize, const CmTypeDesc* elem,
+void* arraySlice(void* arr, int64_t lo, int64_t hi, uint64_t elemSize, const CmTypeDesc*,
                  const CmTypeDesc* arrDesc) {
     if (!g_heap) fatal("allocation outside a running program");
-    RootSet rs;   // 0: 源数组 1: 新对象 2: 新数据
-    uint64_t count = 0;
-    bool overflow = false;
-    void* fastOut = nullptr;
-    bool fastDone = false;
+    RootSet roots;
     onSystem([&] {
-        rs.add(arr);
-        auto* src = static_cast<ArrayObject*>(arr);
-        clampSlice(src->length, lo, hi);
-        count = static_cast<uint64_t>(hi - lo);
-        if (elemSize != 0 && count > UINT64_MAX / elemSize) { overflow = true; return; }
-        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(arrDesc));
-        rs.add(hdr);
-        void* data = g_heap->allocate(static_cast<size_t>(elemSize * count ? elemSize * count : 1),
-                                      arrayScanner(elemSize, count, elem));
-        auto* out = static_cast<ArrayObject*>(hdr);
-        g_heap->store(out->data, data);
-        out->length = static_cast<int64_t>(count);
-        out->capacity = static_cast<int64_t>(count);
-        if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
-            if (count > 0) {
-                copyElements(static_cast<char*>(data),
-                             static_cast<char*>(src->data) + static_cast<uint64_t>(lo) * elemSize,
-                             elemSize, count, elem);
-            }
-            fastOut = hdr;
-            rs.release();
-            fastDone = true;
-            return;
-        }
-        rs.add(data);
+        roots.add(arr);
+        roots.add(g_heap->allocate(sizeof(ArrayObject), objectScanner(arrDesc)));
     });
-    if (fastDone) return fastOut;
-    if (overflow) {
-        onSystem([&] { raiseRuntimeError("array capacity overflow", nullptr); rs.release(); });
-        return nullptr;
-    }
-    if (count > 0) {
-        if (!runCoordinated(reinterpret_cast<uintptr_t>(arr), [&] {
-                auto* src = static_cast<ArrayObject*>(rs.get(0));
-                copyElements(static_cast<char*>(rs.get(2)),
-                             static_cast<char*>(src->data) + static_cast<uint64_t>(lo) * elemSize,
-                             elemSize, count, elem);
-            })) {
-            onSystem([&] { rs.release(); });
-            return nullptr;
+    const uintptr_t target = arrayTarget(arr);
+    bool ok = runCoordinated(target, [&] {
+        auto* src = static_cast<ArrayObject*>(roots.get(0));
+        auto* view = static_cast<ArrayObject*>(roots.get(1));
+        clampSlice(src->length, lo, hi);
+        view->length = view->capacity = hi - lo;
+        view->identity = target | kArrayView;
+        // 非空视图的内部指针由 Heap::headerOf 定位到原分配，沿用其元素扫描器。
+        // 空视图不保存尾后指针，也不延长底层缓冲的生命期。
+        if (hi > lo) {
+            auto* base = static_cast<char*>(g_heap->load(src->data));
+            g_heap->store(view->data, base + static_cast<uint64_t>(lo) * elemSize);
         }
-    }
-    void* result = rs.get(1);
-    onSystem([&] { rs.release(); });
+    });
+    void* result = ok ? roots.get(1) : nullptr;
+    onSystem([&] { roots.release(); });
     return result;
 }
 
@@ -1409,14 +1409,14 @@ void arraySliceAssign(void* dst, int64_t lo, int64_t hi, void* srcArr, uint64_t 
     }
     if (count > 0) {
         // 先把右侧复制到临时存储，两边区间重叠时也不会边写边覆盖待读数据。
-        if (!runCoordinated(reinterpret_cast<uintptr_t>(srcArr), [&] {
+        if (!runCoordinated(arrayTarget(srcArr), [&] {
                 auto* s = static_cast<ArrayObject*>(rs.get(1));
                 copyElements(static_cast<char*>(rs.get(2)), static_cast<char*>(s->data), elemSize, count, elem);
             })) {
             onSystem([&] { rs.release(); });
             return;
         }
-        if (!runCoordinated(reinterpret_cast<uintptr_t>(dst), [&] {
+        if (!runCoordinated(arrayTarget(dst), [&] {
                 auto* d = static_cast<ArrayObject*>(rs.get(0));
                 copyElements(static_cast<char*>(d->data) + static_cast<uint64_t>(lo) * elemSize,
                              static_cast<char*>(rs.get(2)), elemSize, count, elem);
@@ -1577,7 +1577,9 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         mainCtx->implicitGroup = std::make_shared<GroupCtx>();
         mainCtx->implicitGroup->owner = mainCtx.get();
 
-        auto task = scheduler.submit([&]() -> Scheduler::Action {
+        // main 钉在调用 cm_rt_run 的线程上。这条线程自己进入调度循环，
+        // 挂起、时间片和 await 之后也不会把 main 交到别的工人上。
+        auto task = scheduler.submitPinned([&]() -> Scheduler::Action {
             mainCtx->handle = Scheduler::Handle{};
             Scheduler::setCurrentTaskContext(mainCtx.get());
             if (!Scheduler::languageReturned()) {
@@ -1603,6 +1605,11 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             return Scheduler::Action{Scheduler::Action::Done};
         });
         mainCtx->handle = task;
+        if (!task) {
+            std::fprintf(stderr, "uncaught RuntimeError: main coroutine creation failed\n");
+            std::_Exit(1);
+        }
+        scheduler.runOnCaller(task);
         auto outcome = scheduler.join(task);
         if (outcome.status == Scheduler::ResumeStatus::Failed ||
             outcome.status == Scheduler::ResumeStatus::InvalidContext)
@@ -1662,9 +1669,11 @@ void cm_exit(int status) {
 //
 // 生成代码在函数入口调用 cm_function_enter(frameBytes)。栈搬迁需要两个只有
 // 汇编才知道的量：调用处的语言栈 sp（返回地址就在那里）和生成帧的帧指针。
-// 因此真正的入口是下面这个裸函数：它把这两个量交给 C++ 实现。
+// 因此真正的入口是下面这个裸函数。
 //
-// 跳板必须在调用实现之前把被调用者保存寄存器压栈（见 CM_ENTER_SAVE）。
+// 常见路径先问 cm_enter_probe：栈还够、pollEpoch 没变、交帧/让出预算还在，就直接返回，
+// 不保存寄存器，也不进 C++ 实现。探针返回 1 时才压被调用者保存寄存器并调用实现
+// （见 CM_ENTER_SAVE）。
 // 搬迁发生在实现内部：它的 C++ 帧分配在 sp 之下，随旧栈整块丢弃，
 // cm_stack_relocated_return 只恢复 rsp/rbp。生成代码跨调用依赖 rbx/r12-r15
 // 被子调用者保存（ABI），若不在跳板里保存，搬迁后它们就是运行时的残留值，
@@ -1684,6 +1693,9 @@ extern "C" void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintp
                                         uintptr_t entry);
 extern "C" void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp,
                                     uintptr_t entry);
+// 返回 nullptr：这次入口什么都不用做。返回 (void*)1：栈可能不够，或该交帧/让出/响应取消，
+// 调用方必须保存被调用者寄存器再进 cm_function_enter_impl。探针本身不扩栈、不挂起。
+extern "C" void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry);
 extern "C" void* cm_function_enter(uint64_t frameBytes);
 
 #if defined(__x86_64__) && defined(_WIN32)
@@ -1693,6 +1705,13 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH "addq $32, %rsp\n\t"
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
+// 探针走 Win64。先留住 frameBytes，栈对齐后再把入口 sp / 返回地址传进去。
+#define CM_ENTER_FAST \
+    "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
+    "movq 8(%rsp), %rcx\n\t" "leaq 16(%rsp), %rdx\n\t" "movq %rbp, %r8\n\t" "movq 16(%rsp), %r9\n\t" \
+    "subq $40, %rsp\n\t" "call " CM_ASM_SYM("cm_enter_probe") "\n\t" "addq $40, %rsp\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
+#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
 #elif defined(__x86_64__)
 // SysV：rdi=frameBytes 已在位；保存区 40 字节紧贴返回地址下方。
 #define CM_ENTER_SAVE "pushq %rbx\n\t" "pushq %r12\n\t" "pushq %r13\n\t" "pushq %r14\n\t" "pushq %r15\n\t"
@@ -1700,6 +1719,12 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH ""
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
+#define CM_ENTER_FAST \
+    "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
+    "movq 16(%rsp), %rcx\n\t" "leaq 16(%rsp), %rsi\n\t" "movq %rbp, %rdx\n\t" "movq 8(%rsp), %rdi\n\t" \
+    "call " CM_ASM_SYM("cm_enter_probe") "\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
+#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
 #elif defined(__aarch64__)
 // AAPCS64：x0=frameBytes 已在位；保存 x19-x28 与 x30（96 字节，保持 16 对齐）。
 #define CM_ENTER_SAVE \
@@ -1714,10 +1739,17 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
     "ldp x23, x24, [sp, #32]\n\t" "ldp x25, x26, [sp, #48]\n\t" \
     "ldp x27, x28, [sp, #64]\n\t" "ldr x30, [sp, #80]\n\t" "add sp, sp, #96\n\t"
 #define CM_ENTER_CALL(target) "bl " target "\n\t"
+#define CM_ENTER_FAST \
+    "stp x0, x30, [sp, #-16]!\n\t" \
+    "add x1, sp, #16\n\t" "mov x2, x29\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
+    "bl " CM_ASM_SYM("cm_enter_probe") "\n\t" \
+    "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne 9f\n\t"
+#define CM_ENTER_FAST_RET "9:\n\t" "mov x0, x1\n\t" "ret\n\t"
 #endif
 #if defined(CM_ENTER_SAVE)
-#define CM_ENTER_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
-    CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
+#define CM_ENTER_SHIM_BODY CM_ENTER_FAST CM_ENTER_SAVE CM_ENTER_ARGS \
+    CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE \
+    "ret\n\t" CM_ENTER_FAST_RET
 #define CM_CHECK_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
     CM_ENTER_CALL(CM_ASM_SYM("cm_stack_check_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
 #endif
@@ -1753,6 +1785,37 @@ extern "C" __attribute__((naked, noinline, used)) void cm_stack_check(uint64_t) 
 #endif
 #endif
 
+// 交帧和让出共用的跳过次数。取消、独占门闩靠 pollEpoch，不走这个计数。
+constexpr uint32_t kEnterBudget = 32;
+constexpr uintptr_t kEnterSlow = 1;
+
+static bool entryHasRoom(uint64_t frameBytes, uintptr_t sp) {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.stack || !thread.onLanguage) return true;
+    const uintptr_t limit = thread.stack->lo + runtime::kStackGuard;
+    return sp >= limit && frameBytes + runtime::kGrowReserve <= sp - limit;
+}
+
+// 栈够、pollEpoch 没变、预算还在：这次入口直接返回。预算只在这里减。
+static bool enterFastSkip() {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.onLanguage) return false;
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (!task) return false;
+    const uint64_t epoch = task->pollEpoch.load(std::memory_order_acquire);
+    if (epoch != task->seenPollEpoch || task->enterBudget == 0) return false;
+    --task->enterBudget;
+    return true;
+}
+
+static void enterAck() {
+    runtime::StackThread& thread = runtime::stackThread();
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (!task) return;
+    task->seenPollEpoch = task->pollEpoch.load(std::memory_order_acquire);
+    task->enterBudget = kEnterBudget;
+}
+
 // 生成代码入口的栈检查。sp/fp/entry 来自入口跳板；不足时扩窗，再不够就搬迁
 // （搬迁从这里长跳出去，不会返回）。
 static void ensureEntryRoom(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
@@ -1768,26 +1831,34 @@ void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintpt
     ensureEntryRoom(frameBytes, sp, fp, entry);
 }
 
-// 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
-void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
-    ensureEntryRoom(frameBytes, sp, fp, entry);
+void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t /*fp*/, uintptr_t /*entry*/) {
+    if (!entryHasRoom(frameBytes, sp) || !enterFastSkip())
+        return reinterpret_cast<void*>(kEnterSlow);
+    return nullptr;
+}
+
+static void* finishEnter() {
     Scheduler::checkpointGateIfNeeded();
     Scheduler::cooperateGcAtCall();
     Scheduler::yieldIfSliceExpired();
-    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    if (!Scheduler::currentTaskCancelledNow()) {
+        enterAck();
+        return nullptr;
+    }
     PendingState& state = pending();
     if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
     return cm_exc_pending();
 }
 
+// 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
+void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
+    ensureEntryRoom(frameBytes, sp, fp, entry);
+    return finishEnter();
+}
+
 void* cm_cancel_enter(void) {
-    Scheduler::checkpointGateIfNeeded();
-    Scheduler::cooperateGcAtCall();
-    Scheduler::yieldIfSliceExpired();
-    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
-    PendingState& state = pending();
-    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
-    return cm_exc_pending();
+    if (enterFastSkip()) return nullptr;
+    return finishEnter();
 }
 
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
@@ -1809,7 +1880,7 @@ void* cm_frame_push_values(uintptr_t base, uint32_t nbits, const uint8_t* bits, 
 }
 
 void cm_frame_pop(void* frame) {
-    Scheduler::noteCurrentFrames();
+    // 交帧改在入口预算、挂起前和分配点做。返回时只摘掉这一帧，不补扫。
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
 }
 
@@ -2591,7 +2662,7 @@ void cm_atomic_target_array(void* arr, const CmSrcLoc* loc) {
         if (TaskCtx* t = currentTask()) {
             if (t->atomicRegion) {
                 t->atomicRegion->pin(arr);
-                t->atomicRegion->targets.push_back(reinterpret_cast<AtomicDomain::Target>(arr));
+                t->atomicRegion->targets.push_back(arrayTarget(arr));
             }
         }
     });
@@ -2603,7 +2674,7 @@ void cm_atomic_target_array_slot(void** slotAddr, const CmSrcLoc* loc) {
     onSystem([&] {
         if (TaskCtx* t = currentTask()) {
             if (t->atomicRegion) {
-                t->atomicRegion->targets.push_back(reinterpret_cast<AtomicDomain::Target>(arr));
+                t->atomicRegion->targets.push_back(arrayTarget(arr));
             }
         }
     });
@@ -2774,7 +2845,7 @@ void cm_shared_write(void* addr, const void* inBuf, uint32_t size, int isRef, co
 int64_t cm_shared_array_len(void* arr, int isCap, const CmSrcLoc* loc) {
     if (!arr) { cm_panic(CM_ERR_NULL_REF, loc); return 0; }
     int64_t out = 0;
-    runCoordinated(reinterpret_cast<uintptr_t>(arr), [&] {
+    runCoordinated(arrayTarget(arr), [&] {
         auto* a = static_cast<ArrayObject*>(arr);
         out = isCap ? a->capacity : a->length;
     });
@@ -2784,7 +2855,7 @@ int64_t cm_shared_array_len(void* arr, int isCap, const CmSrcLoc* loc) {
 // 越界读(下标不小于长度)得到元素类型的零值。
 void cm_shared_array_read(void* arr, int64_t index, void* outBuf, uint32_t elemSize, int isRef, const CmSrcLoc* loc) {
     if (!arr) { cm_panic(CM_ERR_NULL_REF, loc); return; }
-    runCoordinated(reinterpret_cast<uintptr_t>(arr), [&] {
+    runCoordinated(arrayTarget(arr), [&] {
         auto* a = static_cast<ArrayObject*>(arr);
         if (index < 0 || index >= a->length) {
             std::memset(outBuf, 0, elemSize);
@@ -2799,7 +2870,7 @@ void cm_shared_array_read(void* arr, int64_t index, void* outBuf, uint32_t elemS
 void cm_shared_array_write(void* arr, int64_t index, const void* inBuf, uint32_t elemSize, int isRef, const CmSrcLoc* loc) {
     if (!arr) { cm_panic(CM_ERR_NULL_REF, loc); return; }
     bool oob = false;
-    bool ok = runCoordinated(reinterpret_cast<uintptr_t>(arr), [&] {
+    bool ok = runCoordinated(arrayTarget(arr), [&] {
         auto* a = static_cast<ArrayObject*>(arr);
         if (index < 0 || index >= a->capacity) { oob = true; return; }
         char* elemPtr = static_cast<char*>(a->data) + static_cast<uint64_t>(index) * elemSize;
@@ -2816,7 +2887,7 @@ int64_t cm_ffi_errno(void) {
     return 0;
 }
 
-void cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* packed,
+void cm_ffi_call(CmFfiThunk thunk, uint64_t* packed,
                  int count, uint64_t arrayMask, const CmSrcLoc* loc) {
     struct CallState {
         std::vector<uint64_t> slots;
@@ -2907,6 +2978,13 @@ void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload) {
     CmVar value{tag,payload};
     cm_shared_write(slot,&value,sizeof(CmVar),3,nullptr);
 }
+// 长度词的符号位表示「整段都是 ASCII」。空串保持 0。调用方传来的长度是去掉标记后的字节数。
+static int64_t tagStringLen(const uint8_t* data, int64_t n) {
+    if (n <= 0) return 0;
+    for (int64_t i = 0; i < n; ++i) if (data[i] >= 0x80) return n;
+    return n | (int64_t(1) << 63);
+}
+
 void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
     onSystem([&] {
         runtime::value::Value value;
@@ -2918,7 +2996,7 @@ void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
             if (pending().hasRealError()) return;
             auto* text = static_cast<CmStr*>(object);
             cm_store_ref(reinterpret_cast<void**>(const_cast<uint8_t**>(&text->data)),const_cast<uint8_t*>(data));
-            text->length = length;
+            text->length = tagStringLen(data, length);
             value = runtime::value::Value::reference(runtime::value::Kind::String,object);
         }
         std::memcpy(out,&value,sizeof(value));
@@ -3086,7 +3164,7 @@ void* cm_dyn_keys(void* obj) {
         static const uint8_t strBits[] = {1};
         static const CmTypeDesc strElem{1, 0, strBits}; // CmStr：word0 是指针
         static const uint8_t arrBits[] = {1};
-        static const CmTypeDesc arrDesc{3, 0, arrBits};
+        static const CmTypeDesc arrDesc{4, 0, arrBits};
         const int64_t n = d ? d->length : 0;
         void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
         void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmStr)),
@@ -3113,7 +3191,7 @@ void* cm_dyn_values(void* obj) {
         static const uint8_t varBits[] = {0, 1};
         static const CmTypeDesc varElem{2, 1, varBits};
         static const uint8_t arrBits[] = {1};
-        static const CmTypeDesc arrDesc{3, 0, arrBits};
+        static const CmTypeDesc arrDesc{4, 0, arrBits};
         const int64_t n = d ? d->length : 0;
         void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
         void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmVar)),
@@ -3153,13 +3231,14 @@ void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint6
             }
             if (v.hasReference()) {
                 auto* text = static_cast<const CmStr*>(v.reference());
-                if (!text || text->length <= 0) {
+                const int64_t n = text ? untagStringLen(text->length) : 0;
+                if (n <= 0) {
                     data = nullptr;
                     length = 0;
                     return true;
                 }
                 data = text->data;
-                length = text->length;
+                length = n;
                 return true;
             }
             data = nullptr;
@@ -3516,8 +3595,8 @@ void cm_print_str(const uint8_t* data, int64_t length) {
 void cm_print_nl(void) { onSystem([&] { std::fputc('\n', stdout); }); }
 
 void cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
-    if (alen <= 0) { out->data = b; out->length = blen > 0 ? blen : 0; return; }
-    if (blen <= 0) { out->data = a; out->length = alen; return; }
+    if (alen <= 0) { out->data = b; out->length = tagStringLen(b, blen); return; }
+    if (blen <= 0) { out->data = a; out->length = tagStringLen(a, alen); return; }
     if (alen > INT64_MAX - blen) cm_panic(CM_ERR_OVERFLOW, nullptr);
     auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(alen + blen), nullptr));
     onSystem([&] {
@@ -3525,7 +3604,7 @@ void cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b,
         std::memcpy(buffer + alen, b, static_cast<size_t>(blen));
     });
     out->data = buffer;
-    out->length = alen + blen;
+    out->length = tagStringLen(buffer, alen + blen);
 }
 
 int cm_str_eq(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
@@ -3538,10 +3617,11 @@ void cm_str_from_i64(CmStr* out, int64_t value) {
     char text[32];
     int length = 0;
     onSystem([&] { length = std::snprintf(text, sizeof(text), "%" PRId64, value); });
+    if (length <= 0) { out->data = nullptr; out->length = 0; return; }
     auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(length), nullptr));
     std::memcpy(buffer, text, static_cast<size_t>(length));
     out->data = buffer;
-    out->length = length;
+    out->length = tagStringLen(buffer, length);
 }
 
 // ---------------------------------------------------------------------------
@@ -3554,7 +3634,7 @@ void makeText(CmStr* out, const char* text, size_t length) {
     auto* buffer = static_cast<uint8_t*>(cm_alloc(length, nullptr));
     std::memcpy(buffer, text, length);
     out->data = buffer;
-    out->length = static_cast<int64_t>(length);
+    out->length = tagStringLen(buffer, static_cast<int64_t>(length));
 }
 
 size_t encodeWchar(uint32_t cp, char text[4]) {
@@ -3622,8 +3702,9 @@ void cm_str_from_f64(CmStr* out, double value) {
 }
 
 void cm_str_from_bool(CmStr* out, int value) {
-    out->data = reinterpret_cast<const uint8_t*>(value ? "true" : "false");
-    out->length = value ? 4 : 5;
+    const char* word = value ? "true" : "false";
+    out->data = reinterpret_cast<const uint8_t*>(word);
+    out->length = tagStringLen(out->data, value ? 4 : 5);
 }
 
 void cm_str_from_wchar(CmStr* out, uint32_t cp) {
@@ -3672,7 +3753,7 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
         const int64_t kind = static_cast<int64_t>(w[2]);
         if (kind == CM_STR_PIECE_STR) {
             out->data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w[0]));
-            out->length = static_cast<int64_t>(w[1]);
+            out->length = tagStringLen(out->data, static_cast<int64_t>(w[1]));
             return;
         }
         if (kind == CM_STR_PIECE_BOOL) {
@@ -3703,7 +3784,7 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
         }
     });
     out->data = buffer;
-    out->length = total;
+    out->length = tagStringLen(buffer, total);
 }
 
 void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
@@ -3794,7 +3875,7 @@ void cm_str_slice(CmStr* out, const uint8_t* data, int64_t length, int64_t lo, i
     if (lo >= index && startByte == length) return;
     if (endByte <= startByte) return;
     out->data = data + startByte;
-    out->length = endByte - startByte;
+    out->length = tagStringLen(out->data, endByte - startByte);
 }
 
 int64_t cm_str_length(const uint8_t* data, int64_t length) {
@@ -3818,9 +3899,25 @@ uint32_t cm_str_at(const uint8_t* data, int64_t length, int64_t index) {
     return 0;
 }
 
+int64_t cm_str_next(const uint8_t* data, int64_t length, int64_t offset, int64_t* cp, int64_t* next) {
+    if (!cp || !next) return 0;
+    if (offset < 0) offset = 0;
+    if (!data || length <= 0) { *cp = 0; *next = 0; return 0; }
+    while (offset < length && (data[offset] & 0xC0) == 0x80) ++offset;
+    if (offset >= length) { *cp = 0; *next = length; return 0; }
+    uint8_t lead = data[offset];
+    int extra = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+    uint32_t value = extra == 0 ? lead : (lead & (0x3F >> extra));
+    for (int k = 1; k <= extra && offset + k < length; ++k)
+        value = (value << 6) | (data[offset + k] & 0x3F);
+    *cp = value;
+    *next = offset + 1;
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // NFC：Unicode 规范合成，把等价的字符序列整理成统一形式。
-// @std.text：UTF-8 校验/解码与 NFC 规范化
+// @std.string 和 @std.array：UTF-8 校验/解码与 NFC 规范化
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -3871,7 +3968,7 @@ void appendUtf8(std::string& out, uint32_t cp) {
     }
 }
 
-// 数组对象是 {data, length, capacity}；空引用按空数组处理。
+// 数组对象是 {data, length, capacity, identity}；空引用按空数组处理。
 const uint8_t* byteArrayView(void* array, int64_t* length) {
     *length = 0;
     if (!array) return nullptr;
@@ -3951,6 +4048,27 @@ int64_t cm_text_check(void* array) {
     return -1;
 }
 
+void cm_text_slice_valid(CmStr* out, void* array, int64_t start, int64_t end) {
+    out->data = nullptr;
+    out->length = 0;
+    if (!array) return;
+    auto* words = static_cast<int64_t*>(array);
+    int64_t n = words[1];
+    if (n <= 0 || !words[0]) return;
+    if (start < 0 || end < start || end > n) return;
+    int64_t len = end - start;
+    if (len <= 0) return;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(words[0]);
+    bool ascii = true;
+    for (int64_t i = start; i < end; ++i) {
+        if (src[i] >= 0x80) { ascii = false; break; }
+    }
+    uint8_t* buf = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(len), nullptr));
+    std::memcpy(buf, src + start, static_cast<size_t>(len));
+    out->data = buf;
+    out->length = ascii ? (len | (int64_t(1) << 63)) : len;
+}
+
 int64_t cm_bytes_index_of(void* array, int64_t begin, int64_t byte) {
     // 调用方可能只把数组引用放在寄存器里；并发 Mark 时必须有精确根，
     // 否则 data 缓冲会被误回收，memchr 读到复用后的堆内容（常见为 'x' 填充）。
@@ -3999,13 +4117,69 @@ int64_t cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index) {
     return data[index];
 }
 
+void cm_copy_utf8_bytes(uint8_t* dst, const uint8_t* src, uint64_t length) {
+    // 常见的短文本只需首尾两次定长复制，允许两个写入区间重叠。
+    if (length >= 8 && length <= 16) {
+        std::memcpy(dst, src, 8);
+        std::memcpy(dst + length - 8, src + length - 8, 8);
+    } else if (length >= 4 && length < 8) {
+        std::memcpy(dst, src, 4);
+        std::memcpy(dst + length - 4, src + length - 4, 4);
+    } else {
+        std::memcpy(dst, src, length);
+    }
+}
+
+void cm_bytes_append(void* src, void* dst, int64_t at, int64_t start, int64_t count, const CmSrcLoc* loc) {
+    auto* from = static_cast<const ArrayObject*>(src);
+    auto* to = static_cast<ArrayObject*>(dst);
+    if (!from || !to) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+    // 先检查偏移，再用剩余长度比较，避免 start + count 或 at + count 溢出。
+    if (start < 0 || at < 0 || count < 0 || start > from->length || at > to->capacity ||
+        count > from->length - start || count > to->capacity - at) {
+        cm_panic(CM_ERR_BOUNDS, loc);
+        return;
+    }
+    if (!count) return;
+    // 调用方已持根。成功路径不分配、不挂起，不能在取出缓冲区后插入 GC 协作点。
+    std::memmove(static_cast<uint8_t*>(to->data) + at,
+                 static_cast<const uint8_t*>(from->data) + start, static_cast<size_t>(count));
+    if (at + count > to->length) to->length = at + count;
+}
+
+void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc) {
+    if (!array) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+    if (at < 0) { cm_panic(CM_ERR_BOUNDS, loc); return; }
+    if (length <= 0) return;
+    if (!data) { cm_panic(CM_ERR_NULL_REF, loc); return; }
+    // 并发标记期间数组对象必须挂在精确根上，否则 data 缓冲可能被回收。
+    RootSet rs;
+    bool rooted = false;
+    if (g_heap) {
+        onSystem([&] { rs.add(array); });
+        rooted = true;
+        array = rs.get(0);
+    }
+    auto* a = static_cast<ArrayObject*>(array);
+    const bool oob = !a || a->capacity < at || length > a->capacity - at || !a->data;
+    if (oob) {
+        if (rooted) onSystem([&] { rs.release(); });
+        cm_panic(CM_ERR_BOUNDS, loc);
+        return;
+    }
+    std::memcpy(static_cast<uint8_t*>(a->data) + at, data, static_cast<size_t>(length));
+    const int64_t end = at + length;
+    if (end > a->length) a->length = end;
+    if (rooted) onSystem([&] { rs.release(); });
+}
+
 void cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length) {
     out->data = data;
     out->length = length > 0 ? length : 0;
     if (length <= 0) { out->data = nullptr; return; }
     bool ascii = true;
     for (int64_t i = 0; i < length; ++i) if (data[i] >= 0x80) { ascii = false; break; }
-    if (ascii) return;
+    if (ascii) { out->length = tagStringLen(data, length); return; }
 
     std::vector<uint32_t> chars;
     chars.reserve(static_cast<size_t>(length));
@@ -4680,9 +4854,9 @@ std::string errnoText(int number) {
     return std::strerror(number);
 }
 
-// 字节数组的存储描述：对象头 {data, length, capacity}，data 是引用，元素是不含引用的字节。
+// 字节数组的存储描述：对象头 {data, length, capacity, identity}，data 是引用，元素是不含引用的字节。
 const uint8_t kByteArrayRefBits[1] = {0x01};
-const CmTypeDesc kByteArrayDesc = {3, 0, kByteArrayRefBits};
+const CmTypeDesc kByteArrayDesc = {4, 0, kByteArrayRefBits};
 
 // 由运行时数据构造新的 char[]。必须已在系统栈上。
 void* newByteArray(const char* data, size_t length) {
@@ -4709,7 +4883,7 @@ void* makeByteArray(const char* data, size_t length) {
 // 复制数组的字节内容。返回 false 表示等待期间被取消（取消哨兵已写入）。
 bool snapshotBytes(void* array, std::string& out) {
     if (!array) return true;
-    return runCoordinated(reinterpret_cast<uintptr_t>(array), [&] {
+    return runCoordinated(arrayTarget(array), [&] {
         auto* a = static_cast<ArrayObject*>(array);
         if (a->length > 0 && a->data) out.assign(static_cast<const char*>(a->data), static_cast<size_t>(a->length));
     });
@@ -5639,7 +5813,7 @@ int64_t cm_net_tcp_read_into(int64_t handle, void* bytes, int64_t offset, int64_
     onSystem([&] { roots.add(bytes); });
     int64_t got = runNet(*lease, false, POLLIN, "读取", [&](bool& wouldBlock) -> int64_t {
         {
-            std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[atomicShardOf(reinterpret_cast<uintptr_t>(bytes))].lock);
+            std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[atomicShardOf(arrayTarget(bytes))].lock);
             auto* target = static_cast<ArrayObject*>(roots.get(0));
             for (;;) {
                 ssize_t n = runtime::platform::recvSocket(lease->fd,
@@ -5747,7 +5921,7 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
             attemptSend();
         });
     }
-    if (!usedFast && !runCoordinated(reinterpret_cast<uintptr_t>(bytes), attemptSend)) return -1;
+    if (!usedFast && !runCoordinated(arrayTarget(bytes), attemptSend)) return -1;
     if (fastClosed) return failNet(false, "套接字已关闭");
     if (fastTimedOut) return failNet(true, "写入", "超时");
     if (fastErr != 0) return failNet(false, "写入", "失败", fastErr);

@@ -21,9 +21,17 @@ namespace backend {
 // 尚未支持的形态（立即数/内存实参、非寄存器被调用者）明确报错。
 class X86CallLowering : public MachineFunctionPass {
 public:
+    // windowsX64Extern：Windows x64 上，cm_ffi_thunk_* 里对用户 C 符号的调用
+    // 使用 Win64（rcx/rdx/r8/r9、xmm0–3 按参数槽、32 字节 shadow）。
+    // thunk 自己的入口和其余语言调用仍是 SysV，因为运行时边界是 sysv_abi。
+    explicit X86CallLowering(bool windowsX64Extern = false)
+        : windowsX64Extern_(windowsX64Extern) {}
 
     const char* name() const override { return "x86-call-lowering"; }
     bool run(MachineFunction& function, std::string& error) override;
+
+private:
+    bool windowsX64Extern_ = false;
 };
 
 } // namespace backend

@@ -39,6 +39,7 @@ bool operator!=(const PoolAlloc<T>& a, const PoolAlloc<U>& b) { return !(a == b)
 // 本地运行队列、全局队列与半队列窃取共同分担工作。
 // 原生调用会释放 P，使其他 M 能继续运行；调用者
 // 在续体返回调度循环之前重新获取一个 P。
+// submitPinned 把任务钉在随后 runOnCaller 的那条线程上，挂起后也不迁走。
 class Scheduler {
 public:
     struct Task;
@@ -237,6 +238,8 @@ public:
     }
     static StackFrame* publishFrameFast(uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
     static StackFrame* publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values = nullptr);
+    static void refillFramePool(Task* task);
+    static StackFrame* takeFrameSlot(Task* task);
     static void unpublishFrameFast(StackFrame* frame);
     static void unpublishFrameSlow(Scheduler* scheduler, StackFrame* frame);
     static ResumeStatus sleep(std::chrono::milliseconds delay) {
@@ -314,7 +317,14 @@ public:
         enum State { Queued, Running, Waiting, Completed };
         std::atomic<bool> capacityPending{false};
         std::atomic<void*> boundMachine{nullptr};
+        // 为真时 boundMachine 在任务整个生命周期内有效，语言栈返回后也不解除。
+        // 别的 M 拿到它时交回那台机器的 pinned 队列。
+        bool pinMachine = false;
         std::atomic<uint64_t> pollEpoch{1};
+        // 入口快路径：上次处理过的 pollEpoch，以及还能跳过多少次交帧/让出。
+        // 只由正在跑这个任务的工人写。取消和独占门闩会抬 pollEpoch，下一次入口走慢路径。
+        uint64_t seenPollEpoch = 0;
+        uint32_t enterBudget = 0;
         Task* inboxNext = nullptr;
         Scheduler* owner = nullptr;
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
@@ -380,12 +390,27 @@ public:
         void (*langCleanup)(void*) = nullptr;
         size_t langBytes = 0;
         bool langDone = false;
-        // 内联帧数：绝大多数协程的调用深度在 4 层以内，多出来的走堆上的
-        // 溢出帧（pushFrame 的慢路径本来就支持）。32 个内联帧 = 3.5 KB，
-        // 是 Task 体积的 85%，为「万一很深」白付了每个任务的成本。
+        // 前几层用任务内的空表。再深的层从 frameFree 取，归还时放回，不按次 malloc。
+        // 链空了才一次做一批。32 张常驻表是 3.5 KB，不预置在每个任务上。
         static constexpr size_t kInlineFrameCap = 4;
         size_t inlineFrameTop = 0;
         StackFrame inlineFrames[kInlineFrameCap];
+        StackFrame* frameFree = nullptr;
+        ~Task() { freeFramePool(); }
+        void freeFramePool() {
+            StackFrame* pooled = frameFree;
+            frameFree = nullptr;
+            while (pooled) {
+                StackFrame* next = pooled->parent;
+                if (pooled->fromInline == 2) std::free(pooled);
+                pooled = next;
+            }
+            for (StackFrame* live = stackFrames.exchange(nullptr, std::memory_order_acq_rel); live;) {
+                StackFrame* next = live->parent;
+                if (live->fromInline == 2) std::free(live);
+                live = next;
+            }
+        }
     };
     // 运行时回调期间禁止搬栈：语言栈上还有 C++ 帧，它们里面的局部指针
     // 无法在复制之后修正。
@@ -701,6 +726,9 @@ private:
         bool searching = false;
         std::deque<Task*> pinned;
         std::atomic<size_t> pinnedCount{0};
+        // 调用 runOnCaller 的线程，不另起 G0Thread。钉在它上面的任务只在这里恢复；
+        // 这些任务挂起时，这条线程也运行别的任务。
+        bool adopted = false;
         StackBlock* cached = nullptr;
         HostBlock* hostCache = nullptr;
         uintptr_t g0Sp = 0;
@@ -765,6 +793,8 @@ private:
     bool lifecycleAlive_ = true;
     Heap* heapPtr() const { return heap_.load(std::memory_order_acquire); }
     StackScanner stackScanner_{};
+    // 最近一次栈扫描有没有跳过正在跑的任务。跳过时不能因为工作栈为空就清扫。
+    std::atomic<int> stackScanHoles_{0};
     PollSubscriber pollSubscriber_{};
     std::atomic<Heap*> pollHeap_{nullptr};
     size_t maxM_ = 1;
@@ -775,6 +805,9 @@ private:
     std::atomic<bool> release_{false};
     std::atomic<int> busy_{0};
     std::atomic<size_t> joiners_{0};
+    Machine* adopted_ = nullptr;
+    std::atomic<Task*> adoptedUntil_{nullptr};
+    std::atomic<bool> adoptedRunning_{false};
     std::mutex stopMutex_;
     std::atomic<size_t> submitCursor_{0};
     // 宿主提交的任务交给已在轮询的工作线程，使其他
@@ -946,9 +979,49 @@ private:
         try { created->thread.start([this, created] { run(created); }); }
         catch (...) {
             std::lock_guard<std::mutex> list(sleepListMu_);
-            machines_.pop_back();
+            // 失败窗口里可能又登记了调用线程，不能把队尾的另一台机器弹掉。
+            if (!machines_.empty() && &machines_.back() == created) {
+                if (adopted_ == created) adopted_ = nullptr;
+                machines_.pop_back();
+            }
             throw;
         }
+    }
+    // 调用线程自己成为一台 M。不创建 G0Thread，g0 就是这条线程的系统栈。
+    Machine* ensureAdopted() {
+        if (adopted_) return adopted_;
+        std::lock_guard<std::mutex> list(sleepListMu_);
+        if (adopted_) return adopted_;
+        machines_.emplace_back();
+        Machine* created = &machines_.back();
+        created->owner = this;
+        created->adopted = true;
+        adopted_ = created;
+        return created;
+    }
+    // 没有 P 时借一个。普通工人只试一次；钉住 main 的线程会叫醒持有 P 的工人，等他们交出来。
+    bool takeP(Machine* self) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!self->p) acquireP(self);
+        if (self->p || !self->adopted || stopping_.load(std::memory_order_acquire))
+            return self->p != nullptr;
+        nativeWaiters_.push_back(self);
+        nativeReturnPending_.store(true, std::memory_order_release);
+        lock.unlock();
+        for (auto& processor : processors_) {
+            if (Machine* owner = processor.bound.load(std::memory_order_acquire))
+                wakeMachine(owner);
+        }
+        lock.lock();
+        changed_.wait(lock, [&] {
+            return self->p != nullptr || stopping_.load(std::memory_order_acquire);
+        });
+        if (!self->p) {
+            auto waiter = std::find(nativeWaiters_.begin(), nativeWaiters_.end(), self);
+            if (waiter != nativeWaiters_.end()) nativeWaiters_.erase(waiter);
+            nativeReturnPending_.store(!nativeWaiters_.empty(), std::memory_order_release);
+        }
+        return self->p != nullptr;
     }
     size_t pollGroup(size_t processorIndex) const {
         if (pollShards_.empty()) return 0;
@@ -1842,19 +1915,13 @@ private:
         thread.frames = frame;
         if (task) task->stackFrames.store(frame, std::memory_order_release);
         __atomic_store_n(&frame->markEpoch, 0, __ATOMIC_RELAXED);
-        // 参数在压帧前已写入。堆字段写走写屏障；栈槽写走 I7 脏位，本代若再改根
-        // 必须经 publishCurrentStatepoint / cooperateGc 重发布（见 safepoint.md）。
+        // 整链发布作废。标记期间先把这一帧当前槽上色，返回前再补一次。
+        if (task) task->frameScanEpoch.store(0, std::memory_order_release);
         if (heapPtr() && heapPtr()->stackScanRequested()) {
-            const uint64_t epoch = heapPtr()->publishedEpoch();
             shadeFrame(frame);
-            heapPtr()->flushScratch(true);
-            __atomic_store_n(&frame->markEpoch, epoch, __ATOMIC_RELEASE);
-            if (task) {
-                task->rootsDirty.store(0, std::memory_order_release);
-                task->frameScanEpoch.store(epoch, std::memory_order_release);
-            }
+            __atomic_store_n(&frame->markEpoch, heapPtr()->publishedEpoch(), __ATOMIC_RELEASE);
+            if (task) task->rootsDirty.store(1, std::memory_order_release);
         } else if (task) {
-            task->frameScanEpoch.store(0, std::memory_order_release);
             task->rootsDirty.store(0, std::memory_order_release);
         }
         return frame;
@@ -1862,13 +1929,6 @@ private:
     void popFrame(StackFrame* frame) {
         ExecutionGate::Read world(executionGate());
         if (!frame) return;
-        StackThread& thread = stackThread();
-        StackFrame** link = &thread.frames;
-        while (*link && *link != frame) link = &(*link)->parent;
-        if (*link) *link = frame->parent;
-        auto* task = static_cast<Task*>(thread.task);
-        if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
-        // 只补扫跨代未读的帧；本代已读过且函数体引用写走屏障，重扫无新信息。
         if (heapPtr() && heapPtr()->stackScanRequested()) {
             const uint64_t epoch = heapPtr()->publishedEpoch();
             if (__atomic_load_n(&frame->markEpoch, __ATOMIC_ACQUIRE) != epoch) {
@@ -1876,12 +1936,21 @@ private:
                 __atomic_store_n(&frame->markEpoch, epoch, __ATOMIC_RELEASE);
             }
         }
-        if (frame->fromInline) {
+        StackThread& thread = stackThread();
+        StackFrame** link = &thread.frames;
+        while (*link && *link != frame) link = &(*link)->parent;
+        if (*link) *link = frame->parent;
+        auto* task = static_cast<Task*>(thread.task);
+        if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
+        if (frame->fromInline == 1) {
             if (task) {
                 if (!thread.frames) task->inlineFrameTop = 0;
                 else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
                     --task->inlineFrameTop;
             }
+        } else if (frame->fromInline == 2 && task) {
+            frame->parent = task->frameFree;
+            task->frameFree = frame;
         } else {
             std::free(frame);
         }
@@ -1896,11 +1965,26 @@ private:
         if (!scheduler->lifecycleAlive_) return;
         scheduler->collect();
     }
+    static bool stackScanIncomplete(void* ctx) {
+        return static_cast<Scheduler*>(ctx)->stackScanHoles_.load(std::memory_order_acquire) != 0;
+    }
     static void scanStackFrames(void* ctx, void (*visit)(void*, void*), void* visitCtx) {
         Scheduler* self = static_cast<Scheduler*>(ctx);
         std::lock_guard<std::mutex> live(self->liveMutex_);
+        bool hole = false;
         for (auto& task : self->live_) {
             if (!task) continue;
+            // 任务正在跑时帧链会摘、会复用。这里不跟过去，交给它自己的交帧。
+            int idle = 0;
+            if (!task->frameScanState.compare_exchange_strong(idle, -1,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                hole = true;
+                continue;
+            }
+            struct FrameScanGuard {
+                std::atomic<int>& state;
+                ~FrameScanGuard() { state.store(0, std::memory_order_release); }
+            } frameOwner{task->frameScanState};
             for (StackFrame* frame = task->stackFrames.load(std::memory_order_acquire); frame; frame = frame->parent) {
                 for (uint32_t i = 0; i < frame->nbits; ++i) {
                     if (!frame->ptrbit(i) && !frame->valuebit(i)) continue;
@@ -1914,6 +1998,7 @@ private:
                 }
             }
         }
+        self->stackScanHoles_.store(hole ? 1 : 0, std::memory_order_release);
     }
     static void growCallback(StackThread* thread) {
         static_cast<Scheduler*>(thread->scheduler)->performGrow(thread);
@@ -2095,6 +2180,8 @@ private:
         auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
         if (!task || !machine || !scheduler || !validSuspendAction(action, task))
             return ResumeStatus::InvalidContext;
+        // 挂起前交齐本代的栈根。连接堵在读上时，回收不用一直等到下一个请求。
+        noteCurrentFrames();
         task->savedSystemSp = thread.systemSp;
         task->savedHeldSp = thread.heldSp;
         task->savedFp = thread.fp;
@@ -2701,13 +2788,26 @@ private:
     void execute(Machine* self, Task* task) {
         auto* owner=static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
         if (owner && owner != self) {
+            Machine* dest = nullptr;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                owner->pinned.push_back(task);
-                owner->pinnedCount.fetch_add(1, std::memory_order_release);
+                owner = static_cast<Machine*>(task->boundMachine.load(std::memory_order_acquire));
+                // 调用线程已经离开调度循环时，不能再把任务送回没人收的 pinned 队列。
+                bool ownerGone = owner && owner->adopted &&
+                    !adoptedRunning_.load(std::memory_order_acquire);
+                if (owner && owner != self && !ownerGone) {
+                    owner->pinned.push_back(task);
+                    owner->pinnedCount.fetch_add(1, std::memory_order_release);
+                    dest = owner;
+                } else if (task->pinMachine && (!owner || ownerGone)) {
+                    task->pinMachine = false;
+                    task->boundMachine.store(nullptr, std::memory_order_release);
+                }
             }
-            wakeMachine(owner);
-            return;
+            if (dest) {
+                wakeMachine(dest);
+                return;
+            }
         }
         unsigned queued = Task::Queued;
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
@@ -2779,7 +2879,8 @@ private:
 #endif
                         driveLanguage(self, task, resumeLang, action, error, yielded);
                         if (yielded) break;
-                        if (!error) task->boundMachine = nullptr;
+                        // 钉住的任务在语言栈返回后仍要留在原线程上，接着跑 g0 续体和之后的挂起。
+                        if (!error && !task->pinMachine) task->boundMachine.store(nullptr, std::memory_order_release);
                         retireLanguage(self, task);
                         resumeParked = false;
                         if (error || action.kind == Action::Failed) {
@@ -2851,19 +2952,26 @@ private:
         prepareSystemStack();
 #endif
         tls() = self;
-        interruptSetupDone_.fetch_add(1, std::memory_order_release);
+        if (!self->adopted)
+            interruptSetupDone_.fetch_add(1, std::memory_order_release);
         // 离开循环时解除本线程的 P 绑定，使之后的存储无法记录到 P 缓冲区。
         struct Unbind { Scheduler* owner; ~Unbind() { if (Heap* heap = owner->heapPtr()) heap->unbindBarrier(); } } unbind{this};
         for (;;) {
+            if (self->adopted) {
+                if (Task* until = adoptedUntil_.load(std::memory_order_acquire)) {
+                    if (until->done.load(std::memory_order_acquire)) break;
+                }
+            }
             if (self->p && nativeReturnPending_.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!nativeWaiters_.empty()) releaseP(self);
             }
-            if (!self->p) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!self->p) acquireP(self);
-            }
-            if (!self->p) {
+            if (!self->p && !takeP(self)) {
+                if (self->adopted) {
+                    if (Task* until = adoptedUntil_.load(std::memory_order_acquire)) {
+                        if (until->done.load(std::memory_order_acquire)) break;
+                    }
+                }
                 if (shouldExit()) break;
                 parkIdle(self);
                 if (shouldExit()) break;
@@ -2988,6 +3096,7 @@ public:
             heapPtr()->removeStackScanner(&stackScanner_);
             stackScanner_.collect = nullptr;
             stackScanner_.fn = nullptr;
+            stackScanner_.incomplete = nullptr;
         }
         for (auto& machine : machines_) {
             if (machine.cached) stacks_.release(machine.cached);
@@ -3019,12 +3128,14 @@ public:
                 heapPtr()->removeStackScanner(&stackScanner_);
                 stackScanner_.collect = nullptr;
                 stackScanner_.fn = nullptr;
+                stackScanner_.incomplete = nullptr;
             }
             heap_.store(&heap, std::memory_order_release);
             pollHeap_.store(&heap, std::memory_order_release);
             // 栈扫描器用于读取已挂起帧；自动和显式收尾都不通过 STW 停顿进程。
             stackScanner_.fn = &Scheduler::scanStackFrames;
             stackScanner_.collect = &Scheduler::cooperativeCollect;
+            stackScanner_.incomplete = &Scheduler::stackScanIncomplete;
             stackScanner_.ctx = this;
             stackScanner_.next = nullptr;
             heap.addStackScanner(&stackScanner_);
@@ -3096,7 +3207,10 @@ public:
             }
 #if defined(_WIN32)
             Task* boundTask = static_cast<Task*>(stackThread().task);
-            void* savedBound = boundTask ? boundTask->boundMachine.exchange(nullptr, std::memory_order_acq_rel) : nullptr;
+            // 钉住的任务在阻塞调用期间也不能丢掉线程归属，否则返回后会被别的 M 接走。
+            void* savedBound = nullptr;
+            if (boundTask && !boundTask->pinMachine)
+                savedBound = boundTask->boundMachine.exchange(nullptr, std::memory_order_acq_rel);
 #endif
             enterNative();
             try { fn(); } catch (...) { error = std::current_exception(); operationFailed = true; }
@@ -3185,8 +3299,29 @@ public:
         }
         return out;
     }
+    // 钉在调用 runOnCaller 的线程上。必须先于 runOnCaller，并且两者在同一条线程上。
+    Handle submitPinned(Continuation resume, std::function<void()> cleanup = {},
+                        std::function<void(std::exception_ptr, bool)> completed = {}) {
+        return submit(std::move(resume), std::move(cleanup), std::move(completed), false, true);
+    }
+    // 在当前线程上进入调度循环，直到 task 结束。task 须由 submitPinned 提交。
+    void runOnCaller(const Handle& task) {
+        if (!validate(task) || !adopted_ || !task->pinMachine) return;
+        adoptedUntil_.store(task.get(), std::memory_order_release);
+        adoptedRunning_.store(true, std::memory_order_release);
+        struct StopAdopted {
+            Scheduler* scheduler;
+            ~StopAdopted() {
+                scheduler->adoptedRunning_.store(false, std::memory_order_release);
+                scheduler->adoptedUntil_.store(nullptr, std::memory_order_release);
+            }
+        } stopAdopted{this};
+        run(adopted_);
+    }
     Handle submit(Continuation resume, std::function<void()> cleanup = {},
-                  std::function<void(std::exception_ptr, bool)> completed = {}, bool capacityPending = false) {
+                  std::function<void(std::exception_ptr, bool)> completed = {},
+                  bool capacityPending = false, bool pinToCaller = false) {
+        Machine* pinHome = pinToCaller ? ensureAdopted() : nullptr;
         auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
         task->capacityPending.store(capacityPending);
         task->resume = std::move(resume);
@@ -3200,6 +3335,17 @@ public:
             drainRetired();
             task->liveIndex = live_.size();
             live_.push_back(task);
+        }
+        if (pinHome) {
+            task->pinMachine = true;
+            task->boundMachine.store(pinHome, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                pinHome->pinned.push_back(task.get());
+                pinHome->pinnedCount.fetch_add(1, std::memory_order_release);
+            }
+            wakeMachine(pinHome);
+            return task;
         }
         if (worker && worker->p) {
             if (worker->p->runq.push_back(task.get())) {
@@ -3296,6 +3442,21 @@ public:
         std::lock_guard<std::mutex> stopLock(stopMutex_);
         std::vector<Handle> alive;
         stopping_.store(true, std::memory_order_seq_cst);
+        // 调用线程已经不在调度循环里时，钉住的任务没有人再从 pinned 取。交回全局队列，让工人把它跑完。
+        if (adopted_ && !adoptedRunning_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (!adopted_->pinned.empty()) {
+                Task* queued = adopted_->pinned.front();
+                adopted_->pinned.pop_front();
+                adopted_->pinnedCount.fetch_sub(1, std::memory_order_release);
+                queued->pinMachine = false;
+                queued->boundMachine.store(nullptr, std::memory_order_release);
+                if (queued->state.load(std::memory_order_acquire) == Task::Queued) {
+                    global_.push_back(queued);
+                    globalSize_.fetch_add(1, std::memory_order_release);
+                }
+            }
+        }
         std::vector<Task*> sleeping = takeAllSleepers();
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -3408,6 +3569,41 @@ inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
     Action action{Action::Park}; action.registerWake = std::forward<RegisterFn>(reg);
     return suspendQuiet(std::move(action));
 }
+inline void Scheduler::refillFramePool(Task* task) {
+    constexpr int kBatch = 16;
+    for (int i = 0; i < kBatch; ++i) {
+        void* mem = std::malloc(sizeof(StackFrame));
+        if (!mem) throw std::bad_alloc();
+        auto* frame = static_cast<StackFrame*>(mem);
+        std::memset(frame, 0, sizeof(StackFrame));
+        frame->fromInline = 2;
+        frame->bits = frame->inlineBits;
+        frame->values = frame->inlineValues;
+        frame->parent = task->frameFree;
+        task->frameFree = frame;
+    }
+}
+inline StackFrame* Scheduler::takeFrameSlot(Task* task) {
+    if (task->inlineFrameTop < Task::kInlineFrameCap) {
+        StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
+        frame->fromInline = 1;
+        frame->bits = frame->inlineBits;
+        frame->values = frame->inlineValues;
+        return frame;
+    }
+    if (!task->frameFree) {
+        std::exception_ptr error = systemCall([&] { refillFramePool(task); });
+        if (error) std::rethrow_exception(error);
+    }
+    StackFrame* frame = task->frameFree;
+    if (!frame) return nullptr;
+    task->frameFree = frame->parent;
+    frame->parent = nullptr;
+    frame->fromInline = 2;
+    frame->bits = frame->inlineBits;
+    frame->values = frame->inlineValues;
+    return frame;
+}
 __attribute__((noinline)) inline StackFrame* Scheduler::publishFrameSlow(Scheduler* scheduler, uintptr_t base, uint32_t nbits, const uint8_t* bits, const uint8_t* values) {
     StackFrame* frame = nullptr;
     systemCall([&] { frame = scheduler->pushFrame(StackMap{base, nbits, bits, values}); });
@@ -3419,25 +3615,29 @@ inline StackFrame* Scheduler::publishFrameFast(uintptr_t base, uint32_t nbits, c
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return nullptr;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && nbits <= kInlineFrameBits &&
-        task->inlineFrameTop < Task::kInlineFrameCap &&
-        (!scheduler->heapPtr() || !scheduler->heapPtr()->stackScanRequested())) {
-        StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
-        frame->base = base;
-        frame->nbits = nbits;
-        frame->fromInline = 1;
-        frame->bits = frame->inlineBits;
-        frame->values = frame->inlineValues;
-        size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
-        std::memcpy(frame->inlineBits, bits, nbytes);
-        if (values) std::memcpy(frame->inlineValues, values, nbytes);
-        else std::memset(frame->inlineValues, 0, nbytes);
-        frame->parent = thread.frames;
-        __atomic_store_n(&frame->markEpoch, 0, __ATOMIC_RELAXED);
-        thread.frames = frame;
-        task->frameScanEpoch.store(0, std::memory_order_release);
-        task->stackFrames.store(frame, std::memory_order_release);
-        return frame;
+    // 位图放得进槽里就在语言栈上交表，不再为每一层切到系统栈。标记期间不上色。
+    if (thread.onLanguage && task && nbits <= kInlineFrameBits) {
+        StackFrame* frame = takeFrameSlot(task);
+        if (frame) {
+            frame->base = base;
+            frame->nbits = nbits;
+            size_t nbytes = (static_cast<size_t>(nbits) + 7) / 8;
+            std::memcpy(frame->bits, bits, nbytes);
+            if (values) std::memcpy(frame->values, values, nbytes);
+            else std::memset(frame->values, 0, nbytes);
+            frame->parent = thread.frames;
+            __atomic_store_n(&frame->markEpoch, 0, __ATOMIC_RELAXED);
+            thread.frames = frame;
+            task->stackFrames.store(frame, std::memory_order_release);
+            task->frameScanEpoch.store(0, std::memory_order_release);
+            if (scheduler->heapPtr() && scheduler->heapPtr()->stackScanRequested()) {
+                task->rootsDirty.store(1, std::memory_order_release);
+                // 入口参数已经在槽里。先上色，避免这一帧在下次整链交帧之前返回。
+                scheduler->shadeFrame(frame);
+                __atomic_store_n(&frame->markEpoch, scheduler->heapPtr()->publishedEpoch(), __ATOMIC_RELEASE);
+            }
+            return frame;
+        }
     }
     return publishFrameSlow(scheduler, base, nbits, bits, values);
 }
@@ -3450,14 +3650,25 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
     auto* scheduler = static_cast<Scheduler*>(thread.scheduler);
     if (!scheduler) return;
     auto* task = static_cast<Task*>(thread.task);
-    if (thread.onLanguage && task && frame->fromInline &&
-        thread.frames == frame &&
-        (!scheduler->heapPtr() || !scheduler->heapPtr()->stackScanRequested())) {
+    // 摘表不补扫。还活着的指针在更外层的槽里，本代发布已经作废。
+    if (thread.onLanguage && task && thread.frames == frame &&
+        (frame->fromInline == 1 || frame->fromInline == 2)) {
+        Heap* marking = scheduler->heapPtr();
+        if (marking && marking->stackScanRequested() &&
+            __atomic_load_n(&frame->markEpoch, __ATOMIC_ACQUIRE) != marking->publishedEpoch()) {
+            scheduler->shadeFrame(frame);
+            __atomic_store_n(&frame->markEpoch, marking->publishedEpoch(), __ATOMIC_RELEASE);
+        }
         thread.frames = frame->parent;
         task->stackFrames.store(thread.frames, std::memory_order_release);
-        if (!thread.frames) task->inlineFrameTop = 0;
-        else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
-            --task->inlineFrameTop;
+        if (frame->fromInline == 1) {
+            if (!thread.frames) task->inlineFrameTop = 0;
+            else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
+                --task->inlineFrameTop;
+        } else {
+            frame->parent = task->frameFree;
+            task->frameFree = frame;
+        }
         return;
     }
     unpublishFrameSlow(scheduler, frame);

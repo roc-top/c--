@@ -2,7 +2,7 @@
 
 [语言指南](README.md) · [设计提案与后续阶段](../impl/c-abi.md)
 
-本页描述当前实现的固定参数 C FFI。支持 Linux/macOS x86_64、arm64 的目标文件生成；本轮已在 macOS x86_64 验证真实 C 函数调用。其他目标的目标文件生成不等于实机验收。Windows 用户级 extern 目前明确拒绝生成原生代码。
+本页描述当前实现的固定参数 C FFI。Linux/macOS 的 x86_64、arm64，以及 Windows x64/arm64 都会生成目标文件。Windows x64 上，thunk 入口仍走语言侧 SysV，对用户 C 符号的那次调用走 Win64（四个寄存器槽、32 字节 shadow、之后的栈参数）。Windows arm64 的标量与指针沿用 AAPCS64，没有 x64 那块 shadow。macOS x86_64 与 Windows x64 已跑过真实 C 函数。`long` / `size_t` 仍不在这批类型里，Windows 是 LLP64，不能把 Linux 的 64 位 `long` 套过去。
 
 ## 声明和链接
 
@@ -45,12 +45,12 @@ GC 不访问或释放 cptr 指向的内存；由调用者使用配对 C API 管�
 extern 中的 char[] 在 C 侧是单个缓冲区指针，不是数组对象，不隐含长度。调用方用额外参数显式传长度；输出数据也由 C 写入调用方提供的数组。
 
 ```cpp
-import @std.text;
+import @std.string;
 extern int puts(char message[]);
 extern uint64 fread(char buffer[], uint64 size, uint64 count, cptr stream);
 
 void show() {
-    char message[] = encodeUTF8("hello");
+    char message[] = toBytes("hello");
     message[] = '\0';
     puts(message);
 }

@@ -4,12 +4,14 @@
 
 ```cpp
 import @std.file;
+import @std.string;
+import @std.array;
 File file=new File("report.txt","w+");
 defer file.close();
-file.write("你好".encodeUTF8());
+file.write("你好".toBytes());
 file.seek(0);
 char bytes[]=file.read(1024);
-string text=bytes.decodeUTF8();
+string text=bytes.toUTF8();
 ```
 
 构造 File(path,mode)，模式 r 只读、w 覆盖、a 追加，+ 允许双向操作。追加模式写入仍追加，不应靠 seek 期待覆盖旧数据。打开失败抛 RuntimeError。

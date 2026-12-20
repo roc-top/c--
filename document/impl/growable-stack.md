@@ -57,13 +57,15 @@
 裸汇编跳板，它把只有汇编才知道的三个量交给 C++ 实现：
 
 ```text
-cm_function_enter:  push rbx,r12-r15 ; mov %rsp,%rsi ; mov %rbp,%rdx ; mov 40(%rsp),%rcx
-                    call cm_function_enter_impl ; pop r15-r12,rbx ; ret
-                     x86-64: sp = 保存区底部（返回地址在 40(%rsp)），fp = 生成帧帧指针
-cm_stack_check:     同样的跳板（供原生调用者和旧目标文件使用）
+cm_function_enter:  call cm_enter_probe
+                    返回空：栈够、pollEpoch 未变、预算还在，直接 ret
+                    返回 1：push rbx,r12-r15 ; mov %rsp,%rsi ; mov %rbp,%rdx ; mov 40(%rsp),%rcx
+                            call cm_function_enter_impl ; pop r15-r12,rbx ; ret
+                     x86-64 慢路径: sp = 保存区底部（返回地址在 40(%rsp)），fp = 生成帧帧指针
+cm_stack_check:     只含上面的保存区跳板（供原生调用者和旧目标文件使用）
 ```
 
-跳板必须自己保存**被调用者保存寄存器**（x86-64 的 `rbx`/`r12-r15`，arm64 的 `x19-x28`/`x30`），
+快路径不压那 5 个寄存器。慢路径才保存**被调用者保存寄存器**（x86-64 的 `rbx`/`r12-r15`，arm64 的 `x19-x28`/`x30`），
 因为搬迁发生在 `cm_function_enter_impl` 内部：它的 C++ 帧分配在 `sp` 之下，随旧栈整块丢弃，
 `cm_stack_relocated_return` 只恢复 `rsp`/`rbp`。生成代码在调用点之后仍会使用这些寄存器里
 跨调用保存的常量、循环变量与帧内数组地址（ABI 保证子调用者不改它们）；跳板不保存就等于

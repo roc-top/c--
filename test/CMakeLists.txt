@@ -377,7 +377,7 @@ add_custom_command(TARGET cminus_rt POST_BUILD
     COMMENT "放置 libcminus_rt.a 到构建目录")
 
 enable_testing()
-if(UNIX)
+if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
     add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}
@@ -489,6 +489,14 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
             -P "${CMINUS_ROOT}/test/cli_expect.cmake")
         set_tests_properties(${_name} PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
     endforeach()
+
+    add_test(NAME cli_require_explicit_std_import COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        -DCMINUS_CLI_OPT=--check
+        "-DCMINUS_CLI_EXPECT=未找到方法 contains"
+        -DCMINUS_CLI_SOURCE=${CMINUS_ROOT}/test/modules/imp_no_transitive.c--
+        -P "${CMINUS_ROOT}/test/cli_expect.cmake")
+    set_tests_properties(cli_require_explicit_std_import PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
 
     if(EXISTS "${CMINUS_ROOT}/test/lexer_err_column_cjk.c--")
         add_test(NAME diag_column_codepoint COMMAND ${CMAKE_COMMAND}

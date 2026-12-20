@@ -1,0 +1,13 @@
+0
+find 1 4 4 -1
+edge true true true -1
+byte 0 3 3 true
+cmp true false true -1
+trim [你😀] []
+split 5 |你||a|
+replace bb 你好
+empty 0 5 -1 true
+binary 1 -1 true
+invalid true true
+more a😀😀a za abc
+zero [] [] 1

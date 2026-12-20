@@ -83,7 +83,7 @@ targetBytes_ = max(liveBytes_, 4 MiB) + base * growthPercent / 100
 - 标记工作栈由堆锁保护，单条长链由当前线程继续推进；
 - 分配者承担辅助工作：每次分配慢路径标记 32 个对象，每次缓存补充标记 64 个；
 - 写屏障排空时把旧引用和新引用都着色，保证并发修改不会让存活对象从追踪路径消失；
-- 任务在函数入口执行 `noteCurrentFrames` / `cooperateGcAtCall`：把本线程帧链上 `markEpoch` 落后的帧着色，合并线程屏障暂存，并记录任务的 `frameScanEpoch`。
+- 任务在函数入口执行 `noteCurrentFrames` / `cooperateGcAtCall`，挂起前再做一次：把本线程帧链上 `markEpoch` 落后的帧着色，合并线程屏障暂存，并记录任务的 `frameScanEpoch`。交表本身不上色。
 
 ### 4. 收尾
 
@@ -93,7 +93,7 @@ targetBytes_ = max(liveBytes_, 4 MiB) + base * growthPercent / 100
 - 每个存活任务的已发布帧链在当前 `publishedEpoch_` 都已读过：逐帧 `markEpoch` 等于当前代际，或任务的 `frameScanEpoch` 已等于当前代际；
 - 所有 P 的屏障缓冲已经倒空。
 
-运行中的任务在下一个函数入口交帧；调度循环在每轮任务执行后刷新线程屏障并调用 `tryFinishMark`。`finishMark` 用 CAS 保证只有一个执行者进入，重新确认工作栈为空后调用 `enterSweep`。
+运行中的任务在下一个函数入口或挂起前交帧；调度循环在每轮任务执行后刷新线程屏障并调用 `tryFinishMark`。`finishMark` 用 CAS 保证只有一个执行者进入，重新确认工作栈为空后调用 `enterSweep`。
 
 **当前限制**：`tryFinishMark` 只在调度器拿到控制权时被调用（任务返回、让出时间片、停泊）；`cooperateGcAtCall`（函数入口）只交帧、不尝试收尾。因此一个长时间运行、既不让出也不返回的任务会让本轮标记一直停在 `Mark` 阶段，清扫永不开始，`markOn_` 持续为真，堆只增不减。实测：纯计算循环分配约 1 GB 后 `stderr` 只出现一次开标记录、没有任何清扫记录，RSS 涨到 1.5 GB。显式回收或让出任务才能推进。目标方案见 [safepoint.md](safepoint.md)：安全点自身尝试收尾，并要求无界且无分配点的循环在回边插入安全点，使推迟有界。
 
@@ -138,7 +138,7 @@ targetBytes_ = max(liveBytes_, 4 MiB) + base * growthPercent / 100
 
 ## 与调度器的分工
 
-- 函数入口 `cm_function_enter` / `cm_cancel_enter` 是默认的 GC 协作点：读帧、倒屏障、在条件满足时参与收尾；
+- 函数入口 `cm_function_enter` / `cm_cancel_enter` 是默认的 GC 协作点。栈够、`pollEpoch` 未变、预算还在时直接返回；预算用完或 `pollEpoch` 变化时才读帧、倒屏障，并在条件满足时参与收尾。分配点仍每次发布当前帧；
 - `--safepoints=poll|always` 只在对照构建中给循环加安全点，默认不插；
 - 挂起任务在挂起前保留已发布帧，恢复后重新绑定 P 的屏障缓冲和分配缓存；
 - 原生调用期间，线程没有 P 和写屏障资格，回调必须通过受控入口重新取得执行资格；

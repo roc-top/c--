@@ -39,7 +39,7 @@ int main() {
     a[] = 30;
 
     int b[] = [1, 2, 3];      // 字面量；空字面量 [] 需要能推断类型的上下文
-    int c[] = b[0:2];         // 切片，得到新数组 [1, 2]
+    int c[] = b[0:2];         // 共享视图 [1, 2]，长度固定
     int d[] = b.dup();        // 复制最外层
     int e[] = b ~ c;          // 拼接
 
@@ -72,7 +72,19 @@ for (int x : nums) {
 
 ### 切片与切片赋值
 
-半开区间 `a[lo:hi]`：包含起点、不包含终点。`a[:2]` 取前两个，`a[1:]` 从下标 1 到末尾，`a[:]` 取全部。端点超出范围时截到 `[0, length]`，负数按 0，终点小于起点得到空数组。切片得到**新数组**，改切片不影响原数组元素（除非之后通过共享别名写入）。
+半开区间 `a[lo:hi]`：包含起点、不包含终点。`a[:2]` 取前两个，`a[1:]` 从下标 1 到末尾，`a[:]` 取全部。端点超出范围时截到 `[0, length]`，负数按 0，终点小于起点得到空数组。切片得到**共享元素的固定长度视图**。只分配视图头，不复制元素。`length` 和 `capacity` 都等于截取后的元素数。视图能读写已有元素，也可以继续切片。对视图执行 `view[] = x` 会抛出 `RuntimeError`，空切片、全切片和经函数传递的视图都遵守此规则。需要独立、可追加的数组时用 `view.dup()`。
+
+```cpp
+int a[3] = [1, 2, 3];
+int b[] = a[1:];
+b[0] = 20;            // a[1] 也变成 20
+int c[] = b.dup();
+c[] = 40;             // 副本可追加
+a[] = 4;              // 超出原容量，a 换用新缓冲区
+a[1] = 99;            // b[0] 仍为 20
+```
+
+原数组在容量内追加不会改变已有视图的范围。扩容后普通别名随原数组换用新存储，已有切片保留旧存储，双方后续对元素槽的写入互不影响。非空切片会让整个底层缓冲及其中的引用保持存活。长期只保留很小的区间时，可用 `dup()` 释放对大缓冲的依赖。
 
 可以把一段元素整体替换为等长的另一段：
 
@@ -93,7 +105,7 @@ int copy[][] = matrix.dup();
 copy[0][0] = 10;               // matrix[0][0] 也变成 10
 ```
 
-`dup()`、切片和 `~` 拼接都**只复制最外面一层**，内层行仍共享。要完全独立需逐层 `dup()`。`int a[][]` 各层默认容量均为 32。最多 32 维；二维参数写作 `int values[][]`，返回类型写作 `int[][]`。
+切片共享最外层的元素槽，替换一行也能被原数组看到。`dup()` 和 `~` 拼接**只复制最外面一层**，内层行仍共享。要完全独立需逐层 `dup()`。`int a[][]` 各层默认容量均为 32。最多 32 维；二维参数写作 `int values[][]`，返回类型写作 `int[][]`。
 
 ### 参数与返回值
 
@@ -123,6 +135,7 @@ int[] append(int values[], int value) {
 
 - `.length`：Unicode 标量（码点）个数，不是字节数
 - `.byteLength`：UTF-8 字节数
+- `.byteAt(i)`：第 i 个 UTF-8 字节，结果是 `char`；越界或负下标得到 0
 - 下标 `s[i]` 得到 `wchar`；**越界读返回 U+0000**
 - 切片 `s[lo:hi]` 得到新字符串（右值），规则与数组半开区间相同（按码点边界）
 - **不能**对字符串下标或切片赋值；复合赋值、自增、自减同样禁止（含字段与数组元素里的字符串）
@@ -151,7 +164,7 @@ string message = "你好，" ~ name;
 message ~= "！";
 ```
 
-拼接可混用 `string`、`wchar`、布尔和数值（如 `"x=" ~ 3`）；**不**隐式把 `char`、对象或数组转成文本——`char` 字节缓冲需经 `@std.text` 解码后再拼。连续 `~` 从左到右求值。
+拼接可混用 `string`、`wchar`、布尔和数值（如 `"x=" ~ 3`）；**不**隐式把 `char`、对象或数组转成文本——`char` 字节缓冲需经 `@std.array` 解码后再拼。连续 `~` 从左到右求值。
 
 ### 比较
 
@@ -163,20 +176,36 @@ message ~= "！";
 
 ### UTF-8 编解码
 
-需要字节缓冲时用 `@std.text`：
+需要字节缓冲时用 `@std.string` 和 `@std.array`：
 
 ```cpp
-import @std.text;
+import @std.string;
+import @std.array;
 
 int main() {
     string s = "你好";
-    char bytes[] = s.encodeUTF8();
-    string back = bytes.decodeUTF8();   // 非法 UTF-8 抛错；也可用 decodeUTF8Ignore
-    return back == s ? 0 : 1;
+    char bytes[] = s.toBytes();
+    string back = bytes.toUTF8();   // 非法 UTF-8 抛错；也可用 toUTF8Ignore
+    char dest[16];
+    s.copyTo(dest);             // 拷进已有数组，不另分配
+    return back == s && dest.toUTF8() == s ? 0 : 1;
 }
 ```
 
-另有 `normalizeNFC` 做 Unicode 规范化。
+`@std.array` 支持直接从 `char[]` 复制字节，无需先建立切片或解码为字符串。
+
+```cpp
+char src[] = "abcdef".toBytes();
+char dst[12];
+src.copyTo(dst);                    // 追加整个数组
+src.copyTo(dst, dst.length, 1, 3);   // 再追加 bcd
+```
+
+`s.copyTo(dst)` 和 `src.copyTo(dst)` 都从 `dst.length` 开始追加。指定 `at` 则从该位置覆盖。两种写法都需要目标数组有足够的容量。
+
+`src.copyTo(dst, at, start, count)` 将源区间 `[start, start + count)` 复制到目标下标 `at`，允许同一数组内的重叠复制。源区间不得超过 `src.length`，目标区间不得超过 `dst.capacity`。偏移和数量必须非负，空区间也检查起点。越界时抛出 `RuntimeError`，目标保持不变。非空写入只在必要时延长 `dst.length`，不扩容。并发修改需要调用方同步。
+
+查找、比较、切分、拼接和 Unicode 规范化等扩展见 [字符串与数组扩展](09-stdlib.md#字符串与数组扩展)。
 
 ## 字符串与数组不要混用语义
 
@@ -187,7 +216,7 @@ int main() {
 | 越界读 | 元素零值 | U+0000 |
 | 拼接 | `~` 得到新数组 | `~` 得到新字符串 |
 
-网络等 API 常使用 `char[]` 表示原始字节，文本请先用 `@std.text` 转换。
+网络等 API 常使用 `char[]` 表示原始字节，文本请先用 `@std.string` 和 `@std.array` 转换。
 
 ## 下一步
 

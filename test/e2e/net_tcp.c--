@@ -1,6 +1,7 @@
 import @std.io;
 import @std.net;
-import @std.text;
+import @std.string;
+import @std.array;
 import @std.time;
 
 // 回显服务：读满 5 字节后原样写回，关闭写方向让客户端读到 EOF。
@@ -14,7 +15,7 @@ void echoOnce(TcpListener server) {
 
 void echoClient(int64 port) {
     TcpStream client = TcpStream::connect("127.0.0.1", port);
-    client.writeAll(encodeUTF8("hello"));
+    client.writeAll(toBytes("hello"));
     char storage[] = ['!', '!', '!', '!', '!', '!', '!'];
     int64 received = 0;
     while (received < 5) {
@@ -29,7 +30,7 @@ void echoClient(int64 port) {
         throw new Exception("missing range error");
     } catch (RuntimeError e) {}
     char echo[] = storage[1:6];
-    println("echo " ~ decodeUTF8(echo));
+    println("echo " ~ toUTF8(echo));
     char tail[] = client.read(10);
     println("eof " ~ tail.length);
     client.close();
@@ -62,7 +63,7 @@ void lineServer(TcpListener server) {
     int count = 0;
     while (count < 2) {
         char line[] = reader.readUntil('\n', 1024);
-        char reply[] = encodeUTF8("> " ~ decodeUTF8(line) ~ "\n");
+        char reply[] = toBytes("> " ~ toUTF8(line) ~ "\n");
         conn.writeAll(reply);
         count = count + 1;
     }
@@ -71,26 +72,28 @@ void lineServer(TcpListener server) {
 
 void lineClient(int64 port) {
     TcpStream client = TcpStream::connect("127.0.0.1", port);
-    client.writeAll(encodeUTF8("ab\ncd\n"));
+    client.writeAll(toBytes("ab\ncd\n"));
     BufferedReader reader = new BufferedReader(client);
-    println(decodeUTF8(reader.readUntil('\n', 1024)));
-    println(decodeUTF8(reader.readUntil('\n', 1024)));
+    char first[] = reader.readUntil('\n', 1024);
+    reader.buffer[0] = 'X';
+    println(toUTF8(first));
+    println(toUTF8(reader.readUntil('\n', 1024)));
     client.close();
 }
 
 // 分两次写入一行，再写一行超长内容：验证跨读取拼接与 maxLength 检查。
 void splitWriter(TcpListener server) {
     TcpStream conn = server.accept();
-    conn.writeAll(encodeUTF8("sp"));
+    conn.writeAll(toBytes("sp"));
     sleep(30);
-    conn.writeAll(encodeUTF8("lit\n0123456789\n"));
+    conn.writeAll(toBytes("lit\n0123456789\n"));
     conn.close();
 }
 
 void splitReader(int64 port) {
     TcpStream client = TcpStream::connect("127.0.0.1", port);
     BufferedReader reader = new BufferedReader(client);
-    println("joined " ~ decodeUTF8(reader.readUntil('\n', 1024)));
+    println("joined " ~ toUTF8(reader.readUntil('\n', 1024)));
     try {
         reader.readUntil('\n', 5);
         println("unexpected long line");

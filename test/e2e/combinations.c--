@@ -247,7 +247,7 @@ int main() {
     }
     var slice[] = bag[1:3];
     bag[1] = "z";
-    check(51, ints == 3 && slice.length == 2 && (string)slice[0] == "x" && (int)slice[1] == 2);
+    check(51, ints == 3 && slice.length == 2 && (string)slice[0] == "z" && (int)slice[1] == 2);
 
     // ---- await：后一批能用前一批的结果；失败不提交接收变量，但任务里的副作用留下 ----
     int a = 0;

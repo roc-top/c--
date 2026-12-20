@@ -1,0 +1,108 @@
+import @std.gc;
+import @std.exception;
+import @std.array;
+import @std.string;
+
+class Cell {
+    public string name;
+}
+
+bool rejected(int view[]) {
+    try {
+        view[] = 99;
+    } catch (RuntimeError e) {
+        return true;
+    }
+    return false;
+}
+
+// 只让跨页的内部指针逃逸；源数组扩容后不再持有旧缓冲。
+Cell[] oldBuffer() {
+    Cell src[4096];
+    Cell item = new Cell();
+    item.name = "cell-" ~ 123;
+    src[4095] = item;
+    Cell tail[] = src[4000:];
+    Cell one[] = tail[95:];
+    src[] = new Cell();
+    src[4095] = null;
+    return one;
+}
+
+void pressure() {
+    for (int i = 0; i < 500; i++) {
+        Cell tmp[128];
+        tmp[127] = new Cell();
+        tmp[127].name = "garbage-" ~ i;
+    }
+    gcCollect();
+}
+
+string[] oldStrings(int seed) {
+    string src[2];
+    src[1] = "message-" ~ seed;
+    string view[] = src[1:];
+    src[] = "grow";
+    src[1] = "";
+    return view;
+}
+
+var[] oldValues(int seed) {
+    var src[2];
+    src[1] = "long boxed message-" ~ seed;
+    var view[] = src[1:];
+    src[] = 1;
+    src[1] = null;
+    return view;
+}
+
+int[][] oldRows() {
+    int row[] = [13, 17];
+    int rows[][] = [[0], row];
+    return rows[1:];
+}
+
+int main() {
+    int base[4] = [1, 2, 3, 4];
+    int alias[] = base;
+    int view[] = base[1:3];
+    int sub[] = view[1:];
+    base[1] = 20;
+    sub[0] = 30;
+    println("shared " ~ view[0] ~ " " ~ base[2] ~ " " ~ view.length ~ " " ~ view.capacity);
+    int empty[] = base[4:4];
+    println("fixed " ~ rejected(view) ~ " " ~ rejected(sub) ~ " " ~ rejected(empty) ~ " " ~ rejected(base[:]));
+    int copy[] = view.dup();
+    copy[] = 5;
+    copy[0] = 100;
+    println("copy " ~ view[0] ~ " " ~ copy[0] ~ " " ~ copy.length);
+    alias[] = 5;
+    base[1] = 22;
+    sub[0] = 33;
+    gcCollect();
+    println("grown " ~ alias[1] ~ " " ~ base[2] ~ " " ~ view[0] ~ " " ~ view[1] ~ " " ~ base.length);
+    int values[] = [0, 1, 2, 3, 4];
+    int left[] = values[0:4];
+    int right[] = values[1:5];
+    right[:] = left;
+    println("overlap " ~ values[0] ~ values[1] ~ values[2] ~ values[3] ~ values[4]);
+    char buf[] = "abcdef".toBytes();
+    char mid[] = buf[1:5];
+    "XY".copyTo(mid, 1);
+    println("bytes " ~ buf.toUTF8());
+    string names[] = oldStrings(42);
+    var valuesView[] = oldValues(97);
+    int rows[][] = oldRows();
+    Cell saved[] = oldBuffer();
+    GcStats before = GcStats::sample();
+    for (int i = 0; i < 8; i++) { pressure(); }
+    GcStats after = GcStats::sample();
+    println("collected " ~ (after.epoch > before.epoch));
+    println("refs " ~ names[0] ~ " " ~ (string)valuesView[0] ~ " " ~ rows[0][1]);
+    println("gc " ~ saved[0].name);
+    saved[0] = new Cell();
+    saved[0].name = "after-" ~ 456;
+    pressure();
+    println("write " ~ saved[0].name);
+    return 0;
+}

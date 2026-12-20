@@ -92,7 +92,10 @@ int cm_rt_run_with_policy(int (*entry)(void), const struct CmAsyncPreemptSite* s
 // 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
 int CM_LANG_ABI cm_main(void);
 
-void CM_LANG_ABI cm_ffi_call(void (*thunk)(uint64_t*), uint64_t* slots, int count, uint64_t arrays, const CmSrcLoc* loc);
+// thunk 入口与语言代码一样走 SysV。Win64 上未标注的函数指针默认是 ms_abi，
+// 那样 cm_ffi_call 会把 slots 放进 rcx，而生成的 thunk 从 rdi 读取。
+typedef void (CM_LANG_ABI *CmFfiThunk)(uint64_t*);
+void CM_LANG_ABI cm_ffi_call(CmFfiThunk thunk, uint64_t* slots, int count, uint64_t arrays, const CmSrcLoc* loc);
 int64_t CM_LANG_ABI cm_ffi_errno(void);
 
 // 立即终止进程(先刷新输出)。
@@ -175,7 +178,7 @@ void* CM_LANG_ABI cm_alloc(uint64_t size, const CmTypeDesc* desc);
 // 分配 count 个元素的数组存储，每个元素 elemSize 字节，按 elem 位图重复扫描。
 void* CM_LANG_ABI cm_alloc_array(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem);
 
-// 数组对象是 {data, length, capacity}(24 字节，data 是引用)；下面三个函数的 elem 描述一个
+// 数组对象是 {data, length, capacity, identity}(32 字节，仅 data 是引用)；下面三个函数的 elem 描述一个
 // 元素里哪些字是引用，arr 描述数组对象本身。数组引用不能为空，由生成代码先检查。
 // dup 与拼接只处理最外一层：元素是引用时只复制引用。
 void* CM_LANG_ABI cm_array_dup(void* array, uint64_t elemSize, const CmTypeDesc* elem, const CmTypeDesc* arr);
@@ -185,7 +188,7 @@ void* CM_LANG_ABI cm_array_concat(void* left, void* right, uint64_t elemSize, co
 // isRef: 0=标量 1=引用 2=字符串 3=var(带类型的两槽值)。扩容保留数组对象身份，只替换其中的 data。失败时设置待处理异常。
 void CM_LANG_ABI cm_array_append(void* array, const void* value, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                      const CmSrcLoc* loc);
-// 返回 [lo, hi) 的新数组(端点截到 [0, length])。
+// 返回 [lo, hi) 的共享视图，端点截到 [0, length]，固定长度且不可追加。
 void* CM_LANG_ABI cm_array_slice(void* array, int64_t lo, int64_t hi, uint64_t elemSize, const CmTypeDesc* elem,
                      const CmTypeDesc* arr);
 // 用 src 替换 dst 的 [lo, hi)；元素数量不同则设置待处理异常，dst 保持不变。
@@ -382,15 +385,25 @@ void CM_LANG_ABI cm_str_dup(CmStr* out, const uint8_t* data, int64_t length);
 // 按码点切片 [lo, hi)：端点截到 [0, 码点数]，终点不大于起点得到空串；结果与原缓冲共享。
 void CM_LANG_ABI cm_str_slice(CmStr* out, const uint8_t* data, int64_t length, int64_t lo, int64_t hi);
 // 码点数量；按码点下标读取，越界或负下标返回 0；先比较码点数量再比较字节。
-// @std.text 的运行时入口。array 是 char 数组对象({data, length, capacity})，空引用按空数组处理。
+// @std.string 和 @std.array 的运行时入口。array 是 char 数组对象({data, length, capacity, identity})，空引用按空数组处理。
 int64_t CM_LANG_ABI cm_text_check(void* array);                               // 第一个非法 UTF-8 字节的下标，合法返回 -1
+// 复制已校验的 UTF-8 区间 [start,end) 生成独立 string。调用方保证区间是合法 UTF-8。
+void CM_LANG_ABI cm_text_slice_valid(CmStr* out, void* array, int64_t start, int64_t end);
 int64_t CM_LANG_ABI cm_bytes_index_of(void* array, int64_t begin, int64_t byte); // 从 begin 起第一个等于 byte 的下标，没有返回 -1
 void CM_LANG_ABI cm_text_decode(CmStr* out, void* array, int64_t ignore);     // ignore 非零时跳过非法字节
 int64_t CM_LANG_ABI cm_text_byte_length(const uint8_t* data, int64_t length);
 int64_t CM_LANG_ABI cm_text_byte_at(const uint8_t* data, int64_t length, int64_t index);
+// 编译器已检查范围。叶函数不得分配、挂起或触发 GC。
+void CM_LANG_ABI cm_copy_utf8_bytes(uint8_t* dst, const uint8_t* src, uint64_t length);
+// 按源 length 和目标 capacity 检查，允许同一数组内重叠复制。
+void CM_LANG_ABI cm_bytes_append(void* src, void* dst, int64_t at, int64_t start, int64_t count, const CmSrcLoc* loc);
+// 把 [data, data+length) 拷进 char[] 的下标 at。区间必须落在容量内；超出当前 length 时把 length 伸到区间末尾。
+void CM_LANG_ABI cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc);
 void CM_LANG_ABI cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length);
 int64_t CM_LANG_ABI cm_str_length(const uint8_t* data, int64_t length);
 uint32_t CM_LANG_ABI cm_str_at(const uint8_t* data, int64_t length, int64_t index);
+// 从 offset 起跳过续字节，解出一个码点。产出时返回 1，并把下一轮要传入的字节偏移写入 *next。
+int64_t CM_LANG_ABI cm_str_next(const uint8_t* data, int64_t length, int64_t offset, int64_t* cp, int64_t* next);
 int CM_LANG_ABI cm_str_cmp(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen);
 
 // ---------------------------------------------------------------------------

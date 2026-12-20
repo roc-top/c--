@@ -110,7 +110,7 @@ int32_t cm_main(void);
 int main(void) { return cm_main(); }
 
 /* 数组：对象是 { data, length, capacity }，ABI 与 runtime_cabi.h 一致。 */
-typedef struct { void* data; int64_t len; int64_t cap; } Arr;
+typedef struct { void* data; int64_t len; int64_t cap; uintptr_t view; } Arr;
 
 void* cm_array_dup(void* array, uint64_t elemSize, const void* elem, const void* arrDesc) {
     (void)elem; (void)arrDesc;
@@ -128,14 +128,14 @@ void* cm_array_slice(void* array, int64_t lo, int64_t hi, uint64_t elemSize,
     (void)elem; (void)arrDesc;
     Arr* src = (Arr*)array;
     if (lo < 0) lo = 0;
+    if (lo > src->len) lo = src->len;
     if (hi > src->len) hi = src->len;
     if (hi < lo) hi = lo;
     Arr* out = (Arr*)calloc(1, sizeof(Arr));
     out->len = hi - lo;
     out->cap = out->len;
-    out->data = malloc((size_t)(out->len * (int64_t)elemSize) + 1);
-    if (out->len) memcpy(out->data, (char*)src->data + lo * (int64_t)elemSize,
-                         (size_t)(out->len * (int64_t)elemSize));
+    out->view = 1;
+    if (out->len) out->data = (char*)src->data + lo * (int64_t)elemSize;
     return out;
 }
 
@@ -143,9 +143,13 @@ void cm_array_append(void* array, const void* value, uint32_t elemSize, int isRe
                      const void* elem, const void* arrDesc) {
     (void)isRef; (void)elem; (void)arrDesc;
     Arr* a = (Arr*)array;
+    if (a->view) cm_panic(1, NULL);
     if (a->len + 1 > a->cap) {
         int64_t ncap = a->cap ? a->cap * 2 : 4;
-        a->data = realloc(a->data, (size_t)(ncap * (int64_t)elemSize));
+        // Existing slices retain the previous buffer for the lifetime of this non-GC stub.
+        void* fresh = calloc((size_t)ncap, (size_t)elemSize);
+        if (a->len) memcpy(fresh, a->data, (size_t)a->len * elemSize);
+        a->data = fresh;
         a->cap = ncap;
     }
     memcpy((char*)a->data + a->len * (int64_t)elemSize, value, elemSize);
@@ -160,7 +164,7 @@ void cm_array_slice_assign(void* dst, int64_t lo, int64_t hi, void* src,
     int64_t n = hi - lo;
     if (n > s->len) n = s->len;
     if (n <= 0) return;
-    memcpy((char*)d->data + lo * (int64_t)elemSize, s->data, (size_t)(n * (int64_t)elemSize));
+    memmove((char*)d->data + lo * (int64_t)elemSize, s->data, (size_t)(n * (int64_t)elemSize));
 }
 
 int64_t cm_str_at(const char* s, int64_t n, int64_t i) {

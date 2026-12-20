@@ -504,6 +504,14 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             target = Target::Dup;
             return recv;
         }
+        if (recv.isString() && name == "byteAt") {
+            require(p, parenToken(), arguments().size() == 1, "byteAt 需要一个下标");
+            Type idx = arguments()[0]->keepType(p, b);
+            require(p, arguments().empty() ? parenToken() : exprToken(arguments()[0]),
+                    idx.isInteger(), "byteAt 的下标必须是整数");
+            target = Target::StringByteAt;
+            return Type::character();
+        }
         if (FunctionDeclaration* method = lookupMethod(p, recv, name)) {
             require(p, member->memberName(), !method->isStatic, "静态方法 " + name + " 需要通过类名调用(类名::方法)");
             ObjectDeclaration* owner = methodOwner(p, recv, name);

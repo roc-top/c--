@@ -1,0 +1,11 @@
+0
+shared 20 30 2 2
+fixed true true true true
+copy 20 100 3
+grown 22 30 20 33 5
+overlap 00123
+bytes abXYef
+collected true
+refs message-42 long boxed message-97 17
+gc cell-123
+write after-456

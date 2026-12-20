@@ -54,10 +54,11 @@ struct Array {
     void* data;        // 引用，指向元素存储；GC 位图标记
     uint64_t length;
     uint64_t capacity;
+    uintptr_t identity; // 协调编号和视图标志，不是引用
 };
 ```
 
-`Array` 本身用位图 `0b001` 分配。元素存储用 `cm_alloc_array(elemSize, capacity, &elemDesc)` 分配，每个元素按 `elemDesc` 重复扫描；标量数组的 `elemDesc` 为空。扩容时分配新存储、复制、再用 `cm_store_ref` 发布 `data`，对象身份不变。
+`Array` 本身用位图 `0b0001` 分配。元素存储用 `cm_alloc_array(elemSize, capacity, &elemDesc)` 分配，每个元素按 `elemDesc` 重复扫描；标量数组的 `elemDesc` 为空。扩容时分配新存储、复制、再用 `cm_store_ref` 发布 `data`，对象身份不变。
 
 var 使用带类型的扫描描述，根据类型与表示识别载荷引用；内联字符串不扫描为指针。动态值数组可以专门化，不能统一套用固定引用位图。完整规则见 [var.md](var.md)。
 
@@ -142,7 +143,7 @@ sub  rsp, FRAME_BYTES
 
 ## 安全点
 
-函数入口是默认的协作点：`cm_function_enter` 依次检查栈、执行门闩、GC 帧、10 ms 时间片和取消；`cm_cancel_enter` 做同样的检查但跳过栈检查。两者都不使用信号或异步打断。
+函数入口是默认的协作点。常见调用只在跳板里看三件事：栈还够、`pollEpoch` 没变、交帧和让出的预算还在。三件都过就返回。预算用完，或取消、独占门闩抬高了 `pollEpoch`，才进入 `cm_function_enter` 的慢路径，依次检查执行门闩、GC 帧、10 ms 时间片和取消。`cm_cancel_enter` 做同样的快慢路径，但跳过栈检查。两者都不使用信号或异步打断。
 
 `cm_safepoint` 只在 `--safepoints=poll|always` 对照构建中由循环回边调用：`poll` 先比较请求代号，变化才进入完整检查；`always` 每轮检查。默认构建不在循环插点，含调用的循环通过被调函数的入口协作；完整检查不为 GC 收尾申请全局停顿。
 

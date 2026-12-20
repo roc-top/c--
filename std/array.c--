@@ -1,0 +1,107 @@
+// @std.array：字节数组操作、UTF-8 解码和字符串数组连接。
+
+// 复制已有字节，不校验 UTF-8。允许源和目标为同一数组，区间可以重叠。
+public void copyTo(char src[], char dst[], int64 at, int64 start, int64 count) {
+    __bytes_append(src, dst, at, start, count);
+}
+
+public void copyTo(char src[], char dst[], int64 at) {
+    __bytes_append(src, dst, at, 0, src.length);
+}
+
+// 省略偏移时追加；同一数组作为源和目标时按复制前的长度计算。
+public void copyTo(char src[], char dst[]) {
+    __bytes_append(src, dst, dst.length, 0, src.length);
+}
+
+// 严格解码：遇到非法 UTF-8(含过长编码、代理项、超出 U+10FFFF、被截断的序列)抛 RuntimeError。
+public string toUTF8(char bytes[]) {
+    int64 bad = __text_check(bytes);
+    if (bad >= 0) {
+        throw new RuntimeError("toUTF8: 第 " ~ bad ~ " 个字节开始不是合法的 UTF-8");
+    }
+    return __text_decode(bytes, 0);
+}
+
+// 宽松解码：跳过非法字节，保留其余有效文本。
+public string toUTF8Ignore(char bytes[]) {
+    return __text_decode(bytes, 1);
+}
+
+// 字节数组按原始字节查找。char 为有符号类型，0x80..0xFF 也可直接传整数。
+public int64 indexOf(char data[], int64 value, int64 start) {
+    if (value < -128 || value > 255) { return -1; }
+    return __bytes_index_of(data, start, value);
+}
+
+public int64 indexOf(char data[], int64 value) {
+    return indexOf(data, value, 0);
+}
+
+public int64 lastIndexOf(char data[], int64 value) {
+    if (value < -128 || value > 255) { return -1; }
+    int64 i = data.length;
+    while (i > 0) {
+        i = i - 1;
+        if (data[i] == (char)value) { return i; }
+    }
+    return -1;
+}
+
+public bool contains(char data[], int64 value) {
+    return indexOf(data, value) >= 0;
+}
+
+bool bytesMatchAt(char data[], char part[], int64 at) {
+    int64 n = part.length;
+    if (at < 0 || at + n > data.length) { return false; }
+    for (int64 i = 0; i < n; i++) {
+        if (data[at + i] != part[i]) { return false; }
+    }
+    return true;
+}
+
+public bool startsWith(char data[], char prefix[]) {
+    return bytesMatchAt(data, prefix, 0);
+}
+
+public bool endsWith(char data[], char suffix[]) {
+    return bytesMatchAt(data, suffix, (int64)data.length - (int64)suffix.length);
+}
+
+public bool equals(char left[], char right[]) {
+    return left.length == right.length && bytesMatchAt(left, right, 0);
+}
+
+// 无符号字节字典序。
+public int compare(char left[], char right[]) {
+    int64 n = left.length;
+    if (right.length < n) { n = right.length; }
+    for (int64 i = 0; i < n; i++) {
+        int a = (int)left[i] & 255;
+        int b = (int)right[i] & 255;
+        if (a != b) { return a < b ? -1 : 1; }
+    }
+    if (left.length == right.length) { return 0; }
+    return left.length < right.length ? -1 : 1;
+}
+
+// 先计算总字节数，避免逐项拼接反复复制前缀。
+public string join(string parts[], string separator) {
+    int64 n = parts.length;
+    if (n == 0) { return ""; }
+    if (n == 1) { return parts[0]; }
+    int64 total = 0;
+    for (int64 i = 0; i < n; i++) {
+        total = total + parts[i].byteLength;
+        if (i > 0) { total = total + separator.byteLength; }
+        if (total > 2147483647) { throw new RuntimeError("join: 字符串过长"); }
+    }
+    if (total == 0) { return ""; }
+    char out[total];
+    for (int64 i = 0; i < n; i++) {
+        if (i > 0) { __text_append_bytes(separator, out, out.length); }
+        __text_append_bytes(parts[i], out, out.length);
+    }
+    return __text_slice_valid(out, 0, total);
+}

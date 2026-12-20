@@ -380,6 +380,8 @@ inline bool languageStackAddress(const void* address);
 struct StackScanner {
     void (*fn)(void* ctx, void (*visit)(void* visitCtx, void* ptr), void* visitCtx) = nullptr;
     void (*collect)(void* ctx) = nullptr;
+    // 为真表示这次没能读完所有任务的栈。调用方不能因为工作栈为空就直接清扫。
+    bool (*incomplete)(void* ctx) = nullptr;
     void* ctx = nullptr;
     StackScanner* next = nullptr;
 };

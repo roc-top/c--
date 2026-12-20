@@ -1,0 +1,5 @@
+import @std.string;
+
+public string clean(string text) {
+    return text.trim();
+}

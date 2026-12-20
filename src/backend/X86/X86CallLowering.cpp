@@ -24,6 +24,17 @@ bool alreadyLowered(const MachineInstr& inst) {
 
 bool X86CallLowering::run(MachineFunction& function, std::string& error) {
     error.clear();
+    // 只有用户 extern 的 thunk 对外发出 Win64 调用。thunk 入口仍是 SysV：
+    // cm_ffi_call 以 sysv_abi 把 slots 指针放在 rdi。
+    const bool win64Extern =
+        windowsX64Extern_ && function.name().rfind("cm_ffi_thunk_", 0) == 0;
+    if (win64Extern) function.setWin64Shadow(32);
+    static const unsigned kWin64Gpr[4] = {
+        MachineRegisterInfo::PHYS_RCX, MachineRegisterInfo::PHYS_RDX,
+        MachineRegisterInfo::PHYS_R8, MachineRegisterInfo::PHYS_R9};
+    static const unsigned kWin64Xmm[4] = {
+        MachineRegisterInfo::PHYS_XMM0, MachineRegisterInfo::PHYS_XMM1,
+        MachineRegisterInfo::PHYS_XMM2, MachineRegisterInfo::PHYS_XMM3};
 
     for (MachineBasicBlock& block : function.blocks()) {
         std::vector<MachineInstr> rebuilt;
@@ -105,6 +116,11 @@ bool X86CallLowering::run(MachineFunction& function, std::string& error) {
             unsigned gprIndex = 0;
             unsigned xmmIndex = 0;
             unsigned stackIndex = 0;
+            unsigned slot = 0;
+            // 运行时符号（cm_frame_push 等）即使出现在 thunk 里也仍是 SysV。
+            const bool win64 = win64Extern &&
+                !(callee.kind() == MachineOperand::Kind::FunctionAddress &&
+                  callee.symbol().rfind("cm_", 0) == 0);
             for (size_t i = 2; i < original.operands().size(); ++i) {
                 const MachineOperand& arg = original.operands()[i];
                 if (!arg.isVirtualReg()) {
@@ -116,6 +132,26 @@ bool X86CallLowering::run(MachineFunction& function, std::string& error) {
                 if (!width || width > 64) {
                     error = "调用降级: 缺少实参位宽或位宽超过 64 位";
                     return false;
+                }
+                // Win64：前四个参数槽共用。整数进 rcx/rdx/r8/r9，浮点进同槽的 xmm。
+                // 第五个起每槽 8 字节，落在 32 字节 shadow 之后。
+                if (win64) {
+                    if (slot < 4) {
+                        auto fixed = MachineOperand::fixedArg(
+                            static_cast<unsigned>(i - 2),
+                            arg.isFloat() ? kWin64Xmm[slot] : kWin64Gpr[slot]);
+                        fixed.setValueWidth(width);
+                        if (arg.isFloat()) fixed.setFloat();
+                        call.addOperand(fixed);
+                    } else {
+                        MachineInstr store(MachineInstr::Opcode::Store, width);
+                        store.addOperand(arg);
+                        store.addOperand(MachineOperand::outgoingArg(static_cast<int64_t>(stackIndex++)));
+                        rebuilt.push_back(store);
+                        stackOperandIndices.push_back(i);
+                    }
+                    ++slot;
+                    continue;
                 }
                 if (arg.isFloat()) {
                     if (xmmIndex < 8) {

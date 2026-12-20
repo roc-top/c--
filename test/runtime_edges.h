@@ -1177,7 +1177,64 @@ inline void edgeStatusFlow() {
     EDGE_CHECK(scheduler.blockingCall([&] { std::rethrow_exception(original); }) == original);
 }
 
+inline void edgeMainPinnedToCaller() {
+    using S = runtime::Scheduler;
+    const auto caller = std::this_thread::get_id();
+    for (int workers : {1, 4}) {
+        S scheduler(static_cast<size_t>(workers));
+        std::atomic<bool> childDone{false};
+        auto child = scheduler.submit([&, n = 0]() mutable {
+            if (!n++) return S::Action{S::Action::Sleep, std::chrono::milliseconds(30)};
+            childDone.store(true, std::memory_order_release);
+            return edgeDone();
+        });
+        std::thread::id seen[4];
+        auto mainTask = scheduler.submitPinned([&, step = 0]() mutable {
+            seen[step] = std::this_thread::get_id();
+            if (step == 0) {
+                ++step;
+                return S::Action{S::Action::Ready};
+            }
+            if (step == 1) {
+                ++step;
+                return S::Action{S::Action::Sleep, std::chrono::milliseconds(20)};
+            }
+            if (step == 2) {
+                ++step;
+                return S::Action{S::Action::Await, {}, child};
+            }
+            return edgeDone();
+        });
+        EDGE_CHECK(bool(mainTask));
+        scheduler.runOnCaller(mainTask);
+        EDGE_CHECK(bool(scheduler.join(mainTask)));
+        EDGE_CHECK(bool(scheduler.join(child)));
+        EDGE_CHECK(childDone.load(std::memory_order_acquire));
+        for (std::thread::id id : seen) EDGE_CHECK(id == caller);
+
+        std::thread::id inLanguage{};
+        std::thread::id afterLanguage{};
+        std::thread::id afterYield{};
+        auto language = scheduler.submitPinned([&, step = 0]() mutable {
+            if (!S::languageReturned()) {
+                return S::callGenerated([&] { inLanguage = std::this_thread::get_id(); }, 8192);
+            }
+            if (step++ == 0) {
+                afterLanguage = std::this_thread::get_id();
+                return S::Action{S::Action::Sleep, std::chrono::milliseconds(10)};
+            }
+            afterYield = std::this_thread::get_id();
+            return edgeDone();
+        });
+        EDGE_CHECK(bool(language));
+        scheduler.runOnCaller(language);
+        EDGE_CHECK(bool(scheduler.join(language)));
+        EDGE_CHECK(inLanguage == caller && afterLanguage == caller && afterYield == caller);
+    }
+}
+
 inline void runAll() {
+    edgeMainPinnedToCaller();
     edgeEntryRelocation();
     edgeStatusFlow();
     edgeGcSize();

@@ -1,6 +1,6 @@
 # TCP 与 UDP
 
-`import @std.net;` 提供字节接口，数据以 `char[]` 传递。文本请用 `@std.text` 的 `encodeUTF8()`、`decodeUTF8()` 显式转换。
+`import @std.net;` 提供字节接口，数据以 `char[]` 传递。文本请用 `@std.string` 的 `toBytes()` 和 `@std.array` 的 `toUTF8()` 显式转换。
 
 等待期间只挂起当前任务，不阻塞工作线程。失败抛出 `RuntimeError`；期限到达抛出 `TimeoutError`；任务被取消时在等待处展开。
 
@@ -20,13 +20,14 @@ stream.clearReadDeadline();                             // 清除期限
 
 ```c--
 import @std.net;
-import @std.text;
+import @std.string;
+import @std.array;
 
 TcpStream stream = TcpStream::connect("127.0.0.1", 9000);
 defer stream.close();
-stream.writeAll(encodeUTF8("ping\n"));
+stream.writeAll(toBytes("ping\n"));
 char reply[] = stream.read(1024);
-println(decodeUTF8(reply));
+println(toUTF8(reply));
 ```
 
 `connect(host, port)` 接受数字 IP 或域名，依次尝试解析结果。`connect` 本身**没有期限**，可以被任务组取消。`remoteAddress()` 返回 `"IP:端口"`，IPv6 为 `"[IP]:端口"`。
@@ -80,9 +81,9 @@ char rest[] = reader.read(100);
 ```c--
 UdpSocket socket = UdpSocket::listen("127.0.0.1", 0);
 defer socket.close();
-socket.sendTo("127.0.0.1", 9000, encodeUTF8("你好"));
+socket.sendTo("127.0.0.1", 9000, toBytes("你好"));
 UdpPacket packet = socket.receiveFrom(65535);
-println(decodeUTF8(packet.data) ~ " 来自 " ~ packet.host ~ ":" ~ packet.port);
+println(toUTF8(packet.data) ~ " 来自 " ~ packet.host ~ ":" ~ packet.port);
 ```
 
 - `UdpSocket::listen(address, port)`：绑定本地地址，端口 0 由系统分配。

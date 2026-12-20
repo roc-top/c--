@@ -650,12 +650,18 @@ private:
         for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         if (!stacks) return;
         scanStacksLocked();
-        if (work_.empty()) enterSweep();
+        // 正在跑的任务这次没扫到。工作栈空只说明登记根上没有指针，栈上的对象还没交。
+        if (work_.empty() && !stackScanIncomplete()) enterSweep();
     }
     static void consumeStack(void* ctx, void* ptr) { static_cast<Heap*>(ctx)->shade(ptr); }
     void scanStacksLocked() {
         for (StackScanner* scanner = stackScanners_; scanner; scanner = scanner->next)
             if (scanner->fn) scanner->fn(scanner->ctx, &Heap::consumeStack, this);
+    }
+    bool stackScanIncomplete() const {
+        for (StackScanner* scanner = stackScanners_; scanner; scanner = scanner->next)
+            if (scanner->incomplete && scanner->incomplete(scanner->ctx)) return true;
+        return false;
     }
     void markSomeLocked(size_t budget) {
         if (phase_ != Phase::Mark) return;
