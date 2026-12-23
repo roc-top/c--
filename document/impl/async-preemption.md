@@ -1,12 +1,12 @@
 # 异步抢占与异步 GC 交帧
 
-状态：**x86-64 POSIX（macOS/Linux，包括 iOS 模拟器）、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 已实现并默认启用**。其中 x86-64 POSIX、Windows x86-64 与 AArch64 Linux 已在本机/QEMU 验证；AArch64 macOS 与 Windows ARM64 已通过编译，原生验证由 GitHub Actions ARM64 six-end 套件承担。AArch64 POSIX 保存完整 `ucontext_t`，落地区通过 `setcontext` 恢复；Windows ARM64 保存 `CONTEXT`，落地区通过 `RtlRestoreContext` 恢复。AArch64 执行语言栈的任务都固定在当前 M 上；Windows x86-64 用 SuspendThread/上下文注入。POSIX 用 SIGURG 信号，Windows 用 SuspendThread/GetThreadContext/SetThreadContext 改写目标线程上下文后进入同一落地区。当前实现用异步信号强制任务在生成代码中交帧，再配合增量标记完成 GC；它不是一次性的全进程停世界，也没有完整逐 PC 栈槽活跃图。逐 PC 寄存器根掩码已发射并用于安全点判定，逐帧静态精确帧图和逐 PC 溢出槽根表已经接入；含 var/string/按值聚合的函数按根点存活 vreg 记录 GPR，活着的宽 vreg 落在 GPR 的点才退回全 GPR，其余函数按 AS1 指针 vreg 裁剪并固定扫描被调用者保存 GPR，XMM 仍保守。独立 GC worker 已接入自动标记开始和终结的短 STW；开始边界用门闩暂停标记工作，停下任务扫描根后再放行。
+状态：**x86-64 POSIX（macOS/Linux，包括 iOS 模拟器）、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 已实现并默认启用**。其中 x86-64 POSIX、Windows x86-64 与 AArch64 Linux 已在本机/QEMU 验证；AArch64 macOS 与 Windows ARM64 已通过编译，原生验证由 GitHub Actions ARM64 six-end 套件承担。AArch64 POSIX 保存完整 `ucontext_t`，Windows ARM64 保存 `CONTEXT`；所有 AArch64 落地区都在原 SP 下方构造恢复块，用 x8 作为跳转临时寄存器恢复全部 GPR（x8 除外）、SP、NZCV 和 FPSIMD。Windows x86-64 用 SuspendThread/上下文注入。POSIX 用 SIGURG 信号，Windows 用 SuspendThread/GetThreadContext/SetThreadContext 改写目标线程上下文后进入同一落地区。当前实现用异步信号强制任务在生成代码中交帧，再配合增量标记完成 GC；它不是一次性的全进程停世界，也没有完整逐 PC 栈槽活跃图。逐 PC 寄存器根掩码已发射并用于安全点判定，逐帧静态精确帧图和逐 PC 溢出槽根表已经接入；含 var/string/按值聚合的函数按根点存活 vreg 记录 GPR，活着的宽 vreg 落在 GPR 的点才退回全 GPR，其余函数按 AS1 指针 vreg 裁剪并固定扫描被调用者保存 GPR，XMM 仍保守。独立 GC worker 已接入自动标记开始和终结的短 STW；开始边界用门闩暂停标记工作，停下任务扫描根后再放行。
 
 ## 结论
 
 - 独立监控线程复用原有的 `sysmon_`。它按时间片、GC 代际和执行门闩请求给运行中的 M 投递 SIGURG，Windows 上则挂起目标线程并注入上下文。
-- POSIX 信号处理器只校验 PC、任务、栈余量和请求位，并把完整的寄存器上下文保存到任务的 `CmAsyncContext`：x86-64 保存 GPR/XMM，AArch64 保存 `ucontext_t`；随后把执行重定向到语言栈上的共享落地区。Windows 上由监控线程挂起目标线程，读取 `CONTEXT`，用同样的条件筛掉内核/异常状态和不在生成代码内的线程，再改写入 PC/SP/参数寄存器指向落地区；Windows ARM64 保存 `CONTEXT` 的寄存器并用 `RtlRestoreContext` 恢复。
-- 跳板调用 `Scheduler::asyncPreemptHook`：先查询当前 PC 是否命中 `cm$gc$rootfuncs` 根点；GPR 按根点掩码扫描，并固定加上被调用者保存 GPR（var/string/按值聚合函数按存活 vreg 记录，宽 vreg 落 GPR 的点仍为全 GPR）。随后沿 RBP 链用 `cm$gc$preciseframes` 扫描各语言帧的精确槽，并用 `cm$gc$stackroots` 补充逐 PC 存活溢出槽；没有根点表、帧图缺失或校验失败时回退整栈保守扫描，XMM 始终保守扫描。之后决定是否通过现有协作路径让出。x86-64 恢复时用栈上的 512 字节恢复块装回 GPR、RFLAGS、MXCSR 和 XMM；AArch64 POSIX 由 `setcontext`、Windows ARM64 由 `RtlRestoreContext` 恢复完整上下文。
+- POSIX 信号处理器只校验 PC、任务、栈余量和请求位，并把完整的寄存器上下文保存到任务的 `CmAsyncContext`：x86-64 保存 GPR/XMM，AArch64 保存 `ucontext_t`；随后把执行重定向到语言栈上的共享落地区。Windows 上由监控线程挂起目标线程，读取 `CONTEXT`，用同样的条件筛掉内核/异常状态和不在生成代码内的线程，再改写入 PC/SP/参数寄存器指向落地区；Windows ARM64 保存 `CONTEXT` 的寄存器；落地区使用同一 x8 恢复块。
+- 跳板调用 `Scheduler::asyncPreemptHook`：先查询当前 PC 是否命中 `cm$gc$rootfuncs` 根点；GPR 按根点掩码扫描，并固定加上被调用者保存 GPR（var/string/按值聚合函数按存活 vreg 记录，宽 vreg 落 GPR 的点仍为全 GPR）。随后沿 RBP 链用 `cm$gc$preciseframes` 扫描各语言帧的精确槽，并用 `cm$gc$stackroots` 补充逐 PC 存活溢出槽；没有根点表、帧图缺失或校验失败时回退整栈保守扫描，XMM 始终保守扫描。之后决定是否通过现有协作路径让出。x86-64 恢复时用栈上的 512 字节恢复块装回 GPR、RFLAGS、MXCSR 和 XMM；AArch64 使用 x8 恢复块恢复完整上下文。
 - 有逐 PC 根表的函数只在根点（原始机器指令展开后的第一条 MC 指令）接受异步停靠；序言、尾声、寄存器分配插入的溢出访存和展开中间 PC 的信号会被忽略，等任务到下一个根点重投。没有根表的旧目标文件保留按函数区间停靠的兼容行为。运行时 C++、宿主栈和原生 FFI 代码不在生成函数区间内，仍不可异步打断。
 - 生成代码删除了循环回边安全点、入口 `pollEpoch`/预算检查、分配点根扫描和栈根写 `cm_gc_stack_dirty`（仅对异步目标）。x86-64 异步目标把函数入口的栈余量/取消检查直接内联，慢路径跳到函数尾的 out-of-line stub 才调用 `cm_function_enter`/`cm_cancel_enter`；取消和显式 poll 模式的入口能力通过 `LanguageFastContext::entryLimit` 值哨兵保留。异步目标的分配缓存命中路径也直接留在语言栈上尝试，只有未命中/非法描述符才切 g0。
 - 外层 GC 仍是并发、非移动的增量标记清扫；自动标记开始和终结在异步目标上都由独立 GC worker 发起有界短 STW，超时则回退协作扫描。显式回收不申请 STW。
@@ -116,9 +116,9 @@ return
 | --- | --- | --- |
 | macOS/Linux/iOS 模拟器 x86-64 | 是 | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；由 SIGURG 监控交帧 |
 | Windows x86-64 | 是（SuspendThread/上下文注入） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；由监控线程挂起目标线程并注入异步落地区 |
-| AArch64 Linux | 是（POSIX 信号 + `setcontext`） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；任务固定在当前 M 上 |
-| AArch64 macOS | 是（POSIX 信号 + `setcontext`） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；任务固定在当前 M 上；原生 ARM64 six-end 验证 |
-| Windows ARM64 | 是（SuspendThread + `RtlRestoreContext`） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；任务固定在当前 M 上；原生 ARM64 six-end 验证 |
+| AArch64 Linux | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧 |
+| AArch64 macOS | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；原生 ARM64 six-end 验证 |
+| Windows ARM64 | 是（SuspendThread + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；原生 ARM64 six-end 验证 |
 
 `CM_ASYNC_PREEMPT` 由 `AsyncPreempt.h` 按目标平台定义；x86-64 POSIX、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 为 1。目标支持异步时，编译器把 `LoopSafepoints::asyncPreempt` 置真，`Driver` 关闭默认回边轮询，生成器关闭根槽 dirty 调用；非异步目标关闭异步抢占，并默认在每个循环回边发射 poll。`cm$async$funcs` 表仍会被所有目标发射，运行时只在 `CM_ASYNC_PREEMPT` 为真时读取它。
 
@@ -134,7 +134,7 @@ return
 - 没有完整逐 PC 栈槽活跃图；`cm$gc$preciseframes` 仍是静态槽类型图，会扫描已被释放或暂时死亡的指针槽。所有函数的 RA 溢出槽都已改为按 `cm$gc$stackroots` 的根点扫描（调用者用严格早于 return PC 的最后一个根点）；含 var/string/按值聚合的函数会记录所有存活溢出 vreg（含普通标量和宽槽），运行时保守扫描这些槽。这些函数已按逐点存活区间记录寄存器根；活着的宽 vreg 落在 GPR 的点仍退化全 GPR，生成器显式根槽仍是静态帧类型位图。XMM 仍全量保守扫描，并跳过 C++ 帧的栈槽。没有根表的旧目标文件仍回退全部 GPR 和整栈。
 - 自动标记开始和终结都已由独立 GC worker 用有界 `stopTheWorld` 接入；开始边界会门闩住标记工作，终结边界在根扫描后 `finishMark`。超时会回退到协作 `rootsReadyForSweep`。原生 C++/长 FFI 调用可能让停世界等待超时。
 - 没有异步取消冷落地；取消仍在函数入口、等待和显式安全点/循环 poll 观察。AArch64 macOS 与 Windows ARM64 的原生 ARM64 运行仍需由 GitHub Actions six-end 确认；`--safepoints=off` 时取消又回到入口/等待点观察。
-- Windows ARM64 没有 SIGURG，使用外部线程挂起/上下文注入；AArch64 macOS/Windows ARM64 的落地区分别使用 `setcontext`/`RtlRestoreContext`，原任务固定在同一 M 上恢复。若目标在异常处理或内核态会跳过本次注入并重试。POSIX 上 SIGURG 被宿主持有时，异步目标只报错，没有运行时自动降级到轮询构建。
+- Windows ARM64 没有 SIGURG，使用外部线程挂起/上下文注入；AArch64 落地区使用 x8 恢复块，且 AArch64 语言栈任务固定在当前 M 上恢复。若目标在异常处理或内核态会跳过本次注入并重试。POSIX 上 SIGURG 被宿主持有时，异步目标只报错，没有运行时自动降级到轮询构建。
 - 任务入口快路径不再调用 `cm_function_enter`：栈/取消检查内联，只有慢路径（扩栈、取消或大帧 `cm_stack_check` 之后）才落到函数尾 stub 中的运行时调用。
 - 类引用根写按标记色跳过置脏的尝试曾因编译器优化 Pass 未同步处理而回退；当前生成器不再在异步目标发射根脏调用，不再依赖该优化。
 

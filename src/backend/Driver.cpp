@@ -163,7 +163,7 @@ NativeFamily nativeFamily(const std::string& target) {
 bool asyncPreemptTarget(const std::string& target) {
     const NativeFamily family = nativeFamily(target);
     if (useArm64(target)) {
-        // AArch64 POSIX 使用信号 + setcontext；Windows ARM64 使用 SuspendThread + RtlRestoreContext。
+        // AArch64 POSIX 使用信号，Windows ARM64 使用 SuspendThread；落地区都用 x8 恢复块。
         return family == NativeFamily::Linux || family == NativeFamily::MacOS ||
                family == NativeFamily::Windows;
     }

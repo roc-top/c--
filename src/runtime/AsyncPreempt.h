@@ -95,8 +95,8 @@ enum CmAsyncGprIndex {
 
 #ifdef __cplusplus
 #if defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__)
-// AArch64 POSIX 直接保存完整 sigcontext/ucontext；落地区用 setcontext 恢复。
-// 这让异步恢复不需要额外保留的寄存器，也保留 NZCV/FP/SIMD 状态。
+// AArch64 POSIX 直接保存完整 sigcontext/ucontext；落地区用 x8 恢复块恢复。
+// 恢复块保留全部 GPR（x8 作为跳转临时寄存器除外）、NZCV/FP/SIMD 状态。
 struct alignas(16) CmAsyncContext {
     ucontext_t uc;
 };
@@ -108,11 +108,8 @@ struct alignas(16) CmAsyncContext {
     CmAsyncMcontext mc;
 };
 #elif defined(_WIN32) && defined(__aarch64__)
-// Windows ARM64：保存 CONTEXT 里的用户寄存器；落地区用 RtlRestoreContext 恢复。
+// Windows ARM64：保存 CONTEXT 里的用户寄存器；落地区用 x8 恢复块跳回原上下文。
 struct alignas(16) CmAsyncContext {
-    // 从 GetThreadContext 拿到的完整 CONTEXT 原样保留，供 RtlRestoreContext 恢复。
-    // raw 的大小在 runtime_async_entry.cpp 里和 CONTEXT 做静态断言。
-    alignas(16) unsigned char raw[2048];
     uint64_t x[31];
     uint64_t sp;
     uint64_t pc;

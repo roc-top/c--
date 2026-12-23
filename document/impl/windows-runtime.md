@@ -12,7 +12,7 @@ Windows x86-64 和 Windows ARM64 上 `CM_ASYNC_PREEMPT` 为 1。运行时没有 
 
 全部通过后，监控线程把寄存器保存到目标的 `CmAsyncContext`，把线程 RIP 改写为 `cm_async_preempt_entry`、RSP 指向落地区，并安排恢复后继续执行。多次挂起用互斥锁串行化，避免两个线程互相挂起；目标线程被挂起期间不获取调度器的运行锁。任务恢复和 GC 交帧仍走与 POSIX 相同的落地区。
 
-Windows ARM64 使用同一 SuspendThread 路径，但读取/恢复 `CONTEXT` 的 `X0..X30`、`Sp`、`Pc` 和 NEON 状态；它把目标 PC 指向 C++ 落地区（x0 传任务上下文），落地区在 `RtlRestoreContext` 中恢复原上下文。ARM64 不依赖 R15，使用 `fastContext.stackThread` 校验任务。Windows 的 go 启动、GC 握手和任务固定在线程上的约束不变。
+Windows ARM64 使用同一 SuspendThread 路径，读取 `CONTEXT` 的 `X0..X30`、`Sp`、`Pc` 和 NEON 状态；它把目标 PC 指向 C++ 落地区（x0 传任务上下文），落地区用 x8 恢复块恢复原上下文。ARM64 不依赖 R15，使用 `fastContext.stackThread` 校验任务。Windows 的 go 启动、GC 握手和任务固定在线程上的约束不变。
 
 ## TEB 栈边界
 
@@ -54,4 +54,4 @@ x64 的 `RBP` 可能指向栈帧内部，不能直接当作帧链起点。`perfo
 
 - MinGW UCRT 构建需要链接 `ws2_32`；`RtlVirtualUnwind` 等展开辅助来自系统库。
 - COFF 的弱符号覆盖语义与 ELF 不同：`cm_entry_stack_budget`、`cm_async_sites` 等运行时默认值放在独立翻译单元，避免链接器把默认定义折叠进引用。
-- `runtime_main.cpp` 仍按旧 ABI 接收 `cm_async_sites` / `cm_async_required`，但当前运行时不再依赖它们；新的异步能力由 `cm$async$funcs` 表（仅在 `CM_ASYNC_PREEMPT` 为 1 的平台读取）和平台宏判定。Windows x86-64 与 Windows ARM64 的 `CM_ASYNC_PREEMPT` 均为 1；Windows ARM64 的落地区使用 `RtlRestoreContext`，因此需要链接 `ntdll`。
+- `runtime_main.cpp` 仍按旧 ABI 接收 `cm_async_sites` / `cm_async_required`，但当前运行时不再依赖它们；新的异步能力由 `cm$async$funcs` 表（仅在 `CM_ASYNC_PREEMPT` 为 1 的平台读取）和平台宏判定。Windows x86-64 与 Windows ARM64 的 `CM_ASYNC_PREEMPT` 均为 1；ARM64 落地区使用 x8 恢复块，NTDLL 仍用于展开/系统辅助。

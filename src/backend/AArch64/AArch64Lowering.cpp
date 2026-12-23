@@ -93,7 +93,8 @@ bool CallLowering::run(MachineFunction& fn, std::string& error) {
     return true;
 }
 
-// x0-x7 / v0-v7 留给 ABI，x9-x17 以及 v16-v17 用于重载和选指。
+// x0-x7 / v0-v7 留给 ABI，x8 保留给异步恢复落地区作为跳转临时寄存器，
+// x9-x17 以及 v16-v17 用于重载和选指。
 // 虚拟值存放在 x19-x28（包含浮点位模式），因此任意调用都保持活跃值。
 // 同一时刻不重叠的区间共享寄存器或溢出槽。
 bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {

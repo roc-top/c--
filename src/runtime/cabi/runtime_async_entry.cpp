@@ -9,6 +9,7 @@
 #include "../Scheduler.h"
 
 #include <csignal>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -29,9 +30,11 @@
 #if defined(__APPLE__)
 #define CM_ASYNC_ENTRY_SYM "_cm_async_preempt_entry"
 #define CM_ASYNC_HOOK_SYM "_cm_async_preempt_hook"
+#define CM_ASYNC_RESTORE_SYM "_cm_async_restore_aarch64"
 #else
 #define CM_ASYNC_ENTRY_SYM "cm_async_preempt_entry"
 #define CM_ASYNC_HOOK_SYM "cm_async_preempt_hook"
+#define CM_ASYNC_RESTORE_SYM "cm_async_restore_aarch64"
 #endif
 #if defined(_WIN32)
 // 生成代码在 Win64 上也使用 SysV 语言 ABI；从汇编进入的 hook 必须声明为 SysV。
@@ -104,37 +107,141 @@ extern "C" CM_ASYNC_HOOK_ABI void cm_async_preempt_hook() noexcept {
         std::terminate();
     }
 }
-#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
-// AArch64 不使用手写恢复汇编：落地区是普通 C++ 函数，恢复交给 setcontext。
-// 信号处理器把 PC 重定向到这里、x0 指向保存的 ucontext；该函数不返回。
-#if defined(__APPLE__)
-// Darwin 的 ucontext 函数被 deprecated 但仍在 libSystem；用 sys/ucontext 拿类型，
-// 避免引入要求 _XOPEN_SOURCE 的 <ucontext.h>。
-extern "C" int setcontext(const ucontext_t*);
+#elif defined(__aarch64__)
+// AArch64：x8 不参与生成代码和 AAPCS64 的保留寄存器约定，作为恢复跳转的
+// 临时寄存器。落地区先在原 SP 下方 2 KiB 处构造恢复块，再跳到裸汇编恢复
+// x0-x7、x9-x30、SP、PC、NZCV 和全部 FPSIMD 状态；原 x8 丢弃。
+// 仅恢复 NZCV，用户态无法恢复到 CPSR 的其他位。
+struct alignas(16) CmAsyncRestoreBlock {
+    uint64_t gpr[31];                 // 0..247；x8 也保存，但不恢复
+    uint64_t pstate;                  // 248
+    uint64_t target;                  // 256
+    uint32_t fpsr;                    // 264
+    uint32_t fpcr;                    // 268
+    alignas(16) unsigned char v[32 * 16]; // 272..783
+};
+static_assert(sizeof(CmAsyncRestoreBlock) <= 2048, "AArch64 restore block too large");
+static_assert(offsetof(CmAsyncRestoreBlock, v) == 272, "AArch64 restore block layout changed");
+constexpr uintptr_t kAsyncRestoreBlockOffset = 2048;
+
+extern "C" [[noreturn]] void cm_async_restore_aarch64(CmAsyncRestoreBlock* block);
+
+asm(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl " CM_ASYNC_RESTORE_SYM "\n"
+    CM_ASYNC_RESTORE_SYM ":\n"
+    // x0 指向语言栈上的恢复块。先切到该块，再全部从 SP 相对寻址。
+    "mov sp, x0\n\t"
+    // FPSIMD：在改写 x8 之前恢复 FPSR/FPCR，然后恢复全部 q0-q31。
+    "ldp q0, q1, [sp, #272]\n\t"
+    "ldp q2, q3, [sp, #288]\n\t"
+    "ldp q4, q5, [sp, #304]\n\t"
+    "ldp q6, q7, [sp, #320]\n\t"
+    "ldp q8, q9, [sp, #336]\n\t"
+    "ldp q10, q11, [sp, #352]\n\t"
+    "ldp q12, q13, [sp, #368]\n\t"
+    "ldp q14, q15, [sp, #384]\n\t"
+    "ldp q16, q17, [sp, #400]\n\t"
+    "ldp q18, q19, [sp, #416]\n\t"
+    "ldp q20, q21, [sp, #432]\n\t"
+    "ldp q22, q23, [sp, #448]\n\t"
+    "ldp q24, q25, [sp, #464]\n\t"
+    "ldp q26, q27, [sp, #480]\n\t"
+    "ldp q28, q29, [sp, #496]\n\t"
+    "ldp q30, q31, [sp, #512]\n\t"
+    "ldr w8, [sp, #264]\n\t"
+    "msr fpsr, x8\n\t"
+    "ldr w8, [sp, #268]\n\t"
+    "msr fpcr, x8\n\t"
+    // GPR：恢复除 x8 之外的全部寄存器。x8 是恢复跳转的临时寄存器。
+    "ldp x0, x1, [sp, #0]\n\t"
+    "ldp x2, x3, [sp, #16]\n\t"
+    "ldp x4, x5, [sp, #32]\n\t"
+    "ldp x6, x7, [sp, #48]\n\t"
+    "ldp x9, x10, [sp, #72]\n\t"
+    "ldp x11, x12, [sp, #88]\n\t"
+    "ldp x13, x14, [sp, #104]\n\t"
+    "ldp x15, x16, [sp, #120]\n\t"
+    "ldp x17, x18, [sp, #136]\n\t"
+    "ldp x19, x20, [sp, #152]\n\t"
+    "ldp x21, x22, [sp, #168]\n\t"
+    "ldp x23, x24, [sp, #184]\n\t"
+    "ldp x25, x26, [sp, #200]\n\t"
+    "ldp x27, x28, [sp, #216]\n\t"
+    "ldp x29, x30, [sp, #232]\n\t"
+    "ldr x8, [sp, #248]\n\t"
+    "msr nzcv, x8\n\t"
+    "ldr x8, [sp, #256]\n\t"
+    "add sp, sp, #2048\n\t"
+    "br x8\n\t");
+
+extern "C" [[noreturn]] void cm_async_preempt_entry(CmAsyncContext* ctx) {
+    try {
+        runtime::Scheduler::asyncPreemptHook();
+    } catch (...) {
+        std::terminate();
+    }
+    if (!ctx) std::abort();
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    const auto& mc = ctx->uc.uc_mcontext;
+    const uintptr_t originalSp = static_cast<uintptr_t>(mc.sp);
+    if (originalSp < kAsyncRestoreBlockOffset) std::abort();
+    auto* block = reinterpret_cast<CmAsyncRestoreBlock*>(originalSp - kAsyncRestoreBlockOffset);
+    for (unsigned i = 0; i < 31; ++i) block->gpr[i] = mc.regs[i];
+    block->pstate = mc.pstate;
+    block->target = mc.pc;
+    block->fpsr = 0;
+    block->fpcr = 0;
+    std::memset(block->v, 0, sizeof(block->v));
+    // Linux AArch64 的 FPSIMD 记录在 __reserved 扩展区；按记录头扫描后复制。
+    const auto* raw = reinterpret_cast<const unsigned char*>(mc.__reserved);
+    constexpr size_t kReservedBytes = sizeof(mc.__reserved);
+    size_t off = 0;
+    while (off + 8 <= kReservedBytes) {
+        uint32_t magic = 0, size = 0;
+        std::memcpy(&magic, raw + off, sizeof(magic));
+        std::memcpy(&size, raw + off + 4, sizeof(size));
+        if (magic == 0) break;
+        if (size < 8 || off + size > kReservedBytes) break;
+        if (magic == 0x46508001u && size >= 0x210u) {
+            std::memcpy(&block->fpsr, raw + off + 8, sizeof(uint32_t));
+            std::memcpy(&block->fpcr, raw + off + 12, sizeof(uint32_t));
+            std::memcpy(block->v, raw + off + 16, sizeof(block->v));
+            break;
+        }
+        off += size;
+    }
+#elif defined(__APPLE__)
+    const auto& ss = ctx->mc.__ss;
+    const auto& ns = ctx->mc.__ns;
+    const uintptr_t originalSp = static_cast<uintptr_t>(ss.__sp);
+    if (originalSp < kAsyncRestoreBlockOffset) std::abort();
+    auto* block = reinterpret_cast<CmAsyncRestoreBlock*>(originalSp - kAsyncRestoreBlockOffset);
+    for (unsigned i = 0; i < 29; ++i) block->gpr[i] = ss.__x[i];
+    block->gpr[29] = ss.__fp;
+    block->gpr[30] = ss.__lr;
+    block->pstate = ss.__cpsr;
+    block->target = ss.__pc;
+    block->fpsr = ns.__fpsr;
+    block->fpcr = ns.__fpcr;
+    std::memcpy(block->v, ns.__v, sizeof(block->v));
+#elif defined(_WIN32)
+    const uintptr_t originalSp = static_cast<uintptr_t>(ctx->sp);
+    if (originalSp < kAsyncRestoreBlockOffset) std::abort();
+    auto* block = reinterpret_cast<CmAsyncRestoreBlock*>(originalSp - kAsyncRestoreBlockOffset);
+    for (unsigned i = 0; i < 31; ++i) block->gpr[i] = ctx->x[i];
+    block->pstate = ctx->cpsr;
+    block->target = ctx->pc;
+    block->fpsr = ctx->fpsr;
+    block->fpcr = ctx->fpcr;
+    std::memcpy(block->v, ctx->v, sizeof(block->v));
+#else
+#error unsupported AArch64 async target
 #endif
-extern "C" [[noreturn]] void cm_async_preempt_entry(CmAsyncContext* ctx) {
-    try {
-        runtime::Scheduler::asyncPreemptHook();
-    } catch (...) {
-        std::terminate();
-    }
-    if (!ctx) std::abort();
-    setcontext(&ctx->uc);
-    std::abort();
-}
-#elif defined(_WIN32) && defined(__aarch64__)
-// Windows ARM64：落地区从保存的 CONTEXT 恢复到原 RIP/SP/全部寄存器。
-// RtlRestoreContext 直接跳回原 PC，因此不需要手写寄存器恢复汇编。
-extern "C" [[noreturn]] void cm_async_preempt_entry(CmAsyncContext* ctx) {
-    try {
-        runtime::Scheduler::asyncPreemptHook();
-    } catch (...) {
-        std::terminate();
-    }
-    if (!ctx) std::abort();
-    static_assert(sizeof(CONTEXT) <= sizeof(ctx->raw), "Windows ARM64 CONTEXT too large");
-    auto* restore = reinterpret_cast<CONTEXT*>(ctx->raw);
-    RtlRestoreContext(restore, nullptr);
+    asm volatile("" ::: "memory");
+    cm_async_restore_aarch64(block);
     std::abort();
 }
 #endif
@@ -477,11 +584,6 @@ void Scheduler::interruptWindowsThread(Machine* machine, Task* task, uintptr_t t
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
     CmAsyncContext& out = target->asyncContext;
-    static_assert(sizeof(CONTEXT) <= sizeof(out.raw), "Windows ARM64 CONTEXT too large");
-    // raw 是 GetThreadContext 得到的真实现场，供 RtlRestoreContext 原样恢复。
-    std::memcpy(out.raw, &ctx, sizeof(CONTEXT));
-    reinterpret_cast<CONTEXT*>(out.raw)->ContextFlags =
-        CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_ARM64_X18;
     for (unsigned i = 0; i < 31; ++i) out.x[i] = ctx.X[i];
     out.sp = sp;
     out.pc = pc;

@@ -112,7 +112,7 @@ GC 分为两个阶段：先标记仍然可达的对象，再分批清扫不可�
 
 x86-64 POSIX 默认启用异步信号抢占。生成代码把函数入口的栈/取消快检查内联，慢路径才调用 `cm_function_enter`；快路径只比较 `LanguageFastContext::entryLimit` 与当前栈余量。取消通过把 `entryLimit` 置为 `UINTPTR_MAX` 强制进入慢路径。默认不在循环头生成 poll，也不在入口执行 `pollEpoch`/预算/GC 交帧检查；分配缓存命中时直接在语言栈上尝试分配，未命中才切 g0。监控线程在有可运行竞争时惰性武装 10 ms 时间片，给运行任务的 M 投递 SIGURG；信号落地区通过 `parkHere(Action::Preempted)` 把任务排到本地环尾部。
 
-Windows x86-64 同样默认异步抢占：监控线程通过 `SuspendThread`/`GetThreadContext` 挂起目标线程并在安全位置注入同一落地区；AArch64 Linux/macOS 默认异步抢占（保存 ucontext，setcontext 恢复）；Windows ARM64 默认异步抢占（保存 CONTEXT，RtlRestoreContext 恢复）；AArch64 任务都固定在当前 M。未接入异步的回落目标仍走协作路径：`cm_function_enter` 检查栈余量、`pollEpoch` 和交帧/让出预算，再执行执行门闩、GC、时间片和取消检查；非异步目标的循环在回边比较 `pollEpoch`。`--safepoints=poll|always` 在所有平台仍可显式生成循环检查，`--safepoints=off` 关闭显式循环检查。
+Windows x86-64 同样默认异步抢占：监控线程通过 `SuspendThread`/`GetThreadContext` 挂起目标线程并在安全位置注入同一落地区；AArch64 Linux/macOS 默认异步抢占（保存 ucontext）；Windows ARM64 默认异步抢占（保存 CONTEXT）；AArch64 落地区在语言栈构造 2 KiB 恢复块，用 x8 作为跳转临时寄存器恢复 GPR、SP、NZCV 和 FPSIMD；未接入异步的回落目标仍走协作路径：`cm_function_enter` 检查栈余量、`pollEpoch` 和交帧/让出预算，再执行执行门闩、GC、时间片和取消检查；非异步目标的循环在回边比较 `pollEpoch`。`--safepoints=poll|always` 在所有平台仍可显式生成循环检查，`--safepoints=off` 关闭显式循环检查。
 
 sysmon 除了抬高 `pollEpoch`、收割到期 sleep，还负责投递 SIGURG 和推进标记期工作栈。信号只在生成函数区间内生效；G 在运行时 C++、原生代码或 FFI 中时会被推迟，直到它回到生成代码。SIGURG 已被宿主占用且程序带异步函数区间时，运行时在启动前报错，不会静默运行无 poll 的程序。
 
