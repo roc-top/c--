@@ -95,7 +95,8 @@ bool CallLowering::run(MachineFunction& fn, std::string& error) {
 
 // x0-x7 / v0-v7 留给 ABI，x8 保留给异步恢复落地区作为跳转临时寄存器，
 // x9-x17 以及 v16-v17 用于重载和选指。
-// 虚拟值存放在 x19-x28（包含浮点位模式），因此任意调用都保持活跃值。
+// 虚拟值存放在 x19-x27（Darwin 保留 x28 作为异步上下文寄存器）；
+// 该范围都保持活跃值，因此任意调用都不会破坏。
 // 同一时刻不重叠的区间共享寄存器或溢出槽。
 bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
     LiveIntervals live;
@@ -111,6 +112,9 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
             for (const auto& op : inst.operands())
                 if (op.isVirtualReg() && op.isVector()) vectorVirtual.insert(op.reg());
 
+    // Darwin 下保留 x28 作为异步抢占落地区的当前任务上下文寄存器，
+    // 由 AArch64 语言入口桥安装并在返回时恢复。
+    const unsigned gprColors = darwin_ ? 9u : 10u;
     auto colorRanges = [&](bool vectors, std::unordered_map<unsigned, unsigned>& color,
                            unsigned& count) {
         std::vector<Range> ranges;
@@ -151,7 +155,7 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
     std::vector<uint8_t> saves;
     std::vector<unsigned> spills, vectorSpills;
     for (unsigned c = 0; c < count; ++c) {
-        if (c < 10)
+        if (c < gprColors)
             saves.push_back(19 + c);
         else
             spills.push_back(fn.allocateStackSlot());
@@ -179,7 +183,7 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
                     return false;
                 }
                 unsigned c = it->second;
-                if (!vector && c < 10) {
+                if (!vector && c < gprColors) {
                     op.setReg(X + 19 + c);
                     continue;
                 }
@@ -210,7 +214,7 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
                     return false;
                 }
                 op.setReg(scratch++);
-                auto mem = MO::frameIndex(spills.at(c - 10));
+                auto mem = MO::frameIndex(spills.at(c - gprColors));
                 if (op.isDef()) {
                     MachineInstr store(Op::Store);
                     store.addOperand(MO::reg(op.reg()));

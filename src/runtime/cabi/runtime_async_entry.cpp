@@ -383,10 +383,14 @@ std::mutex g_asyncSignalMutex;
 static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     auto* uc = static_cast<ucontext_t*>(raw);
     if (!uc || !uc->uc_mcontext) return;
-    StackThread* thread = stackThreadCache;
-    if (!thread) return;
-    auto* task = static_cast<Scheduler::Task*>(thread->task);
-    if (!task) return;
+    // Darwin 的 TLV 访问不适合在任意信号处理器里执行；上下文寄存器 x28 由
+    // AArch64 语言入口桥安装，生成代码和它调用的 C++ 函数都按 ABI 保留。
+    auto* lang = reinterpret_cast<LanguageFastContext*>(
+        static_cast<uintptr_t>(uc->uc_mcontext->__ss.__x[28]));
+    if (!lang) return;
+    auto* task = static_cast<Scheduler::Task*>(lang->task);
+    auto* thread = static_cast<StackThread*>(lang->stackThread);
+    if (!task || !thread || lang != &task->fastContext) return;
     const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__pc);
     const uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__sp);
     if (!isAsyncSafePc(pc)) return;

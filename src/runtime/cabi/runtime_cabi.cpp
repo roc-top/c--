@@ -72,8 +72,9 @@ static size_t languageEntryBudget() {
 // R15 当普通被调用者保存寄存器使用，所以必须在真正进入生成函数那一刻设置它，
 // 不能在更外层的入口 lambda 上设置一次就假设它一直到生成代码还成立。
 // 下面两个桥分别包住任务体入口和 cm_main 的调用；R15 由生成代码和它调用的
-// C ABI 函数按被调用者保存规则原样带回。AArch64 暂未使用上下文寄存器，
-// 桥退化为普通调用。
+// C ABI 函数按被调用者保存规则原样带回。macOS AArch64 在桥中把 x28 安装为
+// 当前任务的 LanguageFastContext，避免在信号处理器里访问可能走 TLV 的 TLS；
+// 其它 AArch64 目标仍走普通调用/TLS。
 // ---------------------------------------------------------------------------
 static void* languageContextForCurrentTask() {
     auto* task = static_cast<Scheduler::Task*>(runtime::stackThread().task);
@@ -105,6 +106,52 @@ int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
         "popq %r15\n\t"
         "retq\n\t");
 }
+#elif defined(__APPLE__) && defined(__aarch64__)
+// x28 是 AArch64 的被调用者保存寄存器，生成代码在 Darwin 上不再分配它。
+// 桥负责保存调用者的 x28，安装当前任务的上下文指针；返回时恢复。
+static CM_LANG_ABI __attribute__((naked, noinline, used))
+void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-32]!\n\t"
+        "str x28, [sp, #16]\n\t"
+        "mov x29, sp\n\t"
+        "mov x9, x0\n\t"
+        "mov x0, x1\n\t"
+        "mov x28, x2\n\t"
+        "blr x9\n\t"
+        "ldr x28, [sp, #16]\n\t"
+        "ldp x29, x30, [sp], #32\n\t"
+        "ret\n\t");
+}
+
+static CM_LANG_ABI __attribute__((naked, noinline, used))
+int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-32]!\n\t"
+        "str x28, [sp, #16]\n\t"
+        "mov x29, sp\n\t"
+        "mov x9, x0\n\t"
+        "mov x28, x1\n\t"
+        "blr x9\n\t"
+        "ldr x28, [sp, #16]\n\t"
+        "ldp x29, x30, [sp], #32\n\t"
+        "ret\n\t");
+}
+
+static CM_LANG_ABI __attribute__((naked, noinline, used))
+void callGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots, void* context) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-32]!\n\t"
+        "str x28, [sp, #16]\n\t"
+        "mov x29, sp\n\t"
+        "mov x9, x0\n\t"
+        "mov x0, x1\n\t"
+        "mov x28, x2\n\t"
+        "blr x9\n\t"
+        "ldr x28, [sp, #16]\n\t"
+        "ldp x29, x30, [sp], #32\n\t"
+        "ret\n\t");
+}
 #else
 static CM_LANG_ABI void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
     (void)context;
@@ -116,6 +163,14 @@ static CM_LANG_ABI int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* cont
     return fn();
 }
 #endif
+
+static void invokeGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    callGeneratedFfiThunk(thunk, slots, languageContextForCurrentTask());
+#else
+    thunk(slots);
+#endif
+}
 
 static void invokeGeneratedTask(CmTaskFn fn, void* arg) {
     callGeneratedTask(fn, arg, languageContextForCurrentTask());
@@ -1836,7 +1891,9 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             Scheduler::setCurrentPendingSlot(&mainCtx->pendingState.primary.exception);
             if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
-                return Scheduler::callGenerated([entry, &result] { result = entry(); }, languageEntryBudget());
+                return Scheduler::callGenerated([entry, &result] {
+                    result = callGeneratedMain(entry, languageContextForCurrentTask());
+                }, languageEntryBudget());
             }
             if (testFault("main")) return Scheduler::Action{Scheduler::Action::Failed};
             // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
@@ -3563,7 +3620,7 @@ void cm_ffi_call(CmFfiThunk thunk, uint64_t* packed,
             if (length) std::memcpy(buffer, arr->data, length);
             state->slots[i + 1] = reinterpret_cast<uintptr_t>(buffer);
         }
-        thunk(state->slots.data());
+        invokeGeneratedFfiThunk(thunk, state->slots.data());
         state->savedErrno = errno; // before copy-back, allocation or scheduling
         currentTask()->ffiErrno = state->savedErrno;
         for (size_t i = 0; i < state->arrays.size(); ++i) {

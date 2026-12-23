@@ -1216,7 +1216,7 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     CheckMachineOperands checkAllocation(false);
     CheckMachineOperands checkFrame(true);
     aarch64::CallLowering armCalls(darwin_);
-    aarch64::RegisterAllocation armRegisters;
+    aarch64::RegisterAllocation armRegisters(darwin_);
     aarch64::FrameLowering armFrames;
     if (arm_) passManager.addMachineFunctionPass(&armCalls);
     else {

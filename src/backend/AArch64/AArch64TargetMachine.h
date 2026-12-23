@@ -34,7 +34,9 @@ class CallLowering final : public MachineFunctionPass {
     bool run(MachineFunction&, std::string&) override;
 };
 class RegisterAllocation final : public MachineFunctionPass {
+    bool darwin_;
   public:
+    explicit RegisterAllocation(bool darwin = false) : darwin_(darwin) {}
     const char* name() const override { return "aarch64-linear-scan"; }
     bool run(MachineFunction&, std::string&) override;
 };
