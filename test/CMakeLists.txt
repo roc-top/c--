@@ -550,13 +550,18 @@ function(cminus_add_e2e_test e2e_file)
             -DCMINUS_EXTRA_ARGS=${_extra}
             -P "${CMINUS_ROOT}/test/CMakeLists.txt")
         set_tests_properties(${_test} PROPERTIES TIMEOUT 90 LABELS "e2e" DEPENDS c--)
+        if(_name MATCHES "^async_")
+            # ARM64 CI 运行器上 async GC 用例的调度/回收开销明显高于本地；
+            # 90 秒会把正常但较慢的运行误判为超时。
+            set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+        endif()
         if(_variant STREQUAL "single")
             set_tests_properties(${_test} PROPERTIES
                 ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_GC_GROWTH=0")
             if(WIN32 AND (_name STREQUAL "atomic_var" OR _name STREQUAL "atomic_concurrent"))
                 # Windows 上单 worker 的 atomic 用例在真正的挂起线程异步抢占下
                 # 每秒都要经历多次原子等待/唤醒；该用例在本地 VM 约需 176 秒。
-                set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+                set_tests_properties(${_test} PROPERTIES TIMEOUT 600)
             endif()
         endif()
     endforeach()

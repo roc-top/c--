@@ -136,7 +136,7 @@ static_assert(sizeof(CmAsyncContext) == 416, "async context layout changed");
 #ifdef __cplusplus
 extern "C" {
 #endif
-#if defined(__aarch64__)
+#if CM_ASYNC_PREEMPT && defined(__aarch64__)
 [[noreturn]] void cm_async_preempt_entry(CmAsyncContext*);
 #else
 void cm_async_preempt_entry(void);
