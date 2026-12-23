@@ -64,17 +64,26 @@ cmake --install build-macos --prefix dist/cminus-macos
 | --- | --- | --- |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未显式指定时给出明确的优化 + 调试信息默认值，避免裸 `cmake -B build` 得到无优化且 `assert` 生效的构建 |
 | `CMINUS_WARNINGS` | `ON` | 给编译器源文件打开 `-Wall -Wextra`，构建期暴露未使用变量、字段初始化顺序等问题 |
-| `CMINUS_SANITIZE` | 空 | 为编译器（不含语言运行库）插桩，取值如 `address`、`undefined`、`thread` |
+| `CMINUS_SANITIZE` | 空 | 为编译器主体及内部 IR 库插桩（测试工程中编译器目标直接包含 IR 源码），取值如 `address`、`undefined`、`thread` |
 
 ```sh
 cmake -S test -B build-san -DCMINUS_SANITIZE=address,undefined
-cmake --build build-san -j 4
-ctest --test-dir build-san --output-on-failure -R '^(lexer_exception|ir_corpus_validate|types_)'
+cmake --build build-san --target c-- -j 4
+ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-san --output-on-failure \
+  -R '^(src_|cli_|e2e_(objects|array_ops|strings|exceptions|tasks))'
 ```
 
-语言运行时静态库不会被插桩：它会被链接进生成的程序，插桩后会缺少 `__asan_*` 等符号。CI 中的 `sanitizers.yml` 用这两个选项对 `address`、`undefined`、`thread` 各跑一遍前端与 IR 回归。
+语言运行时静态库不会被编译器 sanitizer 插桩：它会被链接进生成的程序，插桩后会缺少 `__asan_*` 等符号。`cminus_ir` 是独立静态库，根构建会单独传播同一组编译器 sanitizer 选项；否则 IR 向量/指令代码会漏检，还会造成 `container-overflow` 误报。
 
-测试工程里直接进入/切换语言栈的几个二进制（`runtime_test`、`runtime_cases`、`runtime_bench`、`cabi_test`、`stack_large_regression`）在 `CMINUS_SANITIZE` 下不插桩：它们用 `mmap` 的自定义栈替换线程栈，缺少 fiber 切换钩子时 ASan 会把栈复制的 `memcpy` 误判为 `stack-buffer-underflow`。这些路径由 `test/stress/` 的独立压测覆盖。
+运行时的 sanitizer 门禁单独走 TSan/ASan 脚本：
+
+- [test/run_gc_sanitizers.sh](../../test/run_gc_sanitizers.sh)：Heap/GC 核（remembered、old-skip、weak/finalizer）的 ASan 与 TSan 用例；
+- [test/run_scheduler_sanitizers.sh](../../test/run_scheduler_sanitizers.sh)：Scheduler 的 C++ 任务/队列/stack map、默认 8 轮纯 C++ soak 与 C ABI atomic 并发 Scheduler 任务的 TSan 用例，并构建供 Linux CI 运行的 `runtime_test`；Linux CI 另跑 1000 轮 C++ soak。
+- [test/run_runtime_asan_cases.sh](../../test/run_runtime_asan_cases.sh)：Linux/Windows 运行时 C++ 核心 ASan，运行 58 个 GC/Scheduler/C ABI/stack map/语言栈边界用例。
+
+Windows 11 x64 / MSYS2 CLANG64 上完整 440 项测试已通过，编译器 ASan 和运行时 C++ 核心 ASan 已接入 CI；运行时 C++ ASan 覆盖 58 个 `runtime_cases` 用例。MSYS2/Clang 仍没有可用的 TSan 路径，生成 C-- 程序与 ASan 运行时的链接路径尚未验证。
+
+CI 的 [.github/workflows/sanitizers.yml](../../.github/workflows/sanitizers.yml) 在 macOS、Ubuntu 24.04 / GCC 13 和 Windows 2022 / MSYS2 CLANG64 上运行编译器 ASan/UBSan、运行时 C++ ASan 和运行时 TSan 门禁。Linux/macOS 还运行 Heap/GC 与 Scheduler/atomic 的 ASan/TSan、逐用例独立进程 TSan 矩阵和 1000 轮纯 C++ soak；Windows 还运行运行时 C++ 核心 ASan（58 个 `runtime_cases` 用例）。完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`（累计运行边界），只作诊断，不作为必需门禁；Linux TSan 门禁覆盖 56 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`。这些边界由常规/压力构建和 ASan/UBSan 覆盖。Apple Clang 16 的 TSan 在 macOS 上仍有工具内部不稳定。Windows 目前没有 TSan 路径；生成 C-- 程序与 ASan 运行时的链接因缺少 `-fsanitize=address` 也尚未打通。Linux 另有 `stack-map-linux` job 运行 `test/bench/run_fanout_bench.py`，以 depth 8/8 worker 在默认映射上限下检查 `max-maps <= 1000`、`max-rss-mb <= 1024`，防止语言栈映射或大页 RSS 回归。第一阶段结果见[生产化加固记录](../prod-hardening-2026-12-23.md)，Linux 跨平台阶段见[第二阶段记录](../prod-hardening-phase2-2026-12-23.md)。
 
 开发构建中的 SDK 路径可能是本机符号链接；分发时使用安装后的整个目录，不要直接复制开发构建目录。安装流程会收集链接器、动态库和 SDK 链接描述。
 
@@ -243,6 +252,7 @@ Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名�
 | 缺少 `libstdc++.a` | Fedora 安装 `libstdc++-static`；其他系统安装所选工具链的静态库开发包 |
 | Windows 出现 `realpath` / `readlink` / `locale_t` 未声明 | 确认使用当前仓库源码并在 UCRT64 终端重新配置；Windows 适配分布在 `src/main.cpp`、`src/build/Project.cpp` 与 `src/runtime/Platform.h`，不要混用旧源码副本 |
 | 找不到系统链接器 | 按报错中的平台说明安装工具链（Linux 为 gcc/binutils 或 build-essential，macOS 为 `xcode-select --install`），确认 `cc`（Linux）或 `ld`（macOS）在 `PATH` 中 |
+| Windows 链接生成程序时出现大量 `std::__1` 未定义符号 | 生成程序使用的链接驱动与构建 c--/运行时的工具链不一致。若 c-- 用 CLANG64 构建，应使用 CLANG64 clang++ 链接；当前链接器会按构建编译器族选择，必要时设置 `CMINUS_WINDOWS_CXX`。 |
 | macOS 提示运行库最低系统版本高于链接目标 | 统一 `CMAKE_OSX_DEPLOYMENT_TARGET`，重新配置并重编译运行时 |
 
 `.cminus/native/` 是编译缓存，可删除后重新生成；不属于源码或编译器发行资源。项目的 `.cminus/packages/` 还可能保存依赖副本，删除后需重新准备相应依赖。

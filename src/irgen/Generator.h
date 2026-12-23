@@ -29,10 +29,16 @@ public:
 // 调试信息开关：-1 按默认（输出，CM_NO_DEBUG_INFO 可关闭），0 关闭，1 强制开启。
 enum class DebugInfo : int { Default = -1, Off = 0, On = 1 };
 
-// 循环安全点：默认不插（只靠函数入口）；poll/always 为对照构建。
+// 循环安全点：默认不插完整检查；写过根槽的循环回边 poll。poll/always 为对照构建。
 struct LoopSafepoints {
-    bool enabled = false; // true = --safepoints=poll|always
-    bool poll = true;     // true = poll（当前仍走完整 cm_safepoint；快路径待接）
+    bool enabled = false;     // true = --safepoints=poll|always
+    bool poll = true;         // true = poll（循环头比较请求代号，变化才进入完整检查）
+    bool backedgePoll = true; // 默认：写过根槽的循环回边 poll；--safepoints=off 关闭
+    // 目标运行时有异步信号抢占：栈根写不再生成置脏调用，回收由监控强制交帧。
+    bool asyncPreempt = false;
+    // Windows/AArch64 没有信号抢占：默认每个循环回边都 poll，保证纯计算循环
+    // 仍能在有界时间内让出/被取消，避免只有写过根槽的循环才检查。
+    bool allLoopPolls = false;
 };
 
 // 把 Helper::pkg 里已解析并完成语义分析的全部模块降级成一份 LLVM IR 文本。

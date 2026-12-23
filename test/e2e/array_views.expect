@@ -2,7 +2,7 @@
 shared 20 30 2 2
 fixed true true true true
 copy 20 100 3
-grown 22 30 20 33 5
+grown 22 30 20 33 33
 overlap 00123
 bytes abXYef
 collected true

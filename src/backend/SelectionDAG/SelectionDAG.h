@@ -22,6 +22,7 @@ enum class NodeKind : uint16_t {
     FPToSI, FPToUI, SIToFP, UIToFP,
     PtrToInt, IntToPtr, BitCast, AddrSpaceCast,
     Select, Alloca, LEA, Call, ExtractValue, InsertValue,
+    InsertElement, ExtractElement, ShuffleVector,
     Phi, Trap
 };
 
@@ -37,10 +38,13 @@ struct SDNode {
     bool voidCall = false;
     bool isFunction = false;          // Global 节点：符号是函数还是数据全局变量
     bool isFloat = false;             // 定义值或此节点自身表示浮点标量
+    bool isVector = false;            // 128 位整数向量，走 XMM / NEON
     bool isVar = false;               // C-- var：ABI 上是两个机器字
+    bool isGcPointer = false;          // 结果是指向托管堆（地址空间 1）的指针
     int64_t imm;                      // Constant 的值、Alloca 的元素个数
     unsigned stackBytes = 0;
     unsigned stackAlign = 0;
+    unsigned memAlign = 0;
     // alloca：槽内第 i 个机器字是否为 GC 根（指针 / var meta）。溢出槽保持 0。
     uint64_t gcPtrWords = 0;
     uint64_t gcVarWords = 0;
@@ -67,6 +71,10 @@ class SelectionDAG {
 public:
     const std::string& name() const { return name_; }
     void setName(const std::string& name) { name_ = name; }
+    // 函数中出现 var/string/按值聚合：这些值的寄存器/溢出位置不能只靠
+    // AS1 指针 vreg 元数据推出，运行时需对该函数的 GPR 做保守扫描。
+    bool hasGcAggregateValues() const { return hasGcAggregateValues_; }
+    void setHasGcAggregateValues(bool value = true) { hasGcAggregateValues_ = value; }
 
     SDNode& node(unsigned id) { return nodes_[id]; }
     const std::vector<SDNode>& nodes() const { return nodes_; }
@@ -78,6 +86,7 @@ public:
 
 private:
     std::string name_;
+    bool hasGcAggregateValues_ = false;
     std::vector<SDNode> nodes_;
     std::vector<SDBlock> blocks_;
 };
@@ -97,7 +106,7 @@ public:
 private:
     unsigned returns_[2] = {};
     bool deepOptimize_ = false;
-    // 仅 --deep-optimize：旋转 /（后续）bswap、andn、位域等 LLVM 同类惯用法。
+    // 旋转 /（后续）bswap、andn、位域等 LLVM 同类惯用法。默认档与深度档都做。
     void combineBitIdioms(SelectionDAG& dag) const;
     void combineRotates(SelectionDAG& dag) const;
 };

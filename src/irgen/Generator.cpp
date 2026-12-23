@@ -398,6 +398,24 @@ private:
         Type elem;
     };
     std::unordered_map<VarDeclarator*, StackArray> stackArrays_;
+    // 本函数没有改绑的定长标量数组：缓存 data，按下标直接寻址。
+    struct CachedFixedArray {
+        lir::Value* dataSlot = nullptr;    // 元素缓冲指针槽，GC 根
+        lir::Value* lengthSlot = nullptr;  // 运行期长度；编译期长度时为空
+        int64_t capacity = 0;
+        Type elem;
+    };
+    std::unordered_map<VarDeclarator*, CachedFixedArray> cachedFixedArrays_;
+    // 本函数没有改绑的可增长标量数组：缓存 data/length/capacity。
+    // 追加、改绑和语言调用之后重新装载，因为扩容会换掉 data。
+    struct CachedGrowableArray {
+        lir::Value* arrSlot = nullptr;
+        lir::Value* dataSlot = nullptr;
+        lir::Value* lengthSlot = nullptr;
+        lir::Value* capacitySlot = nullptr;
+        Type elem;
+    };
+    std::unordered_map<VarDeclarator*, CachedGrowableArray> cachedGrowableArrays_;
     std::unordered_map<VarDeclarator*, lir::GlobalVariable*> globals_;
     std::unordered_map<FunctionDeclaration*, lir::Function*> fnMap_;
     std::unordered_map<FunctionDeclaration*, std::vector<lir::Argument*>> fnArgs_;
@@ -456,6 +474,7 @@ private:
     struct LoopRec {
         lir::BasicBlock* brk;
         lir::BasicBlock* cont;   // switch 为 nullptr：continue 穿过它找外层循环
+        bool wroteRoots = false; // 本轮循环写过根可见栈槽，回边需要 poll
     };
     std::vector<LoopRec> loops_;
 
@@ -538,7 +557,7 @@ private:
     lir::Type* ptr2() { return ctx_.ptrTy(2); }
     // Data* 必须是 AS1：栈上 string 槽才进 GC 位图 / stackRootSlots_（见 string.md、safepoint.md）。
     lir::Type* stringTy() { return ctx_.structTy({ptr1(), i64Ty()}); }
-    lir::Type* arrayObjTy() { return ctx_.structTy({ptr1(), i64Ty(), i64Ty()}); }
+    lir::Type* arrayObjTy() { return ctx_.structTy({ptr1(), i64Ty(), i64Ty(), i64Ty()}); }
 
     lir::ConstantInt* ci(lir::Type* t, uint64_t v) { return ctx_.getInt(t, v); }
     lir::ConstantFP* cf64(double d) {
@@ -768,7 +787,8 @@ private:
         }
         if (file.empty()) file = "<unknown>";
         // 诊断按设计显示文件名而不是完整路径（普通源码）。
-        if (const size_t slash = file.find_last_of('/'); slash != std::string::npos)
+        const size_t slash = file.find_last_of('/');
+        if (slash != std::string::npos)
             file = file.substr(slash + 1);
         const std::string function = curDecl_ ? curDecl_->name().spell() : std::string();
         const std::string key = file + "\x1f" + std::to_string(line) + ":" +
@@ -801,7 +821,7 @@ private:
         return c->loc();
     }
 
-    lir::Function* pendingFn() { return rtDecl("cm_exc_pending", ptr0(), {}); }
+    lir::Function* pendingFn() { return rtDecl("cm_exc_pending_fast", ptr0(), {}); }
     lir::Function* throwFn() { return rtDecl("cm_throw", voidTy(), {ptr0(), ptr0()}); }
     lir::Function* holdFn() { return rtDecl("cm_exc_hold", ptr0(), {}); }
     lir::Function* releaseFn() { return rtDecl("cm_exc_release", voidTy(), {}); }
@@ -903,12 +923,11 @@ private:
 
     // 调用点后的异常检查：pending 非空就跳到当前出口。
     // 这是 E1 不变量的落点——每个可能置位 pending 的调用后面都必须有它。
-    void emitExcCheck() {
-        if (buildingCleanup_) return;
+    void emitPendingBranch(lir::Value* pending) {
+        if (buildingCleanup_ || !pending) return;
         lir::BasicBlock* target = !groupCleanupTargets_.empty()
             ? groupCleanupTargets_.back()
             : currentExcTarget();
-        lir::Value* pending = callRuntime(pendingFn(), {});
         lir::Value* nonNull = icmp(lir::IPred::NE, pending, nullPtr(ptr0()));
         lir::BasicBlock* take = addBlock("unwindtrace");
         lir::BasicBlock* cont = addBlock("cont");
@@ -919,6 +938,11 @@ private:
         callRuntime(traceFn(), {srcLocFor(curLoc_)});
         jumpTo(target);
         start(cont);
+    }
+
+    void emitExcCheck() {
+        if (buildingCleanup_) return;
+        emitPendingBranch(callRuntime(pendingFn(), {}));
     }
 
     // 执行 scopes_[lowest..top] 里的清理：从最内层往外。
@@ -971,6 +995,10 @@ private:
     uint64_t frameBytes_ = 0;
     // 入口 cm_function_enter 调用，实参先放 0 占位，末尾回填。
     Inst* enterCall_ = nullptr;
+    // 本段尚未再次发布安全点时，根槽写入只需置脏一次。
+    bool stackDirtyArmed_ = false;
+    lir::Value* pollAddrSlot_ = nullptr;
+    lir::Value* pollSeenSlot_ = nullptr;
     // 溢出槽、出参区、被调用者保存寄存器占的帧空间。irgen 看不到这些
     // （寄存器分配在后端才发生），用一个保守余量盖住：多估只是早一点扩栈，
     // 少估会真溢出。
@@ -996,6 +1024,11 @@ private:
         auto* a = makeInst(lir::Opcode::Alloca, ptr2(), 0);
         a->setSourceElementType(t);
         a->setImm(count);
+        // 多元素 i32/float 缓冲按 16 字节对齐，向量化后的对齐访存才能用 movdqa。
+        if (count > 1 && t && ((t->isInt() && t->bits() == 32) || (t->isFloat() && t->bits() == 32)))
+            a->setAlign(16);
+        else if (t)
+            a->setAlign(layout_.abiAlign(t));
         frameBytes_ += layout_.allocSizeBytes(t) * static_cast<uint64_t>(count);
         pendingAllocas_.push_back(a);
         // 多元素缓冲目前只用于定长标量数组；元素不含 AS1，不必进根位图。
@@ -1034,6 +1067,9 @@ private:
     void emitFunctionEnter() {
         enterCall_ = emit(lir::Opcode::Call, ptr0(),
                           {rtDecl("cm_function_enter", ptr0(), {i64Ty()}), ci(i64Ty(), 0)});
+        // 入口返回值就是 pending 快照。取消或入口慢路径留下的异常在这里展开。
+        emitPendingBranch(enterCall_);
+        stackDirtyArmed_ = false;
     }
 
     void finalizeFunctionEnter() {
@@ -1046,7 +1082,22 @@ private:
         frameBytes_ = 0;
         enterCall_ = nullptr;
         stackRootSlots_.clear();
+        stackDirtyArmed_ = false;
+        pollAddrSlot_ = nullptr;
+        pollSeenSlot_ = nullptr;
     }
+
+    void emitStackDirty() {
+        for (LoopRec& loop : loops_) loop.wroteRoots = true;
+        // 异步抢占目标上 GC 用整栈 + 寄存器快照强制交帧；业务代码不再生成
+        // cm_gc_stack_dirty。退回到轮询目标时仍保留原来的置脏调用。
+        if (loopSafepoints_.asyncPreempt) return;
+        if (stackDirtyArmed_) return;
+        callRuntime(rtDecl("cm_gc_stack_dirty", voidTy(), {}), {});
+        stackDirtyArmed_ = true;
+    }
+
+    void noteGcBoundary() { stackDirtyArmed_ = false; }
 
     void flushAllocas() {
         if (pendingAllocas_.empty()) return;
@@ -1085,8 +1136,7 @@ private:
         Inst* in = emit(lir::Opcode::Store, voidTy(), {v, ptr});
         in->setAlign(layout_.abiAlign(v->type()));
         // I7：根可见栈槽写入使本代安全点发布失效。
-        if (ptr && stackRootSlots_.count(ptr))
-            callRuntime(rtDecl("cm_gc_stack_dirty", voidTy(), {}), {});
+        if (ptr && stackRootSlots_.count(ptr)) emitStackDirty();
     }
 
     lir::Value* castTo(lir::Opcode op, lir::Value* v, lir::Type* t) {
@@ -1203,8 +1253,7 @@ private:
     }
 
     void noteStackRootWrite(lir::Value* ptr) {
-        if (ptr && stackRootSlots_.count(ptr))
-            callRuntime(rtDecl("cm_gc_stack_dirty", voidTy(), {}), {});
+        if (ptr && stackRootSlots_.count(ptr)) emitStackDirty();
     }
 
     lir::Value* loadString(lir::Value* buf) {
@@ -1311,8 +1360,8 @@ private:
     static uint64_t varKindTag(const Type& t) {
         // int[] 的 kind 仍是 int。先看维数，否则装箱标签会变成元素种类，载荷却是数组指针。
         // 与 runtime::value::Kind 对齐：Object=15、Array=16；引用表示在 meta 高位置位。
-        if (t.isArray()) return 16 | (1ull << 8);
-        if (t.isClass()) return 15 | (1ull << 8);
+        if (t.isArray()) return 16 | (2ull << 8);
+        if (t.isClass()) return 15 | (2ull << 8);
         if (t.isNull()) return 0;
         if (t.isBool()) return 1;
         if (t.isChar()) return 2;
@@ -1480,7 +1529,7 @@ private:
 
     lir::Value* dynObjPtr(lir::Value* boxedVar) {
         lir::Value* ok = icmp(lir::IPred::EQ, varTag(boxedVar),
-                              ci(i64Ty(), 15ull | (1ull << 8))); // CM_VAR_OBJECT | Reference
+                              ci(i64Ty(), 15ull | (2ull << 8))); // CM_VAR_OBJECT | Reference
         lir::BasicBlock* good = addBlock("dyn");
         condBrTo(ok, good, panicBlock(CM_ERR_VAR_TYPE));
         start(good);
@@ -1489,7 +1538,7 @@ private:
 
     lir::Value* boxDynObject(lir::Value* objPtr) {
         lir::Value* result = ctx_.getUndef(ctx_.varTy());
-        result = insertField(result, ci(i64Ty(), 15ull | (1ull << 8)), 0);
+        result = insertField(result, ci(i64Ty(), 15ull | (2ull << 8)), 0);
         result = insertField(result, emit(lir::Opcode::PtrToInt, i64Ty(), {objPtr}), 1);
         return result;
     }
@@ -1704,6 +1753,12 @@ private:
     lir::Function* strBuildFn() {
         return rtDecl("cm_str_build", voidTy(), {ptr0(), ptr0(), i64Ty(), ptr0()});
     }
+    lir::Function* strAppendFn() {
+        return rtDecl("cm_str_append", voidTy(), {ptr0(), ptr0(), i64Ty(), ptr0(), i64Ty(), ptr0()});
+    }
+    lir::Function* strTryAppendFn() {
+        return rtDecl("cm_str_try_append", i32Ty(), {ptr0(), ptr0(), i64Ty(), ptr0(), i64Ty()});
+    }
     lir::Function* strEqFn() {
         return rtDecl("cm_str_eq", i32Ty(), {ptr0(), i64Ty(), ptr0(), i64Ty()});
     }
@@ -1726,10 +1781,19 @@ private:
     }
     lir::Function* allocFn() { return rtDecl("cm_alloc", ptr1(), {i64Ty(), ptr0()}); }
     lir::Function* allocArrayFn() {
-        return rtDecl("cm_alloc_array", ptr1(), {i64Ty(), i64Ty(), ptr0()});
+        return rtDecl("cm_alloc_array_loc", ptr1(), {i64Ty(), i64Ty(), ptr0(), ptr0()});
     }
     // 堆引用槽写屏障：对象字段 / ArrayObject.data / 引用元素。
     lir::Function* storeRefFn() { return rtDecl("cm_store_ref", voidTy(), {ptr0(), ptr0()}); }
+    lir::Function* finalizerAttachFn() {
+        return rtDecl("cm_finalizer_attach", voidTy(), {ptr0(), ptr0()});
+    }
+    lir::Function* rootRegisterFn() {
+        return rtDecl("cm_root_register", voidTy(), {ptr0()});
+    }
+    lir::Function* varRootRegisterFn() {
+        return rtDecl("cm_var_root_register", voidTy(), {ptr0()});
+    }
     lir::Function* arrayAppendFn() {
         return rtDecl("cm_array_append", voidTy(), {ptr1(), ptr0(), i32Ty(), i32Ty(), ptr0(), ptr0()});
     }
@@ -1769,11 +1833,83 @@ private:
     lir::Function* atomicLeaveFn() { return rtDecl("cm_atomic_leave", voidTy(), {}); }
     lir::Function* safepointFn() { return rtDecl("cm_safepoint", voidTy(), {}); }
 
-    // 循环头安全点：仅 --safepoints=poll|always 时插入；默认靠函数入口协作。
+    lir::Function* pollAddressFn() { return rtDecl("cm_poll_address", ptr0(), {}); }
+
+    void insertEntryStore(lir::Value* value, lir::Value* slot) {
+        Inst* in = makeInst(lir::Opcode::Store, voidTy(), 2);
+        in->setOperand(0, value);
+        in->setOperand(1, slot);
+        in->setAlign(layout_.abiAlign(value->type()));
+        // 入口块在 enter 之后可能已经结束，也可能还接着函数体。
+        // 插到第一个非 alloca 处，保证每条路径都先看到空地址和代号 0。
+        entry_->insertBeforeFirstNonAllocaArena(in);
+    }
+
+    void ensurePollSlots() {
+        if (pollAddrSlot_) return;
+        pollAddrSlot_ = entryAlloca(ptr0());
+        pollSeenSlot_ = entryAlloca(i64Ty());
+        // 初始化必须支配所有 poll 点。字符串范围 for 的 ASCII 快路径和
+        // 非 ASCII 慢路径是分开的，第一次 emitPollCheck 若落在未执行的
+        // 快路径上，慢路径会读到未初始化的地址槽。
+        insertEntryStore(ci(i64Ty(), 0), pollSeenSlot_);
+        // 入口就取 poll 地址，环里不再为第一次 miss 分支，地址槽也能外提。
+        lir::Function* pollFn = pollAddressFn();
+        Inst* pollCall = makeInst(lir::Opcode::Call, ptr0(), 1);
+        pollCall->setOperand(0, pollFn);
+        entry_->insertBeforeFirstNonAllocaArena(pollCall);
+        Inst* storeAddr = makeInst(lir::Opcode::Store, voidTy(), 2);
+        storeAddr->setOperand(0, pollCall);
+        storeAddr->setOperand(1, pollAddrSlot_);
+        storeAddr->setAlign(layout_.abiAlign(ptr0()));
+        Inst* afterCall = nullptr;
+        const auto& entryInsts = entry_->instructions();
+        for (size_t i = 0; i < entryInsts.size(); ++i) {
+            if (entryInsts[i] == pollCall && i + 1 < entryInsts.size()) {
+                afterCall = entryInsts[i + 1];
+                break;
+            }
+        }
+        if (afterCall) entry_->insertBeforeArena(afterCall, storeAddr);
+        else entry_->appendArena(storeAddr);
+    }
+
+    // 循环 poll：代号没变就继续。变化时才进入完整安全点。
+    void emitPollCheck() {
+        ensurePollSlots();
+        lir::Value* addr = loadValue(ptr0(), pollAddrSlot_);
+        lir::Value* epoch = loadValue(i64Ty(), addr);
+        lir::Value* seen = loadValue(i64Ty(), pollSeenSlot_);
+        lir::BasicBlock* slow = addBlock("pollslow");
+        lir::BasicBlock* cont = addBlock("pollcont");
+        condBrTo(icmp(lir::IPred::NE, epoch, seen), slow, cont);
+        start(slow);
+        storeValue(epoch, pollSeenSlot_);
+        callRuntime(safepointFn(), {});
+        noteGcBoundary();
+        refreshAllGrowableCaches();
+        jumpTo(cont);
+        start(cont);
+    }
+
+    // 循环头安全点：--safepoints=always 每轮完整检查；poll 只比较代号。
+    // 默认不在循环头插点；改过根槽的循环在回边 poll，见 emitLoopBackedgePoll。
     void emitSafepoint() {
         if (!loopSafepoints_.enabled) return;
+        if (loopSafepoints_.poll) {
+            emitPollCheck();
+            return;
+        }
         callRuntime(safepointFn(), {});
-        (void)loopSafepoints_.poll; // poll 快路径尚未接线，与 always 同走完整检查
+        noteGcBoundary();
+        refreshAllGrowableCaches();
+    }
+
+    void emitLoopBackedgePoll() {
+        if (loopSafepoints_.enabled || !loopSafepoints_.backedgePoll) return;
+        if (loops_.empty()) return;
+        if (!loopSafepoints_.allLoopPolls && !loops_.back().wroteRoots) return;
+        emitPollCheck();
     }
     lir::Function* sharedReadFn() {
         return rtDecl("cm_shared_read", voidTy(), {ptr0(), ptr0(), i32Ty(), i32Ty()});
@@ -1814,15 +1950,55 @@ private:
         return v->type() == ptr1() ? v : addSpaceCast(v, ptr1());
     }
 
-    // 向堆上的引用槽写入（void** slot）。栈槽仍用普通 storeValue。
+    // 向引用槽写入。只有堆对象字段、数组元素和全局/静态槽需要写屏障；
+    // 已经登记为栈根的槽必须直接存储并走 I7 脏位，否则既多一次运行时
+    // 屏障，又会漏掉根脏标记。
     void heapStoreRef(lir::Value* slot, lir::Value* value) {
+        if (slot && stackRootSlots_.count(slot)) {
+            storeValue(value, slot);
+            return;
+        }
         callRuntime(storeRefFn(), {asPtr0(slot), asPtr0(value)});
     }
 
-    // 写入对象字段：类/数组引用走写屏障，其余普通 store。
+    // var 槽：非语言栈槽必须走 Value 写屏障（Heap::storeValue 会着色旧/新
+    // 载荷）。栈槽仍直接写并依赖 I7 脏位在安全点重新扫描。
+    void storeVarValue(lir::Value* slot, lir::Value* value) {
+        if (slot && stackRootSlots_.count(slot)) {
+            storeValue(value, slot);
+            return;
+        }
+        callRuntime(varStoreFn(), {asPtr0(slot), varTag(value), varPayload(value)});
+    }
+
+    // string 值占两个字：第一个 word 是堆引用，必须走指针写屏障；第二个
+    // word 是长度，普通存储即可。
+    void storeStringValue(lir::Value* slot, lir::Value* value) {
+        if (slot && stackRootSlots_.count(slot)) {
+            storeValue(value, slot);
+            return;
+        }
+        callRuntime(storeRefFn(), {asPtr0(slot), asPtr0(strData0(value))});
+        lir::Value* lenSlot = gep(slot, stringTy(),
+                                  {ci(i32Ty(), 0), ci(i32Ty(), 1)});
+        storeValue(strLen(value), lenSlot);
+    }
+
+    void storeValueTyped(lir::Value* slot, lir::Value* value, const Type& type) {
+        if (type.isVar()) {
+            storeVarValue(slot, value);
+        } else if (isStr(type)) {
+            storeStringValue(slot, value);
+        } else if (isRef(type) || type.isNull()) {
+            heapStoreRef(slot, value);
+        } else {
+            storeValue(value, slot);
+        }
+    }
+
+    // 写入对象字段：按字段类型选择引用、string、var 或普通存储。
     void storeField(lir::Value* slot, lir::Value* value, const Type& fieldTy) {
-        if (isRef(fieldTy) || fieldTy.isNull()) heapStoreRef(slot, value);
-        else storeValue(value, slot);
+        storeValueTyped(slot, value, fieldTy);
     }
 
     lir::Value* sharedSlotRead(lir::Value* addr, const Type& t) {
@@ -1875,7 +2051,8 @@ private:
         // 运行时网关可能置位 pending（分配失败、越界、类型转换、取消……）。
         // 少数几个本身就是异常协议一部分的函数除外，否则会自我递归。
         const std::string& name = f->name();
-        const bool protocol = name == "cm_exc_pending" || name == "cm_exc_hold" ||
+        const bool protocol = name == "cm_exc_pending" || name == "cm_exc_pending_fast" ||
+                              name == "cm_exc_hold" ||
                               name == "cm_exc_release" || name == "cm_catch_match" ||
                               name == "cm_exc_caught" || name == "cm_exc_take" ||
                               name == "cm_exc_restore" || name == "cm_exc_trace" ||
@@ -1884,7 +2061,24 @@ private:
                               name == "cm_group_abort" || name == "cm_rt_set_exceptions" ||
                               // join 可能把子任务错误并入 pending；由调用方决定何时检查。
                               name == "cm_task_join_implicit";
-        if (!protocol) emitExcCheck();
+        // 这些入口不会写入待处理槽，后面再查一次 pending 是空转。
+        const bool quiet = name == "cm_gc_stack_dirty" || name == "cm_gc_point" ||
+                           name == "cm_poll_address" || name == "cm_load_ref" ||
+                           name == "cm_store_ref" || name == "cm_frame_pop" ||
+                           name == "cm_print_i64" || name == "cm_print_u64" ||
+                           name == "cm_print_f64" || name == "cm_print_bool" ||
+                           name == "cm_print_str" || name == "cm_print_nl" ||
+                           name == "cm_runtime_stats" || name == "cm_runtime_stat" ||
+                           name == "cm_time_monotonic_ms" || name == "cm_ffi_errno" ||
+                           name == "cm_is_instance" || name == "cm_str_eq" ||
+                           name == "cm_str_cmp" || name == "cm_str_length" ||
+                           name == "cm_text_byte_length" || name == "cm_copy_utf8_bytes" ||
+                           name == "cm_str_try_append" || name == "cm_root_register" ||
+                           name == "cm_var_root_register";
+        if (!protocol && !quiet) emitExcCheck();
+        if (name != "cm_gc_stack_dirty" && name != "cm_exc_pending" &&
+            name != "cm_exc_pending_fast" && name != "cm_exc_trace" && name != "cm_poll_address")
+            noteGcBoundary();
         return call;
     }
 
@@ -2414,7 +2608,7 @@ private:
         const Type& want = d->semType();
         ExprNode* init = d->initExpr;
         // 没有初始化器的数组也要在启动期分配：`int a[8];` 的零值不是空引用，
-        // 而要得到长度 0、容量 8 的数组对象（与局部变量规则一致）。
+        // 而要得到长度 8 的定长数组；`int a[];` 得到长度 0 的可增长数组。
         if (!init) {
             if (want.isArray() && !d->dims().empty()) pendingGlobals_.push_back(d);
             return;
@@ -2611,6 +2805,22 @@ private:
         return d->owner && !d->isStatic;
     }
 
+    // 语言级终结器约定：类（或基类）提供零参数、返回 void 的 finalize 方法。
+    // 方法按普通(虚)分派调用，因此子类覆写也会生效。
+    FunctionDeclaration* finalizeMethodOf(ObjectDeclaration* cls) {
+        for (ObjectDeclaration* c = cls; c; c = baseOfClass(c)) {
+            for (Node* member : c->body) {
+                auto* f = as<FunctionDeclaration>(member);
+                if (!f || f->isStatic || f->isConstructor) continue;
+                if (f->name().spell() != "finalize") continue;
+                if (f->nparams != 0) continue;
+                if (!f->resultType().isVoid()) continue;
+                return f;
+            }
+        }
+        return nullptr;
+    }
+
     lir::Type* fnTypeOfDecl(FunctionDeclaration* d) {
         std::vector<lir::Type*> params;
         if (needsThis(d)) params.push_back(ptr1());
@@ -2766,11 +2976,11 @@ private:
     // 类描述指针作为操作数（word 0 的初值）。
     lir::Value* classInfoValue(ObjectDeclaration* cls) { return classInfoOf(cls); }
 
-    // 数组对象 {data, length, capacity} 的位图：只标记 word 0。
+    // 数组对象 {data, length, capacity, identity} 的位图：只标记 word 0。
     lir::GlobalVariable* arrayObjDesc() {
         if (arrayObjDesc_) return arrayObjDesc_;
         RefBitmap bm;
-        bm.nbits = 3;
+        bm.nbits = 4;
         bm.set(0);
         arrayObjDesc_ = typeDescGlobal(bm, "cm$arr$desc");
         return arrayObjDesc_;
@@ -2885,6 +3095,7 @@ private:
         auto savedParams = params_;
         auto savedLocals = locals_;
         auto savedStackArrays = stackArrays_;
+        auto savedCachedFixed = cachedFixedArrays_;
         auto savedLoops = loops_;
         auto savedPanic = panicBlocks_;
         auto savedNullChecked = nullCheckedSlots_;
@@ -2904,6 +3115,9 @@ private:
         const uint64_t savedFrameBytes = frameBytes_;
         Inst* savedEnterCall = enterCall_;
         const bool savedFromNullCheck = startFromNullCheck_;
+        const bool savedDirtyArmed = stackDirtyArmed_;
+        lir::Value* savedPollAddr = pollAddrSlot_;
+        lir::Value* savedPollSeen = pollSeenSlot_;
 
         pendingAllocas_.clear();
         stackRootSlots_.clear();
@@ -2914,6 +3128,8 @@ private:
         params_.clear();
         locals_.clear();
         stackArrays_.clear();
+        cachedFixedArrays_.clear();
+        cachedGrowableArrays_.clear();
         loops_.clear();
         panicBlocks_.clear();
         // 这些都是「每函数」状态：跨函数残留会让新函数引用上一个函数
@@ -2972,6 +3188,7 @@ private:
         params_ = std::move(savedParams);
         locals_ = std::move(savedLocals);
         stackArrays_ = std::move(savedStackArrays);
+        cachedFixedArrays_ = std::move(savedCachedFixed);
         loops_ = std::move(savedLoops);
         panicBlocks_ = std::move(savedPanic);
         nullCheckedSlots_ = std::move(savedNullChecked);
@@ -2988,6 +3205,9 @@ private:
         frameBytes_ = savedFrameBytes;
         enterCall_ = savedEnterCall;
         startFromNullCheck_ = savedFromNullCheck;
+        stackDirtyArmed_ = savedDirtyArmed;
+        pollAddrSlot_ = savedPollAddr;
+        pollSeenSlot_ = savedPollSeen;
     }
 
     // 在 `obj` 上执行完整的字段初始化（基类链 + 本类字段）。
@@ -3001,6 +3221,7 @@ private:
         if (it == classInits_.end() || !it->second)
             throw errorAt(cls->name(), "类初始化函数未被登记: " + cls->name().spell());
         emit(lir::Opcode::Call, voidTy(), {it->second, obj});
+        noteGcBoundary();
         // 字段初始化器可能抛异常（例如 `int v = fail();`），必须检查待处理槽，
         // 否则 new 的调用方会继续执行并把构造失败当成成功。
         emitExcCheck();
@@ -3067,6 +3288,8 @@ private:
         params_.clear();
         locals_.clear();
         stackArrays_.clear();
+        cachedFixedArrays_.clear();
+        cachedGrowableArrays_.clear();
         loops_.clear();
         panicBlocks_.clear();
         // 这些都是「每函数」状态：跨函数残留会让新函数引用上一个函数
@@ -3095,7 +3318,7 @@ private:
         thisSlot_ = nullptr;
         if (thisIt != thisArg_.end()) {
             thisSlot_ = entryAlloca(ptr1());
-            storeValue(thisIt->second, thisSlot_);
+                storeValue(thisIt->second, thisSlot_);
         }
         const std::vector<lir::Argument*>& args = fnArgs_[d];
         for (size_t i = 0; i < args.size(); ++i) {
@@ -3126,6 +3349,7 @@ private:
                                       d->baseCtor->paramType(argIndex++)));
             }
             emit(lir::Opcode::Call, voidTy(), ops);
+            noteGcBoundary();
         }
         // 构造函数体之前：先补基类那一环（显式基类构造已经做过了），
         // 再按声明顺序写本类带初始化器的字段。顺序见 document/impl/native-backend.md。
@@ -3141,6 +3365,8 @@ private:
                            field->semType());
             }
         }
+        // 全局定长数组在启动后地址不变；函数入口缓存 data，热环与 C 全局数组一样直接寻址。
+        cacheFixedGlobalsInFunction();
         // 函数体顶层也是作用域：顶层 defer 在函数退出时执行。
         scopes_.push_back(ScopeRec{});
         for (Node* s : d->body) lowerStmt(s);
@@ -3172,7 +3398,7 @@ private:
         lir::Value* idx = nullptr;    // ArrayElem / StackArrayElem：i64 下标
         lir::Value* stackData = nullptr;    // StackArrayElem：元素缓冲
         lir::Value* stackLen = nullptr;     // StackArrayElem：length 槽
-        int64_t stackCap = 0;               // StackArrayElem：编译期容量
+        int64_t stackCap = 0;               // StackArrayElem：编译期容量，0 表示看 stackLen
         lir::Value* dynObj = nullptr; // DynField：动态对象指针
         lir::Value* keyData = nullptr;
         lir::Value* keyLen = nullptr;
@@ -3180,13 +3406,18 @@ private:
         bool indirectVar = false;     // Param：var形参直接指向调用者槽
         // 全局/字段槽在含 atomic 的程序里走 cm_shared_*；局部/形参仍是普通 load/store。
         bool shared = false;
+        bool arrayFixed = false;      // ArrayElem：声明为定长的数组，按下标直接写
+        lir::Value* cacheDataSlot = nullptr;  // 可增长数组缓存的 data 槽
+        lir::Value* cacheLenSlot = nullptr;
+        lir::Value* cacheCapSlot = nullptr;
         Type type;
     };
 
     // 定长局部数组进栈：容量编译期已知、标量元素、本函数可证不追加且不逃逸。
-    // 不确定或超出范围时保持堆分配（document/impl/frame-layout.md）。
-    // 单数组进帧上限。更大者仍走堆；真正挡住「大帧撑破初始窗口」的是
-    // X86FrameLowering：cm_stack_check 必须在 STACK_PROBE / sub rsp 之前。
+    // 与 C 局部数组一样按固定缓冲寻址。超过字节上限或长度要到运行期才知道时留在堆上。
+    // 不确定时保持堆分配（document/impl/frame-layout.md）。
+    // 帧超过 256 字节时，X86FrameLowering 在 sub rsp 之前调用 cm_stack_check，
+    // 单栈硬顶仍是 kStackMax（4 MiB）。
     static constexpr int64_t kMaxStackArrayBytes = 65536;
 
     static bool isStackScalarElem(const Type& t) {
@@ -3196,21 +3427,31 @@ private:
                t.isUnsigned();
     }
 
-    bool fixedArrayCapacity(VarDeclarator* d, int64_t& outCap) const {
+    bool declaredFixedScalarCapacity(VarDeclarator* d, int64_t& outCap) const {
         const Type t = d->semType();
         if (!t.isArray() || !isStackScalarElem(t.element())) return false;
         size_t initCount = 0;
         if (auto* lit = as<ArrayLiteralExpr>(d->initExpr))
             initCount = lit->elements().size();
-        // 非字面量初值是共享堆数组引用，不能改成栈缓冲。
+        // 非字面量初值是共享堆数组引用，不能改成栈缓冲或缓存 data。
         if (d->initExpr && !as<ArrayLiteralExpr>(d->initExpr)) return false;
         ExprSpan dims = d->dims();
-        if (!dims.empty() && dims[0] && !as<LiteralExpr>(dims[0])) return false;
+        // 只有写出长度的定长数组才能直接寻址；`T a[]` 仍按可增长数组分配。
+        // 运行期长度不能进帧，但仍可在堆上缓存 data。
+        if (dims.empty() || !dims[0]) return false;
+        if (!as<LiteralExpr>(dims[0])) {
+            outCap = 0;
+            return true;
+        }
         outCap = declaredCapacity(dims, 0, initCount);
+        return outCap > 0;
+    }
+
+    bool fixedArrayCapacity(VarDeclarator* d, int64_t& outCap) const {
+        if (!declaredFixedScalarCapacity(d, outCap)) return false;
         if (outCap <= 0) return false;
-        const uint64_t bytes =
-            static_cast<uint64_t>(outCap) * static_cast<uint64_t>(elementSize(t.element()));
-        return bytes > 0 && bytes <= static_cast<uint64_t>(kMaxStackArrayBytes);
+        return static_cast<uint64_t>(outCap) <=
+               static_cast<uint64_t>(kMaxStackArrayBytes) / elementSize(d->semType().element());
     }
 
     enum class ArrayUse : uint8_t {
@@ -3427,11 +3668,352 @@ private:
         return !arrayUseEscapes(d, curDecl_, ArrayUse::Value);
     }
 
+    static bool exprRefersToDecl(ExprNode* e, VarDeclarator* target) {
+        if (!e || !target) return false;
+        if (auto* v = as<VariableExpr>(e)) return v->decl == target;
+        if (auto* m = as<MemberAccessExpr>(e)) {
+            const auto kind = m->kind();
+            return (kind == MemberAccessExpr::Kind::Field ||
+                    kind == MemberAccessExpr::Kind::StaticField) &&
+                   m->field == target;
+        }
+        return false;
+    }
+
+
+    // 本函数是否把该数组变量整体改绑。定长缓冲本身不会搬家，但变量可以指向另一个数组或 null。
+    bool arrayVarRebound(VarDeclarator* target, const Node* n) const {
+        if (!n || !target) return false;
+        switch (n->tag) {
+            case NodeKind::BinaryExpr: {
+                auto* b = static_cast<const BinaryExpr*>(n);
+                if (b->opKind() == TokEnum::ASSIGN && exprRefersToDecl(b->left, target))
+                    return true;
+                return arrayVarRebound(target, b->left) || arrayVarRebound(target, b->right);
+            }
+            case NodeKind::UnaryExpr:
+                return arrayVarRebound(target, static_cast<const UnaryExpr*>(n)->operand);
+            case NodeKind::PostfixExpr:
+                return arrayVarRebound(target, static_cast<const PostfixExpr*>(n)->left);
+            case NodeKind::CallExpr: {
+                auto* c = static_cast<const CallExpr*>(n);
+                if (arrayVarRebound(target, c->callee)) return true;
+                for (ExprNode* a : c->arguments())
+                    if (arrayVarRebound(target, a)) return true;
+                return false;
+            }
+            case NodeKind::ArrayAccessExpr: {
+                auto* a = static_cast<const ArrayAccessExpr*>(n);
+                return arrayVarRebound(target, a->array) || arrayVarRebound(target, a->index);
+            }
+            case NodeKind::ArrayAppendExpr:
+                return arrayVarRebound(target, static_cast<const ArrayAppendExpr*>(n)->array);
+            case NodeKind::ArraySliceExpr: {
+                auto* a = static_cast<const ArraySliceExpr*>(n);
+                return arrayVarRebound(target, a->array) || arrayVarRebound(target, a->lo) ||
+                       arrayVarRebound(target, a->hi);
+            }
+            case NodeKind::MemberAccessExpr:
+                return arrayVarRebound(target, static_cast<const MemberAccessExpr*>(n)->object);
+            case NodeKind::TernaryExpr: {
+                auto* t = static_cast<const TernaryExpr*>(n);
+                return arrayVarRebound(target, t->condition) ||
+                       arrayVarRebound(target, t->thenExpr) ||
+                       arrayVarRebound(target, t->elseExpr);
+            }
+            case NodeKind::ArrayLiteralExpr: {
+                auto* a = static_cast<const ArrayLiteralExpr*>(n);
+                for (ExprNode* e : a->elements())
+                    if (arrayVarRebound(target, e)) return true;
+                return false;
+            }
+            case NodeKind::ObjectLiteralExpr: {
+                auto* o = static_cast<const ObjectLiteralExpr*>(n);
+                for (uint32_t i = 0; i < o->n; ++i)
+                    if (arrayVarRebound(target, o->fields()[i].value)) return true;
+                return false;
+            }
+            case NodeKind::TypeCastExpr:
+                return arrayVarRebound(target, static_cast<const TypeCastExpr*>(n)->expr);
+            case NodeKind::NewExpr: {
+                auto* x = static_cast<const NewExpr*>(n);
+                for (ExprNode* a : x->arguments())
+                    if (arrayVarRebound(target, a)) return true;
+                return false;
+            }
+            case NodeKind::TypeTestExpr:
+                return arrayVarRebound(target, static_cast<const TypeTestExpr*>(n)->value);
+            case NodeKind::AwaitExpr:
+                return arrayVarRebound(target, static_cast<const AwaitExpr*>(n)->call);
+            case NodeKind::VarDeclarator: {
+                auto* d = static_cast<const VarDeclarator*>(n);
+                for (ExprNode* dim : d->dims())
+                    if (arrayVarRebound(target, dim)) return true;
+                return arrayVarRebound(target, d->initExpr);
+            }
+            case NodeKind::BlockStatement: {
+                for (Node* s : static_cast<const BlockStatement*>(n)->body)
+                    if (arrayVarRebound(target, s)) return true;
+                return false;
+            }
+            case NodeKind::ReturnStatement:
+                return arrayVarRebound(target, static_cast<const ReturnStatement*>(n)->value);
+            case NodeKind::FunctionDeclaration: {
+                for (Node* s : static_cast<const FunctionDeclaration*>(n)->body)
+                    if (arrayVarRebound(target, s)) return true;
+                return false;
+            }
+            case NodeKind::IfStatement: {
+                auto* s = static_cast<const IfStatement*>(n);
+                return arrayVarRebound(target, s->condition) ||
+                       arrayVarRebound(target, s->thenBranch) ||
+                       arrayVarRebound(target, s->elseBranch);
+            }
+            case NodeKind::SwitchStatement: {
+                auto* s = static_cast<const SwitchStatement*>(n);
+                if (arrayVarRebound(target, s->value)) return true;
+                for (const SwitchCase& c : s->cases)
+                    if (arrayVarRebound(target, c.body)) return true;
+                return false;
+            }
+            case NodeKind::WhileStatement: {
+                auto* s = static_cast<const WhileStatement*>(n);
+                return arrayVarRebound(target, s->condition) || arrayVarRebound(target, s->body);
+            }
+            case NodeKind::DoWhileStatement: {
+                auto* s = static_cast<const DoWhileStatement*>(n);
+                return arrayVarRebound(target, s->body) || arrayVarRebound(target, s->condition);
+            }
+            case NodeKind::ForStatement: {
+                auto* s = static_cast<const ForStatement*>(n);
+                for (ExprNode* e : s->inits())
+                    if (arrayVarRebound(target, e)) return true;
+                if (arrayVarRebound(target, s->condition)) return true;
+                if (arrayVarRebound(target, s->body)) return true;
+                for (ExprNode* e : s->updates())
+                    if (arrayVarRebound(target, e)) return true;
+                return false;
+            }
+            case NodeKind::RangeForStatement: {
+                auto* s = static_cast<const RangeForStatement*>(n);
+                return arrayVarRebound(target, s->rangeExpr) ||
+                       arrayVarRebound(target, s->rangeHi) || arrayVarRebound(target, s->body);
+            }
+            case NodeKind::ThrowStatement:
+                return arrayVarRebound(target, static_cast<const ThrowStatement*>(n)->value);
+            case NodeKind::DeferStatement:
+                return arrayVarRebound(target, static_cast<const DeferStatement*>(n)->body);
+            case NodeKind::TryStatement: {
+                auto* s = static_cast<const TryStatement*>(n);
+                if (arrayVarRebound(target, s->body)) return true;
+                for (const CatchClause& c : s->catches)
+                    if (arrayVarRebound(target, c.body)) return true;
+                return false;
+            }
+            case NodeKind::GoStatement:
+                return arrayVarRebound(target, static_cast<const GoStatement*>(n)->call);
+            case NodeKind::AwaitGroupStatement: {
+                auto* s = static_cast<const AwaitGroupStatement*>(n);
+                if (arrayVarRebound(target, s->canceller)) return true;
+                for (const AwaitEntry& entry : s->entries)
+                    if (arrayVarRebound(target, entry.call)) return true;
+                return false;
+            }
+            case NodeKind::AtomicStatement: {
+                auto* s = static_cast<const AtomicStatement*>(n);
+                for (ExprNode* t : s->targets)
+                    if (arrayVarRebound(target, t)) return true;
+                return arrayVarRebound(target, s->body);
+            }
+            default:
+                return false;
+        }
+    }
+
+    bool canCacheFixedHeapArray(VarDeclarator* d) const {
+        if (hasAtomicInProgram_) return false;
+        int64_t cap = 0;
+        if (!declaredFixedScalarCapacity(d, cap)) return false;
+        if (canStackAllocateArray(d)) return false;
+        if (!curDecl_) return false;
+        // 定长缓冲地址不变。只要本函数不改绑这个变量，传参或返回之后仍可按下标直接寻址。
+        return !arrayVarRebound(d, curDecl_);
+    }
+
     StackArray* stackArrayOf(ExprNode* e) {
         auto* v = as<VariableExpr>(e);
         if (!v || v->binding() != VariableExpr::Binding::Local || !v->decl) return nullptr;
         auto it = stackArrays_.find(v->decl);
         return it == stackArrays_.end() ? nullptr : &it->second;
+    }
+
+    VarDeclarator* fixedArrayDeclOf(ExprNode* e) const {
+        if (auto* v = as<VariableExpr>(e)) {
+            if (!v->decl || !declHasFixedDim(v->decl)) return nullptr;
+            if (v->binding() == VariableExpr::Binding::Local ||
+                v->binding() == VariableExpr::Binding::Global)
+                return v->decl;
+            if (v->binding() == VariableExpr::Binding::Field && v->decl->isStatic)
+                return v->decl;
+            return nullptr;
+        }
+        if (auto* m = as<MemberAccessExpr>(e)) {
+            if (m->kind() == MemberAccessExpr::Kind::StaticField && declHasFixedDim(m->field))
+                return m->field;
+        }
+        return nullptr;
+    }
+
+    CachedFixedArray* cachedFixedArrayOf(ExprNode* e) {
+        VarDeclarator* d = fixedArrayDeclOf(e);
+        if (!d) return nullptr;
+        auto it = cachedFixedArrays_.find(d);
+        return it == cachedFixedArrays_.end() ? nullptr : &it->second;
+    }
+
+    void rememberFixedData(VarDeclarator* d, lir::Value* arr) {
+        int64_t cap = 0;
+        declaredFixedScalarCapacity(d, cap);
+        lir::Value* data =
+            loadValue(ptr1(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        lir::Value* dataSlot = entryAlloca(ptr1());
+        storeValue(data, dataSlot);
+        CachedFixedArray cached;
+        cached.dataSlot = dataSlot;
+        cached.capacity = cap;
+        cached.elem = d->semType().element();
+        if (cap <= 0) {
+            cached.lengthSlot = entryAlloca(i64Ty());
+            storeValue(loadValue(i64Ty(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 1)})),
+                       cached.lengthSlot);
+        }
+        cachedFixedArrays_[d] = cached;
+    }
+
+    bool canCacheGrowableArray(VarDeclarator* d) const {
+        if (hasAtomicInProgram_ || !d || !curDecl_) return false;
+        const Type t = d->semType();
+        if (!t.isArray() || !isStackScalarElem(t.element())) return false;
+        ExprSpan dims = d->dims();
+        if (!dims.empty() && dims[0]) return false;
+        return !arrayVarRebound(d, curDecl_);
+    }
+
+    void refreshGrowableCache(CachedGrowableArray& cached) {
+        lir::Value* arr = loadValue(ptr1(), cached.arrSlot);
+        lir::Value* dataSlot = cached.dataSlot;
+        lir::Value* lengthSlot = cached.lengthSlot;
+        lir::Value* capacitySlot = cached.capacitySlot;
+        lir::Value* isNull = icmp(lir::IPred::EQ, arr, nullPtr(ptr1()));
+        lir::BasicBlock* empty = addBlock("ag0");
+        lir::BasicBlock* live = addBlock("ag1");
+        lir::BasicBlock* done = addBlock("ag2");
+        // 先在当前块写入空缓存，保证后续循环前有一条支配性的槽写入。
+        // 空/非空分支再覆盖；LICM 才能把环内的 data 装载外提。
+        storeValue(nullPtr(ptr1()), dataSlot);
+        storeValue(ci(i64Ty(), 0), lengthSlot);
+        storeValue(ci(i64Ty(), 0), capacitySlot);
+        condBrTo(isNull, empty, live);
+        start(empty);
+        jumpTo(done);
+        start(live);
+        storeValue(loadValue(ptr1(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 0)})),
+                   dataSlot);
+        storeValue(loadValue(i64Ty(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 1)})),
+                   lengthSlot);
+        storeValue(loadValue(i64Ty(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 2)})),
+                   capacitySlot);
+        jumpTo(done);
+        start(done);
+    }
+
+    void rememberGrowableData(VarDeclarator* d, lir::Value* arrSlot) {
+        if (!canCacheGrowableArray(d) || cachedGrowableArrays_.count(d)) return;
+        CachedGrowableArray cached;
+        cached.arrSlot = arrSlot;
+        cached.dataSlot = entryAlloca(ptr1());
+        cached.lengthSlot = entryAlloca(i64Ty());
+        cached.capacitySlot = entryAlloca(i64Ty());
+        cached.elem = d->semType().element();
+        cachedGrowableArrays_[d] = cached;
+        refreshGrowableCache(cachedGrowableArrays_[d]);
+    }
+
+    void refreshAllGrowableCaches() {
+        for (auto& kv : cachedGrowableArrays_) refreshGrowableCache(kv.second);
+    }
+
+
+    CachedGrowableArray* cachedGrowableArrayOf(ExprNode* e) {
+        auto* v = as<VariableExpr>(e);
+        if (!v || !v->decl) return nullptr;
+        if (v->binding() != VariableExpr::Binding::Local &&
+            v->binding() != VariableExpr::Binding::Param)
+            return nullptr;
+        auto it = cachedGrowableArrays_.find(v->decl);
+        return it == cachedGrowableArrays_.end() ? nullptr : &it->second;
+    }
+
+    bool bindFixedInstanceElem(ExprNode* arrayExpr, lir::Value* idx, LV& lv, Loc at) {
+        if (hasAtomicInProgram_ || !arrayExpr) return false;
+        VarDeclarator* field = nullptr;
+        lir::Value* arr = nullptr;
+        if (auto* v = as<VariableExpr>(arrayExpr)) {
+            if (v->binding() != VariableExpr::Binding::Field || !v->decl || v->decl->isStatic)
+                return false;
+            field = v->decl;
+        } else if (auto* m = as<MemberAccessExpr>(arrayExpr)) {
+            if (m->kind() != MemberAccessExpr::Kind::Field || !m->field) return false;
+            field = m->field;
+        } else {
+            return false;
+        }
+        if (!declHasFixedDim(field) || !field->semType().isArray() ||
+            !isStackScalarElem(field->semType().element()))
+            return false;
+        arr = lowerExpr(arrayExpr);
+        nullCheck(arr);
+        lv.kind = LV::StackArrayElem;
+        lv.stackData = loadValue(ptr1(), gep(arr, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        lv.stackLen = nullptr;
+        lv.stackCap = 0;
+        lv.idx = idx;
+        lv.loc = at;
+        lv.type = field->semType().element();
+        return true;
+    }
+
+    void cacheFixedGlobalsInFunction() {
+        if (hasAtomicInProgram_ || !curDecl_) return;
+        for (auto& kv : globals_) {
+            VarDeclarator* d = kv.first;
+            int64_t cap = 0;
+            if (!declaredFixedScalarCapacity(d, cap)) continue;
+            if (arrayVarRebound(d, curDecl_)) continue;
+            if (cachedFixedArrays_.count(d)) continue;
+            lir::Value* arr = loadValue(ptr1(), kv.second);
+            nullCheck(arr);
+            rememberFixedData(d, arr);
+        }
+    }
+
+    static bool declHasFixedDim(VarDeclarator* d) {
+        if (!d) return false;
+        ExprSpan dims = d->dims();
+        return !dims.empty() && dims[0] != nullptr;
+    }
+
+    // 声明写出长度的定长数组。形参只保留维数，切片类型是 T[]，这两类仍走运行时检查。
+    bool exprIsFixedArray(ExprNode* e) const {
+        if (auto* v = as<VariableExpr>(e))
+            return declHasFixedDim(v->decl);
+        if (auto* m = as<MemberAccessExpr>(e)) {
+            const auto kind = m->kind();
+            if (kind == MemberAccessExpr::Kind::Field ||
+                kind == MemberAccessExpr::Kind::StaticField)
+                return declHasFixedDim(m->field);
+        }
+        return false;
     }
 
     void zeroStackArrayGap(StackArray& sa, lir::Value* from, lir::Value* to) {
@@ -3454,47 +4036,14 @@ private:
     }
 
     lir::Value* stackArrayElemRead(StackArray& sa, lir::Value* idx, Loc at) {
-        LocScope scope(*this, at);
+        (void)at;
         lir::Type* elemTy = lirType(sa.elem);
-        lir::Value* len = loadValue(i64Ty(), sa.length);
-        lir::Value* inside = icmp(lir::IPred::ULT, idx, len);
-        lir::BasicBlock* in = addBlock("sin");
-        lir::BasicBlock* out = addBlock("szero");
-        lir::BasicBlock* done = addBlock("sjoin");
-        condBrTo(inside, in, out);
-        start(in);
-        lir::Value* inVal = loadValue(elemTy, gep(sa.data, elemTy, {idx}));
-        jumpTo(done);
-        start(out);
-        lir::Value* outVal = zeroVal(sa.elem);
-        jumpTo(done);
-        start(done);
-        auto* phi = makeInst(lir::Opcode::Phi, elemTy, 2);
-        phi->setOperand(0, inVal);
-        phi->setOperand(1, outVal);
-        phi->addIncoming(in);
-        phi->addIncoming(out);
-        cur_->appendArena(phi);
-        return phi;
+        return loadValue(elemTy, gep(sa.data, elemTy, {idx}));
     }
 
     void stackArrayElemWrite(StackArray& sa, lir::Value* idx, lir::Value* value, Loc at) {
-        LocScope scope(*this, at);
-        lir::Value* cap = ci(i64Ty(), static_cast<uint64_t>(sa.capacity));
-        lir::Value* inRange = icmp(lir::IPred::ULT, idx, cap);
-        lir::BasicBlock* good = addBlock("sin");
-        condBrTo(inRange, good, panicBlock(CM_ERR_BOUNDS));
-        start(good);
-        lir::Value* len = loadValue(i64Ty(), sa.length);
-        lir::Value* inside = icmp(lir::IPred::ULT, idx, len);
-        lir::BasicBlock* grow = addBlock("sgrow");
-        lir::BasicBlock* put = addBlock("sput");
-        condBrTo(inside, put, grow);
-        start(grow);
-        zeroStackArrayGap(sa, len, idx);
-        storeValue(binOp(lir::Opcode::Add, idx, ci(i64Ty(), 1)), sa.length);
-        jumpTo(put);
-        start(put);
+        // 定长缓冲与 C 局部数组一样直接写；越界由调用方负责。
+        (void)at;
         storeValue(value, gep(sa.data, lirType(sa.elem), {idx}));
     }
 
@@ -3558,78 +4107,77 @@ private:
         }
     }
 
-    // 写入数组元素：下标必须在容量以内，超出长度时把长度扩到 idx + 1。
+    // 写入数组元素：可增长数组要求下标在容量以内，超出长度时把长度扩到 idx + 1。
+    // 声明为定长的数组与 C 一样直接写，长度不变，不做越界检查。
     // 含 atomic 的程序改走 cm_shared_array_write（运行时内含越界与扩 length）。
     void arrayElemWrite(lir::Value* arr, lir::Value* idx, lir::Value* value, const Type& elem,
-                        Loc at = {}) {
+                        Loc at = {}, bool fixed = false, lir::Value* cacheDataSlot = nullptr,
+                        lir::Value* cacheLenSlot = nullptr, lir::Value* cacheCapSlot = nullptr) {
         if (hasAtomicInProgram_) {
             sharedArrayElemWrite(arr, idx, value, elem, at);
             return;
         }
         nullCheck(arr);
         lir::Type* objTy = arrayObjTy();
-        lir::Value* capPtr = gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 2)});
-        lir::Value* cap = loadValue(i64Ty(), capPtr);
-        lir::Value* inRange = icmp(lir::IPred::ULT, idx, cap);
-        lir::BasicBlock* good = addBlock("in");
-        condBrTo(inRange, good, panicBlock(CM_ERR_BOUNDS));
-        start(good);
-        lir::Value* lenPtr = gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 1)});
-        lir::Value* len = loadValue(i64Ty(), lenPtr);
-        lir::Value* inside = icmp(lir::IPred::ULT, idx, len);
-        lir::BasicBlock* grow = addBlock("grow");
-        lir::BasicBlock* put = addBlock("put");
-        condBrTo(inside, put, grow);
-        start(grow);
-        storeValue(binOp(lir::Opcode::Add, idx, ci(i64Ty(), 1)), lenPtr);
-        jumpTo(put);
-        start(put);
-        lir::Value* data = loadValue(ptr1(), gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        if (!fixed) {
+            lir::Value* capPtr = gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 2)});
+            lir::Value* cap = cacheCapSlot ? loadValue(i64Ty(), cacheCapSlot)
+                                           : loadValue(i64Ty(), capPtr);
+            lir::Value* lenPtr = gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 1)});
+            lir::Value* len = cacheLenSlot ? loadValue(i64Ty(), cacheLenSlot)
+                                           : loadValue(i64Ty(), lenPtr);
+            lir::Value* limit = cap;
+            if (!cacheCapSlot) {
+                lir::Value* identity =
+                    loadValue(i64Ty(), gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 3)}));
+                lir::Value* isFixed = icmp(lir::IPred::NE, binOp(lir::Opcode::And, identity, ci(i64Ty(), 2)),
+                                           ci(i64Ty(), 0));
+                limit = emit(lir::Opcode::Select, i64Ty(), {isFixed, len, cap});
+            }
+            lir::Value* inRange = icmp(lir::IPred::ULT, idx, limit);
+            lir::BasicBlock* good = addBlock("in");
+            condBrTo(inRange, good, panicBlock(CM_ERR_BOUNDS));
+            start(good);
+            lir::Value* inside = icmp(lir::IPred::ULT, idx, len);
+            lir::BasicBlock* grow = addBlock("grow");
+            lir::BasicBlock* put = addBlock("put");
+            lir::BasicBlock* maybeGrow = addBlock("maybegrow");
+            condBrTo(inside, put, maybeGrow);
+            start(maybeGrow);
+            if (cacheCapSlot) jumpTo(grow);
+            else {
+                lir::Value* identity =
+                    loadValue(i64Ty(), gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 3)}));
+                lir::Value* isFixed = icmp(lir::IPred::NE, binOp(lir::Opcode::And, identity, ci(i64Ty(), 2)),
+                                           ci(i64Ty(), 0));
+                condBrTo(isFixed, panicBlock(CM_ERR_BOUNDS), grow);
+            }
+            start(grow);
+            lir::Value* grown = binOp(lir::Opcode::Add, idx, ci(i64Ty(), 1));
+            storeValue(grown, lenPtr);
+            if (cacheLenSlot) storeValue(grown, cacheLenSlot);
+            jumpTo(put);
+            start(put);
+        }
+        lir::Value* data = cacheDataSlot
+                               ? loadValue(ptr1(), cacheDataSlot)
+                               : loadValue(ptr1(), gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
         lir::Value* addr = gep(data, lirType(elem), {idx});
-        if (isRef(elem) || elem.isNull()) heapStoreRef(addr, value);
-        else storeValue(value, addr);
+        storeValueTyped(addr, value, elem);
     }
 
-    // 数组越界读返回零值。两块合并结果：
-    //   标量与引用用 phi，不建栈槽——每次读都新建 alloca 会让 entry 块无谓增长；
-    //   聚合值（string 的 {ptr,len}、var 的 {tag,payload}）走栈槽。原生后端把
-    //   聚合值拆成逐字段的操作，没有「结构体值的 phi」这种形态；转成
-    //   「两个分支各存一次、合并点再读出」正好落在它支持的 store/load 上。
-    // 含 atomic 时改走 cm_shared_array_read。
+    // 下标读直接取 data[index]，不比 length、越界也不合成零值。
+    // 定长数组的读写都与 C 相同：调用方保证下标落在缓冲内。
+    // 含 atomic 时仍走 cm_shared_array_read，那边同样直接读。
     lir::Value* arrayElemRead(lir::Value* arr, lir::Value* idx, const Type& elem, Loc at = {}) {
+        (void)at;
         if (hasAtomicInProgram_) return sharedArrayElemRead(arr, idx, elem, at);
+        // 越界读不按 length 拦截；空引用仍必须变成运行时错误，不能直接取 data。
         nullCheck(arr);
         lir::Type* elemTy = lirType(elem);
-        lir::Type* objTy = arrayObjTy();
-        lir::Value* lenPtr = gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 1)});
-        lir::Value* len = loadValue(i64Ty(), lenPtr);
-        lir::Value* inside = icmp(lir::IPred::ULT, idx, len);
-        lir::BasicBlock* in = addBlock("in");
-        lir::BasicBlock* out = addBlock("zero");
-        lir::BasicBlock* done = addBlock("join");
-        const bool aggregate = elem.isString() || elem.isVar();
-        lir::Value* slot = aggregate ? entryAlloca(elemTy) : nullptr;
-        // phi 的操作数在分支内生成后再补，所以先把块结构搭好。
-        condBrTo(inside, in, out);
-        start(in);
-        lir::Value* data = loadValue(ptr1(), gep(arr, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
-        lir::Value* addr = gep(data, elemTy, {idx});
-        lir::Value* inVal = loadValue(elemTy, addr);
-        if (slot) storeValue(inVal, slot);
-        jumpTo(done);
-        start(out);
-        lir::Value* outVal = zeroVal(elem);
-        if (slot) storeValue(outVal, slot);
-        jumpTo(done);
-        start(done);
-        if (slot) return loadValue(elemTy, slot);
-        auto* phi = makeInst(lir::Opcode::Phi, elemTy, 2);
-        phi->setOperand(0, inVal);
-        phi->setOperand(1, outVal);
-        phi->addIncoming(in);
-        phi->addIncoming(out);
-        cur_->appendArena(phi);
-        return phi;
+        lir::Value* data = loadValue(ptr1(), gep(arr, arrayObjTy(),
+                                                 {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        return loadValue(elemTy, gep(data, elemTy, {idx}));
     }
 
     LV lowerLValue(ExprNode* e) {
@@ -3708,11 +4256,35 @@ private:
                 lv.type = arrT.element();
                 return lv;
             }
+            if (CachedFixedArray* cached = cachedFixedArrayOf(a->array)) {
+                lv.kind = LV::StackArrayElem;
+                lv.stackData = loadValue(ptr1(), cached->dataSlot);
+                lv.stackLen = cached->lengthSlot;
+                lv.stackCap = cached->capacity;
+                lv.idx = idx;
+                lv.loc = a->bracket();
+                lv.type = arrT.element();
+                return lv;
+            }
+            if (CachedGrowableArray* cached = cachedGrowableArrayOf(a->array)) {
+                lv.kind = LV::ArrayElem;
+                lv.arr = loadValue(ptr1(), cached->arrSlot);
+                lv.idx = idx;
+                lv.loc = a->bracket();
+                lv.type = arrT.element();
+                lv.arrayFixed = false;
+                lv.cacheDataSlot = cached->dataSlot;
+                lv.cacheLenSlot = cached->lengthSlot;
+                lv.cacheCapSlot = cached->capacitySlot;
+                return lv;
+            }
+            if (bindFixedInstanceElem(a->array, idx, lv, a->bracket())) return lv;
             lv.kind = LV::ArrayElem;
             lv.arr = lowerExpr(a->array);
             lv.idx = idx;
             lv.loc = a->bracket();
             lv.type = arrT.element();
+            lv.arrayFixed = exprIsFixedArray(a->array);
             return lv;
         }
         if (auto* m = as<MemberAccessExpr>(e)) {
@@ -3765,6 +4337,12 @@ private:
         }
         // 越界/空引用诊断指向方括号，而不是整条语句。
         LocScope scope(*this, lv.loc);
+        if (lv.cacheDataSlot) {
+            nullCheck(lv.arr);
+            lir::Type* elemTy = lirType(lv.type);
+            lir::Value* data = loadValue(ptr1(), lv.cacheDataSlot);
+            return loadValue(elemTy, gep(data, elemTy, {lv.idx}));
+        }
         return arrayElemRead(lv.arr, lv.idx, lv.type, lv.loc);
     }
 
@@ -3790,12 +4368,9 @@ private:
                 sharedSlotWrite(lv.addr, v, lv.type, lv.loc);
                 return;
             }
-            // 堆对象字段里的类/数组引用必须走写屏障，否则标记期间会出现黑→白。
-            if (isRef(lv.type) || lv.type.isNull()) {
-                heapStoreRef(lv.addr, v);
-                return;
-            }
-            storeValue(v, lv.addr);
+            // 堆对象/全局/静态字段里的引用、string 和 var 必须走写屏障，
+            // 否则标记期间会出现黑→白；栈槽由 storeValueTyped 识别后直接写。
+            storeValueTyped(lv.addr, v, lv.type);
             return;
         }
         if (lv.kind == LV::DynField) {
@@ -3814,12 +4389,17 @@ private:
             return;
         }
         LocScope scope(*this, lv.loc);
-        arrayElemWrite(lv.arr, lv.idx, v, lv.type, lv.loc);
+        arrayElemWrite(lv.arr, lv.idx, v, lv.type, lv.loc, lv.arrayFixed, lv.cacheDataSlot,
+                       lv.cacheLenSlot, lv.cacheCapSlot);
     }
 
     // ------------------------------------------------------------------
     // 数组
     // ------------------------------------------------------------------
+    static bool dimIsFixed(ExprSpan dims, size_t level) {
+        return level < dims.size() && dims[level] != nullptr;
+    }
+
     static int64_t declaredCapacity(ExprSpan dims, size_t level, size_t initCount) {
         uint64_t cap = 32;
         if (level < dims.size() && dims[level]) {
@@ -3827,6 +4407,8 @@ private:
                 uint64_t n = 0;
                 if (parseIntegerLiteralValue(dl->loc(), n) && n > 0) cap = n;
             }
+            // 定长数组的长度就是声明值，初始化元素再多也不能把长度撑大。
+            return static_cast<int64_t>(cap);
         }
         while (cap < initCount) cap *= 2;
         return static_cast<int64_t>(cap);
@@ -3839,12 +4421,13 @@ private:
     // cm_alloc 与 cm_alloc_array 之间必须把 obj 落根：后者可能触发 GC。
     // data 在写入 obj.data 之前也要落根，避免只活在非根 spill 里。
     lir::Value* allocArray(const Type& arrType, lir::Value* capacity,
-                           lir::Value* length, lir::Value** outData = nullptr) {
+                           lir::Value* length, const Loc& at, lir::Value** outData = nullptr) {
         const Type elem = arrType.element();
         lir::Value* obj = pinHeapRef(
-            callRuntime(allocFn(), {ci(i64Ty(), 24), arrayObjDesc()}));
+            callRuntime(allocFn(), {ci(i64Ty(), 32), arrayObjDesc()}));
         lir::Value* data = callRuntime(
-            allocArrayFn(), {ci(i64Ty(), elementSize(elem)), capacity, elemDesc(elem)});
+            allocArrayFn(), {ci(i64Ty(), elementSize(elem)), capacity, elemDesc(elem),
+                             srcLocFor(at)});
         lir::Type* objTy = arrayObjTy();
         heapStoreRef(gep(obj, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 0)}), data);
         storeValue(length, gep(obj, objTy, {ci(i32Ty(), 0), ci(i32Ty(), 1)}));
@@ -3853,35 +4436,49 @@ private:
         return obj;
     }
 
+    void markFixedArray(lir::Value* obj) {
+        // identity 低位 2 表示定长：长度不可变，追加由运行时拒绝。
+        storeValue(ci(i64Ty(), 2), gep(obj, arrayObjTy(), {ci(i32Ty(), 0), ci(i32Ty(), 3)}));
+    }
+
     lir::Value* allocArray(const Type& arrType, int64_t capacity,
                            int64_t length = 0, lir::Value** outData = nullptr) {
         return allocArray(arrType, ci(i64Ty(), static_cast<uint64_t>(capacity)),
-                          ci(i64Ty(), static_cast<uint64_t>(length)), outData);
+                          ci(i64Ty(), static_cast<uint64_t>(length)), curLoc_, outData);
     }
 
-    // 容量：字面量维用常量；运行时维（如 char buf[n]）求值后与字面量初值个数取较大。
+    // 容量：字面量维用常量；运行时维（如 char buf[n]）求值后必须为正。
+    // 可增长数组仍与字面量初值个数取较大，默认 32。
     lir::Value* capacityForDim(ExprSpan dims, size_t level, size_t initCount) {
         lir::Value* cap = ci(i64Ty(), static_cast<uint64_t>(declaredCapacity(dims, level, initCount)));
         if (level >= dims.size() || !dims[level] || as<LiteralExpr>(dims[level])) return cap;
         lir::Value* runtime = convert(lowerExpr(dims[level]), dims[level]->semType(),
                                       Type::integer64());
-        lir::Value* need = ci(i64Ty(), static_cast<uint64_t>(initCount ? initCount : 1));
-        // max(runtime, need, 1)；负数/零按 need 处理。
-        lir::Value* pos = selectValue(icmp(lir::IPred::SGT, runtime, ci(i64Ty(), 0)),
-                                      runtime, need);
-        return selectValue(icmp(lir::IPred::SGT, pos, need), pos, need);
+        lir::BasicBlock* good = addBlock("alen");
+        condBrTo(icmp(lir::IPred::SGT, runtime, ci(i64Ty(), 0)), good, panicBlock(CM_ERR_BOUNDS));
+        start(good);
+        if (initCount > 0) {
+            lir::BasicBlock* fits = addBlock("afit");
+            condBrTo(icmp(lir::IPred::UGE, runtime, ci(i64Ty(), static_cast<uint64_t>(initCount))),
+                     fits, panicBlock(CM_ERR_BOUNDS));
+            start(fits);
+        }
+        return runtime;
     }
 
     lir::Value* makeArray(const Type& arrType, ExprSpan dims, size_t level, ArrayLiteralExpr* lit) {
         const Type elem = arrType.element();
         const size_t n = lit ? lit->elements().size() : 0;
-        // 字面量初始化时 length 一开始就是 n，数据缓冲由 allocArray 直接给出。
+        const bool fixed = dimIsFixed(dims, level);
+        // 定长数组的 length 与 capacity 都等于声明长度；可增长数组的 length 从初值个数起算。
         // 数据缓冲在整段初始化期间不变：下面只往缓冲里写元素，不 append、不扩容；
         // 元素表达式也拿不到这个还没绑定到变量的新数组，所以取一次就够了。
         lir::Value* data = nullptr;
-        lir::Value* arr = allocArray(arrType, capacityForDim(dims, level, n),
-                                     ci(i64Ty(), static_cast<uint64_t>(n)),
-                                     lit ? &data : nullptr);
+        lir::Value* cap = capacityForDim(dims, level, n);
+        lir::Value* len = fixed ? cap : ci(i64Ty(), static_cast<uint64_t>(n));
+        const Loc& at = fixed ? dims[level]->loc() : curLoc_;
+        lir::Value* arr = allocArray(arrType, cap, len, at, (lit || fixed) ? &data : nullptr);
+        if (fixed) markFixedArray(arr);
         if (!lit) return arr;
         for (size_t i = 0; i < n; ++i) {
             ExprNode* el = lit->elements()[static_cast<uint32_t>(i)];
@@ -3897,7 +4494,7 @@ private:
                 v = convert(lowerExpr(el), el->semType(), elem);
             }
             lir::Value* addr = gep(data, lirType(elem), {ci(i64Ty(), i)});
-            storeValue(v, addr);
+            storeValueTyped(addr, v, elem);
         }
         return arr;
     }
@@ -3941,6 +4538,7 @@ private:
                 else ops.push_back(convert(lowerExpr(a), a->semType(), pt));
             }
             emit(lir::Opcode::Call, voidTy(), ops);
+            noteGcBoundary();
             emitExcCheck();
         } else if (x->arguments().size() == 1) {
             // 异常类的隐式构造：`new RuntimeError("...")` 的 message 直接写进
@@ -3958,8 +4556,17 @@ private:
             if (messageField) {
                 lir::Value* text = convert(lowerExpr(x->arguments()[0]),
                                            x->arguments()[0]->semType(), Type::str());
-                storeValue(text, fieldPtr(obj, messageField->owner, messageField));
+                storeStringValue(fieldPtr(obj, messageField->owner, messageField), text);
             }
+        }
+        if (FunctionDeclaration* fin = finalizeMethodOf(cls)) {
+            // 生成与 finalize 方法匹配的 CmTaskFn 包装；holder 对象作为任务
+            // 参数，第 0 个字指向目标对象。真正回调在 GC 线程外派发。
+            TaskLaunchSpec& spec = ensureTaskSpec(fin, true);
+            lir::Value* fnPtr = castTo(lir::Opcode::BitCast, spec.wrapper, ptr0());
+            emit(lir::Opcode::Call, voidTy(),
+                 {finalizerAttachFn(), asPtr0(obj), fnPtr});
+            noteGcBoundary();
         }
         return obj;
     }
@@ -4032,11 +4639,13 @@ private:
     }
 
     lir::Value* varArgumentAddress(ExprNode* e) {
-        if (as<VariableExpr>(e) || as<MemberAccessExpr>(e) || as<ArrayAccessExpr>(e)) {
+        if (e->semType().isVar() &&
+            (as<VariableExpr>(e) || as<MemberAccessExpr>(e) || as<ArrayAccessExpr>(e))) {
             LV lv = lowerLValue(e);
             if (lv.type.isVar()) return addSpaceCast(addressLV(lv), ptr2());
         }
         lir::Value* value = lowerExpr(e);
+        if (!e->semType().isVar()) value = boxVar(value, e->semType());
         lir::Value* slot = entryAlloca(ctx_.varTy());
         storeValue(value, slot);
         return addSpaceCast(slot, ptr2());
@@ -4118,6 +4727,8 @@ private:
             ops.push_back(f);
             ops.insert(ops.end(), argVals.begin(), argVals.end());
             lir::Value* r = emit(lir::Opcode::Call, mod_->fnTypeOf(f)->returnType(), ops);
+            noteGcBoundary();
+            refreshAllGrowableCaches();
             return pinIfHeapRef(r, target->resultType());
         };
         auto finish = [&](lir::Value* r) -> lir::Value* {
@@ -4787,6 +5398,85 @@ private:
                            srcLocFor(curLoc_)});
     }
 
+    lir::Value* emitStrAppendSlow(lir::Value* base, const std::vector<StrPiece>& pieces) {
+        const int64_t n = static_cast<int64_t>(pieces.size());
+        lir::Value* words = n > 0 ? entryAllocaN(i64Ty(), n * 4) : nullptr;
+        for (int64_t i = 0; i < n; ++i) {
+            const StrPiece& piece = pieces[static_cast<size_t>(i)];
+            auto storeAt = [&](int64_t slot, lir::Value* value) {
+                storeValue(value, gep(words, i64Ty(), {ci(i64Ty(), static_cast<uint64_t>(i * 4 + slot))}));
+            };
+            if (piece.kind == 0) {
+                lir::Value* data = emit(lir::Opcode::PtrToInt, i64Ty(), {strData0(piece.str)});
+                storeAt(0, data);
+                storeAt(1, strLen(piece.str));
+            } else {
+                storeAt(0, ci(i64Ty(), 0));
+                storeAt(1, ci(i64Ty(), 0));
+            }
+            storeAt(2, ci(i64Ty(), static_cast<uint64_t>(piece.kind)));
+            storeAt(3, piece.bits);
+        }
+        lir::Value* wordPtr = words ? addSpaceCast(words, ptr0()) : nullPtr(ptr0());
+        return callStrOut(strAppendFn(),
+                          {strData0(base), strRawLen(base), wordPtr,
+                           ci(i64Ty(), static_cast<uint64_t>(n)), srcLocFor(curLoc_)});
+    }
+
+
+    lir::Value* emitStrAppend(lir::Value* base, const std::vector<StrPiece>& pieces) {
+        // 单段字符串先尝试原地写入预留缓冲；失败再走完整追加。
+        if (pieces.size() == 1 && pieces[0].kind == 0 && pieces[0].str) {
+            lir::Value* buf = strOutBuffer();
+            lir::Value* out = addSpaceCast(buf, ptr0());
+            lir::Value* ok = callRuntime(strTryAppendFn(),
+                                         {out, strData0(base), strRawLen(base),
+                                          strData0(pieces[0].str), strRawLen(pieces[0].str)});
+            noteStackRootWrite(buf);
+            lir::Value* slot = entryAlloca(stringTy());
+            lir::BasicBlock* fast = addBlock("strapp.fast");
+            lir::BasicBlock* slow = addBlock("strapp.slow");
+            lir::BasicBlock* join = addBlock("strapp.join");
+            condBrTo(icmp(lir::IPred::NE, ok, ci(i32Ty(), 0)), fast, slow);
+            start(fast);
+            storeValue(loadString(buf), slot);
+            jumpTo(join);
+            start(slow);
+            storeValue(emitStrAppendSlow(base, pieces), slot);
+            jumpTo(join);
+            start(join);
+            return loadValue(stringTy(), slot);
+        }
+        return emitStrAppendSlow(base, pieces);
+    }
+
+    static bool sameLocalString(ExprNode* target, ExprNode* value) {
+        auto* left = as<VariableExpr>(target);
+        auto* right = as<VariableExpr>(value);
+        if (!left || !right || !left->decl || left->decl != right->decl) return false;
+        return left->binding() == VariableExpr::Binding::Local &&
+               right->binding() == VariableExpr::Binding::Local;
+    }
+
+    bool tryAppendAssign(LV& lv, ExprNode* target, ExprNode* rhs, lir::Value*& result) {
+        if (lv.kind != LV::Memory || lv.shared || lv.indirectVar || !lv.type.isString())
+            return false;
+        auto* bin = as<BinaryExpr>(rhs);
+        if (!bin || bin->opKind() != TokEnum::TILDE) return false;
+        if (isArr(bin->left->semType()) || isArr(bin->right->semType())) return false;
+        std::vector<ExprNode*> leaves;
+        gatherStringConcat(bin, leaves);
+        if (leaves.empty() || !sameLocalString(target, leaves[0])) return false;
+        lir::Value* cur = readLV(lv);
+        std::vector<StrPiece> pieces;
+        pieces.reserve(leaves.size() - 1);
+        for (size_t i = 1; i < leaves.size(); ++i)
+            pieces.push_back(materializeConcatPiece(lowerExpr(leaves[i]), leaves[i]->semType()));
+        result = emitStrAppend(cur, pieces);
+        writeLV(lv, result);
+        return true;
+    }
+
     lir::Value* lowerConcat(BinaryExpr* x) {
         const Type& lt = x->left->semType();
         const Type& rt = x->right->semType();
@@ -4823,6 +5513,8 @@ private:
             return saved;
         }
         LV lv = lowerLValue(x->left);
+        lir::Value* appended = nullptr;
+        if (tryAppendAssign(lv, x->left, x->right, appended)) return appended;
         lir::Value* rhs = lowerExpr(x->right);
         lir::Value* v = convert(rhs, x->right->semType(), lv.type);
         writeLV(lv, v);
@@ -4843,14 +5535,18 @@ private:
         lir::Value* result;
         if (op == TokEnum::TILDE_ASS && !isArr(lt)) {
             // 右侧链留到这里再求值，避免先被降成一段、再拼一次。
-            std::vector<StrPiece> pieces;
-            pieces.push_back(materializeConcatPiece(cur, lt));
             std::vector<ExprNode*> leaves;
             gatherStringConcat(x->right, leaves);
-            pieces.reserve(pieces.size() + leaves.size());
+            std::vector<StrPiece> pieces;
+            pieces.reserve(leaves.size());
             for (ExprNode* leaf : leaves)
                 pieces.push_back(materializeConcatPiece(lowerExpr(leaf), leaf->semType()));
-            result = emitStrBuild(pieces);
+            if (lv.kind == LV::Memory && !lv.shared && !lv.indirectVar && lt.isString())
+                result = emitStrAppend(cur, pieces);
+            else {
+                pieces.insert(pieces.begin(), materializeConcatPiece(cur, lt));
+                result = emitStrBuild(pieces);
+            }
         } else {
         lir::Value* r = lowerExpr(x->right);
         if (lt.isVar() || rt.isVar()) {
@@ -4927,7 +5623,8 @@ private:
         else if (isRef(elem)) isRefKind = 1;
         callRuntime(arrayAppendFn(),
                     {arr, elemPtr, ci(i32Ty(), elementSize(elem)), ci(i32Ty(), isRefKind),
-                     elemDesc(elem), nullPtr(ptr0())});
+                     elemDesc(elem), srcLocFor(ap->bracket())});
+        refreshAllGrowableCaches();
         return v;
     }
 
@@ -5028,6 +5725,11 @@ private:
                 if (StackArray* sa = stackArrayOf(x->object))
                     return isCap ? ci(i64Ty(), static_cast<uint64_t>(sa->capacity))
                                  : loadValue(i64Ty(), sa->length);
+                if (CachedFixedArray* cached = cachedFixedArrayOf(x->object)) {
+                    if (cached->capacity > 0)
+                        return ci(i64Ty(), static_cast<uint64_t>(cached->capacity));
+                    return loadValue(i64Ty(), cached->lengthSlot);
+                }
                 lir::Value* arr = lowerExpr(x->object);
                 if (hasAtomicInProgram_)
                     return sharedArrayLen(arr, isCap, x->memberName());
@@ -5126,6 +5828,7 @@ private:
         const std::string sym = d->intrinsic;
         Type retT = d->resultType();
         const bool outString = retT.isString();
+        const bool outVar = retT.isVar();
 
         std::vector<lir::Type*> params;
         std::vector<lir::Value*> args;
@@ -5134,9 +5837,21 @@ private:
             buf = strOutBuffer();
             params.push_back(ptr0());
             args.push_back(addSpaceCast(buf, ptr0()));
+        } else if (outVar) {
+            // var 返回值由运行时写入这个语言栈根槽；与 outString 一样，
+            // 调用方随后把结果载入并发布根槽。不要在调用前显式 store 零：
+            // 当前优化器会把显式初始化后的调用结果前向成零；由 C ABI 入口清零。
+            buf = entryAlloca(ctx_.varTy());
+            params.push_back(ptr0());
+            args.push_back(addSpaceCast(buf, ptr0()));
         }
         for (size_t i = 0; i < c->arguments().size(); ++i) {
             Type pt = (i < d->nparams) ? d->paramType(i) : Type::integer64();
+            if (pt.isVar()) {
+                params.push_back(ptr0());
+                args.push_back(asPtr0(varArgumentAddress(c->arguments()[i])));
+                continue;
+            }
             lir::Value* v = convert(lowerExpr(c->arguments()[i]), c->arguments()[i]->semType(), pt);
             if (isStr(pt)) {
                 params.push_back(ptr0());
@@ -5161,13 +5876,19 @@ private:
             params.push_back(ptr0());
             args.push_back(srcLocFor(callLocOf(c)));
         }
-        lir::Type* ret = outString ? voidTy() : (retT.isArray() ? ptr1()
-                                                               : (retT.isVoid() ? voidTy() : i64Ty()));
+        lir::Type* ret = (outString || outVar)
+                              ? voidTy()
+                              : (retT.isArray() ? ptr1()
+                                                : (retT.isVoid() ? voidTy() : i64Ty()));
         lir::Function* f = rtDecl(sym, ret, params);
         lir::Value* r = callRuntime(f, args);
         if (outString) {
             noteStackRootWrite(buf);
             return loadString(buf);
+        }
+        if (outVar) {
+            noteStackRootWrite(buf);
+            return loadValue(ctx_.varTy(), buf);
         }
         if (retT.isVoid()) return nullptr;
         if (retT.isArray()) return pinHeapRef(r);
@@ -5263,6 +5984,10 @@ private:
         const uint64_t savedFrameBytes = frameBytes_;
         Inst* savedEnterCall = enterCall_;
         auto savedStackArrays = stackArrays_;
+        auto savedCachedFixed = cachedFixedArrays_;
+        const bool savedDirtyArmed = stackDirtyArmed_;
+        lir::Value* savedPollAddr = pollAddrSlot_;
+        lir::Value* savedPollSeen = pollSeenSlot_;
 
         pendingAllocas_.clear();
         stackRootSlots_.clear();
@@ -5285,6 +6010,8 @@ private:
         params_.clear();
         locals_.clear();
         stackArrays_.clear();
+        cachedFixedArrays_.clear();
+        cachedGrowableArrays_.clear();
         loops_.clear();
         nullCheckedSlots_.clear();
         startFromNullCheck_ = false;
@@ -5425,6 +6152,7 @@ private:
         params_ = std::move(savedParams);
         locals_ = std::move(savedLocals);
         stackArrays_ = std::move(savedStackArrays);
+        cachedFixedArrays_ = std::move(savedCachedFixed);
         loops_ = std::move(savedLoops);
         hasDefers_ = savedHasDefers;
         retSlot_ = savedRetSlot;
@@ -5435,6 +6163,9 @@ private:
         stackRootSlots_ = std::move(savedStackRoots);
         frameBytes_ = savedFrameBytes;
         enterCall_ = savedEnterCall;
+        stackDirtyArmed_ = savedDirtyArmed;
+        pollAddrSlot_ = savedPollAddr;
+        pollSeenSlot_ = savedPollSeen;
 
         taskSpecs_[key] = TaskLaunchSpec{};
         TaskLaunchSpec& spec = taskSpecs_[key];
@@ -5557,6 +6288,7 @@ private:
                 result = loadValue(lirType(d->resultType()), out);
             }
             emit(lir::Opcode::Call, voidTy(), {taskReleaseFn(), handle});
+            refreshAllGrowableCaches();
             emitExcCheck();
             return result;
         }
@@ -5609,6 +6341,7 @@ private:
         }
         callRuntime(rtDecl("cm_ffi_call", voidTy(), {ptr0(), ptr0(), i32Ty(), i64Ty(), ptr0()}),
                     {thunk, asPtr0(packed), ci(i32Ty(), d->nparams), ci(i64Ty(), arrays), srcLocFor(at)});
+        refreshAllGrowableCaches();
         if (d->resultType().isVoid()) return nullptr;
         return ffiValue(loadValue(i64Ty(), gep(packed, packedType, {ci(i32Ty(), 0), ci(i32Ty(), 0)})), lirType(d->resultType()));
     }
@@ -5660,6 +6393,7 @@ private:
         auto* nonempty = addBlock("append.nonempty");
         auto* copy = addBlock("append.copy");
         auto* extend = addBlock("append.extend");
+        auto* grow = addBlock("append.grow");
         auto* done = addBlock("append.done");
         auto* bounds = panicBlock(CM_ERR_BOUNDS);
         condBrTo(icmp(lir::IPred::SLT, at, zero), bounds, valid);
@@ -5676,14 +6410,26 @@ private:
         auto* end = binOp(lir::Opcode::Add, at, n);
         condBrTo(icmp(lir::IPred::ULE, end, cap), copy, bounds);
         start(copy);
+        auto* lenPtr = field(1);
+        auto* identity = loadValue(i64Ty(), field(3));
+        auto* fixed = icmp(lir::IPred::NE, binOp(lir::Opcode::And, identity, ci(i64Ty(), 2)),
+                           ci(i64Ty(), 0));
+        lir::BasicBlock* write = addBlock("append.write");
+        lir::BasicBlock* fixedOk = addBlock("append.fixed");
+        condBrTo(fixed, fixedOk, write);
+        start(fixedOk);
+        // 定长数组长度不变，写入区间必须已经落在 length 以内。
+        condBrTo(icmp(lir::IPred::ULE, end, loadValue(i64Ty(), lenPtr)), write, bounds);
+        start(write);
         auto* data = loadValue(ptr1(), field(0));
         auto* dst = asPtr0(gep(data, i8Ty(), {at}));
         auto* fn = rtDecl("cm_copy_utf8_bytes", voidTy(), {ptr0(), ptr0(), i64Ty()});
         emit(lir::Opcode::Call, voidTy(), {fn, dst, strData0(text), n});
-        auto* len = field(1);
-        condBrTo(icmp(lir::IPred::ULT, loadValue(i64Ty(), len), end), extend, done);
+        condBrTo(fixed, done, extend);
         start(extend);
-        storeValue(end, len);
+        condBrTo(icmp(lir::IPred::ULT, loadValue(i64Ty(), lenPtr), end), grow, done);
+        start(grow);
+        storeValue(end, lenPtr);
         jumpTo(done);
         start(done);
     }
@@ -5776,6 +6522,8 @@ private:
         ops.push_back(f);
         for (lir::Value* a : args) ops.push_back(a);
         lir::Value* call = emit(lir::Opcode::Call, ret, ops);
+        noteGcBoundary();
+        refreshAllGrowableCaches();
         // 语言函数也可能带着未处理的异常返回（它自己不处理，就往上传）。
         // 位置取被调用表达式的起点：诊断里要指向 `f(` 的 `f`，而不是整条语句。
         {
@@ -5816,7 +6564,9 @@ private:
             sa.capacity = cap;
             sa.data = entryAllocaN(lirType(sa.elem), cap);
             sa.length = entryAlloca(i64Ty());
-            storeValue(ci(i64Ty(), static_cast<uint64_t>(n)), sa.length);
+            // 定长数组的长度始终等于声明长度，未写出的元素保持 0。读写都与 C 局部数组相同。
+            storeValue(ci(i64Ty(), static_cast<uint64_t>(cap)), sa.length);
+            zeroStackArrayGap(sa, ci(i64Ty(), 0), ci(i64Ty(), static_cast<uint64_t>(cap)));
             if (lit) {
                 for (size_t i = 0; i < n; ++i) {
                     ExprNode* el = lit->elements()[static_cast<uint32_t>(i)];
@@ -5838,8 +6588,12 @@ private:
                 lir::Value* v = convert(lowerExpr(d->initExpr), d->initExpr->semType(), t);
                 storeValue(v, slot);
             } else {
-                storeValue(makeArray(t, d->dims(), 0, lit), slot);
+                lir::Value* arr = makeArray(t, d->dims(), 0, lit);
+                storeValue(arr, slot);
+                // 定长缓冲地址不变：即使数组逃逸，只要本函数不改绑，就缓存 data 后直接寻址。
+                if (canCacheFixedHeapArray(d)) rememberFixedData(d, arr);
             }
+            rememberGrowableData(d, slot);
             return;
         }
         if (d->initExpr) {
@@ -5849,9 +6603,11 @@ private:
                 lir::Value* v = convert(lowerExpr(d->initExpr), d->initExpr->semType(), t);
                 storeValue(v, slot);
             }
+            rememberGrowableData(d, slot);
             return;
         }
         storeValue(zeroVal(t), slot);
+        rememberGrowableData(d, slot);
     }
 
     // defer 只在登记时记账，体在退出点才降级（见 emitDefersDownTo）。
@@ -6005,6 +6761,7 @@ private:
         start(body);
         loops_.push_back({done, head});
         lowerLoopBody(s->body, false);
+        emitLoopBackedgePoll();
         loops_.pop_back();
         jumpTo(head);
         start(done);
@@ -6018,6 +6775,7 @@ private:
         start(body);
         loops_.push_back({done, test});
         lowerLoopBody(s->body, false);
+        emitLoopBackedgePoll();
         loops_.pop_back();
         jumpTo(test);
         start(test);
@@ -6048,6 +6806,7 @@ private:
         start(body);
         loops_.push_back({done, step});
         lowerLoopBody(f->body, false);
+        emitLoopBackedgePoll();
         loops_.pop_back();
         jumpTo(step);
         start(step);
@@ -6080,6 +6839,7 @@ private:
             storeValue(convert(i, Type::integer64(), varDecl->semType()), varSlot);
             loops_.push_back({done, step});
             lowerLoopBody(f->body, false);
+            emitLoopBackedgePoll();
             loops_.pop_back();
             jumpTo(step);
             start(step);
@@ -6107,6 +6867,7 @@ private:
             storeValue(convert(castTo(lir::Opcode::ZExt, byte, i32Ty()), Type::wideChar(), varDecl->semType()), varSlot);
             loops_.push_back({done, step});
             lowerLoopBody(f->body, false);
+            emitLoopBackedgePoll();
             loops_.pop_back();
             jumpTo(step);
             start(step);
@@ -6131,6 +6892,7 @@ private:
             storeValue(convert(cp, Type::wideChar(), varDecl->semType()), varSlot);
             loops_.push_back({done, sstep});
             lowerLoopBody(f->body, false);
+            emitLoopBackedgePoll();
             loops_.pop_back();
             jumpTo(sstep);
             start(sstep);
@@ -6146,10 +6908,18 @@ private:
         // 一维或多维只扫最外维。动态对象先做成 var[] 浅值快照，循环里再改对象不会增减本轮次数。
         const Type elemT = srcT.isVar() ? Type::primitive(TokEnum::type_var) : srcT.element();
         StackArray* stackRange = srcT.isVar() ? nullptr : stackArrayOf(f->rangeExpr);
+        CachedFixedArray* cachedRange =
+            (!stackRange && !srcT.isVar()) ? cachedFixedArrayOf(f->rangeExpr) : nullptr;
+        lir::Value* cachedData = nullptr;
         lir::Value* arr = nullptr;
         lir::Value* len = nullptr;
         if (stackRange) {
             len = loadValue(i64Ty(), stackRange->length);
+        } else if (cachedRange) {
+            cachedData = loadValue(ptr1(), cachedRange->dataSlot);
+            len = cachedRange->capacity > 0
+                ? static_cast<lir::Value*>(ci(i64Ty(), static_cast<uint64_t>(cachedRange->capacity)))
+                : loadValue(i64Ty(), cachedRange->lengthSlot);
         } else {
             if (srcT.isVar()) {
                 lir::Value* boxed = lowerExpr(f->rangeExpr);
@@ -6176,6 +6946,9 @@ private:
         if (stackRange) {
             lir::Type* elemTy = lirType(elemT);
             elemVal = loadValue(elemTy, gep(stackRange->data, elemTy, {i}));
+        } else if (cachedRange) {
+            lir::Type* elemTy = lirType(elemT);
+            elemVal = loadValue(elemTy, gep(cachedData, elemTy, {i}));
         } else if (hasAtomicInProgram_) {
             elemVal = sharedArrayElemRead(arr, i, elemT, f->rangeName());
         } else {
@@ -6189,6 +6962,7 @@ private:
         else storeValue(convert(elemVal, elemT, varDecl->semType()), varSlot);
         loops_.push_back({done, step});
         lowerLoopBody(f->body, false);
+        emitLoopBackedgePoll();
         loops_.pop_back();
         jumpTo(step);
         start(step);
@@ -6702,6 +7476,8 @@ private:
         params_.clear();
         locals_.clear();
         stackArrays_.clear();
+        cachedFixedArrays_.clear();
+        cachedGrowableArrays_.clear();
         loops_.clear();
         panicBlocks_.clear();
         // 这些都是「每函数」状态：跨函数残留会让新函数引用上一个函数
@@ -6730,12 +7506,12 @@ private:
             if (auto* lit = as<ArrayLiteralExpr>(d->initExpr)) {
                 v = makeArray(t, d->dims(), 0, lit);
             } else if (!d->initExpr) {
-                // 只有声明长度的全局数组：长度 0、容量按声明。
+                // 定长全局数组按声明长度分配；可增长全局数组长度为 0。
                 v = makeArray(t, d->dims(), 0, static_cast<ArrayLiteralExpr*>(nullptr));
             } else {
                 v = convert(lowerExpr(d->initExpr), d->initExpr->semType(), t);
             }
-            storeValue(v, g);
+            storeValueTyped(g, v, t);
         }
         ret(nullptr);
         flushAllocas();
@@ -6762,6 +7538,21 @@ private:
         lir::Value* timeoutErr = infoOf("TimeoutError");
         lir::Function* setFn = rtDecl("cm_rt_set_exceptions", voidTy(), {ptr0(), ptr0(), ptr0()});
         emit(lir::Opcode::Call, voidTy(), {setFn, runtimeErr, cancelledErr, timeoutErr});
+    }
+
+    // 全局引用/静态字段在初始化任何对象前登记为永久根。全局 var 必须走
+    // value root（两字标签），类/数组/字符串槽按首字指针登记。
+    void registerGlobalRoots() {
+        for (auto& kv : globals_) {
+            VarDeclarator* d = kv.first;
+            lir::GlobalVariable* g = kv.second;
+            const Type t = d->semType();
+            if (t.isVar()) {
+                callRuntime(varRootRegisterFn(), {asPtr0(g)});
+            } else if (t.isString() || isRef(t)) {
+                callRuntime(rootRegisterFn(), {asPtr0(g)});
+            }
+        }
     }
 
     void lowerEntryWrapper(FunctionDeclaration* mainDecl) {
@@ -6806,6 +7597,7 @@ private:
         blockCounter_ = 0;
         entry_ = wrap->addBlock("bb0");
         cur_ = entry_;
+        registerGlobalRoots();
         if (lir::Function* init = globalInit_) callRuntime(init, {});
         registerBuiltinExceptions();
         lir::Value* result = nullptr;

@@ -14,11 +14,11 @@ namespace {
 const X86Reg kCalleeSaved[] = {
     X86Reg::RBX, X86Reg::R12, X86Reg::R13, X86Reg::R14, X86Reg::R15};
 
-// 序言里 cm_frame_push 会破坏调用者保存寄存器；形参仍在这些寄存器里，
-// 必须先压栈再恢复（见 test/e2e/frame_bound.c-- / virtual_methods.c--）。
+// 保守位图会扫到这些形参槽。序言把寄存器里的值写进槽，寄存器本身留着。
+// 见 test/e2e/frame_bound.c-- / virtual_methods.c--。
 const X86Reg kArgSave[] = {
     X86Reg::RDI, X86Reg::RSI, X86Reg::RDX, X86Reg::RCX, X86Reg::R8, X86Reg::R9};
-// System V 浮点/向量实参在 xmm0..xmm7；同样会被 C 调用打掉。
+// System V 浮点/向量实参在 xmm0..xmm7，同样落进帧内槽。
 const X86Reg kXmmArgSave[] = {
     X86Reg::XMM0, X86Reg::XMM1, X86Reg::XMM2, X86Reg::XMM3,
     X86Reg::XMM4, X86Reg::XMM5, X86Reg::XMM6, X86Reg::XMM7};
@@ -106,19 +106,20 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
     bool hasHandleSlot = false;
     if (needsFramePush) {
         handleSlot = function.allocateStackSlot(8);
-        // string/var 双字返回在 rax:rdx；cm_frame_pop 是 C 调用，会破坏两者。
+        // 返回值暂存槽还留在帧里，位图按整帧编号。现在尾声不再调用 cm_frame_pop。
         retSaveSlot = function.allocateStackSlot(8);
         retSaveSlotRdx = function.allocateStackSlot(8);
-        // 浮点返回在 xmm0；同样要跨 frame_pop 保活。
         retSaveXmmSlot = function.allocateStackSlot(8);
-        // 实参必须在 cm_frame_push 之前落入帧内根槽：push 时若 stackScan
-        // 已请求，只活在 rdi..r9 里的引用会被误回收。
+        // 保守位图会扫这些字。进来的引用先落槽，不能只留在寄存器里。
         for (unsigned i = 0; i < kArgHomeCount; ++i)
             argHomeSlot[i] = function.allocateStackSlot(8);
         for (unsigned i = 0; i < kXmmHomeCount; ++i)
             xmmHomeSlot[i] = function.allocateStackSlot(8);
         hasHandleSlot = true;
     }
+
+    // 指令选择在 dst 与右操作数撞车时，把右操作数暂存在这个槽里。
+    const unsigned twoAddressScratch = function.allocateStackSlot(16, 16);
 
     // ---- 2. 分配偏移 ----
     //
@@ -154,6 +155,7 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
         }
         function.setStackSlotOffset(slot, -static_cast<int32_t>(usedBytes));
     }
+    function.setTwoAddressScratchOffset(function.stackSlotOffset(twoAddressScratch));
 
     // ---- 2b. 出参区 ----
     //
@@ -271,13 +273,101 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
             xmmHomeOffset[i] = function.stackSlotOffset(xmmHomeSlot[i]);
     }
 
+    // ---- 2d. 精确帧图 ----
+    //
+    // 只标出确实可能保存引用/var 的字，供异步精确栈扫描使用。这里不改
+    // 现有保守帧图：规则 3 尚未完全强制，保守路径仍按整帧扫描。
+    if (frameSize >= 8) {
+        const uint32_t preciseNbits = frameSize / 8;
+        std::vector<uint8_t> preciseBits((preciseNbits + 7) / 8, 0);
+        std::vector<uint8_t> preciseValues((preciseNbits + 7) / 8, 0);
+        bool hasPreciseValues = false;
+        auto markSlotWord = [&](unsigned slot, uint64_t mask) {
+            if (!mask) return;
+            const int64_t off = function.stackSlotOffset(slot);
+            const int64_t baseIndex =
+                (static_cast<int64_t>(frameSize) + off) / 8;
+            for (unsigned w = 0; w < 64; ++w) {
+                if (!(mask & (uint64_t{1} << w))) continue;
+                const int64_t idx = baseIndex + w;
+                if (idx < 0 || static_cast<uint32_t>(idx) >= preciseNbits) continue;
+                setBit(preciseBits, static_cast<uint32_t>(idx));
+            }
+        };
+        for (unsigned slot : slots) {
+            // RA 溢出槽全部由 cm$gc$stackroots 按根点存活给出；这里只保留
+            // 生成器显式标记的根槽（指针/var 存储槽），它们不是 RA 溢出槽。
+            const uint64_t ptrMask = function.stackSlotGcPtrWords(slot);
+            const uint64_t varMask = function.stackSlotGcVarWords(slot);
+            markSlotWord(slot, ptrMask);
+            if (varMask) {
+                // var 的 meta 字标 values 位；payload 由 taggedValue 读取。
+                const uint64_t metaMask = varMask;
+                const int64_t baseIndex =
+                    (static_cast<int64_t>(frameSize) +
+                     function.stackSlotOffset(slot)) / 8;
+                for (unsigned w = 0; w < 64; ++w) {
+                    if (!(metaMask & (uint64_t{1} << w))) continue;
+                    const int64_t meta = baseIndex + w;
+                    if (meta < 0 || static_cast<uint32_t>(meta) + 1 >= preciseNbits)
+                        continue;
+                    setBit(preciseValues, static_cast<uint32_t>(meta));
+                    hasPreciseValues = true;
+                }
+            }
+        }
+        auto markOffsetWords = [&](int32_t off, uint32_t words) {
+            const int64_t baseIndex =
+                (static_cast<int64_t>(frameSize) + off) / 8;
+            for (uint32_t w = 0; w < words; ++w) {
+                const int64_t idx = baseIndex + w;
+                if (idx < 0 || static_cast<uint32_t>(idx) >= preciseNbits) continue;
+                setBit(preciseBits, static_cast<uint32_t>(idx));
+            }
+        };
+        // 被调用者保存寄存器的保存槽可能装着调用者的指针。
+        for (int32_t off : layout_.calleeSavedOffsets) markOffsetWords(off, 1);
+        // 两地址临时槽可能保存指针，保守标两个字。
+        if (function.hasTwoAddressScratch())
+            markOffsetWords(function.twoAddressScratchOffset(), 2);
+        // 出参区在帧底，栈上传递的引用也要保守覆盖；句柄槽仍排除。
+        if (layout_.outgoingBytes)
+            markOffsetWords(-static_cast<int32_t>(frameSize),
+                            layout_.outgoingBytes / 8);
+        if (hasHandleSlot) {
+            // 帧句柄槽是 native StackFrame*，不是 GC 根，不能标记。
+            markOffsetWords(retSaveOffset, 1);
+            markOffsetWords(retSaveOffsetRdx, 1);
+            markOffsetWords(retSaveOffsetXmm, 1);
+            for (unsigned i = 0; i < kArgHomeCount; ++i)
+                markOffsetWords(argHomeOffset[i], 1);
+            for (unsigned i = 0; i < kXmmHomeCount; ++i)
+                markOffsetWords(xmmHomeOffset[i], 1);
+        }
+        bool hasPreciseBits = false;
+        for (uint8_t byte : preciseBits)
+            if (byte != 0) { hasPreciseBits = true; break; }
+        if (hasPreciseBits || hasPreciseValues) {
+            std::string preciseBitsName = "cm$pb$" + function.name();
+            if (hasPreciseValues) {
+                std::string preciseValuesName = "cm$pv$" + function.name();
+                function.setFramePreciseBitmap(
+                    std::move(preciseBitsName), std::move(preciseBits),
+                    std::move(preciseValuesName), std::move(preciseValues));
+            } else {
+                function.setFramePreciseBitmap(
+                    std::move(preciseBitsName), std::move(preciseBits));
+            }
+        }
+    }
+
     // ---- 3. 序言 ----
     //
     // 约定见 document/impl/frame-layout.md：
     //   push rbp; mov rbp, rsp;
     //   [大帧] 保存实参 → cm_stack_check(frameSize) → 恢复实参；
     //   sub rsp / STACK_PROBE；
-    //   再保存 callee-saved；含根时清零 → cm_frame_push。
+    //   再保存 callee-saved；含根时把根槽清零。回收时按返回地址查表，入口不挂帧。
     // 必须先扩逻辑窗口再 probe：否则 SP 先越出 [lo,hi)，growAtEntry 直接失败。
     {
         MCInst push;
@@ -400,7 +490,7 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
                 layout_.prologue.push_back(storeRetRdx);
             }
 
-            // 实参落入帧内根槽（保守位图会扫到），再组装 frame_push 的 C 实参。
+            // 实参落进帧内槽。保守位图会扫这些字；入口不再调用 cm_frame_push。
             for (unsigned i = 0; i < kArgHomeCount; ++i) {
                 MCInst st;
                 st.opcode = MCOpcode::MOV64mr;
@@ -415,64 +505,6 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
                                MCOperand::reg(kXmmArgSave[i])};
                 layout_.prologue.push_back(st);
             }
-
-            {
-                MCInst lea;
-                lea.opcode = MCOpcode::LEA64rm;
-                lea.operands = {MCOperand::reg(X86Reg::RDI),
-                                MCOperand::memory(X86Reg::RBP, -static_cast<int32_t>(frameSize))};
-                layout_.prologue.push_back(lea);
-            }
-            {
-                MCInst movN;
-                movN.opcode = MCOpcode::MOV32ri;
-                movN.operands = {MCOperand::reg(X86Reg::ESI),
-                                 MCOperand::imm(static_cast<int64_t>(nbits))};
-                layout_.prologue.push_back(movN);
-            }
-            {
-                MCInst leaBits;
-                leaBits.opcode = MCOpcode::LEA64rm;
-                leaBits.operands = {MCOperand::reg(X86Reg::RDX), MCOperand::ripSymbol(bitsName)};
-                layout_.prologue.push_back(leaBits);
-            }
-            if (hasValueBits) {
-                MCInst leaVals;
-                leaVals.opcode = MCOpcode::LEA64rm;
-                leaVals.operands = {MCOperand::reg(X86Reg::RCX), MCOperand::ripSymbol(valuesName)};
-                layout_.prologue.push_back(leaVals);
-                MCInst call;
-                call.opcode = MCOpcode::CALL;
-                call.operands = {MCOperand::symbol("cm_frame_push_values")};
-                layout_.prologue.push_back(call);
-            } else {
-                MCInst call;
-                call.opcode = MCOpcode::CALL;
-                call.operands = {MCOperand::symbol("cm_frame_push")};
-                layout_.prologue.push_back(call);
-            }
-            {
-                MCInst store;
-                store.opcode = MCOpcode::MOV64mr;
-                store.operands = {MCOperand::memory(X86Reg::RBP, handleOffset),
-                                  MCOperand::reg(X86Reg::RAX)};
-                layout_.prologue.push_back(store);
-            }
-
-            for (unsigned i = 0; i < kArgHomeCount; ++i) {
-                MCInst ld;
-                ld.opcode = MCOpcode::MOV64rm;
-                ld.operands = {MCOperand::reg(kArgSave[i]),
-                               MCOperand::memory(X86Reg::RBP, argHomeOffset[i])};
-                layout_.prologue.push_back(ld);
-            }
-            for (unsigned i = 0; i < kXmmHomeCount; ++i) {
-                MCInst ld;
-                ld.opcode = MCOpcode::MOVSDrm;
-                ld.operands = {MCOperand::reg(kXmmArgSave[i]),
-                               MCOperand::memory(X86Reg::RBP, xmmHomeOffset[i])};
-                layout_.prologue.push_back(ld);
-            }
         }
     }
 
@@ -480,52 +512,6 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
     //
     // 先 cm_frame_pop（保留 rax/xmm0 返回值），再恢复被调用者保存寄存器，然后 leave。
     {
-        if (needsFramePush) {
-            // cm_frame_pop 按 C ABI 可破坏所有调用者保存寄存器；双字返回先入栈。
-            MCInst saveRet;
-            saveRet.opcode = MCOpcode::MOV64mr;
-            saveRet.operands = {MCOperand::memory(X86Reg::RBP, retSaveOffset),
-                                MCOperand::reg(X86Reg::RAX)};
-            layout_.epilogue.push_back(saveRet);
-            MCInst saveRetRdx;
-            saveRetRdx.opcode = MCOpcode::MOV64mr;
-            saveRetRdx.operands = {MCOperand::memory(X86Reg::RBP, retSaveOffsetRdx),
-                                   MCOperand::reg(X86Reg::RDX)};
-            layout_.epilogue.push_back(saveRetRdx);
-            MCInst saveRetXmm;
-            saveRetXmm.opcode = MCOpcode::MOVSDmr;
-            saveRetXmm.operands = {MCOperand::memory(X86Reg::RBP, retSaveOffsetXmm),
-                                   MCOperand::reg(X86Reg::XMM0)};
-            layout_.epilogue.push_back(saveRetXmm);
-
-            MCInst loadHandle;
-            loadHandle.opcode = MCOpcode::MOV64rm;
-            loadHandle.operands = {MCOperand::reg(X86Reg::RDI),
-                                   MCOperand::memory(X86Reg::RBP, handleOffset)};
-            layout_.epilogue.push_back(loadHandle);
-
-            MCInst call;
-            call.opcode = MCOpcode::CALL;
-            call.operands = {MCOperand::symbol("cm_frame_pop")};
-            layout_.epilogue.push_back(call);
-
-            MCInst restoreRet;
-            restoreRet.opcode = MCOpcode::MOV64rm;
-            restoreRet.operands = {MCOperand::reg(X86Reg::RAX),
-                                   MCOperand::memory(X86Reg::RBP, retSaveOffset)};
-            layout_.epilogue.push_back(restoreRet);
-            MCInst restoreRetRdx;
-            restoreRetRdx.opcode = MCOpcode::MOV64rm;
-            restoreRetRdx.operands = {MCOperand::reg(X86Reg::RDX),
-                                      MCOperand::memory(X86Reg::RBP, retSaveOffsetRdx)};
-            layout_.epilogue.push_back(restoreRetRdx);
-            MCInst restoreRetXmm;
-            restoreRetXmm.opcode = MCOpcode::MOVSDrm;
-            restoreRetXmm.operands = {MCOperand::reg(X86Reg::XMM0),
-                                      MCOperand::memory(X86Reg::RBP, retSaveOffsetXmm)};
-            layout_.epilogue.push_back(restoreRetXmm);
-        }
-
         for (size_t i = layout_.calleeSaved.size(); i-- > 0;) {
             MCInst restore;
             restore.opcode = MCOpcode::MOV64rm;
@@ -622,9 +608,11 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
                         continue;
                     }
                     if (op.isFixedArg()) continue;
-                    // 去掉 frameBytes 实参（非 def / 非 implicit 的寄存器 use）。
-                    if (i >= 2 && op.isReg() && !op.isDef() && !op.isImplicit() &&
-                        !op.isFixedReturn())
+                    // 去掉 frameBytes 实参。分配后它可能还在寄存器里，也可能已经
+                    // 溢出成 [rbp+off]；只剥寄存器会把栈槽留在调用上，指令选择就会
+                    // 报「缺少寄存器实参位置」。
+                    if (i >= 2 && !op.isDef() && !op.isImplicit() && !op.isFixedReturn() &&
+                        (op.isReg() || op.isMemory() || op.isFrameIndex()))
                         continue;
                     kept.push_back(op);
                 }

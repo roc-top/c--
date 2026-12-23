@@ -105,6 +105,8 @@ public:
 
     // 把指令搬到 dest（保留 Arena/块拥有语义）。供内联拆块使用。
     void transferTo(BasicBlock* dest, Instruction* inst);
+    // 把指令搬到 dest 的终结指令之前，同样保留所有权语义。
+    void moveBeforeTerminator(BasicBlock* dest, Instruction* inst);
 
     // 摘除并销毁。append() 加入的指令走 erase()（块拥有，unique_ptr 释放）。
     // Arena 指令走 eraseArena()：只摘除，内存归 Arena 的整块分配器，
@@ -141,7 +143,10 @@ public:
     // 一次性调用：逐个 insert 每次都要搬移后面全部指令，局部变量多时是 O(n²)。
     void insertAllocasAtFront(const std::vector<Instruction*>& allocas) {
         if (allocas.empty()) return;
-        for (Instruction* inst : allocas) nameIfNeeded(inst);
+        for (Instruction* inst : allocas) {
+            nameIfNeeded(inst);
+            if (inst) inst->setParent(this);
+        }
         insts_.insert(insts_.begin(), allocas.begin(), allocas.end());
         allocaPrefix_ += allocas.size();
     }
@@ -168,6 +173,7 @@ private:
 
     void pushBack(Instruction* inst) {
         nameIfNeeded(inst);
+        if (inst) inst->setParent(this);
         insts_.push_back(inst);
         // 只有追加在全 alloca 前缀末尾时，前缀才变长。
         if (inst->opcode() == Opcode::Alloca && allocaPrefix_ + 1 == insts_.size())
@@ -187,6 +193,7 @@ private:
             pushBack(inst);
             return;
         }
+        if (inst) inst->setParent(this);
         const size_t pos = static_cast<size_t>(it - insts_.begin());
         insts_.insert(it, inst);
         if (inst->opcode() == Opcode::Alloca && pos <= allocaPrefix_) ++allocaPrefix_;
@@ -198,6 +205,7 @@ private:
             pushBack(inst);
             return;
         }
+        if (inst) inst->setParent(this);
         auto it = insts_.end();
         if (isTerminator(insts_.back()->opcode())) --it;
         const size_t pos = static_cast<size_t>(it - insts_.begin());
@@ -208,6 +216,7 @@ private:
 
     void insertRawBeforeFirstNonAlloca(Instruction* inst) {
         nameIfNeeded(inst);
+        if (inst) inst->setParent(this);
         insts_.insert(insts_.begin() + static_cast<std::ptrdiff_t>(allocaPrefix_), inst);
         if (inst->opcode() == Opcode::Alloca) ++allocaPrefix_;
     }
@@ -280,6 +289,8 @@ public:
     void setDeclaration(bool d) { isDeclaration_ = d; }
 
     BasicBlock* addBlock(const std::string& label);
+    // 删除不可达块。调用前必须先拆掉仍指向该块的 φ 入边，并丢掉块内指令的引用。
+    bool removeBlock(BasicBlock* bb);
     // 按创建顺序返回基本块。块的地址在函数生命周期内稳定。
     BlockList blocks() const { return BlockList(blocks_); }
 
@@ -384,6 +395,7 @@ void printModule(Module& m, std::ostream& os);
 
 // 内部轻量校验：补全并检查前驱、终结指令、后继和可变操作数形状。
 // LLVM verifier 仍负责完整的 SSA/支配/类型语义校验。
+void rebuildCFG(Function& fn);
 void rebuildCFG(Module& m);
 bool verifyModule(Module& m, std::string& error);
 

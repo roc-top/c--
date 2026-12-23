@@ -1,0 +1,36 @@
+// Different parameters may refer to the same object after inlining.
+class Box {
+    public int x;
+    public int y;
+    public Box(int v) { x = v; y = 0; }
+    public void add(int n) { x = x + n; }
+}
+
+int run(Box a, Box b, int count) {
+    for (int i = 0; i < count; i++) {
+        a.add(1);
+        b.add(2);
+    }
+    return a.x;
+}
+
+int early(Box a, Box b, int count) {
+    for (int i = 0; i < count; i++) {
+        a.x = a.x + 1;
+        if (i == 3) { return b.x; }
+        b.y = b.y + a.x;
+    }
+    return a.y;
+}
+
+int main() {
+    Box a = new Box(0);
+    Box b = new Box(7);
+    println("" ~ run(a, a, 10));
+    println("" ~ run(a, b, 0));
+    println("" ~ run(a, b, 10));
+    println("" ~ b.x);
+    println("" ~ early(a, a, 10));
+    println("" ~ a.y);
+    return 0;
+}

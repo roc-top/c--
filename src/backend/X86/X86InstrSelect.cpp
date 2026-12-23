@@ -164,9 +164,17 @@ void emitRegMove(std::vector<MCInst>& out, X86Reg dst, X86Reg src, bool wide) {
 
 void emitXmmMove(std::vector<MCInst>& out, X86Reg dst, X86Reg src, unsigned width) {
     MCInst mov;
-    mov.opcode = width == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
+    mov.opcode = width == 128 ? MCOpcode::MOVDQArr :
+        width == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
     mov.operands = {MCOperand::reg(dst), MCOperand::reg(src)};
     out.push_back(mov);
+}
+
+bool isVectorInst(const MachineInstr& inst) {
+    if (inst.width() == 128) return true;
+    for (const auto& op : inst.operands())
+        if (op.isVector()) return true;
+    return false;
 }
 
 // 一组**并行**的寄存器搬运：所有源都在搬之前读出来，所有目标都在之后写进去。
@@ -230,11 +238,79 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
     out.frameGcBits = function.frameGcBits();
     out.frameGcValuesName = function.frameGcValuesName();
     out.frameGcValues = function.frameGcValues();
+    out.framePreciseBitsName = function.framePreciseBitsName();
+    out.framePreciseBits = function.framePreciseBits();
+    out.framePreciseValuesName = function.framePreciseValuesName();
+    out.framePreciseValues = function.framePreciseValues();
+    out.frameSize = function.frameSize();
 
     std::unordered_set<std::string> blockLabels;
     for (const auto& block : function.blocks()) blockLabels.insert(block.name());
     size_t switchLabel = 0;
     size_t unsignedConversionLabel = 0;
+    struct EntrySlowStub {
+        std::string slowLabel;
+        std::string afterLabel;
+        std::string callee;
+    };
+    std::vector<EntrySlowStub> entrySlowStubs;
+
+    // 把寄存器分配结果里的物理 GPR 转换成异步上下文保存顺序的 15 位掩码。
+    // XMM 不承载 GC 引用，运行时仍按现有保守路径扫；RSP 是栈顶，不是根。
+    std::unordered_map<unsigned, uint32_t> gcPointMasks;
+    std::unordered_map<unsigned, std::vector<int32_t>> gcPointStackOffsets;
+    gcPointMasks.reserve(function.gcRootPoints().size());
+    static const int kGprToAsyncBit[16] = {
+        0, 2, 3, 1, -1, 6, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14,
+    };
+    for (const auto& point : function.gcRootPoints()) {
+        uint32_t mask = 0;
+        for (unsigned reg : point.registers) {
+            if (reg < MachineRegisterInfo::PHYS_RAX ||
+                reg > MachineRegisterInfo::PHYS_R15)
+                continue;
+            const int bit = kGprToAsyncBit[reg - MachineRegisterInfo::PHYS_RAX];
+            if (bit >= 0) mask |= uint32_t{1} << bit;
+        }
+        // 只有活着的宽 vreg 落在 GPR、无法用单个寄存器覆盖两个机器字的
+        // 根点才退回全 GPR；普通 var/string 字段已按逐 PC 存活区间记录。
+        if (point.allGpr) mask = (uint32_t{1} << 15) - 1;
+        gcPointMasks.emplace(point.gcPointId, mask);
+        std::vector<int32_t> offsets;
+        for (unsigned slot : point.stackSlots) {
+            if (!function.hasStackSlotOffset(slot)) continue;
+            const int32_t base = function.stackSlotOffset(slot);
+            offsets.push_back(base);
+            // 宽 vreg 的槽按两个机器字保守扫描；var/string 可能以宽 vreg
+            // 溢出，不能只标槽的首字。
+            const unsigned bytes = function.stackSlotBytes(slot);
+            for (unsigned word = 1; word < (bytes + 7) / 8; ++word)
+                offsets.push_back(base + static_cast<int32_t>(word * 8));
+        }
+        std::sort(offsets.begin(), offsets.end());
+        offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
+        if (!offsets.empty())
+            gcPointStackOffsets.emplace(point.gcPointId, std::move(offsets));
+    }
+
+    // 记录原始机器指令展开后的第一条 MC 指令位置。只有一个起点被登记：
+    // 展开中间的 PC 没有根图，异步停靠会忽略它们。
+    struct GcPointRecorder {
+        const MachineInstr& inst;
+        MCFunction& out;
+        const std::unordered_map<unsigned, uint32_t>& masks;
+        const std::unordered_map<unsigned, std::vector<int32_t>>& stackOffsets;
+        size_t start;
+        ~GcPointRecorder() {
+            if (!inst.hasGcPoint() || out.instrs.size() <= start) return;
+            auto found = masks.find(inst.gcPointId());
+            if (found == masks.end()) return;
+            MCFunction::GcPoint point{start, inst.gcPointId(), found->second};
+            auto stack = stackOffsets.find(inst.gcPointId());
+            if (stack != stackOffsets.end()) point.stackOffsets = stack->second;
+            out.gcPoints.push_back(std::move(point));
+        }
+    };
 
     for (size_t blockIndex = 0; blockIndex < function.blocks().size(); ++blockIndex) {
         const MachineBasicBlock& block = function.blocks()[blockIndex];
@@ -254,6 +330,8 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                 out.instrs.push_back(inst.mc());
                 continue;
             }
+            GcPointRecorder gcPoint{inst, out, gcPointMasks, gcPointStackOffsets,
+                                    out.instrs.size()};
 
             const bool wide = isWide(inst);
 
@@ -286,6 +364,15 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
 
                     if (src.kind() == MachineOperand::Kind::Immediate) {
                         if (x86IsXMMRegister(dstReg)) {
+                            if (inst.width() == 128) {
+                                if (src.imm() != 0)
+                                    return fail(error, "向量立即数目前只支持全零");
+                                MCInst zero;
+                                zero.opcode = MCOpcode::PXORrr;
+                                zero.operands = {MCOperand::reg(dstReg), MCOperand::reg(dstReg)};
+                                out.instrs.push_back(zero);
+                                continue;
+                            }
                             MCInst imm;
                             imm.opcode = wide ? MCOpcode::MOV64ri : MCOpcode::MOV32ri;
                             imm.operands = {MCOperand::reg(wide ? X86Reg::R11 : X86Reg::R11D),
@@ -314,7 +401,8 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                         if (!toX86(src.reg(), srcReg)) break;
                         MCInst mi;
                         if (x86IsXMMRegister(dstReg) && x86IsXMMRegister(srcReg)) {
-                            mi.opcode = inst.width() == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
+                            mi.opcode = inst.width() == 128 ? MCOpcode::MOVDQArr :
+                                inst.width() == 32 ? MCOpcode::MOVSSrr : MCOpcode::MOVSDrr;
                             mi.operands = {MCOperand::reg(dstReg), MCOperand::reg(srcReg)};
                         } else if (x86IsXMMRegister(dstReg)) {
                             mi.opcode = inst.width() == 32 ? MCOpcode::MOV32toXMMrr : MCOpcode::MOV64toXMMrr;
@@ -388,6 +476,32 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     X86Reg rhs;
                     if (!toX86(inst.operands()[2].reg(), rhs)) break;
                     if (!x86IsXMMRegister(lhs) || !x86IsXMMRegister(rhs)) break;
+                    const bool commutative = inst.opcode() == MachineInstr::Opcode::FAdd ||
+                                             inst.opcode() == MachineInstr::Opcode::FMul;
+                    // dst 与右操作数同寄存器时，先把左操作数搬进 dst 会盖掉右操作数。
+                    if (dst == rhs && dst != lhs) {
+                        if (commutative) {
+                            std::swap(lhs, rhs);
+                        } else {
+                            if (!function.hasTwoAddressScratch())
+                                return fail(error, "指令选择: 缺少二地址暂存槽");
+                            MCInst save;
+                            save.opcode = inst.width() == 32 ? MCOpcode::MOVSSmr : MCOpcode::MOVSDmr;
+                            save.operands = {MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset()),
+                                             MCOperand::reg(dst)};
+                            out.instrs.push_back(save);
+                            emitXmmMove(out.instrs, dst, lhs, inst.width());
+                            MCInst memOp;
+                            if (inst.opcode() == MachineInstr::Opcode::FSub)
+                                memOp.opcode = inst.width() == 32 ? MCOpcode::SUBSSrm : MCOpcode::SUBSDrm;
+                            else
+                                memOp.opcode = inst.width() == 32 ? MCOpcode::DIVSSrm : MCOpcode::DIVSDrm;
+                            memOp.operands = {MCOperand::reg(dst),
+                                              MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset())};
+                            out.instrs.push_back(memOp);
+                            continue;
+                        }
+                    }
                     if (dst != lhs) emitXmmMove(out.instrs, dst, lhs, inst.width());
                     MCInst op;
                     switch (inst.opcode()) {
@@ -409,10 +523,62 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                 case MachineInstr::Opcode::Sub:
                 case MachineInstr::Opcode::Mul: {
                     if (inst.operands().size() != 3) break;
+                    if (isVectorInst(inst)) {
+                        if (inst.opcode() == MachineInstr::Opcode::Mul)
+                            return fail(error, "向量乘法尚未选择");
+                        X86Reg dstReg, aReg, bReg;
+                        if (!toX86(inst.operands()[0].reg(), dstReg) ||
+                            !toX86(inst.operands()[1].reg(), aReg) ||
+                            !inst.operands()[2].isPhysicalReg() ||
+                            !toX86(inst.operands()[2].reg(), bReg))
+                            return fail(error, "向量算术需要三个 XMM 寄存器");
+                        if (dstReg == bReg && dstReg != aReg) {
+                            if (inst.opcode() == MachineInstr::Opcode::Sub)
+                                return fail(error, "向量减法的目的寄存器与右操作数冲突");
+                            std::swap(aReg, bReg);
+                        }
+                        if (dstReg != aReg) emitXmmMove(out.instrs, dstReg, aReg, 128);
+                        MCInst op;
+                        op.opcode = inst.opcode() == MachineInstr::Opcode::Add
+                            ? MCOpcode::PADDDrr : MCOpcode::PSUBDrr;
+                        op.operands = {MCOperand::reg(dstReg), MCOperand::reg(bReg)};
+                        out.instrs.push_back(op);
+                        continue;
+                    }
                     X86Reg dstReg, aReg, bReg;
                     if (!toX86(inst.operands()[0].reg(), dstReg)) break;
                     if (!toX86(inst.operands()[1].reg(), aReg)) break;
                     const MachineOperand& rhs = inst.operands()[2];
+                    bool swappedRhs = false;
+
+                    // dst 与右操作数同寄存器时，先 mov dst, a 会盖掉右操作数。
+                    if (rhs.isPhysicalReg()) {
+                        X86Reg rhsReg;
+                        if (!toX86(rhs.reg(), rhsReg)) break;
+                        if (dstReg == rhsReg && dstReg != aReg) {
+                            if (inst.opcode() != MachineInstr::Opcode::Sub) {
+                                // 加法/乘法可交换：dst 已是右操作数，改用原来的左操作数。
+                                bReg = aReg;
+                                aReg = rhsReg;
+                                swappedRhs = true;
+                            } else {
+                                if (!function.hasTwoAddressScratch())
+                                    return fail(error, "指令选择: 缺少二地址暂存槽");
+                                MCInst save;
+                                save.opcode = wide ? MCOpcode::MOV64mr : MCOpcode::MOV32mr;
+                                save.operands = {MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset()),
+                                                 MCOperand::reg(wide ? x86As64(dstReg) : x86As32(dstReg))};
+                                out.instrs.push_back(save);
+                                emitRegMove(out.instrs, dstReg, aReg, wide);
+                                MCInst subMem;
+                                subMem.opcode = wide ? MCOpcode::SUB64rm : MCOpcode::SUB32rm;
+                                subMem.operands = {MCOperand::reg(wide ? x86As64(dstReg) : x86As32(dstReg)),
+                                                   MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset())};
+                                out.instrs.push_back(subMem);
+                                continue;
+                            }
+                        }
+                    }
 
                     // 先 mov dst, a（三地址码 -> 二地址码）。
                     MCInst mov;
@@ -433,7 +599,7 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                         op.operands = {MCOperand::reg(wide ? x86As64(dstReg) : x86As32(dstReg)),
                                        MCOperand::imm(rhs.imm())};
                     } else if (rhs.isPhysicalReg()) {
-                        if (!toX86(rhs.reg(), bReg)) break;
+                        if (!swappedRhs && !toX86(rhs.reg(), bReg)) break;
                         if (inst.opcode() == MachineInstr::Opcode::Mul) {
                             op.opcode = wide ? MCOpcode::IMUL64rr : MCOpcode::IMUL32rr;
                             op.operands = {MCOperand::reg(wide ? x86As64(dstReg) : x86As32(dstReg)),
@@ -455,6 +621,22 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                 case MachineInstr::Opcode::And:
                 case MachineInstr::Opcode::Or:
                 case MachineInstr::Opcode::Xor: {
+                    if (isVectorInst(inst)) {
+                        X86Reg dst, lhs, rhs;
+                        if (inst.operands().size() != 3 ||
+                            !toX86(inst.operands()[0].reg(), dst) ||
+                            !toX86(inst.operands()[1].reg(), lhs) ||
+                            !toX86(inst.operands()[2].reg(), rhs))
+                            return fail(error, "向量位运算需要三个 XMM 寄存器");
+                        if (dst == rhs) std::swap(lhs, rhs);
+                        if (dst != lhs) emitXmmMove(out.instrs, dst, lhs, 128);
+                        MCInst bitwise;
+                        bitwise.opcode = inst.opcode() == MachineInstr::Opcode::And ? MCOpcode::PANDrr :
+                            inst.opcode() == MachineInstr::Opcode::Or ? MCOpcode::PORrr : MCOpcode::PXORrr;
+                        bitwise.operands = {MCOperand::reg(dst), MCOperand::reg(rhs)};
+                        out.instrs.push_back(std::move(bitwise));
+                        continue;
+                    }
                     X86Reg dst, lhs, rhs;
                     if (inst.operands().size() != 3 ||
                         !toX86(inst.operands()[0].reg(), dst) ||
@@ -576,13 +758,18 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     using Op = MachineInstr::Opcode;
                     if (inst.operands().size() != 3 ||
                         (inst.width() != 32 && inst.width() != 64)) break;
-                    X86Reg dst, lhs, rhs;
+                    X86Reg dst, lhs, rhs = X86Reg::RAX;
                     if (!inst.operands()[0].isPhysicalReg() ||
                         !inst.operands()[1].isPhysicalReg() ||
-                        !inst.operands()[2].isPhysicalReg() ||
                         !toX86(inst.operands()[0].reg(), dst) ||
-                        !toX86(inst.operands()[1].reg(), lhs) ||
-                        !toX86(inst.operands()[2].reg(), rhs)) break;
+                        !toX86(inst.operands()[1].reg(), lhs)) break;
+                    const bool shiftImm = (inst.opcode() == MachineInstr::Opcode::Shl ||
+                                           inst.opcode() == MachineInstr::Opcode::LShr ||
+                                           inst.opcode() == MachineInstr::Opcode::AShr) &&
+                                          inst.operands()[2].kind() == MachineOperand::Kind::Immediate;
+                    if (!shiftImm &&
+                        (!inst.operands()[2].isPhysicalReg() ||
+                         !toX86(inst.operands()[2].reg(), rhs))) break;
 
                     auto emit = [&](MCOpcode opcode, std::vector<MCOperand> operands) {
                         MCInst machine;
@@ -600,6 +787,19 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     const bool shift = opcode == Op::Shl || opcode == Op::LShr || opcode == Op::AShr;
                     // Preserve fixed registers unless this instruction defines that register.
                     if (shift) {
+                        const MachineOperand& countOp = inst.operands()[2];
+                        if (countOp.kind() == MachineOperand::Kind::Immediate) {
+                            const int64_t bits = wide ? 64 : 32;
+                            int64_t count = countOp.imm();
+                            if (count < 0) break;
+                            count &= bits - 1;
+                            if (dst != lhs) emitRegMove(out.instrs, dst, lhs, wide);
+                            emit(opcode == Op::Shl ? MCOpcode::SHLri :
+                                 opcode == Op::LShr ? MCOpcode::SHRri : MCOpcode::SARri,
+                                 {MCOperand::reg(wide ? x86As64(dst) : x86As32(dst)),
+                                  MCOperand::imm(count)});
+                            continue;
+                        }
                         const bool moveCount = rhs != X86Reg::RCX;
                         const bool saveCount = moveCount && dst != X86Reg::RCX;
                         const bool overlap = rhs == X86Reg::R11 && lhs != X86Reg::R11;
@@ -996,15 +1196,36 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     }
                     out.instrs.push_back(cmp);
 
-                    const auto* nextInst = &inst + 1;
-                    if (inst.branchOnlyCompare() &&
-                        nextInst != block.instrs().data() + block.instrs().size() &&
-                        nextInst->opcode() == MachineInstr::Opcode::CondJump &&
-                        !nextInst->operands().empty() &&
-                        nextInst->operands()[0].reg() == result.reg()) {
-                        pendingCondition = conditionCodeFor(inst.predicate());
-                        hasPendingCondition = true;
-                        continue;
+                    if (inst.branchOnlyCompare()) {
+                        const auto* cursor = &inst + 1;
+                        const auto* end = block.instrs().data() + block.instrs().size();
+                        const MachineInstr* branch = nullptr;
+                        bool resultClobbered = false;
+                        for (; cursor != end; ++cursor) {
+                            const auto op = cursor->opcode();
+                            const bool flagSafe = op == MachineInstr::Opcode::Copy ||
+                                                  op == MachineInstr::Opcode::Load ||
+                                                  op == MachineInstr::Opcode::Store ||
+                                                  op == MachineInstr::Opcode::LEA;
+                            if (flagSafe) {
+                                if (!cursor->operands().empty() && cursor->operands()[0].isDef() &&
+                                    cursor->operands()[0].reg() == result.reg()) {
+                                    resultClobbered = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if (op == MachineInstr::Opcode::CondJump &&
+                                !cursor->operands().empty() &&
+                                cursor->operands()[0].reg() == result.reg())
+                                branch = cursor;
+                            break;
+                        }
+                        if (branch && !resultClobbered) {
+                            pendingCondition = conditionCodeFor(inst.predicate());
+                            hasPendingCondition = true;
+                            continue;
+                        }
                     }
 
                     // 比较结果也要落进寄存器：ICmp 的结果是一个 0/1 的 i1，
@@ -1032,14 +1253,15 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     if ((operands.size() != 3 && operands.size() != 4) ||
                         !toX86(operands[0].reg(), dst) || !toX86(operands[1].reg(), base)) break;
                     MCInst address;
+                    const bool wideLea = inst.width() != 32;
                     if (operands.size() == 3) {
-                        address.opcode = MCOpcode::LEA64rm;
+                        address.opcode = wideLea ? MCOpcode::LEA64rm : MCOpcode::LEA32rm;
                         address.operands = {MCOperand::reg(dst),
                             MCOperand::memory(base, static_cast<int32_t>(operands[2].imm()))};
                     } else {
                         X86Reg index;
                         if (!toX86(operands[2].reg(), index)) break;
-                        address.opcode = MCOpcode::LEA64scaled;
+                        address.opcode = wideLea ? MCOpcode::LEA64scaled : MCOpcode::LEA32scaled;
                         address.operands = {MCOperand::reg(dst), MCOperand::reg(base),
                                             MCOperand::reg(index), MCOperand::imm(operands[3].imm())};
                     }
@@ -1069,7 +1291,8 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
 
                 case MachineInstr::Opcode::Load: {
                     const unsigned width = inst.width();
-                    if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
+                    if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64 &&
+                        width != 128)
                         return fail(error, "原生访存不支持位宽 " + std::to_string(width));
                     if (inst.operands().size() != 2) break;
                     X86Reg dstReg;
@@ -1092,6 +1315,12 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                         // 浮点访存直接用 SSE 指令：一条代替「通用寄存器中转 +
                         // movq/movd」。同时也修掉「按 8 字节读 float 槽」的
                         // 隐式耦合：movss 只读 4 字节，高 32 位被清零。
+                        if (inst.width() == 128) {
+                            mi.opcode = inst.align() >= 16 ? MCOpcode::MOVDQArm : MCOpcode::MOVDQUrm;
+                            mi.operands = {MCOperand::reg(dstReg), MCOperand::memory(base, disp)};
+                            out.instrs.push_back(mi);
+                            continue;
+                        }
                         if (inst.width() != 32 && inst.width() != 64)
                             return fail(error, "浮点访存只支持 32/64 位");
                         mi.opcode = inst.width() == 32 ? MCOpcode::MOVSSrm : MCOpcode::MOVSDrm;
@@ -1111,7 +1340,8 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
 
                 case MachineInstr::Opcode::Store: {
                     const unsigned width = inst.width();
-                    if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64)
+                    if (width != 1 && width != 8 && width != 16 && width != 32 && width != 64 &&
+                        width != 128)
                         return fail(error, "原生访存不支持位宽 " + std::to_string(width));
                     // Store 没有结果值，操作数是 [值, 地址]。
                     if (inst.operands().size() != 2) break;
@@ -1134,6 +1364,12 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     if (x86IsXMMRegister(srcReg)) {
                         // 与 Load 对称：直接用 SSE 存储，避免经通用寄存器中转。
                         // float 只写 4 字节，不会把高 32 位的旧内容写进槽里。
+                        if (inst.width() == 128) {
+                            mi.opcode = inst.align() >= 16 ? MCOpcode::MOVDQAmr : MCOpcode::MOVDQUmr;
+                            mi.operands = {MCOperand::memory(base, disp), MCOperand::reg(srcReg)};
+                            out.instrs.push_back(mi);
+                            continue;
+                        }
                         if (inst.width() != 32 && inst.width() != 64)
                             return fail(error, "浮点访存只支持 32/64 位");
                         mi.opcode = inst.width() == 32 ? MCOpcode::MOVSSmr : MCOpcode::MOVSDmr;
@@ -1359,11 +1595,109 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     // Register inputs must be read before memory inputs overwrite
                     // their ABI destinations.
                     out.instrs.insert(out.instrs.end(), argLoads.begin(), argLoads.end());
-                    MCInst call;
-                    call.opcode = MCOpcode::CALL;
-                    call.operands = {indirect ? MCOperand::reg(X86Reg::R10) :
-                                                             MCOperand::symbol(callee.symbol())};
-                    out.instrs.push_back(call);
+
+                    bool inlineEntry = false;
+                    bool inlineCancel = false;
+                    if (function.asyncEntry() && !indirect &&
+                        callee.kind() == MachineOperand::Kind::FunctionAddress &&
+                        returnReg == MachineRegisterInfo::PHYS_RAX) {
+                        if (callee.symbol() == "cm_function_enter") {
+                            auto arg = argTarget.find(0);
+                            X86Reg argReg;
+                            if (argTarget.size() == 1 && arg != argTarget.end() &&
+                                toX86(arg->second->reg(), argReg) &&
+                                argReg == X86Reg::RDI) {
+                                inlineEntry = true;
+                            }
+                        } else if (callee.symbol() == "cm_cancel_enter" &&
+                                   argTarget.empty()) {
+                            inlineEntry = true;
+                            inlineCancel = true;
+                        }
+                    }
+
+                    if (inlineEntry) {
+                        auto newEntryLabel = [&](const char* prefix) {
+                            std::string label;
+                            do {
+                                label = std::string(prefix) + std::to_string(switchLabel++);
+                            } while (!blockLabels.insert(label).second);
+                            return label;
+                        };
+                        const std::string slowLabel = newEntryLabel("entry.slow.");
+                        const std::string afterLabel = newEntryLabel("entry.after.");
+
+                        // R15 为空时保留运行时慢路径，避免在上下文缺失时解引用。
+                        MCInst r15Check;
+                        r15Check.opcode = MCOpcode::CMP64ri;
+                        r15Check.operands = {MCOperand::reg(X86Reg::R15),
+                                             MCOperand::imm(0)};
+                        out.instrs.push_back(r15Check);
+                        MCInst nullJump;
+                        nullJump.opcode = MCOpcode::JCC_E;
+                        nullJump.operands = {MCOperand::symbol(slowLabel)};
+                        out.instrs.push_back(nullJump);
+
+                        MCInst loadLimit;
+                        loadLimit.opcode = MCOpcode::MOV64rm;
+                        loadLimit.operands = {MCOperand::reg(X86Reg::R11),
+                                              MCOperand::memory(X86Reg::R15, 48)};
+                        out.instrs.push_back(loadLimit);
+
+                        if (inlineCancel) {
+                            // 取消哨兵：entryLimit == UINTPTR_MAX 时进入慢路径。
+                            MCInst sentinel;
+                            sentinel.opcode = MCOpcode::CMP64ri;
+                            sentinel.operands = {MCOperand::reg(X86Reg::R11),
+                                                 MCOperand::imm(-1)};
+                            out.instrs.push_back(sentinel);
+                            MCInst sentinelJump;
+                            sentinelJump.opcode = MCOpcode::JCC_E;
+                            sentinelJump.operands = {MCOperand::symbol(slowLabel)};
+                            out.instrs.push_back(sentinelJump);
+                        } else {
+                            // 与 cm_function_enter 快路径相同：room = rsp - limit；
+                            // room < frameBytes（RDI）或发生借位时走慢路径。
+                            MCInst room;
+                            room.opcode = MCOpcode::MOV64rr;
+                            room.operands = {MCOperand::reg(X86Reg::RSI),
+                                             MCOperand::reg(X86Reg::RSP)};
+                            out.instrs.push_back(room);
+                            MCInst subtract;
+                            subtract.opcode = MCOpcode::SUB64rr;
+                            subtract.operands = {MCOperand::reg(X86Reg::RSI),
+                                                 MCOperand::reg(X86Reg::R11)};
+                            out.instrs.push_back(subtract);
+                            MCInst borrowJump;
+                            borrowJump.opcode = MCOpcode::JCC_B;
+                            borrowJump.operands = {MCOperand::symbol(slowLabel)};
+                            out.instrs.push_back(borrowJump);
+                            MCInst roomCheck;
+                            roomCheck.opcode = MCOpcode::CMP64rr;
+                            roomCheck.operands = {MCOperand::reg(X86Reg::RSI),
+                                                  MCOperand::reg(X86Reg::RDI)};
+                            out.instrs.push_back(roomCheck);
+                            MCInst roomJump;
+                            roomJump.opcode = MCOpcode::JCC_B;
+                            roomJump.operands = {MCOperand::symbol(slowLabel)};
+                            out.instrs.push_back(roomJump);
+                        }
+
+                        MCInst fastResult;
+                        fastResult.opcode = MCOpcode::MOV32ri;
+                        fastResult.operands = {MCOperand::reg(X86Reg::EAX),
+                                               MCOperand::imm(0)};
+                        out.instrs.push_back(fastResult);
+                        out.labels[afterLabel] = out.instrs.size();
+                        out.labelAtInstr[out.instrs.size()] = afterLabel;
+                        entrySlowStubs.push_back({slowLabel, afterLabel, callee.symbol()});
+                    } else {
+                        MCInst call;
+                        call.opcode = MCOpcode::CALL;
+                        call.operands = {indirect ? MCOperand::reg(X86Reg::R10) :
+                                                                 MCOperand::symbol(callee.symbol())};
+                        out.instrs.push_back(call);
+                    }
 
                     // 返回值位置由调用降级固定（x86-64 System V 为 rax）。
                     // 寄存器分配给结果挑的物理寄存器不一定就是它，必须搬过去。
@@ -1527,6 +1861,114 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     continue;
                 }
 
+                case MachineInstr::Opcode::InsertElement: {
+                    if (inst.operands().size() != 4)
+                        return fail(error, "insertelement 需要向量、元素和下标");
+                    X86Reg dst, vec, scalar;
+                    if (!toX86(inst.operands()[0].reg(), dst) ||
+                        !toX86(inst.operands()[1].reg(), vec) ||
+                        !inst.operands()[2].isPhysicalReg() ||
+                        !toX86(inst.operands()[2].reg(), scalar))
+                        return fail(error, "insertelement 操作数无效");
+                    if (inst.operands()[3].kind() != MachineOperand::Kind::Immediate)
+                        return fail(error, "insertelement 目前只支持常量下标");
+                    const int64_t lane = inst.operands()[3].imm();
+                    if (lane < 0 || lane > 3)
+                        return fail(error, "insertelement 下标超出 <4 x i32>");
+                    if (dst != vec) emitXmmMove(out.instrs, dst, vec, 128);
+                    if (lane == 0) {
+                        MCInst toXmm;
+                        toXmm.opcode = MCOpcode::MOV32toXMMrr;
+                        toXmm.operands = {MCOperand::reg(dst), MCOperand::reg(x86As32(scalar))};
+                        out.instrs.push_back(toXmm);
+                        continue;
+                    }
+                    if (!function.hasTwoAddressScratch())
+                        return fail(error, "insertelement 缺少向量暂存槽");
+                    MCInst spill;
+                    spill.opcode = MCOpcode::MOVDQUmr;
+                    spill.operands = {MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset()),
+                                      MCOperand::reg(dst)};
+                    out.instrs.push_back(spill);
+                    MCInst storeLane;
+                    storeLane.opcode = MCOpcode::MOV32mr;
+                    storeLane.operands = {MCOperand::memory(X86Reg::RBP,
+                                                            function.twoAddressScratchOffset() +
+                                                                static_cast<int32_t>(lane * 4)),
+                                          MCOperand::reg(x86As32(scalar))};
+                    out.instrs.push_back(storeLane);
+                    MCInst reload;
+                    reload.opcode = MCOpcode::MOVDQUrm;
+                    reload.operands = {MCOperand::reg(dst),
+                                       MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset())};
+                    out.instrs.push_back(reload);
+                    continue;
+                }
+
+                case MachineInstr::Opcode::ExtractElement: {
+                    if (inst.operands().size() != 3)
+                        return fail(error, "extractelement 需要向量和下标");
+                    X86Reg dst, vec;
+                    if (!toX86(inst.operands()[0].reg(), dst) ||
+                        !toX86(inst.operands()[1].reg(), vec))
+                        return fail(error, "extractelement 操作数无效");
+                    if (inst.operands()[2].kind() != MachineOperand::Kind::Immediate)
+                        return fail(error, "extractelement 目前只支持常量下标");
+                    const int64_t lane = inst.operands()[2].imm();
+                    if (lane < 0 || lane > 3)
+                        return fail(error, "extractelement 下标超出 <4 x i32>");
+                    if (lane == 0) {
+                        MCInst fromXmm;
+                        fromXmm.opcode = MCOpcode::MOV32fromXMMrr;
+                        fromXmm.operands = {MCOperand::reg(x86As32(dst)), MCOperand::reg(vec)};
+                        out.instrs.push_back(fromXmm);
+                        continue;
+                    }
+                    // XMM15 留给溢出重载和指令展开，可以把目标通道洗到 0 号再 movd。
+                    if (vec != X86Reg::XMM15) {
+                        MCInst shuffle;
+                        shuffle.opcode = MCOpcode::PSHUFDri;
+                        shuffle.operands = {MCOperand::reg(X86Reg::XMM15), MCOperand::reg(vec),
+                                            MCOperand::imm(lane)};
+                        out.instrs.push_back(shuffle);
+                        MCInst fromXmm;
+                        fromXmm.opcode = MCOpcode::MOV32fromXMMrr;
+                        fromXmm.operands = {MCOperand::reg(x86As32(dst)), MCOperand::reg(X86Reg::XMM15)};
+                        out.instrs.push_back(fromXmm);
+                        continue;
+                    }
+                    if (!function.hasTwoAddressScratch())
+                        return fail(error, "extractelement 缺少向量暂存槽");
+                    MCInst spill;
+                    spill.opcode = MCOpcode::MOVDQUmr;
+                    spill.operands = {MCOperand::memory(X86Reg::RBP, function.twoAddressScratchOffset()),
+                                      MCOperand::reg(vec)};
+                    out.instrs.push_back(spill);
+                    MCInst loadLane;
+                    loadLane.opcode = MCOpcode::MOV32rm;
+                    loadLane.operands = {MCOperand::reg(x86As32(dst)),
+                                         MCOperand::memory(X86Reg::RBP,
+                                                           function.twoAddressScratchOffset() +
+                                                               static_cast<int32_t>(lane * 4))};
+                    out.instrs.push_back(loadLane);
+                    continue;
+                }
+
+                case MachineInstr::Opcode::ShuffleVector: {
+                    if (inst.operands().size() != 3)
+                        return fail(error, "shufflevector 需要两个向量");
+                    X86Reg dst, src;
+                    if (!toX86(inst.operands()[0].reg(), dst) ||
+                        !toX86(inst.operands()[1].reg(), src))
+                        return fail(error, "shufflevector 操作数无效");
+                    MCInst shuffle;
+                    shuffle.opcode = MCOpcode::PSHUFDri;
+                    shuffle.operands = {MCOperand::reg(dst), MCOperand::reg(src),
+                                        MCOperand::imm(0)};
+                    out.instrs.push_back(shuffle);
+                    continue;
+                }
+
                 default:
                     break;
             }
@@ -1535,6 +1977,19 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     std::to_string(static_cast<unsigned>(inst.opcode())) + "）";
             return false;
         }
+    }
+    // 入口慢路径放到函数尾，热路径不再为跳过内联慢调用而多执行一条 jmp。
+    for (const EntrySlowStub& stub : entrySlowStubs) {
+        out.labels[stub.slowLabel] = out.instrs.size();
+        out.labelAtInstr[out.instrs.size()] = stub.slowLabel;
+        MCInst slowCall;
+        slowCall.opcode = MCOpcode::CALL;
+        slowCall.operands = {MCOperand::symbol(stub.callee)};
+        out.instrs.push_back(slowCall);
+        MCInst jumpBack;
+        jumpBack.opcode = MCOpcode::JMP;
+        jumpBack.operands = {MCOperand::symbol(stub.afterLabel)};
+        out.instrs.push_back(jumpBack);
     }
     return true;
 }

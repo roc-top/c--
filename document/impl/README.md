@@ -37,6 +37,7 @@
 | [scheduler-mn.md](scheduler-mn.md) | 实现 | G/M/P 协作调度：本地环与窃取、10 ms 时间片、执行门闩、P 交接与 GC 协调 |
 | [growable-stack.md](growable-stack.md) | 实现 | 可增长语言栈：16 KiB 预算起步、256 KiB 原地扩窗、之后整块搬迁与平台状态 |
 | [loop-poll.md](loop-poll.md) | 实现 | 循环安全点轮询：默认不插、`--safepoints=poll\|always` 对照与请求代号协议 |
+| [async-preemption.md](async-preemption.md) | 实现 | x86-64 POSIX 异步信号抢占：监控线程、完整上下文、全栈/全寄存器 GC 交帧与平台限制 |
 | [windows-runtime.md](windows-runtime.md) | 实现 | Windows 特有约束：TEB 栈边界、宿主栈、线程固定与网络等待路径 |
 | [program-exit.md](program-exit.md) | 设计 | main 返回、未处理异常与外部信号时的退出语义 |
 

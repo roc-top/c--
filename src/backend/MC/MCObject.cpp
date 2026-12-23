@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 #include <unordered_set>
+#include <vector>
 
 namespace backend {
 
@@ -41,14 +42,36 @@ void peepholeFunction(MCFunction& fn) {
 
     auto isIdentityMov = [](const MCInst& inst) {
         if (inst.opcode != MCOpcode::MOV64rr && inst.opcode != MCOpcode::MOV32rr &&
-            inst.opcode != MCOpcode::MOVSSrr && inst.opcode != MCOpcode::MOVSDrr)
+            inst.opcode != MCOpcode::MOVSSrr && inst.opcode != MCOpcode::MOVSDrr &&
+            inst.opcode != MCOpcode::MOVDQArr)
             return false;
         return inst.operands.size() == 2 && inst.operands[0].isReg() &&
                inst.operands[1].isReg() &&
                inst.operands[0].regValue == inst.operands[1].regValue;
     };
 
+    std::vector<std::vector<std::string>> labelsByIndex(fn.instrs.size() + 1);
+    auto addLabel = [&](size_t index, const std::string& label) {
+        if (index >= labelsByIndex.size()) return;
+        auto& list = labelsByIndex[index];
+        if (std::find(list.begin(), list.end(), label) == list.end()) list.push_back(label);
+    };
+    for (const auto& entry : fn.labelAtInstr) addLabel(entry.first, entry.second);
+    for (const auto& entry : fn.labels) addLabel(entry.second, entry.first);
+
+    auto labelsAt = [&](size_t index, std::vector<std::string>& out) {
+        if (index >= labelsByIndex.size()) return;
+        for (const std::string& label : labelsByIndex[index]) {
+            if (std::find(out.begin(), out.end(), label) == out.end())
+                out.push_back(label);
+        }
+    };
+
+    std::vector<std::string> pendingLabels;
+    const size_t removed = ~size_t{0};
+    std::vector<size_t> oldToNew(fn.instrs.size(), removed);
     for (size_t i = 0; i < fn.instrs.size(); ++i) {
+        labelsAt(i, pendingLabels);
         const MCInst& inst = fn.instrs[i];
         if (isIdentityMov(inst)) continue;
         if (inst.opcode == MCOpcode::JMP && inst.operands.size() == 1 &&
@@ -67,18 +90,30 @@ void peepholeFunction(MCFunction& fn) {
             if (fallsThrough) continue;
         }
         const size_t newIndex = kept.size();
-        auto at = fn.labelAtInstr.find(i);
-        if (at != fn.labelAtInstr.end()) {
-            newLabelAt[newIndex] = at->second;
-            newLabels[at->second] = newIndex;
+        oldToNew[i] = newIndex;
+        if (!pendingLabels.empty()) {
+            newLabelAt[newIndex] = pendingLabels.front();
+            for (const std::string& label : pendingLabels) newLabels[label] = newIndex;
+            pendingLabels.clear();
         }
-        for (const auto& entry : fn.labels)
-            if (entry.second == i) newLabels[entry.first] = newIndex;
         kept.push_back(inst);
     }
+    // 删掉的尾指令若带着标签，标签落到函数末尾。
+    for (const std::string& label : pendingLabels) newLabels[label] = kept.size();
     fn.instrs = std::move(kept);
     fn.labelAtInstr = std::move(newLabelAt);
     fn.labels = std::move(newLabels);
+    // 被窥孔删掉的指令起点不再存在，其根点也一并丢弃；其余位置随下标平移。
+    std::vector<MCFunction::GcPoint> gcPoints;
+    gcPoints.reserve(fn.gcPoints.size());
+    for (const auto& point : fn.gcPoints) {
+        if (point.instrIndex >= oldToNew.size()) continue;
+        const size_t mapped = oldToNew[point.instrIndex];
+        if (mapped == removed) continue;
+        gcPoints.push_back({mapped, point.gcPointId, point.registerMask,
+                            point.stackOffsets});
+    }
+    fn.gcPoints = std::move(gcPoints);
 }
 
 // 在已知布局下尝试把能短跳的局部分支标成 shortBranch；返回是否有新变化。
@@ -244,8 +279,71 @@ bool MCObjectBuilder::build(
         // 待回填的站内分支：字节偏移 + 目标标签 + 修正类型
         std::vector<std::pair<uint32_t, MCFixup>> intraBranch;
     };
+    struct GcSpan {
+        std::string name;
+        uint32_t start = 0;
+        uint32_t length = 0;
+        uint32_t frameSize = 0;
+        std::string bits;
+        std::string values;
+    };
+    struct AsyncSpan {
+        std::string name;
+        uint32_t start = 0;
+        uint32_t length = 0;
+    };
     std::vector<EncodedFn> encoded;
+    std::vector<GcSpan> gcSpans;
+    std::vector<GcSpan> preciseSpans;
+    std::vector<AsyncSpan> asyncSpans;
     std::vector<MCGlobal> frameGlobals;
+    struct GcRootFunc {
+        std::string name;
+        uint32_t start = 0;
+        uint32_t length = 0;
+        std::string points;
+        uint32_t count = 0;
+    };
+    std::vector<GcRootFunc> gcRootFuncs;
+    struct GcStackRootFunc {
+        std::string name;
+        uint32_t start = 0;
+        uint32_t length = 0;
+        std::string points;
+        std::string offsets;
+        uint64_t count = 0;
+    };
+    std::vector<GcStackRootFunc> gcStackRootFuncs;
+    auto appendPointU32 = [](std::vector<uint8_t>& bytes, uint32_t value) {
+        for (int i = 0; i < 4; ++i)
+            bytes.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xFF));
+    };
+    auto noteGc = [&](const MCFunction& f, uint32_t start, uint32_t length) {
+        if (f.frameGcBitsName.empty() || f.frameSize < 8 || length == 0) return;
+        GcSpan span;
+        span.name = f.name;
+        span.start = start;
+        span.length = length;
+        span.frameSize = f.frameSize;
+        span.bits = f.frameGcBitsName;
+        span.values = f.frameGcValuesName;
+        gcSpans.push_back(std::move(span));
+    };
+    auto noteAsync = [&](const MCFunction& f, uint32_t start, uint32_t length) {
+        if (length == 0) return;
+        asyncSpans.push_back(AsyncSpan{f.name, start, length});
+    };
+    auto notePrecise = [&](const MCFunction& f, uint32_t start, uint32_t length) {
+        if (f.framePreciseBitsName.empty() || f.frameSize < 8 || length == 0) return;
+        GcSpan span;
+        span.name = f.name;
+        span.start = start;
+        span.length = length;
+        span.frameSize = f.frameSize;
+        span.bits = f.framePreciseBitsName;
+        span.values = f.framePreciseValuesName;
+        preciseSpans.push_back(std::move(span));
+    };
     for (size_t index = 0; index < functionCount; ++index) {
         MCFunction fn;
         if (!nextFunction(index, fn, error)) return false;
@@ -261,6 +359,22 @@ bool MCObjectBuilder::build(
             MCGlobal values;
             values.name = fn.frameGcValuesName;
             values.bytes = fn.frameGcValues;
+            values.align = 1;
+            values.readOnly = true;
+            frameGlobals.push_back(std::move(values));
+        }
+        if (!fn.framePreciseBitsName.empty()) {
+            MCGlobal bits;
+            bits.name = fn.framePreciseBitsName;
+            bits.bytes = fn.framePreciseBits;
+            bits.align = 1;
+            bits.readOnly = true;
+            frameGlobals.push_back(std::move(bits));
+        }
+        if (!fn.framePreciseValuesName.empty()) {
+            MCGlobal values;
+            values.name = fn.framePreciseValuesName;
+            values.bytes = fn.framePreciseValues;
             values.align = 1;
             values.readOnly = true;
             frameGlobals.push_back(std::move(values));
@@ -282,6 +396,9 @@ bool MCObjectBuilder::build(
                 r.offset += base;
                 code.relocations.push_back(std::move(r));
             }
+            noteGc(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
+            notePrecise(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
+            noteAsync(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
             continue;
         }
         peepholeFunction(fn);
@@ -333,16 +450,98 @@ bool MCObjectBuilder::build(
             textSection.bytes.insert(textSection.bytes.end(), out.bytes.begin(), out.bytes.end());
         }
         ef.length = static_cast<uint32_t>(textSection.bytes.size()) - ef.startOffset;
+        noteGc(fn, ef.startOffset, ef.length);
+        notePrecise(fn, ef.startOffset, ef.length);
+        noteAsync(fn, ef.startOffset, ef.length);
+        if (!fn.gcPoints.empty()) {
+            std::vector<std::pair<uint32_t, uint32_t>> roots;
+            roots.reserve(fn.gcPoints.size());
+            for (const auto& point : fn.gcPoints) {
+                if (point.instrIndex >= instrOffsets.size()) continue;
+                roots.emplace_back(
+                    instrOffsets[point.instrIndex] - ef.startOffset,
+                    point.registerMask);
+            }
+            std::sort(roots.begin(), roots.end(),
+                      [](const auto& left, const auto& right) {
+                          return left.first < right.first;
+                      });
+            if (!roots.empty()) {
+                MCGlobal points;
+                points.name = "cm$gc$roots$" + fn.name;
+                points.readOnly = true;
+                points.align = 4;
+                for (const auto& root : roots) {
+                    appendPointU32(points.bytes, root.first);
+                    appendPointU32(points.bytes, root.second);
+                }
+                gcRootFuncs.push_back(GcRootFunc{
+                    fn.name, ef.startOffset, ef.length, points.name,
+                    static_cast<uint32_t>(roots.size())});
+                frameGlobals.push_back(std::move(points));
+            }
+        }
+        if (!fn.gcPoints.empty()) {
+            struct StackPoint {
+                uint32_t pcOffset = 0;
+                std::vector<int32_t> offsets;
+            };
+            std::vector<StackPoint> stackPoints;
+            for (const auto& point : fn.gcPoints) {
+                if (point.stackOffsets.empty() ||
+                    point.instrIndex >= instrOffsets.size())
+                    continue;
+                StackPoint entry;
+                entry.pcOffset =
+                    instrOffsets[point.instrIndex] - ef.startOffset;
+                entry.offsets = point.stackOffsets;
+                stackPoints.push_back(std::move(entry));
+            }
+            std::sort(stackPoints.begin(), stackPoints.end(),
+                      [](const StackPoint& left, const StackPoint& right) {
+                          return left.pcOffset < right.pcOffset;
+                      });
+            if (!stackPoints.empty()) {
+                MCGlobal points;
+                points.name = "cm$gs$" + fn.name;
+                points.readOnly = true;
+                points.align = 4;
+                MCGlobal offsets;
+                offsets.name = "cm$gso$" + fn.name;
+                offsets.readOnly = true;
+                offsets.align = 4;
+                uint32_t offsetIndex = 0;
+                for (const StackPoint& entry : stackPoints) {
+                    appendPointU32(points.bytes, entry.pcOffset);
+                    appendPointU32(points.bytes, offsetIndex);
+                    appendPointU32(points.bytes,
+                                   static_cast<uint32_t>(entry.offsets.size()));
+                    for (int32_t off : entry.offsets)
+                        appendPointU32(offsets.bytes, static_cast<uint32_t>(off));
+                    offsetIndex += static_cast<uint32_t>(entry.offsets.size());
+                }
+                gcStackRootFuncs.push_back(GcStackRootFunc{
+                    fn.name, ef.startOffset, ef.length, points.name, offsets.name,
+                    stackPoints.size()});
+                frameGlobals.push_back(std::move(points));
+                frameGlobals.push_back(std::move(offsets));
+            }
+        }
 
         // 记录标签偏移。标签名在函数之间可能重复（都是 "bb"），
         // 所以只在本函数内解析。
+        const uint32_t endOffset = static_cast<uint32_t>(textSection.bytes.size());
         for (const auto& entry : fn.labelAtInstr) {
             if (entry.first < instrOffsets.size())
                 ef.labelOffsets[entry.second] = instrOffsets[entry.first];
+            else if (entry.first == instrOffsets.size())
+                ef.labelOffsets[entry.second] = endOffset;
         }
         for (const auto& entry : fn.labels) {
             if (entry.second < instrOffsets.size())
                 ef.labelOffsets[entry.first] = instrOffsets[entry.second];
+            else if (entry.second == instrOffsets.size())
+                ef.labelOffsets[entry.first] = endOffset;
         }
 
         symbols_.push_back(MCSymbol{fn.name, 1, ef.startOffset, true, true});
@@ -460,6 +659,185 @@ bool MCObjectBuilder::build(
         symbols.push_back(MCSymbol{g.name, 0, static_cast<uint32_t>(offset), true, true});
         return true;
     };
+    // 一张按起始地址排序的表：{start, end, frameSize, nbits, bits, values}。
+    // 回收时用返回地址二分。每个编译单元一张；运行时有同名弱符号兜底。
+    std::sort(gcSpans.begin(), gcSpans.end(), [](const GcSpan& a, const GcSpan& b) {
+        return a.start < b.start;
+    });
+    {
+        MCGlobal table;
+        table.name = "cm$gc$frames";
+        // Mach-O 不允许 __TEXT 里的绝对重定位，表里是函数地址，所以放数据段。
+        table.readOnly = false;
+        table.align = 8;
+        auto appendU32 = [](std::vector<uint8_t>& bytes, uint32_t value) {
+            for (int i = 0; i < 4; ++i)
+                bytes.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xFF));
+        };
+        auto appendU64 = [](std::vector<uint8_t>& bytes, uint64_t value) {
+            for (int i = 0; i < 8; ++i)
+                bytes.push_back(static_cast<uint8_t>((value >> (8 * i)) & 0xFF));
+        };
+        auto relocAt = [](std::vector<MCRelocation>& relocs, uint32_t offset,
+                          const std::string& symbol, int32_t addend) {
+            MCRelocation reloc;
+            reloc.offset = offset;
+            reloc.symbol = symbol;
+            reloc.pcRelative = false;
+            reloc.addend = addend;
+            reloc.length = 3;
+            reloc.type = 0;
+            relocs.push_back(std::move(reloc));
+        };
+        for (const GcSpan& span : gcSpans) {
+            const uint32_t at = static_cast<uint32_t>(table.bytes.size());
+            appendU64(table.bytes, 0);
+            // Mach-O / COFF 的加数写在内容里；ELF RELA 用重定位的 addend。两边都填。
+            appendU64(table.bytes, span.length);
+            appendU32(table.bytes, span.frameSize);
+            appendU32(table.bytes, span.frameSize / 8);
+            appendU64(table.bytes, 0);
+            appendU64(table.bytes, 0);
+            relocAt(table.relocations, at, span.name, 0);
+            relocAt(table.relocations, at + 8, span.name, static_cast<int32_t>(span.length));
+            relocAt(table.relocations, at + 24, span.bits, 0);
+            if (!span.values.empty())
+                relocAt(table.relocations, at + 32, span.values, 0);
+        }
+        if (table.bytes.empty()) table.bytes.push_back(0);
+        MCGlobal count;
+        count.name = "cm$gc$frame_count";
+        count.readOnly = true;
+        count.align = 4;
+        appendU32(count.bytes, static_cast<uint32_t>(gcSpans.size()));
+        frameGlobals.push_back(std::move(table));
+        frameGlobals.push_back(std::move(count));
+
+        // 全函数区间表：GC/时间片信号只在生成代码内落地。表项按 start 排序，
+        // 运行时用二分找到当前函数；栈图仍只给回收扫描用，异步停靠走整栈保守扫描。
+        std::sort(asyncSpans.begin(), asyncSpans.end(),
+                  [](const AsyncSpan& a, const AsyncSpan& b) { return a.start < b.start; });
+        MCGlobal asyncTable;
+        asyncTable.name = "cm$async$funcs";
+        asyncTable.readOnly = false;
+        asyncTable.align = 8;
+        for (const AsyncSpan& span : asyncSpans) {
+            const uint32_t at = static_cast<uint32_t>(asyncTable.bytes.size());
+            appendU64(asyncTable.bytes, 0);
+            appendU64(asyncTable.bytes, span.length);
+            relocAt(asyncTable.relocations, at, span.name, 0);
+            relocAt(asyncTable.relocations, at + 8, span.name,
+                    static_cast<int32_t>(span.length));
+        }
+        if (asyncTable.bytes.empty()) asyncTable.bytes.push_back(0);
+        MCGlobal asyncCount;
+        asyncCount.name = "cm$async$func_count";
+        asyncCount.readOnly = true;
+        asyncCount.align = 4;
+        appendU32(asyncCount.bytes, static_cast<uint32_t>(asyncSpans.size()));
+        frameGlobals.push_back(std::move(asyncTable));
+        frameGlobals.push_back(std::move(asyncCount));
+
+        // 逐 PC 寄存器根表：每函数一张按偏移排序的 {offset, regMask} 数组，
+        // 另有一张按函数起点排序的索引表。偏移相对函数起点，点只覆盖原始
+        // 机器指令展开后的第一条 MC 指令；表中没有的 PC 不能异步停靠。
+        std::sort(gcRootFuncs.begin(), gcRootFuncs.end(),
+                  [](const GcRootFunc& a, const GcRootFunc& b) {
+                      return a.start < b.start;
+                  });
+        MCGlobal rootTable;
+        rootTable.name = "cm$gc$rootfuncs";
+        rootTable.readOnly = false;
+        rootTable.align = 8;
+        for (const GcRootFunc& func : gcRootFuncs) {
+            const uint32_t at = static_cast<uint32_t>(rootTable.bytes.size());
+            appendU64(rootTable.bytes, 0);
+            appendU64(rootTable.bytes, func.length);
+            appendU64(rootTable.bytes, 0);
+            appendU64(rootTable.bytes, func.count);
+            relocAt(rootTable.relocations, at, func.name, 0);
+            relocAt(rootTable.relocations, at + 8, func.name,
+                    static_cast<int32_t>(func.length));
+            relocAt(rootTable.relocations, at + 16, func.points, 0);
+        }
+        if (rootTable.bytes.empty()) rootTable.bytes.push_back(0);
+        MCGlobal rootCount;
+        rootCount.name = "cm$gc$rootfunc_count";
+        rootCount.readOnly = true;
+        rootCount.align = 4;
+        appendU32(rootCount.bytes, static_cast<uint32_t>(gcRootFuncs.size()));
+        frameGlobals.push_back(std::move(rootTable));
+        frameGlobals.push_back(std::move(rootCount));
+
+        // 逐 PC 栈溢出根表：每函数一张按 PC 偏移排序的
+        // {pcOffset, stackIndex, stackCount} 数组和一张 rbp 相对偏移数组。
+        std::sort(gcStackRootFuncs.begin(), gcStackRootFuncs.end(),
+                  [](const GcStackRootFunc& a, const GcStackRootFunc& b) {
+                      return a.start < b.start;
+                  });
+        MCGlobal stackTable;
+        stackTable.name = "cm$gc$stackroots";
+        stackTable.readOnly = false;
+        stackTable.align = 8;
+        for (const GcStackRootFunc& func : gcStackRootFuncs) {
+            const uint32_t at = static_cast<uint32_t>(stackTable.bytes.size());
+            appendU64(stackTable.bytes, 0);
+            appendU64(stackTable.bytes, func.length);
+            appendU64(stackTable.bytes, 0);
+            appendU64(stackTable.bytes, func.count);
+            appendU64(stackTable.bytes, 0);
+            relocAt(stackTable.relocations, at, func.name, 0);
+            relocAt(stackTable.relocations, at + 8, func.name,
+                    static_cast<int32_t>(func.length));
+            relocAt(stackTable.relocations, at + 16, func.points, 0);
+            relocAt(stackTable.relocations, at + 32, func.offsets, 0);
+        }
+        if (stackTable.bytes.empty()) stackTable.bytes.push_back(0);
+        MCGlobal stackCount;
+        stackCount.name = "cm$gc$stackroot_count";
+        stackCount.readOnly = true;
+        stackCount.align = 4;
+        appendU32(stackCount.bytes,
+                  static_cast<uint32_t>(gcStackRootFuncs.size()));
+        frameGlobals.push_back(std::move(stackTable));
+        frameGlobals.push_back(std::move(stackCount));
+
+        // 精确帧图：与 cm$gc$frames 同样布局，但只标出可能含引用/var 的字，
+        // 且覆盖保存被调用者寄存器、出参区等特殊槽。运行时后续用它做
+        // 逐帧精确栈扫描。
+        std::sort(preciseSpans.begin(), preciseSpans.end(),
+                  [](const GcSpan& a, const GcSpan& b) {
+                      return a.start < b.start;
+                  });
+        MCGlobal preciseTable;
+        preciseTable.name = "cm$gc$preciseframes";
+        preciseTable.readOnly = false;
+        preciseTable.align = 8;
+        for (const GcSpan& span : preciseSpans) {
+            const uint32_t at = static_cast<uint32_t>(preciseTable.bytes.size());
+            appendU64(preciseTable.bytes, 0);
+            appendU64(preciseTable.bytes, span.length);
+            appendU32(preciseTable.bytes, span.frameSize);
+            appendU32(preciseTable.bytes, span.frameSize / 8);
+            appendU64(preciseTable.bytes, 0);
+            appendU64(preciseTable.bytes, 0);
+            relocAt(preciseTable.relocations, at, span.name, 0);
+            relocAt(preciseTable.relocations, at + 8, span.name,
+                    static_cast<int32_t>(span.length));
+            relocAt(preciseTable.relocations, at + 24, span.bits, 0);
+            if (!span.values.empty())
+                relocAt(preciseTable.relocations, at + 32, span.values, 0);
+        }
+        if (preciseTable.bytes.empty()) preciseTable.bytes.push_back(0);
+        MCGlobal preciseCount;
+        preciseCount.name = "cm$gc$preciseframe_count";
+        preciseCount.readOnly = true;
+        preciseCount.align = 4;
+        appendU32(preciseCount.bytes,
+                  static_cast<uint32_t>(preciseSpans.size()));
+        frameGlobals.push_back(std::move(preciseTable));
+        frameGlobals.push_back(std::move(preciseCount));
+    }
     for (const MCGlobal& g : frameGlobals) {
         if (!emitGlobal(g)) return false;
     }

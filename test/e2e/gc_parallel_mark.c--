@@ -1,0 +1,19 @@
+import @std.gc;
+
+class Node {
+    public int value;
+    public Node next;
+}
+
+int main() {
+    Node roots[];
+    for (int i = 0; i < 200000; i++) {
+        roots[] = new Node();
+    }
+    gcCollect();
+    int count = roots.length;
+    bool keep = roots[0] != null && roots[count - 1] != null;
+    println("roots " ~ count);
+    println("keep " ~ keep);
+    return 0;
+}

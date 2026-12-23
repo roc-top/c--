@@ -22,7 +22,7 @@ int main() {
     pb[0] = 'X';
     println("slice " ~ pb.toUTF8() ~ " " ~ full);
 
-    char buf[8];
+    char buf[] = [];
     "AB".copyTo(buf, 0);
     "你".copyTo(buf, 2);
     println("append " ~ buf.length ~ " " ~ buf.toUTF8());
@@ -40,7 +40,7 @@ int main() {
     }
     println("bounds " ~ threw);
 
-    char target[32];
+    char target[] = [];
     copyTo("0123456789abcdef!", target, 0);
     "报文".copyTo(target, 1);
     "12345678".copyTo(target, 17);

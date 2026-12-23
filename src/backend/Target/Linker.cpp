@@ -247,20 +247,40 @@ std::string findMingwDriver() {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "clang++.exe";
 #else
+    // 运行时库由构建编译器的同一条工具链生成：CLANG64 构建应优先用
+    // clang++ 链接，UCRT64/GCC 构建才优先用 g++。否则同时安装两套 MSYS2
+    // 工具链时，UCRT64 g++ 会被默认选中，并把 CLANG64 的 libc++ 目标链接坏。
+    // CMINUS_WINDOWS_CXX 仍可显式覆盖。
+#if defined(__clang__)
+    static const char* pathCandidates[] = {
+        "C:\\msys64\\clang64\\bin\\clang++.exe",
+        "C:\\msys64\\ucrt64\\bin\\g++.exe",
+        "C:\\msys64\\mingw64\\bin\\g++.exe",
+    };
+#else
     static const char* pathCandidates[] = {
         "C:\\msys64\\ucrt64\\bin\\g++.exe",
         "C:\\msys64\\mingw64\\bin\\g++.exe",
         "C:\\msys64\\clang64\\bin\\clang++.exe",
     };
+#endif
     for (const char* c : pathCandidates) {
         if (fileExistsWin(c)) return c;
     }
+#if defined(__clang__)
+    static const char* names[] = {"clang++.exe", "g++.exe", "c++.exe"};
+#else
     static const char* names[] = {"g++.exe", "clang++.exe", "c++.exe"};
+#endif
     for (const char* n : names) {
         char buf[MAX_PATH];
         if (SearchPathA(nullptr, n, nullptr, MAX_PATH, buf, nullptr)) return buf;
     }
+#if defined(__clang__)
+    return "clang++.exe";
+#else
     return "g++.exe";
+#endif
 #endif
 }
 #endif
@@ -423,7 +443,7 @@ int Linker::link(const Input& input) {
         std::cerr << "链接失败（退出码 " << rc << "）\n";
         if (!err.empty()) std::cerr << err;
         else std::cerr << "  原因: 找不到或无法运行 MinGW g++/clang++。\n"
-                       << "  处理: 安装 MSYS2 UCRT64 工具链，或设置 CMINUS_WINDOWS_CXX。\n";
+                       << "  处理: 安装与编译器匹配的 MSYS2 工具链（CLANG64/UCRT64），或设置 CMINUS_WINDOWS_CXX。\n";
         return 1;
     }
     return 0;

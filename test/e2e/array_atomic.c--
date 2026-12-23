@@ -30,7 +30,7 @@ int main() {
     println("len " ~ shared.length ~ " cap " ~ shared.capacity ~ " sum " ~ sum);
 
     // atomic 内的元素写入、追加扩容与切片赋值
-    int q[4] = [1, 2];
+    int q[] = [1, 2];
     atomic (q) {
         q[3] = 9;
         q[] = 5;
@@ -38,8 +38,7 @@ int main() {
     }
     println("q " ~ q.length ~ " " ~ q.capacity ~ " " ~ q[0] ~ q[1] ~ q[2] ~ q[3] ~ q[4]);
 
-    // 含 atomic 的程序里，越界读仍是零值，越界写仍抛异常
-    println("oob " ~ shared[5000]);
+    // 写下标超出容量时抛异常
     try {
         int z[1];
         z[1] = 1;

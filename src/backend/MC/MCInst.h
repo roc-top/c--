@@ -70,17 +70,23 @@ enum class MCOpcode : uint16_t {
     MOV32toXMMrr, MOV64toXMMrr, MOV32fromXMMrr, MOV64fromXMMrr,
     MOVSSrr, MOVSDrr, MOVSSrm, MOVSDrm, MOVSSmr, MOVSDmr,
     ADDSSrr, ADDSDrr, SUBSSrr, SUBSDrr, MULSSrr, MULSDrr,
-    DIVSSrr, DIVSDrr, XORPSrr, XORPDrr, FNEG32, FNEG64,
+    DIVSSrr, DIVSDrr, SUBSSrm, SUBSDrm, DIVSSrm, DIVSDrm,
+    XORPSrr, XORPDrr, FNEG32, FNEG64,
+    MOVDQArr, MOVDQUrm, MOVDQUmr, MOVDQArm, MOVDQAmr,
+    PADDDrr, PSUBDrr, PANDrr, PORrr, PXORrr,
+    PSHUFDri,
     UCOMISSrr, UCOMISDrr,
     CVTSS2SDrr, CVTSD2SSrr,
     CVTTSS2SI32rr, CVTTSS2SI64rr, CVTTSD2SI32rr, CVTTSD2SI64rr,
     CVTSI32toSSrr, CVTSI64toSSrr, CVTSI32toSDrr, CVTSI64toSDrr,
     LEA64scaled,
     LEA64rm,   // lea r64, [mem]
+    LEA32scaled,
+    LEA32rm,   // lea r32, [mem]
 
     // 算术
     ADD32rr, ADD32ri, ADD64rr,
-    SUB32rr, SUB32ri, SUB64rr,
+    SUB32rr, SUB32ri, SUB32rm, SUB64rr, SUB64rm,
     IMUL32rr, IMUL64rr, SHLri, SHRri, SARri, RORri, ROLri, SHLcl, SHRcl, SARcl, RORcl, ROLcl,
     ANDrr, ORrr, XORrr, CMOVE, CMOVNE,
     DIV32, DIV64, IDIV32, IDIV64, CDQ, CQO, STACK_PROBE,

@@ -80,13 +80,21 @@ public:
     MachineOperand& setValueWidth(unsigned width) { valueWidth_ = width; return *this; }
     ValueClass valueClass() const { return valueClass_; }
     MachineOperand& setValueClass(ValueClass cls) { valueClass_ = cls; return *this; }
-    bool isFloat() const { return valueClass_ == ValueClass::XMM; }
+    bool isFloat() const { return valueClass_ == ValueClass::XMM && !isVector_; }
+    bool isVector() const { return isVector_; }
     bool isVar() const { return isVar_; }
     MachineOperand& setVar(bool v = true) { isVar_ = v; return *this; }
+    MachineOperand& setVector(bool v = true) {
+        isVector_ = v;
+        if (v) valueClass_ = ValueClass::XMM;
+        return *this;
+    }
     MachineOperand& setFloat(bool v = true) {
+        if (isVector_) return *this;
         valueClass_ = v ? ValueClass::XMM : ValueClass::GPR;
         return *this;
     }
+    bool inXmmClass() const { return valueClass_ == ValueClass::XMM || isVector_; }
     int64_t imm() const { return signedNumber_; }
     const std::string& symbol() const { return symbol_; }
 
@@ -136,6 +144,7 @@ private:
     unsigned valueWidth_ = 0;
     ValueClass valueClass_ = ValueClass::GPR;
     bool isVar_ = false;
+    bool isVector_ = false;
     std::string symbol_;
 };
 

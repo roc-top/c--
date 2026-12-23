@@ -20,13 +20,35 @@ bool vectorReg(const MO& o) {
 
 class Selector final : private MCCodeEmitter {
     const MachineFunction& fn;
-    int handle;
     unsigned convSeq_ = 0;
     void mem(bool load, unsigned width, unsigned r, const MO& addr) {
         if (addr.isMemory())
             access(load, width, r, addr.memoryBase() - X, addr.memoryDisp());
         else
             access(load, width, r, reg(addr), 0);
+    }
+    unsigned vreg(const MO& o) {
+        if (!o.isPhysicalReg() || o.reg() < V)
+            throw std::runtime_error("需要已分配的向量寄存器");
+        return o.reg() - V;
+    }
+    void vectorAccess(bool load, unsigned r, unsigned base, int64_t off) {
+        if (off < 0 || (off & 15) || (off >> 4) >= 4096) {
+            address(16, base, off);
+            base = 16;
+            off = 0;
+        }
+        op((load ? 0x3dc00000u : 0x3d800000u) | (uint32_t(off >> 4) << 10), r, base);
+    }
+    void vectorMem(bool load, unsigned r, const MO& addr) {
+        if (addr.isMemory())
+            vectorAccess(load, r, addr.memoryBase() - X, addr.memoryDisp());
+        else
+            vectorAccess(load, r, reg(addr), 0);
+    }
+    void vectorCopy(unsigned dst, unsigned src) {
+        if (dst != src)
+            op(0x4ea01c00, dst, src, src); // orr vd.16b, vn.16b, vn.16b
     }
     void toFloat(unsigned v, unsigned x, unsigned bits) { op(bits == 64 ? 0x9e670000 : 0x1e270000, v, x); }
     void fromFloat(unsigned x, unsigned v, unsigned bits) {
@@ -91,9 +113,16 @@ class Selector final : private MCCodeEmitter {
         } else if (bytes)
             put(0x910003bf);
         int pos = fn.frameSize();
-        for (auto saved : fn.ehFrameSavedRegs())
-            access(false, 64, saved, 31, pos -= 8);
-        handle = pos - 8;
+        for (auto saved : fn.ehFrameSavedRegs()) {
+            if (saved >= 32) {
+                pos -= 16;
+                vectorAccess(false, saved - 32, 31, pos);
+            } else {
+                pos -= 8;
+                access(false, 64, saved, 31, pos);
+            }
+        }
+        (void)pos;
     }
 
     void publish() {
@@ -103,57 +132,24 @@ class Selector final : private MCCodeEmitter {
         mc.frameGcBits = fn.frameGcBits();
         mc.frameGcValuesName = fn.frameGcValuesName();
         mc.frameGcValues = fn.frameGcValues();
-        address(0, 31, 0);
-        constant(1, fn.frameSize() / 8);
-        symbol(2, mc.frameGcBitsName);
-        if (!mc.frameGcValuesName.empty()) {
-            symbol(3, mc.frameGcValuesName);
-            call("cm_frame_push_values");
-        } else
-            call("cm_frame_push");
-        access(false, 64, 0, 31, handle);
+        mc.frameSize = fn.frameSize();
+        // 位图留在只读段。回收时按返回地址查表，入口不再调用 cm_frame_push。
     }
 
     void epilogue(const std::vector<MO>& ops) {
         const size_t n = ops.size() / 2;
-        // 溢出值在 Ret 之前被装进 x12–x15。cm_frame_pop 会冲掉这些调用者保存寄存器，
-        // 所以先按 16 字节对齐暂存到栈上，调用后再取回，最后才写入 x0/x1。
-        unsigned parkBytes = 0;
-        std::vector<unsigned> parked;
-        if (fn.hasFrameGcBitmap()) {
-            for (size_t i = 0; i < n; ++i) {
-                const MO& src = ops[i];
-                if (!src.isReg() || vectorReg(src))
-                    continue;
-                unsigned r = reg(src);
-                if (r > 18)
-                    continue;
-                bool seen = false;
-                for (unsigned p : parked)
-                    if (p == r)
-                        seen = true;
-                if (!seen)
-                    parked.push_back(r);
-            }
-            if (!parked.empty()) {
-                parkBytes = static_cast<unsigned>((parked.size() * 8u + 15u) & ~15u);
-                op(0xd1000000u | (parkBytes << 10), 31, 31); // sub sp, sp, #parkBytes
-                for (size_t i = 0; i < parked.size(); ++i)
-                    access(false, 64, parked[i], 31, static_cast<int64_t>(8 * i));
-            }
-            access(true, 64, 0, 31, handle + static_cast<int>(parkBytes));
-            call("cm_frame_pop");
-            if (!parked.empty()) {
-                for (size_t i = 0; i < parked.size(); ++i)
-                    access(true, 64, parked[i], 31, static_cast<int64_t>(8 * i));
-                op(0x91000000u | (parkBytes << 10), 31, 31); // add sp, sp, #parkBytes
-            }
-        }
         for (size_t i = 0; i < n; ++i)
             transfer(MO::reg(ops[n + i].reg()), ops[i], ops[i].valueWidth());
         int pos = fn.frameSize();
-        for (auto saved : fn.ehFrameSavedRegs())
-            access(true, 64, saved, 31, pos -= 8);
+        for (auto saved : fn.ehFrameSavedRegs()) {
+            if (saved >= 32) {
+                pos -= 16;
+                vectorAccess(true, saved - 32, 31, pos);
+            } else {
+                pos -= 8;
+                access(true, 64, saved, 31, pos);
+            }
+        }
         put(0x910003bf); // mov sp,x29
         put(0xa8c17bfd); // ldp x29,x30,[sp],#16
         put(0xd65f03c0);
@@ -319,11 +315,48 @@ class Selector final : private MCCodeEmitter {
         case Op::Copy:
         case Op::CopyFromReg:
         case Op::CopyToReg:
+            if (o.at(0).isVector() || o.at(1).isVector()) {
+                if (o.at(1).kind() == MO::Kind::Immediate) {
+                    if (o.at(1).imm() != 0)
+                        throw std::runtime_error("向量立即数目前只支持全零");
+                    op(0x4f000400, vreg(o.at(0)), 0, 0); // movi vd.4s, #0
+                    return;
+                }
+                vectorCopy(vreg(o.at(0)), vreg(o.at(1)));
+                return;
+            }
             transfer(o.at(0), o.at(1), width);
             return;
         case Op::Load:
         case Op::Store:
+            if (o.at(0).isVector()) {
+                vectorMem(i.opcode() == Op::Load, vreg(o.at(0)), o.at(1));
+                return;
+            }
             mem(i.opcode() == Op::Load, width, reg(o.at(0)), o.at(1));
+            return;
+        case Op::InsertElement: {
+            const unsigned dst = vreg(o.at(0));
+            const unsigned src = vreg(o.at(1));
+            vectorCopy(dst, src);
+            if (o.at(3).kind() != MO::Kind::Immediate || o.at(3).imm() < 0 || o.at(3).imm() > 3)
+                throw std::runtime_error("insertelement 目前只支持常量下标 0..3");
+            const unsigned lane = static_cast<unsigned>(o.at(3).imm());
+            // INS vd.s[lane], wn
+            put(0x4e041c00u | (lane << 19) | (reg(o.at(2)) << 5) | dst);
+            return;
+        }
+        case Op::ExtractElement: {
+            if (o.at(2).kind() != MO::Kind::Immediate || o.at(2).imm() < 0 || o.at(2).imm() > 3)
+                throw std::runtime_error("extractelement 目前只支持常量下标 0..3");
+            const unsigned lane = static_cast<unsigned>(o.at(2).imm());
+            // UMOV wd, vn.s[lane]
+            put(0x0e043c00u | (lane << 19) | (vreg(o.at(1)) << 5) | reg(o.at(0)));
+            return;
+        }
+        case Op::ShuffleVector:
+            // 当前只生成 splat：dup vd.4s, vn.s[0]
+            put(0x4e040400u | (vreg(o.at(1)) << 5) | vreg(o.at(0)));
             return;
         case Op::Alloca:
             address(reg(o.at(0)), o.at(1).memoryBase() - X, o.at(1).memoryDisp());
@@ -373,6 +406,18 @@ class Selector final : private MCCodeEmitter {
         default:
             break;
         }
+        if (o.at(0).isVector()) {
+            const unsigned d = vreg(o.at(0)), n = vreg(o.at(1)), m = vreg(o.at(2));
+            switch (i.opcode()) {
+            case Op::Add: op(0x4ea08400, d, n, m); return; // add vd.4s, vn.4s, vm.4s
+            case Op::Sub: op(0x6ea08400, d, n, m); return;
+            case Op::And: op(0x4e201c00, d, n, m); return;
+            case Op::Or:  op(0x4ea01c00, d, n, m); return;
+            case Op::Xor: op(0x6e201c00, d, n, m); return;
+            default:
+                throw std::runtime_error("尚未实现的向量机器指令");
+            }
+        }
         unsigned d = reg(o.at(0)), n = reg(o.at(1)), m = 0;
         if (o.size() > 2) {
             if (o[2].isReg())
@@ -408,17 +453,45 @@ class Selector final : private MCCodeEmitter {
             op(0xca000000, d, n, m);
             break;
         case Op::Shl:
-            op(0x9ac02000, d, n, m);
-            break;
         case Op::LShr:
-            op(0x9ac02400, d, n, m);
+        case Op::AShr: {
+            if (o[2].kind() == MO::Kind::Immediate) {
+                const unsigned bits = width > 32 ? 64u : 32u;
+                unsigned amount = static_cast<unsigned>(o[2].imm()) & (bits - 1u);
+                const bool wideShift = bits == 64;
+                if (i.opcode() == Op::Shl) {
+                    const unsigned immr = (bits - amount) & (bits - 1u);
+                    const unsigned imms = bits - 1u - amount;
+                    put((wideShift ? 0xd3400000u : 0x53000000u) |
+                        (immr << 16) | (imms << 10) | (n << 5) | d);
+                } else if (i.opcode() == Op::LShr) {
+                    put((wideShift ? 0xd3400000u : 0x53000000u) |
+                        (amount << 16) | ((bits - 1u) << 10) | (n << 5) | d);
+                } else {
+                    put((wideShift ? 0x93400000u : 0x13000000u) |
+                        (amount << 16) | ((bits - 1u) << 10) | (n << 5) | d);
+                }
+                break;
+            }
+            if (i.opcode() == Op::Shl) op(0x9ac02000, d, n, m);
+            else if (i.opcode() == Op::LShr) op(0x9ac02400, d, n, m);
+            else {
+                extend(9, n, width, true);
+                op(0x9ac02800, d, 9, m);
+            }
             break;
-        case Op::AShr:
-            extend(9, n, width, true);
-            op(0x9ac02800, d, 9, m);
-            break;
+        }
         case Op::Rotl:
         case Op::Rotr:
+            if (o[2].kind() == MO::Kind::Immediate) {
+                const unsigned bits = width > 32 ? 64u : 32u;
+                unsigned amount = static_cast<unsigned>(o[2].imm()) & (bits - 1u);
+                if (i.opcode() == Op::Rotl) amount = (bits - amount) & (bits - 1u);
+                const bool wideRot = bits == 64;
+                put((wideRot ? 0x93c00000u : 0x13800000u) |
+                    (n << 16) | (amount << 10) | (n << 5) | d);
+                break;
+            }
             if (i.opcode() == Op::Rotl) {
                 op(0xcb000000, 9, 31, m);
                 m = 9;
@@ -496,15 +569,33 @@ class Selector final : private MCCodeEmitter {
                     publish();
                     published = true;
                 }
-                if (i.opcode() == Op::ICmp && i.branchOnlyCompare() && k + 1 < instrs.size()) {
-                    const MachineInstr& next = instrs[k + 1];
-                    if (next.opcode() == Op::CondJump && next.operands().size() >= 3 &&
-                        next.operands()[0].isPhysicalReg() && i.operands().size() >= 3 &&
-                        i.operands()[0].isPhysicalReg() &&
-                        i.operands()[0].reg() == next.operands()[0].reg()) {
-                        fusedBranch(i, next);
-                        ++k;
-                        continue;
+                if (i.opcode() == Op::ICmp && i.branchOnlyCompare() && i.operands().size() >= 3 &&
+                    i.operands()[0].isPhysicalReg()) {
+                    size_t branchAt = k + 1;
+                    bool resultClobbered = false;
+                    while (branchAt < instrs.size()) {
+                        const auto op = instrs[branchAt].opcode();
+                        const bool flagSafe = op == Op::Copy || op == Op::Load ||
+                                              op == Op::Store || op == Op::LEA;
+                        if (!flagSafe) break;
+                        if (!instrs[branchAt].operands().empty() &&
+                            instrs[branchAt].operands()[0].isDef() &&
+                            instrs[branchAt].operands()[0].reg() == i.operands()[0].reg()) {
+                            resultClobbered = true;
+                            break;
+                        }
+                        ++branchAt;
+                    }
+                    if (!resultClobbered && branchAt < instrs.size()) {
+                        const MachineInstr& next = instrs[branchAt];
+                        if (next.opcode() == Op::CondJump && next.operands().size() >= 3 &&
+                            next.operands()[0].isPhysicalReg() &&
+                            i.operands()[0].reg() == next.operands()[0].reg()) {
+                            for (size_t copyAt = k + 1; copyAt < branchAt; ++copyAt) emit(instrs[copyAt]);
+                            fusedBranch(i, next);
+                            k = branchAt;
+                            continue;
+                        }
                     }
                 }
                 emit(i);

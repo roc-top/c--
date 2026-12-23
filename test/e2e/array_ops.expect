@@ -12,5 +12,5 @@ joined 8 4
 rows shared 10
 hello true 5
 blank 0
-stress 2 q1999
+stress 100 q1999
 ok

@@ -81,7 +81,10 @@ bool BasicBlock::detach(Instruction* inst) {
     // 名字属于函数，跟着块一起归还：指令重新插入任何块（包括另一个函数）
     // 时都会拿到目标函数里的新编号。不清掉的话，跨函数搬移会与目标函数
     // 已有的 %tN 撞车（LLVM 报 multiple definition of local value）。
-    if (inst) inst->setNameId(0);
+    if (inst) {
+        inst->setNameId(0);
+        inst->setParent(nullptr);
+    }
     // 归还所有权：从拥有列表摘除但不销毁。
     if (ownedInsts_) {
         for (auto it = ownedInsts_->begin(); it != ownedInsts_->end(); ++it) {
@@ -106,6 +109,19 @@ void BasicBlock::transferTo(BasicBlock* dest, Instruction* inst) {
     if (!detach(inst)) return;
     if (owned) dest->append(inst);
     else dest->appendArena(inst);
+}
+
+void BasicBlock::moveBeforeTerminator(BasicBlock* dest, Instruction* inst) {
+    if (!dest || !inst || dest == this) return;
+    bool owned = false;
+    if (ownedInsts_) {
+        for (const auto& p : *ownedInsts_) {
+            if (p.get() == inst) { owned = true; break; }
+        }
+    }
+    if (!detach(inst)) return;
+    if (owned) dest->insertBeforeTerminator(inst);
+    else dest->insertBeforeTerminatorArena(inst);
 }
 
 void BasicBlock::erase(Instruction* inst) {
@@ -149,6 +165,16 @@ void BasicBlock::nameIfNeeded(Instruction* inst) {
 BasicBlock* Function::addBlock(const std::string& label) {
     blocks_.push_back(std::unique_ptr<BasicBlock>(new BasicBlock(label, this)));
     return blocks_.back().get();
+}
+
+bool Function::removeBlock(BasicBlock* bb) {
+    if (!bb || bb == entry()) return false;
+    for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
+        if (it->get() != bb) continue;
+        blocks_.erase(it);
+        return true;
+    }
+    return false;
 }
 
 Argument* Function::addArgument(Type* t) {
@@ -197,21 +223,23 @@ unsigned Module::debugFileId(const std::string& path) {
     return id;
 }
 
-void rebuildCFG(Module& m) {
-    for (const std::unique_ptr<Function>& fn : m.functions()) {
-        for (BasicBlock* bb : fn->blocks()) bb->clearPredecessors();
-        // 先把所有边收进来（可能重复，例如 condbr 两个目标相同），
-        // 再对每个块去重。避免逐边 O(前驱数) 的线性查找。
-        for (BasicBlock* bb : fn->blocks()) {
-            for (Instruction* inst : bb->instructions()) {
-                if (!mayHaveSuccessors(inst->opcode())) continue;
-                for (BasicBlock* succ : inst->successors()) {
-                    if (succ) succ->addPredecessor(bb);
-                }
+void rebuildCFG(Function& fn) {
+    for (BasicBlock* bb : fn.blocks()) bb->clearPredecessors();
+    // 先把所有边收进来（可能重复，例如 condbr 两个目标相同），
+    // 再对每个块去重。避免逐边 O(前驱数) 的线性查找。
+    for (BasicBlock* bb : fn.blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (!mayHaveSuccessors(inst->opcode())) continue;
+            for (BasicBlock* succ : inst->successors()) {
+                if (succ) succ->addPredecessor(bb);
             }
         }
-        for (BasicBlock* bb : fn->blocks()) bb->finishPredecessors();
     }
+    for (BasicBlock* bb : fn.blocks()) bb->finishPredecessors();
+}
+
+void rebuildCFG(Module& m) {
+    for (const std::unique_ptr<Function>& fn : m.functions()) rebuildCFG(*fn);
 }
 
 namespace {
@@ -766,8 +794,12 @@ bool FunctionCheck::checkShapeAndType(BasicBlock* bb, Instruction* inst) {
         if (!lhs || !rhs || lhs->key() != rhs->key())
             return fail("二元运算操作数类型不匹配: " + (lhs ? lhs->key() : "?") + " vs " + (rhs ? rhs->key() : "?"));
         const bool floating = op >= Opcode::FAdd && op <= Opcode::FDiv;
-        if (floating ? !lhs->isFloat() : !lhs->isInt())
+        if (floating ? !lhs->isFloat() : !lhs->isIntOrIntVector())
             return fail("二元运算的操作码与操作数类型不匹配");
+        if (!floating && lhs->isVector() &&
+            op != Opcode::Add && op != Opcode::Sub &&
+            op != Opcode::And && op != Opcode::Or && op != Opcode::Xor)
+            return fail("向量二元运算目前只支持 add/sub/and/or/xor");
         if (inst->type() && lhs->key() != inst->type()->key())
             return fail("二元运算结果类型不匹配");
     }
@@ -806,6 +838,40 @@ bool FunctionCheck::checkShapeAndType(BasicBlock* bb, Instruction* inst) {
             return fail("select 两个候选值类型不匹配");
         if (!inst->type() || inst->type()->key() != inst->operand(1)->type()->key())
             return fail("select 结果类型与候选值不匹配");
+    }
+
+    if (op == Opcode::ExtractElement && inst->numOperands() == 2) {
+        Type* vec = inst->operand(0)->type();
+        Type* idx = inst->operand(1)->type();
+        if (!vec || !vec->isVector() || !inst->type() ||
+            inst->type()->key() != vec->element()->key())
+            return fail("extractelement 的向量或结果类型不正确");
+        if (!idx || !idx->isInt())
+            return fail("extractelement 下标必须是整数");
+    }
+
+    if (op == Opcode::InsertElement && inst->numOperands() == 3) {
+        Type* vec = inst->operand(0)->type();
+        Type* elt = inst->operand(1)->type();
+        Type* idx = inst->operand(2)->type();
+        if (!vec || !vec->isVector() || !inst->type() || inst->type()->key() != vec->key())
+            return fail("insertelement 的向量类型不正确");
+        if (!elt || elt->key() != vec->element()->key())
+            return fail("insertelement 的元素类型不正确");
+        if (!idx || !idx->isInt())
+            return fail("insertelement 下标必须是整数");
+    }
+
+    if (op == Opcode::ShuffleVector && inst->numOperands() == 3) {
+        Type* a = inst->operand(0)->type();
+        Type* b = inst->operand(1)->type();
+        Type* mask = inst->operand(2)->type();
+        if (!a || !a->isVector() || !b || b->key() != a->key() ||
+            !inst->type() || inst->type()->key() != a->key())
+            return fail("shufflevector 的向量类型不正确");
+        if (!mask || !mask->isVector() || !mask->element()->isInt() ||
+            mask->element()->bits() != 32 || mask->count() != a->count())
+            return fail("shufflevector 的掩码类型不正确");
     }
 
     if (op == Opcode::Call && inst->numOperands() >= 1) {

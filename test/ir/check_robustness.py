@@ -85,7 +85,7 @@ def fuzz_malformed(compiler, work, rounds, seed, failures):
         with open(src_path, "w", encoding="utf-8") as f:
             f.write(source)
 
-        rc, err = run([compiler, "--emit-llvm", src_path, "-o", out_path])
+        rc, err = run([compiler, "--emit-ir", src_path, "-o", out_path])
         if looks_like_crash(rc, err):
             failures.append("变异输入导致崩溃 (rc=%d): %r\n      %s"
                             % (rc, source[:120], err.strip()[:300]))
@@ -99,7 +99,7 @@ def check_ir(compiler, clang, sources, work, failures):
     out = os.path.join(work, "check.ll")
     compiled = 0
     for src in sources:
-        rc, err = run([compiler, "--emit-llvm", src, "-o", out], timeout=120)
+        rc, err = run([compiler, "--emit-ir", src, "-o", out], timeout=120)
         if rc != 0:
             continue    # 前端拒绝（未实现特性）不算缺陷
         compiled += 1

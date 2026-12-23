@@ -2,7 +2,7 @@
 
 // 把文本的 UTF-8 字节拷进已有数组的下标 at。不分配新数组。
 // 区间 [at, at + byteLength) 必须落在容量内，否则抛 RuntimeError。
-// 区间末尾超过当前 length 时，把 length 伸到区间末尾。
+// 可增长数组在区间末尾超过当前 length 时，把 length 伸到区间末尾。定长数组的长度不变。
 public void copyTo(string text, char dst[], int64 at) {
     __text_append_bytes(text, dst, at);
 }
@@ -15,10 +15,12 @@ public void copyTo(string text, char dst[]) {
 // 新分配一块 char[]，内容是文本的 UTF-8 字节。改返回值不影响原字符串。
 public char[] toBytes(string text) {
     int64 n = text.byteLength;
-    char out[n];
-    if (n > 0) {
-        text.copyTo(out, 0);
+    if (n <= 0) {
+        char empty[] = [];
+        return empty;
     }
+    char out[n];
+    text.copyTo(out, 0);
     return out;
 }
 
@@ -153,17 +155,22 @@ public string replace(string text, string part, string replacement) {
     char source[] = toBytes(text);
     char out[total];
     int64 start = 0;
+    int64 at = 0;
     i = 0;
     while (i <= n - width) {
         if (source[i] == first && textMatchAt(text, part, i)) {
-            if (i > start) { __bytes_append(source, out, out.length, start, i - start); }
-            replacement.copyTo(out, out.length);
+            if (i > start) {
+                __bytes_append(source, out, at, start, i - start);
+                at = at + (i - start);
+            }
+            replacement.copyTo(out, at);
+            at = at + replacement.byteLength;
             i = i + width;
             start = i;
         } else {
             i = i + 1;
         }
     }
-    if (start < n) { __bytes_append(source, out, out.length, start, n - start); }
+    if (start < n) { __bytes_append(source, out, at, start, n - start); }
     return __text_slice_valid(out, 0, total);
 }

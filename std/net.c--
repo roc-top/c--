@@ -61,6 +61,10 @@ public class TcpStream {
         if (count < 0) {
             throw new RuntimeError("readExactly: count 不能为负数");
         }
+        if (count == 0) {
+            char empty[] = [];
+            return empty;
+        }
         char out[count];
         int64 filled = 0;
         while (filled < count) {
@@ -242,6 +246,10 @@ public class BufferedReader {
 
     // fill 会移动、覆盖缓冲区。公开读取接口交付独立数组，不能泄漏借用视图。
     char[] copyBuffered(int64 at, int64 count) {
+        if (count <= 0) {
+            char empty[] = [];
+            return empty;
+        }
         char result[count];
         __bytes_append(this.buffer, result, 0, at, count);
         return result;

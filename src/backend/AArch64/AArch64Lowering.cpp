@@ -5,6 +5,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 namespace backend {
 namespace aarch64 {
@@ -103,59 +104,104 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
         Pos first, last;
         unsigned reg;
     };
-    std::vector<Range> ranges;
-    for (auto& kv : live.intervals()) {
-        auto& segments = kv.second.segments;
-        if (!segments.empty())
-            ranges.push_back({segments.front().begin, segments.back().end, kv.first});
-    }
-    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
-        return a.first == b.first ? a.reg < b.reg : a.first < b.first;
-    });
-    std::multimap<Pos, unsigned> active;
-    std::set<unsigned> free;
-    std::unordered_map<unsigned, unsigned> color;
-    unsigned count = 0;
-    for (const auto& r : ranges) {
-        while (!active.empty() && active.begin()->first <= r.first) {
-            free.insert(active.begin()->second);
-            active.erase(active.begin());
+    std::unordered_set<unsigned> vectorVirtual;
+    for (const auto& block : fn.blocks())
+        for (const auto& inst : block.instrs())
+            for (const auto& op : inst.operands())
+                if (op.isVirtualReg() && op.isVector()) vectorVirtual.insert(op.reg());
+
+    auto colorRanges = [&](bool vectors, std::unordered_map<unsigned, unsigned>& color,
+                           unsigned& count) {
+        std::vector<Range> ranges;
+        for (auto& kv : live.intervals()) {
+            if (vectorVirtual.count(kv.first) != vectors) continue;
+            auto& segments = kv.second.segments;
+            if (!segments.empty())
+                ranges.push_back({segments.front().begin, segments.back().end, kv.first});
         }
-        unsigned c;
-        if (free.empty())
-            c = count++;
-        else {
-            c = *free.begin();
-            free.erase(free.begin());
+        std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
+            return a.first == b.first ? a.reg < b.reg : a.first < b.first;
+        });
+        std::multimap<Pos, unsigned> active;
+        std::set<unsigned> free;
+        count = 0;
+        for (const auto& r : ranges) {
+            while (!active.empty() && active.begin()->first <= r.first) {
+                free.insert(active.begin()->second);
+                active.erase(active.begin());
+            }
+            unsigned c;
+            if (free.empty())
+                c = count++;
+            else {
+                c = *free.begin();
+                free.erase(free.begin());
+            }
+            active.emplace(r.last, c);
+            color.emplace(r.reg, c);
         }
-        active.emplace(r.last, c);
-        color.emplace(r.reg, c);
-    }
+    };
+
+    std::unordered_map<unsigned, unsigned> color, vectorColor;
+    unsigned count = 0, vectorCount = 0;
+    colorRanges(false, color, count);
+    colorRanges(true, vectorColor, vectorCount);
+
     std::vector<uint8_t> saves;
-    std::vector<unsigned> spills;
+    std::vector<unsigned> spills, vectorSpills;
     for (unsigned c = 0; c < count; ++c) {
         if (c < 10)
             saves.push_back(19 + c);
         else
             spills.push_back(fn.allocateStackSlot());
     }
+    for (unsigned c = 0; c < vectorCount; ++c) {
+        if (c < 8)
+            saves.push_back(static_cast<uint8_t>(32 + 8 + c));
+        else
+            vectorSpills.push_back(fn.allocateStackSlot(16, 16));
+    }
     fn.setEhFrameSavedRegs(std::move(saves));
     for (auto& b : fn.blocks()) {
         std::vector<MachineInstr> out;
         for (auto& i : b.instrs()) {
             unsigned scratch = X + 12;
+            unsigned vectorScratch = V + 16;
             std::vector<MachineInstr> stores;
             for (auto& op : i.operands()) {
                 if (!op.isVirtualReg())
                     continue;
-                auto it = color.find(op.reg());
-                if (it == color.end()) {
+                const bool vector = vectorVirtual.count(op.reg()) != 0;
+                auto it = (vector ? vectorColor : color).find(op.reg());
+                if (it == (vector ? vectorColor : color).end()) {
                     error = "AArch64 缺少活跃区间";
                     return false;
                 }
                 unsigned c = it->second;
-                if (c < 10) {
+                if (!vector && c < 10) {
                     op.setReg(X + 19 + c);
+                    continue;
+                }
+                if (vector && c < 8) {
+                    op.setReg(V + 8 + c);
+                    op.setVector();
+                    continue;
+                }
+                if (vector) {
+                    if (vectorScratch >= V + 18) {
+                        error = "AArch64 向量溢出中转寄存器不足";
+                        return false;
+                    }
+                    op.setReg(vectorScratch++);
+                    op.setVector();
+                    auto mem = MO::frameIndex(vectorSpills.at(c - 8));
+                    if (op.isDef()) {
+                        MachineInstr store(Op::Store, 128);
+                        store.addOperand(MO::reg(op.reg()).setVector());
+                        store.addOperand(mem);
+                        stores.push_back(std::move(store));
+                    } else
+                        out.push_back(move(Op::Load, MO::reg(op.reg()).setVector(), mem, 128));
                     continue;
                 }
                 if (scratch >= X + 16) {
@@ -212,7 +258,10 @@ bool FrameLowering::run(MachineFunction& fn, std::string& error) {
         offset += fn.stackSlotBytes(s);
     }
     bool roots = !refs.empty() || !tags.empty();
-    unsigned frame = (offset + (fn.ehFrameSavedRegs().size() + roots) * 8 + 15) & ~15ull;
+    unsigned savedBytes = 0;
+    for (auto saved : fn.ehFrameSavedRegs())
+        savedBytes += saved >= 32 ? 16u : 8u;
+    unsigned frame = (offset + savedBytes + (roots ? 8u : 0u) + 15) & ~15ull;
     fn.setFrameSize(frame);
     if (roots) {
         auto bitmap = [&](const std::vector<unsigned>& words) {

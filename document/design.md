@@ -90,13 +90,13 @@ Helper::drive / semanticAnalysis
 `backend::supportsNativeOutput`（`Driver.cpp`）：
 
 - x86-64 后端可输出 macOS 的 Mach-O、Linux 的 ELF 和 Windows 的 COFF 目标文件。可执行文件须在对应宿主系统上链接。
-- 空目标默认采用宿主系统。运行时包含 AArch64 汇编，当前语言后端尚未提供 ARM64 机器码生成。
+- 空目标默认采用宿主系统。x86-64 和 AArch64 都提供机器码生成与目标文件支持；Windows x86-64/ARM64 通过 SuspendThread/上下文注入、AArch64 Linux/macOS 通过 POSIX 信号实现异步抢占（见 [异步抢占](impl/async-preemption.md)）。
 
 ### IRGen 与运行时的契约（高层）
 
 每个语言函数入口生成对 `cm_function_enter(frameBytes)` 的调用（叶子小帧可用 `cm_cancel_enter`）。`frameBytes` 在函数体降级后回填：AS2 alloca 合计 + 固定余量。
 
-CLI 默认不在循环头插安全点，只靠函数入口协作。`--safepoints=poll` 和 `--safepoints=always` 均在循环头调用 `cm_safepoint`。没有函数调用的循环要响应取消时需要显式打开；`--safepoints=off` 与默认相同。
+x86-64 POSIX 与 AArch64 POSIX 默认由监控线程异步抢占，不依赖循环安全点；Windows x86-64/ARM64 默认由挂起线程/上下文注入异步抢占。未接入异步的回落目标在每个循环回边比较 `pollEpoch`，变化才进入 `cm_safepoint`。`--safepoints=poll` 在所有平台对循环代号做比较，`--safepoints=always` 每轮完整检查；`--safepoints=off` 连默认回边 poll 也不插。
 
 任务：`cm_go` / `cm_go_awaited` / `cm_await` 与任务组辅助。异常：`cm_throw`、`cm_catch_match`、`cm_defer_*`（软 pending，见 [异常模型](#exceptions)）。原子区：`cm_atomic_*`。引用写：`cm_store_ref` 等以配合 GC 屏障。
 
@@ -281,7 +281,7 @@ CLI 默认不在循环头插安全点，只靠函数入口协作。`--safepoints
 
 ### GC 与帧元数据
 
-`X86FrameLowering` 为含堆引用的帧生成静态位图（符号名形如 `cm$fb$` / `cm$fv$` 一类前缀，以实现为准），序言调用 `cm_frame_push` 或 `cm_frame_push_values`，尾声 `cm_frame_pop`。位图语义见 [运行时 C ABI](#runtime-abi)。
+`X86FrameLowering` 为含堆引用的帧生成静态位图（`cm$fb$` / `cm$fv$`），并汇总进 `cm$gc$frames`。序言把根槽清零，不调用 `cm_frame_push`。标记时按返回地址查表，帧底是帧指针减去帧大小。位图语义见 [运行时 C ABI](#runtime-abi)。
 
 ### `__eh_frame`
 
@@ -311,7 +311,7 @@ Mach-O 里写入 DWARF CFI（`MCObject.cpp`，`setEhFrameSavedRegs`），描述�
 ### 扩展后端时要注意
 
 1. 新架构必须实现与 `AllocaAddressFold` 等价的“栈地址不逃逸”约束，否则 [语言栈](#stack) 的搬迁模型失效。
-2. 帧推入 / 位图格式必须与 `cm_frame_push*` 一致。
+2. 帧位图的字序必须与 `cm$gc$frames` 一致：第 i 位是帧指针减去帧大小之后的第 i 个字。
 3. 先接通对象格式 + 链接 + cabi，再谈语言测试全绿。
 
 
@@ -352,7 +352,7 @@ typedef struct CmStr { const uint8_t* data; int64_t length; } CmStr;
 typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 ```
 
-`CmVar` tag 枚举：`CM_VAR_NULL`…`CM_VAR_STRING` / `CM_VAR_OBJECT` / `CM_VAR_ARRAY` 等。短数据可内联在 payload；字符串/堆对象走指针。相关 API：`cm_var_load` / `cm_var_store` / `cm_var_box_string` / `cm_dyn_*`。
+`CmVar` tag 枚举：`CM_VAR_NULL`…`CM_VAR_STRING` / `CM_VAR_OBJECT` / `CM_VAR_ARRAY` 等。tag 的低 8 位是 Kind，表示位在 meta 高位：堆字符串/对象/数组使用 `Representation::Reference`（2），短字符串使用 `ShortString`（1）；短数据可内联在 payload，引用类型走指针。相关 API：`cm_var_load` / `cm_var_store` / `cm_var_box_string` / `cm_dyn_*`。
 
 ### 生命周期入口
 
@@ -360,7 +360,7 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 - `cm_main`：编译器生成的语言入口；运行时库的 `main` 调它。
 - `cm_exit`：冲洗后立刻结束进程。
 
-历史兼容：`cm_rt_run_with_async_sites` 等异步抢占站点参数仍在签名里；`CM_ASYNC_PREEMPT=0`，信号处理式抢占已移除，站点参数基本为空操作。
+历史兼容：`cm_rt_run_with_async_sites` 等异步抢占站点参数仍保留在签名里。x86-64 POSIX/Windows x86-64、AArch64 POSIX 和 Windows ARM64 的 `CM_ASYNC_PREEMPT=1`；POSIX 由信号落地区、Windows 由 SuspendThread/上下文注入实现抢占。未接入异步的目标为 0，站点参数为空操作。
 
 ### 栈与帧
 
@@ -369,8 +369,8 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 | `cm_stack_check` / `cm_function_enter` | 序言：保证 `frameBytes`；可扩窗或搬迁。汇编跳板传入调用处 sp/fp |
 | `cm_cancel_enter` | 叶子小帧：取消观察，不做栈检查 |
 | `cm_stack_grow` | 兼容形状；搬迁不再依赖传入的旧 bit 图做指针平移 |
-| `cm_frame_push` / `cm_frame_push_values` | 向 GC 公布当前帧根 |
-| `cm_frame_pop` | 退出帧 |
+| `cm_frame_push` / `cm_frame_push_values` | 手动公布一帧。生成代码不调用 |
+| `cm_frame_pop` | 摘掉手动公布的帧 |
 
 搬迁只修 RBP 链的假设见 [语言栈](#stack)。
 
@@ -419,11 +419,11 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 
 ### 数组
 
-- 堆上数组对象：元素存储、`length`、`capacity`；可扩容（触发分配与屏障）。  
+- 堆上数组对象：元素存储、`length`、`capacity`、`identity`。`T a[N]` 定长，长度不可变；`T a[]` 可扩容（触发分配与屏障）。  
 - 用户变量持有数组引用。  
-- **用法上优先定长**：容量编译期已知、不追加且不逃逸时，优化可将元素进帧/rodata，避免堆分配与扩容拷贝（见 [array.md](impl/array.md)、[frame-layout.md](impl/frame-layout.md)）。  
-- 追加 `a[] = x`、切片共享存储且禁止追加、`dup`、`~` 拼接。
-- 越界读返回零值；越界写致命/运行时错误（以实现路径为准）。  
+- **用法上优先定长**：长度编译期已知、不追加且不逃逸时，优化可将元素进帧/rodata，避免堆分配与扩容拷贝（见 [array.md](impl/array.md)、[frame-layout.md](impl/frame-layout.md)）。  
+- 可增长数组可追加 `a[] = x`；定长数组和切片禁止追加。`dup`、`~` 拼接得到可增长的新数组。
+- 定长数组下标读和写都与 C 一样直接访问元素。可增长数组和切片的下标读直接取 `data`；它们的越界写是运行时错误。  
 - `atomic(arr)` 隔离整表（元素、长度、容量、扩容），不是单个下标。
 
 ### 字符串
@@ -444,7 +444,7 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 
 ### 地址空间提醒
 
-堆对象指针走 AS1；栈上临时走 AS2。把数组/对象引用存进栈槽时，帧位图必须标成引用，否则 GC 漏根。
+堆对象指针走 AS1；栈上临时走 AS2。把数组/对象引用存进栈槽时，帧位图必须标成引用，否则 GC 漏根。详见 [gc.md](impl/gc.md)。
 
 ### atomic 目标身份
 
@@ -467,7 +467,7 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 - **精确**：只把位图标出的槽当指针，不把整数当指针猜。
 - **非移动**：堆对象地址稳定；语言栈可以搬迁，堆不行。
 - **非分代**：两色标记 + 清扫。
-- **协作收尾**：没有“停掉所有 mutator”的全局 STW；标记结束条件是工作栈空 **且** 所有存活任务的已发布帧都在当前 epoch 扫过。
+- **协作收尾**：没有“停掉所有 mutator”的全局 STW；标记结束条件是工作栈空 **且** 所有存活任务的栈根都在当前 epoch 扫过。
 
 相位：`Phase { Idle, Mark, Sweep }`。
 
@@ -505,8 +505,8 @@ typedef struct CmVar { uint64_t tag; uint64_t payload; } CmVar;
 自动 GC：
 
 - 开始标记时只等待“已武装且正在写引用”的 mutator 完成，不要求全停在 safepoint。
-- 运行中的任务在 `cm_function_enter` 的慢路径 `cooperateGcAtCall`，给落后 epoch 的帧着色并倒空线程屏障。慢路径按调用预算触发；取消和独占门闩通过 `pollEpoch` 立刻触发。
-- 挂起任务的已发布帧由调度器在合适时机扫。
+- 运行中的任务在 `cm_function_enter` 的慢路径 `cooperateGcAtCall`，顺着自己的栈给根着色并倒空线程屏障。慢路径按调用预算触发；取消和独占门闩通过 `pollEpoch` 立刻触发。
+- 挂起任务由调度器在排除恢复之后，从挂起时的帧指针往上扫。
 - `tryFinishMark`：工作空且每任务帧 epoch 对齐后才 `enterSweep`。
 - 显式 `gcCollect()`：推进固定预算；预算不够或帧未齐则保留轮次，下次继续——不是经典 STW collect。
 
@@ -570,7 +570,7 @@ M 必须持有 P 才能跑语言任务。`CMINUS_WORKERS` 限制 P 数量（1–
 
 ### 协作式时间片
 
-无信号、无 `SuspendThread` 异步抢占（`AsyncPreempt.h` 为 ABI 兼容桩）。
+x86-64 POSIX 和 AArch64 POSIX 默认由信号异步抢占；Windows x86-64/ARM64 默认由 SuspendThread/上下文注入异步抢占；未接入异步的目标采用下面的协作路径。
 
 `cm_function_enter` 路径上：
 

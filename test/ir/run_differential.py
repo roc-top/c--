@@ -118,7 +118,7 @@ def main():
             open(cm_src, "w", encoding="utf-8").write(cm)
             open(c_file, "w", encoding="utf-8").write(csrc)
 
-            rc, out, err = run([args.compiler, "--emit-llvm", cm_src, "-o", ll])
+            rc, out, err = run([args.compiler, "--emit-ir", cm_src, "-o", ll])
             if rc != 0:
                 failures.append("%s: C--生成失败: %s" % (name, (err or out).strip()[-300:])); continue
 

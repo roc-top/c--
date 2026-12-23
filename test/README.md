@@ -15,13 +15,15 @@ ctest --test-dir build-test -L e2e --output-on-failure
 ctest --test-dir build-test -L frontend
 ctest --test-dir build-test -L cli
 ctest --test-dir build-test -L build
+ctest --test-dir build-test -L runtime --no-tests=error
 ```
 
-## 当前套件（约 350 项）
+## 当前套件
 
 | 标签 | 内容 |
 | --- | --- |
 | `e2e` | `e2e/*.c--`：`--type=cli` 编译、运行、比对 `.expect`（各用例默认工人数 + `*_1proc`） |
+| `runtime` | 独立 C++ 运行时、GC、栈映射和调度测试。仅在独立测试中使用空语言帧表。 |
 | `deep` | `--deep-optimize` 惯用法（如 `deep_bit_idiom_ror_rol`：汇编含 rorl/roll） |
 | `frontend` | 仓库根下 `test/*.c--`：`--check`；文件名含 `_err_` 期望失败 |
 | `cli` | 命令行诊断（`cli_expect.cmake`）与 UTF-8 列号 |
@@ -44,3 +46,30 @@ ctest --test-dir build-test -L build
 | `CMakeLists.txt` | 测试工程入口（含 `CMINUS_RUN_E2E` / `CMINUS_RUN_ONE` 脚本模式） |
 
 仓库里若仍留有未接入本 `CMakeLists.txt` 的 `*_test.cpp`，属于历史/可选单元测试，不以本文件为准。
+
+## 编译器优化回归
+
+`ctest --test-dir build-test -R field_alias --output-on-failure` 检查同一对象经多个形参传递时的读写顺序，覆盖默认、单工作线程、深度优化、poll 和 always 模式。示例程序同时检查不同对象、零次迭代和提前退出。
+
+`python3 test/runtime_suite.py --repeat 2` 会单独构建 Release 测试工程，运行 CTest、重复运行 runtime 标签、执行微基准与 GC 配置测试。若本地未安装可选的 test/stress 源码，脚本会明确提示并改跑仓库内的调度、GC 与栈用例。此时不包含外部百万任务和多核扩展性实验，`--tasks` 仅适用于外部 scaling 用例。
+
+用 `python3 test/bench_compile.py build-test/c-- --baseline /path/to/old/c--` 比较两版编译器从源码到目标文件的耗时。各预热一次，交替执行，取 7 轮中位数。负百分比表示耗时下降。省略 `--baseline` 可单独计时。两版应使用相同构建类型与标准库，计时期间避免同时跑其他测试。
+
+GC 生产化观测见 `test/bench/README.md`；`python3 test/bench/run_gc_bench.py --compiler build-test/c-- --runs 5` 运行分配压力、稳态分代和 remembered 溢出三个负载。
+
+运行时并发/GC 回归还包括：
+
+- `runtime_cabi_atomic_stress`：C ABI 普通 append 快路径与 `atomic(arr)` 的交错压力，校验最终长度和值域；
+- `runtime_sched_soak`：4 worker 下反复提交、挂起、恢复和 join 短任务的压力用例；`CMINUS_SOAK_ROUNDS=N` 可扩大手工浸泡轮数；
+- `sched_cpp_soak`（CTest `runtime_sched_cpp_soak`）：纯 C++ 任务版本，覆盖定时唤醒、Await、取消清理和 worker 迁移，可通过 `CMINUS_CPP_SOAK_ROUNDS=N` 扩大；TSan 脚本默认 8 轮，Linux CI 另跑 1000 轮；
+- `package_hub_signature`：远端 Hub 的 HTTPS 边界、清单签名、篡改清单/归档和缺少公钥路径；
+- `json_depth_limit`：深嵌套 `config.json` 必须以诊断失败，不得栈溢出。
+
+Sanitizer 门禁：
+
+- `test/run_gc_sanitizers.sh`：Heap/GC 核的 ASan 与 TSan 用例；
+- `test/run_scheduler_sanitizers.sh`：Scheduler 的 C++ 任务/队列/stack map、1000 轮纯 C++ soak 与 C ABI atomic 任务的 TSan 用例；
+- `test/run_runtime_asan_cases.sh`：Linux/Windows 运行时 C++ 核心 ASan，58 个 `runtime_cases` 用例；
+- Linux CI 在上述脚本后运行 `test/run_scheduler_edges_tsan.sh`：每个 Scheduler/GC/stack 用例在独立进程中用 TSan 执行，避免同一进程累计运行触发 TSan 自身崩溃。Linux 矩阵覆盖 56 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 矩阵覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`（Apple TSan 下仍不稳定）。这些边界仍由常规构建、ASan/UBSan 和长 soak 覆盖。完整 `runtime_test` 在 TSan 下只作诊断。
+
+CI 配置在 `.github/workflows/sanitizers.yml`，运行 Linux（Ubuntu 24.04 / GCC 13）、macOS x86_64 与 Windows 2022 / MSYS2 CLANG64 的编译器 ASan/UBSan 以及运行时 sanitizer 门禁；Linux/macOS 运行逐边界 TSan 矩阵，Windows 运行运行时 C++ 核心 ASan。Debian 13 / GCC 14 原生 VM 的普通 `runtime_test` 通过，但完整 TSan 仍不稳定（见第二阶段记录）。Apple Clang 16 的 TSan 对自定义语言栈/异常展开和多 Scheduler 同进程组合仍会触发工具内部栈回溯崩溃，所以 macOS 保留平台排除并为工具内部信号增加有限重试。更长的常规浸泡（语言栈 1000 轮 + 纯 C++ 1000 轮）用 `test/run_long_soak.sh`；Linux CI 单独跑 1000 轮纯 C++ TSan soak，macOS TSan 默认只跑 8 轮以避开 Apple Clang 的长跑内部不稳定。`CMINUS_EDGE_ONLY=<edge>` 可用于单独重跑边界。

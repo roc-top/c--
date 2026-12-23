@@ -15,7 +15,7 @@ compiler=str(Path(args.compiler).resolve())
 root=Path(__file__).resolve().parent
 
 def run(command,**kwargs):
-    return subprocess.run(command,text=True,capture_output=True,timeout=90,**kwargs)
+    return subprocess.run(command,text=True,encoding='utf-8',errors='replace',capture_output=True,timeout=90,**kwargs)
 
 def checked(command,**kwargs):
     result=run(command,**kwargs)

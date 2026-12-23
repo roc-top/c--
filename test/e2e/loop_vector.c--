@@ -1,0 +1,32 @@
+// 循环向量化：单位步长 i32 环、规约和标量尾都必须与标量语义一致。
+
+int xorAdd(int n) {
+    int a[16];
+    for (int i = 0; i < n; i++) {
+        a[i] = i + 1;
+    }
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        s = s ^ a[i];
+        a[i] = a[i] + 3;
+    }
+    return s + a[0] + a[n - 1];
+}
+
+int sumTo(int n) {
+    int a[16];
+    for (int i = 0; i < n; i++) {
+        a[i] = i + 1;
+    }
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        s = s + a[i];
+    }
+    return s;
+}
+
+int main() {
+    println("" ~ xorAdd(16) ~ " " ~ xorAdd(7) ~ " " ~ xorAdd(3));
+    println("" ~ sumTo(16) ~ " " ~ sumTo(7) ~ " " ~ sumTo(1));
+    return 0;
+}

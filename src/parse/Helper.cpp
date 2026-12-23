@@ -41,9 +41,9 @@ static void printUsage(std::ostream& out) {
         << "\n"
         << "选项：\n"
         << "  --type=cli|obj         构建类型：cli 链接原生可执行文件（默认），obj 生成原生目标文件\n"
-        << "  --safepoints=poll|always 在循环头插入安全点（默认不插）\n"
-        << "  --safepoints=off         不在循环插安全点（默认，仅靠函数入口协作）\n"
-        << "  --emit-llvm            输出 LLVM IR 文本（.ll）\n"
+        << "  --safepoints=poll|always 在循环头插入安全点（默认仅根槽回边 poll）\n"
+        << "  --safepoints=off         不在循环插安全点（仅靠函数入口协作）\n"
+        << "  --emit-ir              输出 IR 文本（.ll）\n"
         << "  -g                     输出调试元数据（默认开启）\n"
         << "  --no-debug-info        不输出调试元数据（产物更小、编译更快）\n"
         << "  --check                只做前端检查（语法、语义），不生成产物\n"
@@ -51,7 +51,7 @@ static void printUsage(std::ostream& out) {
         << "  --platform=平台        目标系统：macos、linux、windows、android、ios、ios-simulator；默认宿主系统\n"
         << "  --arch=架构            目标架构：x86_64、arm64；默认宿主架构\n"
         << "  --link=文件            添加目标文件或静态库，可重复指定\n"
-        << "  --deep-optimize        深度优化（mid-end 内联 + DAG 惯用法→ror/rol 等；前端不碰）\n"
+        << "  --deep-optimize        深度优化（默认 -O2 管线之后加重内联 + DAG 惯用法→ror/rol 等）\n"
         << "  -w / -Wall             关闭 / 打开全部警告（默认全开）\n"
         << "  -W<类别> / -Wno-<类别>  打开 / 关闭某一类警告\n"
         << "  -Werror                警告按错误处理（计入失败退出码）\n"
@@ -66,8 +66,9 @@ static void printUsage(std::ostream& out) {
         << "移动目标不带界面：\n"
         << "  Android 用 --type=cli，得到可执行文件，用 adb 推进设备运行，不打 APK。\n"
         << "  iOS 没有命令行程序，用 --type=app 打一个没有窗口的 .app。真机还要开发者签名。\n"
+        << "  --type=app 的入口会让 main 独占主线程，不用再设 CMINUS_MAIN_EXCLUSIVE。\n"
         << "\n"
-        << "未指定 --type 时，桌面和 Android 默认生成可执行文件（cli）。输出 LLVM IR 请使用 --emit-llvm。\n"
+        << "未指定 --type 时，桌面和 Android 默认生成可执行文件（cli）。输出 IR 文本请使用 --emit-ir。\n"
         << "\n"
         << "环境变量：\n"
         << "  CMINUS_HUB_ROOT      依赖包 Hub 目录，默认 ~/.cminus/hub（仅 c-- build）\n"
@@ -75,12 +76,13 @@ static void printUsage(std::ostream& out) {
         << "  CMINUS_CACHE_KEEP    build 模块缓存保留个数，默认 128\n"
         << "  CMINUS_LINK_TIMEOUT_MS 系统链接器超时毫秒数，默认 600000\n"
         << "  CMINUS_WORKERS       生成程序的工作线程数，1 到 256，默认等于 CPU 核心数\n"
+        << "  CMINUS_MAIN_EXCLUSIVE  命令行程序设为 1 时，main 独占进入运行时的那条线程；默认 0。app 入口已打开\n"
         << "  CMINUS_GC_GROWTH     生成程序的 GC 增长百分比，0 到 100000，默认 100\n"
         << "  CMINUS_GC_BUDGET     生成程序的 GC 字节预算，0 表示不限制\n"
         << "  （生成程序的上述变量取值无效时打印警告并使用默认值）\n";
 }
 
-// 直接编译时的默认输出：第一个源文件去掉扩展名，再追加 suffix（cli 无后缀，obj 为 .o，--emit-llvm 为 .ll）。
+// 直接编译时的默认输出：第一个源文件去掉扩展名，再追加 suffix（cli 无后缀，obj 为 .o，--emit-ir 为 .ll）。
 static std::string defaultOutputName(const std::string& source, const char* suffix) {
     std::string path = source;
     size_t slash = path.find_last_of("/\\");
@@ -106,7 +108,7 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
     }
 
     std::string type;
-    bool emitLLVM = false;
+    bool emitIR = false;
     bool checkOnly = false;
     bool endOfOptions = false;
     std::string platform, arch;
@@ -138,6 +140,7 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
             std::string mode = arg.substr(sizeof("--safepoints=") - 1);
             if (mode == "off" || mode == "none") {
                 options.loopSafepoints = false;
+                options.loopBackedgePoll = false;
             } else if (mode == "poll" || mode == "always") {
                 options.loopSafepoints = true;
                 options.pollSafepoints = mode == "poll";
@@ -146,8 +149,8 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
                 exitCode = 1;
                 return false;
             }
-        } else if (arg == "--emit-llvm") {
-            emitLLVM = true;
+        } else if (arg == "--emit-ir") {
+            emitIR = true;
         } else if (arg == "--check") {
             checkOnly = true;
         } else if (arg == "-w" || arg.rfind("-W", 0) == 0) {
@@ -217,8 +220,8 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
         exitCode = 1;
         return false;
     }
-    if (emitLLVM && (checkOnly || !type.empty() || !options.links.empty())) {
-        std::cerr << "错误: --emit-llvm 不能与 --check、--type 或 --link 同时使用\n";
+    if (emitIR && (checkOnly || !type.empty() || !options.links.empty())) {
+        std::cerr << "错误: --emit-ir 不能与 --check、--type 或 --link 同时使用\n";
         exitCode = 1;
         return false;
     }
@@ -249,8 +252,8 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
     const char* suffix = "";
     if (checkOnly) {
         options.emit = backend::Emit::None;
-    } else if (emitLLVM) {
-        options.emit = backend::Emit::LLVMIR;
+    } else if (emitIR) {
+        options.emit = backend::Emit::IRText;
         suffix = ".ll";
     } else if (type == "obj") {
         options.emit = backend::Emit::Object;
@@ -260,7 +263,7 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
         options.bundleApp = true;
         suffix = ".app";
     } else {
-        // 未指定 --type 时默认 cli；文本 IR 仅由 --emit-llvm 产出。
+        // 未指定 --type 时默认 cli；文本 IR 仅由 --emit-ir 产出。
         options.emit = backend::Emit::Executable;
     }
     if (!checkOnly && options.output.empty())
@@ -268,8 +271,21 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
     return true;
 }
 
+// 编译输入可能来自 CMD/PowerShell 的绝对 Windows 路径（反斜杠），而导入路径
+// 在内部用 '/' 拼接。项目根解析必须同时识别两种分隔符，否则绝对入口会把
+// 项目根误判成 "."，本地 import 全部变成 ./模块.c--。
+static size_t lastPathSeparator(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+#ifdef _WIN32
+    size_t backslash = path.find_last_of('\\');
+    if (backslash != std::string::npos && (slash == std::string::npos || backslash > slash))
+        slash = backslash;
+#endif
+    return slash;
+}
+
 static std::string directoryOf(const std::string& file) {
-    size_t slash = file.find_last_of('/');
+    size_t slash = lastPathSeparator(file);
     return slash == std::string::npos ? "." : file.substr(0, slash);
 }
 
@@ -291,7 +307,7 @@ static std::string findProjectRoot(const std::string& entry) {
     std::string dir = directoryOf(canonical(entry));
     for (;;) {
         if (access((dir + "/config.json").c_str(), R_OK) == 0) return dir;
-        size_t slash = dir.find_last_of('/');
+        size_t slash = lastPathSeparator(dir);
         if (slash == std::string::npos || dir.empty() || dir == "/") break;
         dir = slash == 0 ? "/" : dir.substr(0, slash);
     }

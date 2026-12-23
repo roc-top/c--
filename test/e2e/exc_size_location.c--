@@ -1,0 +1,7 @@
+int main() {
+    int64 count = 536870912;
+    char small[count / 536870912];
+    int64 large[count];
+    println("" ~ small.length ~ large.length);
+    return 0;
+}

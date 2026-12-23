@@ -1,0 +1,7 @@
+0
+len 4 4 00
+write 4 9
+alias true 4
+grow 3 3
+direct 45 15 1
+field 08

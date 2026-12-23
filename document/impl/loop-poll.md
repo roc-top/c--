@@ -1,10 +1,10 @@
 # 循环安全点轮询
 
-默认构建**不在循环插安全点**：切换只发生在函数入口（`cm_function_enter` / `cm_cancel_enter`）。纯计算循环如果不含函数调用，要到下一次调用或返回时才会响应取消、GC 收尾和让出判据。
+x86-64 POSIX、Windows x86-64 和 AArch64 Linux 的默认异步目标不生成循环头/回边轮询：POSIX/AArch64 Linux 用 SIGURG、Windows 用 SuspendThread/上下文注入异步抢占运行任务，GC 交帧由异步落地区完成。AArch64 macOS 使用 SIGURG，Windows ARM64 使用 SuspendThread/上下文注入；未接入异步的回落目标默认在每个循环回边做一次代号 poll。`--safepoints=poll|always` 在所有平台仍可显式生成循环检查，用于对照和兼容。
 
-函数入口的让出判据分两级，见 `src/runtime/README.md` 的「协作式时间片」一节：先看有没有等待者（无竞争直接继续），再看时间片。所以默认构建下「没有竞争」的计算密集代码一次都不会让出。`--safepoints=poll|always` 是 opt-in 的对照构建，用于同一份源码比较“有/无循环检查”的开销；它们不是生产默认。
+异步目标的函数入口只检查栈余量，不读轮询代号或预算；任务由监控线程按有无可运行竞争和 10 ms 时间片异步抢占。回落平台和显式 poll 模式仍沿用函数入口的协作判据。`--safepoints=poll|always` 用来比较循环检查成本；在异步目标上它不会恢复入口/分配点的 GC 交帧，嵌入宿主占用 SIGURG 时运行时仍会在启动时拒绝运行。
 
-- `poll`：循环头调用 `cm_poll_address` 取得请求代号地址，读取代号并与语言帧保存的代号比较；相同则继续循环，变化才调用完整的 `cm_safepoint` 并检查异常。
+- 回落平台默认每个循环回边 poll，以及任意平台显式 `--safepoints=poll`：循环头调用 `cm_poll_address` 取得当前任务的 `pollEpoch` 地址，读取代号并与语言帧保存的代号比较；相同则继续循环，变化才调用完整的 `cm_safepoint` 并检查异常。poll 槽在函数入口初始化，避免某条分支第一次 poll 时读到未初始化地址。
 - `always`：每轮调用完整检查，用于测量检查本身的上界成本。
 
 缓存键按 `call`、`poll`、`always` 区分，不同模式不会复用对方的目标文件。
@@ -16,6 +16,7 @@
 - 任务绑定时（首次执行、恢复、迁移）递增任务的 `pollEpoch`；
 - 取消和 `notifyTask` 递增任务的 `pollEpoch`；
 - 执行门闩独占请求和堆事件通过 `publishPollRequest` 递增全局 `cm_poll_epoch`，并通知 Poll 订阅者；通知会同时抬升本调度器所有正在运行任务的 `pollEpoch`；
+- 调度器有一条 sysmon 线程：任务 sleep 还挂在定时器上、套接字有期限、正在标记、或存在可运行竞争时，周期性抬高正在运行任务的 `pollEpoch`。到期的任务 sleep 由 sysmon 收回队列，并唤醒可能已经看见空定时器、停在 kevent 上的工人，避免单工人自旋时没人收割定时器，也避免收割之后工人睡死。
 - 没有任务绑定的宿主路径直接读取全局 `cm_poll_epoch`。
 
 Poll 把观察到的代号存入语言帧后再进入慢路径，因此慢路径期间发布的新请求不会被清除。新帧的代号为 0，首次轮询必定进入慢路径。代号的读取使用 acquire 语义（x64 对齐 MOV，arm64 `LDAR`），语言帧中的代号随栈复制迁移，不参与 GC 扫描。
@@ -24,7 +25,7 @@ Poll 把观察到的代号存入语言帧后再进入慢路径，因此慢路径
 
 ## 与异步抢占的关系
 
-异步信号抢占（SIGURG / SuspendThread / 监控线程）已从运行时移除。`AsyncPreempt.h` 中的 `CM_ASYNC_PREEMPT` 固定为 0，共享跳板 `cm_async_preempt_entry` 只保留为链接兼容符号。循环是否可被打断只取决于编译器是否以 `--safepoints=poll|always` 生成检查，以及代码是否到达函数入口。
+x86-64 POSIX、Windows x86-64 和 AArch64 Linux 上 `CM_ASYNC_PREEMPT` 为 1。`sysmon_` 现在同时负责：给需要交 GC 帧、让出时间片或检查执行门闩的运行任务投递 SIGURG；在标记期推进 `heap->step` 和 `tryFinishMark`。默认循环不回边 poll，也不生成根槽 dirty 调用；运行任务由信号落地区交帧并恢复。AArch64 macOS 与 Windows ARM64 上 `CM_ASYNC_PREEMPT` 为 1；未接入异步的目标上为 0，保留本文件描述的根脏/入口协作路径，并在默认构建中对每个循环回边 poll。显式 `--safepoints=poll|always` 在两种目标上都会生成循环检查，但异步目标的 GC 入口/分配点不再主动交帧。
 
 ## 历史性能对照
 
@@ -38,4 +39,4 @@ Poll 把观察到的代号存入语言帧后再进入慢路径，因此慢路径
 | 栈数组读写 | 87 ns/轮 | 21 ns/轮 |
 | 全局数组读取 | 78 ns/轮 | 11 ns/轮 |
 
-该表说明每次循环都做完整检查的成本远高于一次代号比较，也是后来把默认切换点收缩到函数入口的依据。当前默认模式不在循环中执行这张表中的任何一项。
+该表说明每次循环都做完整检查的成本远高于一次代号比较，也是后来把默认切换点收缩到函数入口、再进一步移到异步抢占的依据。异步目标的默认模式不在循环中执行这张表中的任何一项。

@@ -2,6 +2,8 @@
 // 可搬迁的语言栈：地址空间预留、窗口提交/撤销提交、栈块复用、搬迁、
 // 栈帧与栈映射、线程本地栈上下文，以及语言栈/系统栈边界查询。
 #include "BlockPool.h"
+#include "AsyncPreempt.h"
+#include "Tsan.h"
 
 namespace runtime {
 // 连续的协程栈。
@@ -33,10 +35,18 @@ constexpr size_t kStackWindow = size_t(1) << 18;
 // 增长路径自己（cm_function_enter → performGrow → 提交/复制）还要用的栈余量：
 // 检查必须保证它和即将进入的帧都放得下，否则 Windows 上会在提交过程中踩到
 // 尚未提交的页面。其他平台整段窗口都可写，多留一点没有代价。
-constexpr size_t kGrowReserve = 2048;
+// 入口检查留下的备用栈余量。异步信号落地区需要在当前 sp 以下放
+// 512 字节的恢复块和调度桥帧，因此比旧协作路径的 2 KiB 更大；
+// 不支持异步的回落平台仍用原来的 2 KiB，不增加它们的栈占用。
+constexpr size_t kGrowReserve = CM_ASYNC_PREEMPT ? 8192 : 2048;
+// 一次新语言入口至少要能装下 kStackMin 可用窗口、保护区和增长储备。
+// 归还到机器缓存时不能缩到比它更小，否则下一次入口会立刻再次扩窗，
+// 在支持撤销提交的平台上每个任务都要多一次 madvise/VirtualFree。
+constexpr size_t kStackMinWindow = kStackMin + kStackGuard + kGrowReserve;
 // 单栈硬上限：只用来在耗尽内存之前给出干净的致命错误。
 constexpr size_t kStackMax = size_t(1) << 22;  // 4 MiB
-// 空闲栈块的缓存数量。每块只是一次地址空间预留，物理页在归还时已经还掉了。
+// 空闲栈块的缓存数量。池中的空块缩到 kStackMin，机器上的缓存块缩到 kStackMinWindow；
+// 超过缓存数量的块会被销毁并解除映射。
 constexpr size_t kStackCacheBlocks = 8;
 
 inline size_t stackPage() {
@@ -68,6 +78,7 @@ struct StackBlock {
     uintptr_t lo = 0, hi = 0, guard = 0, initial = 0, mem = 0;
     // 预留的地址空间字节数。窗口永远不超过它；超过就要搬迁。
     size_t reserved = 0;
+    bool fromArena = false;
     // next 只串空闲块。所有权链和退休链分开，避免和空闲链互相覆盖。
     StackBlock* next = nullptr;
     StackBlock* allNext = nullptr;
@@ -81,6 +92,20 @@ struct StackPool {
     std::mutex mu;
     StackBlock* free_ = nullptr;
     size_t freeBlocks_ = 0;
+#if defined(__linux__)
+    // Linux 的 vm.max_map_count 按 VMA 计数；每块语言栈单独 mmap 时，
+    // 百万挂起任务会需要百万个映射。把 256 KiB 的初始栈从大块 arena
+    // 切出来，可把映射数降到千级。释放时只 madvise 丢弃页面，arena
+    // 本身复用到进程结束。
+    struct Arena {
+        uintptr_t base = 0;
+        size_t bytes = 0;
+        size_t used = 0;
+        Arena* next = nullptr;
+    };
+    static constexpr size_t kArenaBytes = size_t(64) << 20;
+    Arena* arenas_ = nullptr;
+#endif
     // 全部还没销毁的块。增长路径（relocateStack → alloc/retire）跑在语言栈上，
     // 只留了 kGrowReserve。这里不能用会扩容的 vector：第一次扩容会进分配器和
     // 动态链接器，2048 字节放不下那一帧（linux-x64 的 gc_stack 单工人会 SIGSEGV）。
@@ -112,9 +137,11 @@ struct StackPool {
                 reinterpret_cast<void*>(block->hi - oldBytes), oldBytes - bytes);
     }
     // 归还给池之前把窗口收回初始大小（任务结束、或者块要跨任务复用）。
-    static void normalize(StackBlock* block) {
+    // keep 是保留窗口下限；机器缓存传 kStackMinWindow，池中空闲块用 kStackMin。
+    static void normalize(StackBlock* block, size_t keep = kStackMin) {
         if (!block) return;
-        size_t bytes = kStackMin < block->reserved ? kStackMin : block->reserved;
+        if (keep < kStackMin) keep = kStackMin;
+        size_t bytes = keep < block->reserved ? keep : block->reserved;
         resizeWindow(block, bytes);
         block->initial = bytes;
     }
@@ -136,9 +163,56 @@ struct StackPool {
         block->reserved = reserved;
         return block;
     }
+    StackBlock* createFromArena(size_t reserved) {
+#if defined(__linux__)
+        if (reserved != kStackWindow) return nullptr;
+        void* mem = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            Arena* arena = arenas_;
+            if (!arena || arena->used + reserved > arena->bytes) {
+                void* base = runtime::platform::reserveStackMemory(kArenaBytes);
+                if (!base) failStackCreate("a language stack");
+                Arena* fresh = nullptr;
+                try {
+                    fresh = new Arena;
+                } catch (...) {
+                    runtime::platform::releaseStackMemory(base, kArenaBytes);
+                    throw;
+                }
+                fresh->base = reinterpret_cast<uintptr_t>(base);
+                fresh->bytes = kArenaBytes;
+                fresh->next = arenas_;
+                arenas_ = fresh;
+                arena = fresh;
+                runtime::platform::disableHugePagesForStackArena(base, kArenaBytes);
+            }
+            mem = reinterpret_cast<void*>(arena->base + arena->used);
+            arena->used += reserved;
+        }
+        StackBlock* block = nullptr;
+        try {
+            block = new StackBlock;
+        } catch (...) {
+            return nullptr;
+        }
+        block->mem = reinterpret_cast<uintptr_t>(mem);
+        block->hi = block->mem + reserved;
+        block->lo = block->hi;
+        block->guard = block->lo;
+        block->initial = 0;
+        block->reserved = reserved;
+        block->fromArena = true;
+        return block;
+#else
+        (void)reserved;
+        return nullptr;
+#endif
+    }
     static void destroy(StackBlock* block) {
         if (!block) return;
-        runtime::platform::releaseStackMemory(reinterpret_cast<void*>(block->mem), block->reserved);
+        if (!block->fromArena)
+            runtime::platform::releaseStackMemory(reinterpret_cast<void*>(block->mem), block->reserved);
         delete block;
     }
     // 借出一块至少有 bytes 字节可写窗口的栈。预留按 2 的幂对齐，便于复用。
@@ -161,7 +235,10 @@ struct StackPool {
             }
         }
         if (!block) {
-            block = create(reserved);
+#if defined(__linux__)
+            if (reserved == kStackWindow) block = createFromArena(reserved);
+#endif
+            if (!block) block = create(reserved);
             try {
                 std::lock_guard<std::mutex> lock(mu);
                 block->allNext = all_;
@@ -200,11 +277,20 @@ struct StackPool {
     void release(StackBlock* block) {
         if (!block) return;
         // 任务结束时把运行期长出来的窗口还给系统：只改 lo/guard，页面随即丢弃。
+        // 注意：arena 块不再对整块 256 KiB slot 做 madvise。整块丢弃会为每个
+        // 完成的任务多一次系统调用，高并发下 sys 时间会随 worker 数暴涨；
+        // 上面的 normalize 已把超过最小窗口的页收回，free_ 中的块只保留
+        // 最小窗口的可复用页。
         normalize(block);
         std::lock_guard<std::mutex> lock(mu);
         block->next = free_;
         free_ = block;
         if (++freeBlocks_ <= kStackCacheBlocks) return;
+#if defined(__linux__)
+        // arena 中的块必须留在 free_ 里复用；若在这里释放它，slot 会丢失，
+        // 而且无法通过 munmap 单独归还。
+        if (block->fromArena) return;
+#endif
         // 缓存已满：把刚还回来的这块真正还给系统（它是最不常被复用的那块）。
         free_ = block->next;
         --freeBlocks_;
@@ -238,6 +324,14 @@ struct StackPool {
             all_ = block->allNext;
             destroy(block);
         }
+#if defined(__linux__)
+        while (arenas_) {
+            Arena* arena = arenas_;
+            arenas_ = arena->next;
+            runtime::platform::releaseStackMemory(reinterpret_cast<void*>(arena->base), arena->bytes);
+            delete arena;
+        }
+#endif
     }
 };
 
@@ -298,6 +392,46 @@ struct StackMap {
     }
 };
 
+// 生成代码常驻的快速上下文（x86-64 上放在 R15）。
+// 调用点异常检查只需要第一个字段，且裸汇编按偏移 0 读取，不能重排。
+// 后面几项让 x86-64 函数入口跳板直接完成栈余量、pollEpoch 与预算检查：
+// stackSlot 指向 Task::stack（栈块更换不需要改这里），pollEpochSlot 指向
+// 原子 epoch 的存储，seenPollEpochSlot/enterBudgetSlot 指向任务自己的字段。
+// 这样慢路径仍留在 C++ 实现里，快路径不再调用 cm_enter_probe。
+struct LanguageFastContext {
+    void** pendingSlot = nullptr;
+    void* task = nullptr;
+    void* stackSlot = nullptr;
+    uint64_t* pollEpochSlot = nullptr;
+    uint64_t* seenPollEpochSlot = nullptr;
+    uint32_t* enterBudgetSlot = nullptr;
+    // 入口栈检查的当前下限（已包含 kStackGuard + kGrowReserve）。
+    // 取消请求会把它写成 UINTPTR_MAX，让原本只检查栈余量的快路径进入慢路径。
+    // 直接存值而不是指针：x86-64 入口快路径少一次间接装载。
+    uintptr_t entryLimit = ~uintptr_t(0);
+    // 当前执行该任务的 StackThread。信号处理器不读 TLS，用它验证任务与栈。
+    void* stackThread = nullptr;
+};
+static_assert(offsetof(LanguageFastContext, pendingSlot) == 0,
+              "language context pending slot must be first");
+static_assert(offsetof(LanguageFastContext, task) == 8,
+              "language context task pointer offset changed");
+static_assert(offsetof(LanguageFastContext, stackSlot) == 16,
+              "language context stack slot offset changed");
+static_assert(offsetof(LanguageFastContext, pollEpochSlot) == 24,
+              "language context poll epoch offset changed");
+static_assert(offsetof(LanguageFastContext, seenPollEpochSlot) == 32,
+              "language context seen epoch offset changed");
+static_assert(offsetof(LanguageFastContext, enterBudgetSlot) == 40,
+              "language context enter budget offset changed");
+static_assert(offsetof(LanguageFastContext, entryLimit) == 48,
+              "language context entry limit offset changed");
+static_assert(offsetof(LanguageFastContext, stackThread) == 56,
+              "language context stack thread offset changed");
+
+static_assert(offsetof(StackBlock, lo) == 0,
+              "stack block lo must be first");
+
 // 栈切换按固定偏移读取的字段。sp/fp/systemSp/heldSp 放在最前面，
 // 使汇编不依赖该类型的其余部分。
 struct StackThread {
@@ -327,6 +461,20 @@ struct StackThread {
     uintptr_t rootFp = 0;
     // >0：语言栈上压着不可搬迁的 C++ 帧（运行时回调进了生成代码）。
     unsigned pinned = 0;
+    // 切到系统栈之前记下的语言帧指针。显式回收在系统栈上开始标记，
+    // 不能用当时的帧指针去扫语言栈。
+    uintptr_t gcWalkFp = 0;
+    // 热路径缓存。任务可能换线程恢复，bindStack 必须重新装填。
+    uintptr_t stackLimit = 0;
+    void** pendingSlot = nullptr;
+    std::atomic<uint8_t>* rootsDirty = nullptr;
+    // 根扫描去重表。只在一个线程的一次根扫描内有效，代际号避免每次清零。
+    // 同一个指针在一次扫描里重复出现时只交给 GC 着色一次；哈希冲突只会
+    // 降低去重率，不会漏掉指针。
+    static constexpr size_t kRootScanCache = 256;
+    uintptr_t rootScanKeys[kRootScanCache] = {};
+    uint32_t rootScanGens[kRootScanCache] = {};
+    uint32_t rootScanGen = 0;
 #if defined(_WIN32)
     // g0/OS 线程栈边界（进入宿主栈之前保存）。
     void* osStackBase = nullptr;
@@ -338,6 +486,7 @@ struct StackThread {
     void* systemStackDealloc = nullptr;
 #endif
 };
+
 
 struct HostBlock;
 #if defined(_WIN32)
@@ -386,10 +535,24 @@ static_assert(offsetof(StackThread, fp) == 8, "stack switch fp");
 static_assert(offsetof(StackThread, systemSp) == 16, "stack switch systemSp");
 static_assert(offsetof(StackThread, heldSp) == 24, "stack switch heldSp");
 
-CM_OPAQUE_TLS inline StackThread& stackThread() {
-    CM_TLS_FENCE();
-    static thread_local StackThread tls;
-    return tls;
+// 定义在 HeapTls.cpp，保证整进程一份。热路径读指针缓存，避开 StackThread 的 TLS 初始化守卫。
+// 声明与定义使用相同的 initial-exec 模型；在支持它的 ELF 平台上，引用可直接
+// 使用静态 TLS 偏移，避免每个 TU 按 general-dynamic 生成 TLS wrapper 调用。
+// Darwin 不接受该模型，仍走 TLV wrapper；x86-64 生成代码的热路径已改用 R15 上下文，
+// 这里的缓存只服务运行时内部、慢路径和尚未接入上下文寄存器的目标。
+#if defined(__GNUC__) || defined(__clang__)
+extern thread_local StackThread* stackThreadCache __attribute__((tls_model("initial-exec")));
+#else
+extern thread_local StackThread* stackThreadCache;
+#endif
+StackThread& stackThreadSlow();
+inline StackThread& stackThread() {
+    StackThread* cached = stackThreadCache;
+    if (cached) return *cached;
+    return stackThreadSlow();
+}
+inline void refreshStackLimit(StackThread& thread) {
+    thread.stackLimit = thread.stack ? thread.stack->lo + kStackGuard : 0;
 }
 inline bool languageStackAddress(const void* address) {
     auto* block = stackThread().stack;

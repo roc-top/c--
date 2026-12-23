@@ -4,6 +4,25 @@
 #include "Stack.h"
 
 namespace runtime {
+// 栈切换内联汇编改变 rsp 并手写固定寄存器约束；ASan/TSan 插桩会额外占用寄存器
+// 或插入栈检查，导致内联汇编无法编码。只关闭这两个汇编封装自身的插桩，被调用的
+// fn 仍在各自定义处插桩。
+#if defined(__clang__)
+#define CM_NO_STACK_SWITCH_SANITIZE     __attribute__((no_sanitize("address"), no_sanitize("thread")))
+#elif defined(__GNUC__)
+#define CM_NO_STACK_SWITCH_SANITIZE     __attribute__((no_sanitize_address, no_sanitize_thread))
+#else
+#define CM_NO_STACK_SWITCH_SANITIZE
+#endif
+// 合成语言栈帧和扫描语言栈会直接访问 ASan 无法识别的自定义栈内存；这些函数
+// 由运行时自己维护边界，关闭 ASan 地址检查以避免把合法栈访问误判为 redzone。
+#if defined(__clang__)
+#define CM_NO_RAW_STACK_ASAN            __attribute__((no_sanitize("address")))
+#elif defined(__GNUC__)
+#define CM_NO_RAW_STACK_ASAN            __attribute__((no_sanitize_address))
+#else
+#define CM_NO_RAW_STACK_ASAN
+#endif
 #if defined(_WIN32) && defined(__x86_64__)
 // Win64：GS 基址即 TEB。切栈后写 StackBase/Limit；DeallocationStack 仍走
 // setTibDeallocationStack（C++），避免在 asm 里写错 TEB 尾部偏移。
@@ -20,7 +39,7 @@ namespace runtime {
     "movq %%rax, %%gs:0x1478\n"
 #endif
 
-inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
+CM_NO_STACK_SWITCH_SANITIZE inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
     StackThread* thread = &stackThread();
 #if defined(_WIN32)
     // 宿主栈边界以 HostBlock 为准（useHostStackBounds 已写入 systemStack*）。
@@ -155,7 +174,7 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
 // 在系统栈上运行 fn。语言帧保持已发布状态，因此回收
 // 在 fn 内部仍能看到其指针字。保存的语言 SP 位于 heldSp 中，
 // 即使嵌套复制覆盖了普通的 sp 槽，扩容时也会调整它。
-inline void callOnSystem(void (*fn)(void*), void* arg) {
+CM_NO_STACK_SWITCH_SANITIZE inline void callOnSystem(void (*fn)(void*), void* arg) {
     StackThread* thread = &stackThread();
     StackThread* (*getter)() = &runtime_current_stack_thread;
     if (!thread->onLanguage) {

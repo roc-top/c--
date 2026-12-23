@@ -38,6 +38,7 @@ enum class TypeKind : uint8_t {
     Struct,   // {..} 或 %name
     Function, // T (T, ...)
     Var,      // C-- 的 var，等价于 { i64, i64 }
+    Vector,   // <N x T>，当前只生成 <4 x i32>
 };
 
 class Type {
@@ -52,6 +53,11 @@ public:
     bool isStruct() const { return kind_ == TypeKind::Struct; }
     bool isFunction() const { return kind_ == TypeKind::Function; }
     bool isVar() const { return kind_ == TypeKind::Var; }
+    bool isVector() const { return kind_ == TypeKind::Vector; }
+    // 整数向量的元素按整数校验；标量整数仍走 isInt()。
+    bool isIntOrIntVector() const {
+        return isInt() || (isVector() && elem_ && elem_->isInt());
+    }
 
     // 整数与浮点合称标量，用于校验算术指令的操作数。
     bool isScalar() const { return isInt() || isFloat(); }
@@ -62,8 +68,8 @@ public:
 
     unsigned bits() const { return bits_; }             // Int / Float 的位宽
     unsigned addrSpace() const { return addrSpace_; }   // Ptr 的地址空间
-    Type* element() const { return elem_; }             // Array 的元素类型
-    uint64_t count() const { return count_; }           // Array 的长度
+    Type* element() const { return elem_; }             // Array / Vector 的元素类型
+    uint64_t count() const { return count_; }           // Array / Vector 的长度
     const std::vector<Type*>& fields() const { return fields_; }   // Struct 字段
     Type* returnType() const { return ret_; }           // Function 返回类型
     const std::vector<Type*>& params() const { return params_; }   // Function 形参
@@ -115,6 +121,8 @@ public:
     Type* floatTy(unsigned bits);               // 32(float) / 64(double)
     Type* ptrTy(unsigned addrSpace = 0);        // opaque pointer
     Type* arrayTy(Type* elem, uint64_t count);
+    // 固定长度向量。当前后端只选择 <4 x i32>。
+    Type* vectorTy(Type* elem, unsigned count);
     Type* structTy(const std::vector<Type*>& fields, bool packed = false);
     // 具名结构体。先声明、后 setBody，可以表达递归类型（类里的自引用字段）。
     Type* namedStructTy(const std::string& name);

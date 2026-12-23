@@ -1,0 +1,8 @@
+void appendOne(int values[]) {
+    values[] = 1;
+}
+int main() {
+    int fixed[2];
+    appendOne(fixed);
+    return 0;
+}

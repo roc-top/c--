@@ -61,6 +61,16 @@ struct MCFunction {
     std::vector<MCRelocation> relocations;
     std::string name;
     std::vector<MCInst> instrs;
+    // 可异步停靠的原始机器指令起点：MC 指令下标 -> 编译期根点编号。
+    // 序言、尾声和寄存器分配插入的溢出访存指令不在这里。
+    struct GcPoint {
+        size_t instrIndex = 0;
+        unsigned gcPointId = 0;
+        uint32_t registerMask = 0;
+        // 该根点上存活的指针溢出槽，值相对 rbp 的字节偏移（通常为负）。
+        std::vector<int32_t> stackOffsets;
+    };
+    std::vector<GcPoint> gcPoints;
     // 函数内的基本块标签 -> 指令下标。分支目标用它解析成函数内偏移。
     std::map<std::string, size_t> labels;
     // 指令下标 i 处有一个标签（用于计算相对位移）。
@@ -72,6 +82,13 @@ struct MCFunction {
     std::vector<uint8_t> frameGcBits;
     std::string frameGcValuesName;
     std::vector<uint8_t> frameGcValues;
+    // 静态精确帧图，供后续逐点异步栈扫描使用。
+    std::string framePreciseBitsName;
+    std::vector<uint8_t> framePreciseBits;
+    std::string framePreciseValuesName;
+    std::vector<uint8_t> framePreciseValues;
+    // 帧字节数。回收时用「帧指针 − frameSize」得到位图的第 0 个字。
+    uint32_t frameSize = 0;
 };
 
 // 把一组函数与全局变量布局成目标文件：

@@ -2,9 +2,11 @@
 #include <map>
 #include <unordered_set>
 
+#include "../CodeGen/LoopInfo.h"
 #include "../SelectionDAG/SelectionDAG.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 namespace backend {
@@ -58,6 +60,9 @@ bool toMachineOpcode(sd::NodeKind kind, MachineInstr::Opcode& out) {
         case sd::NodeKind::Select: out = M::Select; return true;
         case sd::NodeKind::ExtractValue: out = M::ExtractValue; return true;
         case sd::NodeKind::InsertValue: out = M::InsertValue; return true;
+        case sd::NodeKind::InsertElement: out = M::InsertElement; return true;
+        case sd::NodeKind::ExtractElement: out = M::ExtractElement; return true;
+        case sd::NodeKind::ShuffleVector: out = M::ShuffleVector; return true;
         case sd::NodeKind::Call: out = M::Call; return true;
         case sd::NodeKind::Copy: out = M::Copy; return true;
         case sd::NodeKind::Constant: out = M::Copy; return true;
@@ -112,13 +117,16 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                              std::string& error) {
     error.clear();
     mf = MachineFunction(dag.name(), static_cast<unsigned>(dag.nodes().size()));
+    if (dag.hasGcAggregateValues()) mf.setHasGcAggregateValues();
+    for (unsigned i = 0; i < dag.nodes().size(); ++i)
+        if (dag.nodes()[i].isGcPointer) mf.markGcPointer(i + 1);
 
     // 形参的虚拟寄存器按声明顺序登记：分配器溢出参数时要按这个顺序
     // 找到对应的 ABI 参数寄存器。
     for (unsigned i = 0; i < dag.nodes().size(); ++i)
         if (dag.nodes()[i].kind == sd::NodeKind::Argument) {
             const sd::SDNode& arg = dag.nodes()[i];
-            mf.addArgumentRegister(i + 1, arg.isFloat, arg.isVar ? 128u : arg.width);
+            mf.addArgumentRegister(i + 1, arg.isFloat, arg.isVar || arg.isVector ? 128u : arg.width);
         }
 
     // 每个 IR 基本块对应一个机器基本块，标签保持一致。
@@ -151,7 +159,8 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
 
             MachineInstr mi(MachineInstr::Opcode::Copy, node.width);
             MachineOperand dest = MachineOperand::reg(static_cast<unsigned>(i) + 1);
-            dest.setDef().setValueWidth(node.isVar ? 128u : node.width).setFloat(node.isFloat).setVar(node.isVar);
+            dest.setDef().setValueWidth(node.isVar || node.isVector ? 128u : node.width)
+                .setFloat(node.isFloat).setVector(node.isVector).setVar(node.isVar);
             mi.addOperand(dest);
             if (node.kind == sd::NodeKind::Global)
                 mi.addOperand(node.isFunction
@@ -263,12 +272,14 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
 
             MachineInstr mi(op, node.width);
             mi.setPredicate(node.predicate);
+            mi.setAlign(node.memAlign);
 
             if (node.voidCall) {
                 mi.addOperand(MachineOperand::noCallResult());
             } else if (producesValue(node.kind)) {
                 MachineOperand dest = MachineOperand::reg(nodeId + 1);
-                dest.setDef().setValueWidth(node.isVar ? 128u : node.width).setFloat(node.isFloat).setVar(node.isVar);
+                dest.setDef().setValueWidth(node.isVar || node.isVector ? 128u : node.width)
+                    .setFloat(node.isFloat).setVector(node.isVector).setVar(node.isVar);
                 mi.addOperand(dest);
             }
 
@@ -307,8 +318,8 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                     for (unsigned operand : node.operands) {
                         const sd::SDNode& input = dag.nodes()[operand];
                         mi.addOperand(MachineOperand::reg(operand + 1)
-                                          .setValueWidth(input.isVar ? 128u : input.valueWidth)
-                                          .setFloat(input.isFloat).setVar(input.isVar));
+                                          .setValueWidth(input.isVar || input.isVector ? 128u : input.valueWidth)
+                                          .setFloat(input.isFloat).setVector(input.isVector).setVar(input.isVar));
                     }
                     break;
                 case sd::NodeKind::Global:
@@ -350,8 +361,8 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                             mi.addOperand(MachineOperand::functionAddress(input.name));
                         else
                             mi.addOperand(MachineOperand::reg(operand + 1)
-                                                .setValueWidth(input.isVar ? 128u : input.valueWidth)
-                                                .setFloat(input.isFloat).setVar(input.isVar));
+                                                .setValueWidth(input.isVar || input.isVector ? 128u : input.valueWidth)
+                                                .setFloat(input.isFloat).setVector(input.isVector).setVar(input.isVar));
                     }
                     break;
                 case sd::NodeKind::Trunc:
@@ -364,16 +375,59 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                                           .setFloat(input.isFloat));
                     }
                     break;
+                case sd::NodeKind::ExtractElement:
+                case sd::NodeKind::InsertElement: {
+                    if (node.operands.size() < 2) {
+                        error = "向量元素访问缺少操作数";
+                        return false;
+                    }
+                    const unsigned vectorId = node.operands[0];
+                    const sd::SDNode& vector = dag.nodes()[vectorId];
+                    mi.addOperand(MachineOperand::reg(vectorId + 1)
+                                      .setValueWidth(128).setVector().setFloat(false));
+                    if (node.kind == sd::NodeKind::InsertElement) {
+                        if (node.operands.size() < 3) {
+                            error = "insertelement 缺少元素";
+                            return false;
+                        }
+                        const sd::SDNode& scalar = dag.nodes()[node.operands[1]];
+                        mi.addOperand(MachineOperand::reg(node.operands[1] + 1)
+                                          .setValueWidth(scalar.valueWidth));
+                    }
+                    if (node.imm >= 0)
+                        mi.addOperand(MachineOperand::imm(node.imm));
+                    else {
+                        const unsigned indexId = node.operands.back();
+                        mi.addOperand(MachineOperand::reg(indexId + 1)
+                                          .setValueWidth(dag.nodes()[indexId].valueWidth));
+                    }
+                    (void)vector;
+                    break;
+                }
+                case sd::NodeKind::ShuffleVector: {
+                    if (node.operands.size() < 2) {
+                        error = "shufflevector 缺少向量操作数";
+                        return false;
+                    }
+                    for (unsigned i = 0; i < 2; ++i) {
+                        mi.addOperand(MachineOperand::reg(node.operands[i] + 1)
+                                          .setValueWidth(128).setVector());
+                    }
+                    break;
+                }
+                case sd::NodeKind::Shl:
+                case sd::NodeKind::LShr:
+                case sd::NodeKind::AShr:
                 case sd::NodeKind::Rotr:
                 case sd::NodeKind::Rotl: {
                     if (node.operands.size() != 2) {
-                        error = "旋转需要值和旋转量";
+                        error = "移位/旋转需要值和位移量";
                         return false;
                     }
                     const sd::SDNode& value = dag.nodes()[node.operands[0]];
                     mi.addOperand(MachineOperand::reg(node.operands[0] + 1)
-                                      .setValueWidth(value.isVar ? 128u : value.valueWidth)
-                                      .setFloat(value.isFloat).setVar(value.isVar));
+                                      .setValueWidth(value.isVar || value.isVector ? 128u : value.valueWidth)
+                                      .setFloat(value.isFloat).setVector(value.isVector).setVar(value.isVar));
                     const sd::SDNode& amount = dag.nodes()[node.operands[1]];
                     if (amount.kind == sd::NodeKind::Constant)
                         mi.addOperand(MachineOperand::imm(amount.imm));
@@ -382,12 +436,22 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                                           .setValueWidth(amount.valueWidth));
                     break;
                 }
+                case sd::NodeKind::Load:
+                case sd::NodeKind::Store: {
+                    for (unsigned operand : node.operands) {
+                        const sd::SDNode& input = dag.nodes()[operand];
+                        mi.addOperand(MachineOperand::reg(operand + 1)
+                                          .setValueWidth(input.isVar || input.isVector ? 128u : input.valueWidth)
+                                          .setFloat(input.isFloat).setVector(input.isVector).setVar(input.isVar));
+                    }
+                    break;
+                }
                 default:
                     for (unsigned operand : node.operands) {
                         const sd::SDNode& input = dag.nodes()[operand];
                         mi.addOperand(MachineOperand::reg(operand + 1)
-                                          .setValueWidth(input.isVar ? 128u : input.valueWidth)
-                                          .setFloat(input.isFloat).setVar(input.isVar));
+                                          .setValueWidth(input.isVar || input.isVector ? 128u : input.valueWidth)
+                                          .setFloat(input.isFloat).setVector(input.isVector).setVar(input.isVar));
                     }
                     break;
             }
@@ -402,7 +466,12 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
 
     // Deconstruct SSA before allocation. Split only edges whose copies
     // cannot safely execute in the predecessor.
-    struct PhiCopy { unsigned dest, source, width; };
+    struct PhiCopy {
+        unsigned dest, source, width;
+        bool isFloat;
+        bool isVector;
+        bool isGcPointer;
+    };
     std::map<std::pair<unsigned, unsigned>, std::vector<PhiCopy>> edgeCopies;
     for (unsigned bi = 0; bi < dag.blocks().size(); ++bi) {
         for (unsigned id : dag.blocks()[bi].nodes) {
@@ -416,7 +485,8 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
             for (size_t i = 0; i < phi.operands.size(); ++i)
                 if (seen.insert(phi.incomingBlocks[i]).second)
                     edgeCopies[{phi.incomingBlocks[i], bi}].push_back(
-                        {id + 1, phi.operands[i] + 1, phi.width});
+                        {id + 1, phi.operands[i] + 1, phi.width, phi.isFloat,
+                         phi.isVector, phi.isGcPointer});
         }
     }
 
@@ -438,11 +508,15 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
         const bool needsSplit = successors.size() != 1 || successors[0] != succ;
 
         std::vector<MachineInstr> copies;
-        auto copyReg = [&](unsigned dest, unsigned src, unsigned width) {
+        auto copyReg = [&](unsigned dest, unsigned src, unsigned width, bool isFloat,
+                           bool isVector, bool isGcPointer) {
             if (dest == src) return;
+            if (isGcPointer) mf.markGcPointer(dest);
             MachineInstr copy(MachineInstr::Opcode::Copy, width);
-            copy.addOperand(MachineOperand::reg(dest).setDef());
-            copy.addOperand(MachineOperand::reg(src));
+            copy.addOperand(MachineOperand::reg(dest).setDef().setValueWidth(isVector ? 128u : width)
+                                .setFloat(isFloat).setVector(isVector));
+            copy.addOperand(MachineOperand::reg(src).setValueWidth(isVector ? 128u : width)
+                                .setFloat(isFloat).setVector(isVector));
             copies.push_back(std::move(copy));
         };
         // Snapshot sources that an earlier copy might overwrite.
@@ -454,12 +528,15 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
             unsigned source = copy.source;
             if (copy.dest != source && destinations.count(source)) {
                 source = mf.allocateVirtualRegister();
-                copyReg(source, copy.source, copy.width);
+                copyReg(source, copy.source, copy.width, copy.isFloat, copy.isVector,
+                        copy.isGcPointer);
             }
             sources.push_back(source);
         }
         for (size_t i = 0; i < item.second.size(); ++i)
-            copyReg(item.second[i].dest, sources[i], item.second[i].width);
+            copyReg(item.second[i].dest, sources[i], item.second[i].width,
+                    item.second[i].isFloat, item.second[i].isVector,
+                    item.second[i].isGcPointer);
 
         if (!needsSplit) {
             predInstructions.insert(predInstructions.end() - 1, copies.begin(), copies.end());
@@ -502,14 +579,16 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
         }
     }
 
-    // 常量/全局地址的定义：插在第一次使用之前（同块），跨块使用时放
-    // 入口块（入口支配所有可达块）。每个块只重建一次。
+    // 常量/全局地址的定义：同块插在第一次使用之前，跨块使用时放入口块。
+    // 只在循环里用到的常量放到该循环的前置块，避免定义落在环内每轮重做，
+    // 也避免放在入口后跨越环前的调用、迫使浮点常量溢出。
     if (!materialized.empty() && !mf.blocks().empty()) {
         struct UseSite {
             size_t block = 0;
             size_t inst = 0;
             bool used = false;
             bool multipleBlocks = false;
+            std::vector<size_t> blocks;
         };
         const size_t count = materialized.size();
         std::vector<size_t> indexByReg(dag.nodes().size() + 1, count);
@@ -525,17 +604,81 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                     const size_t index = indexByReg[op.reg()];
                     if (index == count) continue;
                     auto& site = sites[index];
-                    if (!site.used) site = {bi, ii, true, false};
-                    else if (site.block != bi) site.multipleBlocks = true;
+                    if (!site.used) site = {bi, ii, true, false, {bi}};
+                    else if (site.block != bi) {
+                        site.multipleBlocks = true;
+                        if (site.blocks.empty() || site.blocks.back() != bi)
+                            site.blocks.push_back(bi);
+                    }
                 }
             }
         }
+
+        LoopInfo loops;
+        loops.run(mf);
+        const size_t nBlocks = mf.blocks().size();
+        auto firstUseInBlock = [&](size_t constant, size_t block) -> size_t {
+            const unsigned reg = materialized[constant].operands()[0].reg();
+            const auto& instrs = mf.blocks()[block].instrs();
+            for (size_t ii = 0; ii < instrs.size(); ++ii) {
+                for (const auto& op : instrs[ii].operands()) {
+                    if (op.isVirtualReg() && !op.isDef() && op.reg() == reg) return ii;
+                }
+            }
+            return instrs.empty() ? 0 : instrs.size() - 1;
+        };
+        auto commonDominator = [&](const std::vector<size_t>& useBlocks) -> size_t {
+            if (useBlocks.empty()) return 0;
+            size_t dom = useBlocks.front();
+            for (size_t block : useBlocks) {
+                if (block >= nBlocks) return 0;
+                while (dom < nBlocks && !loops.dominates(dom, block)) {
+                    const size_t next = loops.immediateDominator(dom);
+                    if (next >= nBlocks || next == dom) return 0;
+                    dom = next;
+                }
+            }
+            return dom;
+        };
+        auto placeLoopConstant = [&](const std::vector<size_t>& useBlocks) -> size_t {
+            bool inLoop = false;
+            for (size_t block : useBlocks)
+                if (loops.depth(block)) inLoop = true;
+            if (!inLoop) return nBlocks;
+            size_t place = commonDominator(useBlocks);
+            while (place < nBlocks && loops.depth(place)) {
+                const size_t header = loops.headerAtDepth(place, loops.depth(place));
+                if (header >= nBlocks) break;
+                size_t preheader = nBlocks;
+                for (size_t pred : mf.blocks()[header].predecessors()) {
+                    if (loops.depth(pred) >= loops.depth(header)) continue;
+                    if (preheader != nBlocks) {
+                        preheader = nBlocks;
+                        break;
+                    }
+                    preheader = pred;
+                }
+                if (preheader >= nBlocks) break;
+                bool covers = true;
+                for (size_t block : useBlocks)
+                    if (block >= nBlocks || !loops.dominates(preheader, block)) covers = false;
+                if (!covers) break;
+                place = preheader;
+            }
+            return place;
+        };
 
         std::vector<std::vector<size_t>> insertions(mf.blocks().size());
         for (size_t i = 0; i < count; ++i) {
             auto& site = sites[i];
             if (!site.used) continue;
-            if (site.multipleBlocks) site.block = site.inst = 0;
+            const size_t placed = placeLoopConstant(site.blocks);
+            if (placed < mf.blocks().size()) {
+                site.block = placed;
+                site.inst = firstUseInBlock(i, placed);
+            } else if (site.multipleBlocks || loops.depth(site.block)) {
+                site.block = site.inst = 0;
+            }
             insertions[site.block].push_back(i);
         }
         for (size_t bi = 0; bi < insertions.size(); ++bi) {
@@ -553,6 +696,8 @@ bool IRTranslator::translate(const sd::SelectionDAG& dag, MachineFunction& mf,
                     rebuilt.push_back(std::move(materialized[loads[next++]]));
                 rebuilt.push_back(std::move(instructions[ii]));
             }
+            while (next < loads.size())
+                rebuilt.push_back(std::move(materialized[loads[next++]]));
             instructions = std::move(rebuilt);
         }
 

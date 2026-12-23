@@ -363,7 +363,7 @@ def main():
             with open(c, "w", encoding="utf-8") as f:
                 f.write(c_source)
 
-            rc, log = run([args.compiler, "--emit-llvm", cm, "-o", ll])
+            rc, log = run([args.compiler, "--emit-ir", cm, "-o", ll])
             if rc != 0:
                 # 生成器可能产出语言不接受的组合（例如重复声明）。
                 # 这不算缺陷，但要计入「被拒绝」的数，避免悄悄变成空跑。

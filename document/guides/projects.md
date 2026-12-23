@@ -51,13 +51,13 @@ c-- build --config=ci.json app
 c-- app.c--                 # 直接编译，不读取目标的 args
 ```
 
-`c-- build` 只接受 `--all`、目标名与 `--config=路径`。编译选项不能写在命令行，需要写到目标的 `args` 中；多目标不能共用同一个输出路径。
+`c-- build` 只接受 `--all`、目标名与 `--config=路径`。编译选项不能写在命令行，需要写到目标的 `args` 中；多目标不能共用同一个输出路径。配置、`cminus.lock` 和远端版本清单使用同一 JSON 解析器，嵌套上限为 256 层，超限会报位置明确的错误而不是耗尽编译器栈。
 
 直接编译时 `-o` 与 `--link` 相对当前目录。输出不得冲突或覆盖源码、配置、锁及链接输入。
 
 ## 依赖
 
-path 相对于声明配置目录，version 从本地 Hub 精确目录解析，二选一。导入写 @shared.module；std 为保留包。递归闭包中同名包必须统一来源和版本。本地 Hub 缺该版本时自动从远端注册表拉取并校验 SHA-256（默认 http://cminus.roc.top/，可用 CMINUS_HUB_URL 覆盖），锁文件快照可用时仍可离线构建；版本范围求解尚未实现。
+path 相对于声明配置目录，version 从本地 Hub 精确目录解析，二选一。导入写 @shared.module；std 为保留包。递归闭包中同名包必须统一来源和版本。本地 Hub 缺该版本时自动从远端注册表拉取，先验证版本清单的 detached 签名与受信任公钥，再校验归档 SHA-256（默认 https://cminus.roc.top/，可用 CMINUS_HUB_URL 覆盖；公钥由 `CMINUS_HUB_PUBKEY_FILE` 或发行包的 `std/hub-public.pem` 提供）。锁文件快照可用时仍可离线构建；版本范围求解尚未实现。
 
 提交 config.json 与 cminus.lock，忽略 .cminus 生成缓存。锁校验阻止已锁定版本悄悄改内容；path 源码变化后更新快照。缓存不是源码的人工编辑入口。
 

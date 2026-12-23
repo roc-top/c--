@@ -627,6 +627,54 @@ void checkLiteralInit(Parser* p, BlockExprNode* b, ArrayLiteralExpr* list, const
     }
 }
 
+static bool declFixedAt(VarDeclarator* d, size_t level) {
+    if (!d) return false;
+    ExprSpan dims = d->dims();
+    return level < dims.size() && dims[level] != nullptr;
+}
+
+bool knownFixedArray(ExprNode* e) {
+    size_t depth = 0;
+    while (e) {
+        if (auto* access = as<ArrayAccessExpr>(e)) {
+            e = access->array;
+            ++depth;
+            continue;
+        }
+        if (auto* var = as<VariableExpr>(e)) return declFixedAt(var->decl, depth);
+        if (auto* member = as<MemberAccessExpr>(e)) {
+            if (member->kind() == MemberAccessExpr::Kind::Field ||
+                member->kind() == MemberAccessExpr::Kind::StaticField)
+                return declFixedAt(member->field, depth);
+        }
+        return false;
+    }
+    return false;
+}
+
+static void checkFixedLiteralAt(Parser* p, ExprSpan dims, size_t level, ArrayLiteralExpr* list, Loc at) {
+    if (!list) return;
+    if (level < dims.size() && dims[level]) {
+        if (auto* lit = as<LiteralExpr>(dims[level])) {
+            std::uint64_t n = 0;
+            if (parseIntegerLiteralValue(lit->loc(), n) && list->elements().size() > n) {
+                require(p, at, false, "定长数组的初始化元素不能超过声明长度");
+            }
+        }
+    }
+    Type elem = list->semType().element();
+    if (!elem.isArray()) return;
+    for (ExprNode* item : list->elements()) {
+        if (auto* sub = as<ArrayLiteralExpr>(item))
+            checkFixedLiteralAt(p, dims, level + 1, sub, at);
+    }
+}
+
+void checkFixedLiteralLength(Parser* p, VarDeclarator* d, ArrayLiteralExpr* list, Loc at) {
+    if (!d || !list) return;
+    checkFixedLiteralAt(p, d->dims(), 0, list, at);
+}
+
 // 没有目标类型的数组字面量，自己从元素推出类型。空的 [ ] 推不出来。
 //   [1, 2, 3]        int[]
 //   [1, 2.0]         数值取通常算术转换，得到 double[]

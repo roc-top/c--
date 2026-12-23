@@ -141,6 +141,41 @@ inline int64_t fastSteadyNs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 #endif
 }
+#if defined(_WIN32)
+inline uint64_t fileTimeNs(const FILETIME& t) {
+    return ((uint64_t(t.dwHighDateTime) << 32) | uint64_t(t.dwLowDateTime)) * 100ULL;
+}
+inline int64_t threadCpuNs() {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return 0;
+    return static_cast<int64_t>(fileTimeNs(kernel) + fileTimeNs(user));
+}
+inline int64_t processCpuNs() {
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) return 0;
+    return static_cast<int64_t>(fileTimeNs(kernel) + fileTimeNs(user));
+}
+#else
+inline int64_t clockCpuNs(clockid_t clock) {
+    struct timespec ts {};
+    if (clock_gettime(clock, &ts) != 0) return 0;
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+inline int64_t threadCpuNs() {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    return clockCpuNs(CLOCK_THREAD_CPUTIME_ID);
+#else
+    return 0;
+#endif
+}
+inline int64_t processCpuNs() {
+#if defined(CLOCK_PROCESS_CPUTIME_ID)
+    return clockCpuNs(CLOCK_PROCESS_CPUTIME_ID);
+#else
+    return 0;
+#endif
+}
+#endif
 
 // 可重入的读者门闩。语言帧持有一个共享租约；分配不获取该门闩。
 // 栈帧搬迁和诊断式独占栈操作可获取写者租约；GC 收尾本身不要求全局暂停。

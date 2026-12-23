@@ -449,6 +449,16 @@ inline void decommitStackMemory(void* p, size_t bytes) {
     // 页内容立即丢弃，下次触达重新清零；映射与地址保持不变。
     if (p && bytes) ::madvise(p, bytes, MADV_DONTNEED);
 }
+inline void disableHugePagesForStackArena(void* p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+    // THP=always 时，64 MiB 的栈 arena 容易被折叠成 2 MiB 大页，按 touched
+    // 页面放大 RSS；语言栈只需要普通 4 KiB 页。
+    if (p && bytes) (void)::madvise(p, bytes, MADV_NOHUGEPAGE);
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
 inline void releaseStackMemory(void* p, size_t bytes) {
     if (p && bytes) ::munmap(p, bytes);
 }

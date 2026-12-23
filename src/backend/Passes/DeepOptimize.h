@@ -13,6 +13,12 @@ namespace backend {
 //   随后块内传播/常量折叠，供 DAG 旋转惯用法使用。
 void runDeepOptimize(cminus::ir::Module& module);
 
+// 默认/深度管线共用的块内化简与内联。deep 为真时使用深度 Threshold。
+bool simplifyOptimizedModule(cminus::ir::Module& module);
+bool inlineOptimizedModule(cminus::ir::Module& module, bool deep);
+// 无外部副作用的叶函数去掉入口协作；有写全局/堆/调用的函数保留，供取消观察。
+bool omitQuietLeafEnters(cminus::ir::Module& module);
+
 } // namespace backend
 
 #endif

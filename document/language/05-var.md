@@ -46,17 +46,17 @@ int main() {
 
 ```cpp
 var items[];                           // 静态元素类型为 var 的数组；未初始化长度为 0
-var values[8] = [18, "hello", true];   // 容量 8，长度 3
+var values[8] = [18, "hello", true];   // 定长，长度 8，其余元素为 null
 var boxed = [1, "x"];                  // 单个 var 保存数组引用，之后也可赋成标量
 ```
 
 - **`var name[N]` / `var name[]`**：声明**var 元素数组**；`[]` 单独出现是数组声明，不是“空 var”。
 - **`var name = [ ... ]`**：把**数组引用**装进一个 `var` 槽里，和 `var name = 18` 一样是“一个 var 容器”，只是当前内容是数组。
-- 容量、长度、`[]` 追加、下标与扩容规则同 [数组与字符串](04-arrays-strings.md)；长度已知时仍应优先定长使用，避免无谓扩容。
+- 定长与可增长规则同 [数组与字符串](04-arrays-strings.md)。`var name[N]` 不能追加，长度保持为 `N`。
 
 ```cpp
 int main() {
-    var values[8] = [18, "hello", true];
+    var values[] = [18, "hello", true];
     values[] = null;                   // 追加元素
     for (var item : values) {
         if (item is string) {

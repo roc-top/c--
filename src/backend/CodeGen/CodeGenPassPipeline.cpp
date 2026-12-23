@@ -12,10 +12,15 @@
 #include "MachineIRPrinter.h"
 #include "../../ir/Module.h"
 
+#include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace backend {
 
@@ -39,28 +44,377 @@ public:
     const char* name() const override { return "x86-two-address-lowering"; }
     bool run(MachineFunction& function, std::string& error) override {
         using Op = MachineInstr::Opcode;
-        for (auto& block : function.blocks()) {
+        auto isTwoAddress = [](Op opcode) {
+            return opcode == Op::Add || opcode == Op::Sub || opcode == Op::Mul ||
+                   opcode == Op::And || opcode == Op::Or || opcode == Op::Xor ||
+                   opcode == Op::Shl || opcode == Op::LShr || opcode == Op::AShr ||
+                   opcode == Op::FAdd || opcode == Op::FSub || opcode == Op::FMul ||
+                   opcode == Op::FDiv;
+        };
+        auto eachVirt = [](const MachineInstr& inst, bool defs, auto&& fn) {
+            for (const auto& op : inst.operands()) {
+                if (op.isVirtualReg() && op.isDef() == defs) fn(op.reg());
+                if (!defs && op.isMemory() && MachineOperand::isVirtualRegister(op.memoryBase()))
+                    fn(op.memoryBase());
+            }
+        };
+        auto copyLike = [](unsigned dst, unsigned src, const MachineOperand& proto, unsigned width) {
+            MachineInstr copy(Op::Copy, width);
+            copy.addOperand(MachineOperand::reg(dst).setDef()
+                                .setValueWidth(proto.valueWidth())
+                                .setFloat(proto.isFloat())
+                                .setVector(proto.isVector())
+                                .setVar(proto.isVar()));
+            copy.addOperand(MachineOperand::reg(src)
+                                .setValueWidth(proto.valueWidth())
+                                .setFloat(proto.isFloat())
+                                .setVector(proto.isVector())
+                                .setVar(proto.isVar()));
+            return copy;
+        };
+
+        const size_t n = function.blocks().size();
+        unsigned maxVirt = 0;
+        for (size_t bi = 0; bi < n; ++bi) {
+            for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
+                eachVirt(inst, true, [&](unsigned reg) {
+                    if (reg > maxVirt) maxVirt = reg;
+                });
+                eachVirt(inst, false, [&](unsigned reg) {
+                    if (reg > maxVirt) maxVirt = reg;
+                });
+            }
+        }
+        const unsigned virtCount = maxVirt + 1;
+        const size_t words = (static_cast<size_t>(virtCount) + 63) / 64;
+        auto bitIndex = [&](size_t bi, unsigned reg) { return bi * words + (reg >> 6); };
+        auto bitMask = [](unsigned reg) { return 1ull << (reg & 63); };
+        auto testBit = [&](const std::vector<uint64_t>& bits, size_t bi, unsigned reg) {
+            return reg < virtCount && (bits[bitIndex(bi, reg)] & bitMask(reg)) != 0;
+        };
+        auto setBit = [&](std::vector<uint64_t>& bits, size_t bi, unsigned reg) {
+            bits[bitIndex(bi, reg)] |= bitMask(reg);
+        };
+        // 整函数共用一块位图，避免按块反复分配 virtCount 大小的向量。
+        std::vector<uint64_t> liveInBits(n * words, 0), liveOutBits(n * words, 0),
+            blockDefBits(n * words, 0);
+        std::vector<std::vector<unsigned>> pending(n);
+        for (size_t bi = 0; bi < n; ++bi) {
+            for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
+                eachVirt(inst, false, [&](unsigned reg) {
+                    if (reg >= virtCount) return;
+                    if (testBit(blockDefBits, bi, reg) || testBit(liveInBits, bi, reg)) return;
+                    setBit(liveInBits, bi, reg);
+                    pending[bi].push_back(reg);
+                });
+                eachVirt(inst, true, [&](unsigned reg) {
+                    if (reg >= virtCount) return;
+                    setBit(blockDefBits, bi, reg);
+                });
+            }
+        }
+        std::vector<std::vector<size_t>> predecessors(n);
+        for (size_t bi = 0; bi < n; ++bi)
+            for (size_t succ : function.blocks()[bi].successors())
+                if (succ < n) predecessors[succ].push_back(bi);
+        std::deque<size_t> work;
+        std::vector<char> queued(n, 0);
+        for (size_t bi = n; bi-- > 0;) {
+            if (pending[bi].empty()) continue;
+            queued[bi] = 1;
+            work.push_back(bi);
+        }
+        std::vector<unsigned> delta;
+        while (!work.empty()) {
+            const size_t bi = work.front();
+            work.pop_front();
+            queued[bi] = 0;
+            delta.swap(pending[bi]);
+            for (size_t pred : predecessors[bi]) {
+                for (unsigned reg : delta) {
+                    if (reg >= virtCount) continue;
+                    setBit(liveOutBits, pred, reg);
+                    if (!testBit(blockDefBits, pred, reg) && !testBit(liveInBits, pred, reg)) {
+                        setBit(liveInBits, pred, reg);
+                        pending[pred].push_back(reg);
+                    }
+                }
+                if (!queued[pred] && !pending[pred].empty()) {
+                    queued[pred] = 1;
+                    work.push_back(pred);
+                }
+            }
+            delta.clear();
+        }
+        auto liveOutHas = [&](size_t bi, unsigned reg) {
+            return testBit(liveOutBits, bi, reg);
+        };
+
+        for (size_t bi = 0; bi < n; ++bi) {
+            auto& instrs = function.blocks()[bi].instrs();
+            std::unordered_map<unsigned, std::vector<size_t>> defSites, useSites;
+            for (size_t ii = 0; ii < instrs.size(); ++ii) {
+                eachVirt(instrs[ii], true, [&](unsigned reg) {
+                    if (reg < virtCount) defSites[reg].push_back(ii);
+                });
+                eachVirt(instrs[ii], false, [&](unsigned reg) {
+                    if (reg < virtCount) useSites[reg].push_back(ii);
+                });
+            }
+            // Query the original block's sorted use/def lists on demand.
+            // A read at the next definition still consumes the old value.
+            auto liveAfter = [&](size_t ii, unsigned reg) {
+                auto nextSite = [&](const auto& sites) {
+                    auto found = sites.find(reg);
+                    if (found == sites.end()) return instrs.size();
+                    const auto& points = found->second;
+                    auto next = std::upper_bound(points.begin(), points.end(), ii);
+                    return next == points.end() ? instrs.size() : *next;
+                };
+                size_t def = nextSite(defSites);
+                if (def == instrs.size() && liveOutHas(bi, reg)) return true;
+                size_t use = nextSite(useSites);
+                return use < instrs.size() && use <= def;
+            };
+
+            struct Alias {
+                unsigned home = 0;
+                unsigned width = 64;
+                MachineOperand proto = MachineOperand::reg(1);
+            };
+            std::unordered_map<unsigned, Alias> rename;
+            auto resolve = [&](unsigned reg) {
+                unsigned cur = reg;
+                for (int hop = 0; hop < 8; ++hop) {
+                    auto found = rename.find(cur);
+                    if (found == rename.end() || found->second.home == cur) break;
+                    cur = found->second.home;
+                }
+                return cur;
+            };
+            auto invalidateHome = [&](unsigned home) {
+                rename.erase(home);
+                for (auto it = rename.begin(); it != rename.end();) {
+                    if (it->second.home == home || resolve(it->first) == home) it = rename.erase(it);
+                    else ++it;
+                }
+            };
+            auto restoreLiveAliases = [&](unsigned home, size_t ii, const MachineInstr& current,
+                                          std::vector<MachineInstr>& lowered) {
+                std::vector<unsigned> currentUses;
+                eachVirt(current, false, [&](unsigned reg) { currentUses.push_back(reg); });
+                std::vector<unsigned> restore;
+                for (const auto& entry : rename) {
+                    if (entry.first == home) continue;
+                    if (entry.second.home != home && resolve(entry.first) != home) continue;
+                    bool usedNow = false;
+                    for (unsigned reg : currentUses)
+                        if (reg == entry.first) usedNow = true;
+                    const bool liveLater = liveAfter(ii, entry.first) ||
+                                           liveOutHas(bi, entry.first) || usedNow;
+                    if (liveLater) restore.push_back(entry.first);
+                }
+                for (unsigned dst : restore) {
+                    const Alias& alias = rename[dst];
+                    const unsigned src = resolve(dst);
+                    if (dst == src) continue;
+                    lowered.push_back(copyLike(dst, src, alias.proto, alias.width));
+                }
+                invalidateHome(home);
+            };
+
             std::vector<MachineInstr> lowered;
-            lowered.reserve(block.instrs().size());
-            for (auto& inst : block.instrs()) {
-                if (inst.opcode() == Op::Add || inst.opcode() == Op::Sub || inst.opcode() == Op::Mul) {
+            lowered.reserve(instrs.size() + 8);
+            for (size_t ii = 0; ii < instrs.size(); ++ii) {
+                const MachineInstr& original = instrs[ii];
+                std::vector<unsigned> originalDefs;
+                eachVirt(original, true, [&](unsigned reg) { originalDefs.push_back(reg); });
+                for (unsigned def : originalDefs) {
+                    const unsigned home = resolve(def);
+                    bool aliasesHome = rename.count(def) != 0;
+                    for (const auto& entry : rename)
+                        if (entry.second.home == home || entry.second.home == def) aliasesHome = true;
+                    if (aliasesHome) restoreLiveAliases(home, ii, original, lowered);
+                    else rename.erase(def);
+                }
+
+                MachineInstr inst = original;
+                for (auto& op : inst.operands()) {
+                    if (!op.isVirtualReg()) continue;
+                    const unsigned next = resolve(op.reg());
+                    if (next != op.reg()) op.setReg(next);
+                }
+
+                if (isTwoAddress(original.opcode())) {
                     auto& ops = inst.operands();
                     if (ops.size() != 3 || !ops[0].isVirtualReg() || !ops[0].isDef() ||
                         !ops[1].isVirtualReg()) {
                         error = "x86 双地址降级: 无效的算术操作数";
                         return false;
                     }
-                    if (ops[0].reg() != ops[1].reg()) {
-                        MachineInstr copy(Op::Copy, inst.width());
-                        copy.addOperand(ops[0]);
-                        copy.addOperand(ops[1]);
-                        lowered.push_back(std::move(copy));
-                        ops[1] = MachineOperand::reg(ops[0].reg());
+                    const unsigned origDst = original.operands()[0].reg();
+                    const unsigned dst = ops[0].reg();
+                    const unsigned lhs = ops[1].reg();
+                    if (dst != lhs) {
+                        bool lhsKilled = !liveAfter(ii, lhs);
+                        if (lhsKilled) {
+                            for (const auto& entry : rename) {
+                                if (liveAfter(ii, entry.first) && resolve(entry.first) == lhs) {
+                                    lhsKilled = false;
+                                    break;
+                                }
+                            }
+                        }
+                        const bool dstLiveLater = liveAfter(ii, origDst) || liveOutHas(bi, origDst);
+                        bool lhsRedefined = false;
+                        if (lhsKilled && dstLiveLater) {
+                            const bool dstLiveOut = liveOutHas(bi, origDst);
+                            size_t lastUse = ii;
+                            auto useFound = useSites.find(origDst);
+                            if (useFound != useSites.end()) {
+                                const auto& sites = useFound->second;
+                                auto it = std::upper_bound(sites.begin(), sites.end(), ii);
+                                if (it != sites.end()) lastUse = sites.back();
+                            }
+                            const size_t scanEnd = dstLiveOut ? instrs.size() : lastUse + 1;
+                            auto redefinedInWindow = [&](unsigned reg) {
+                                auto found = defSites.find(reg);
+                                if (found == defSites.end()) return false;
+                                const auto& sites = found->second;
+                                auto it = std::upper_bound(sites.begin(), sites.end(), ii);
+                                return it != sites.end() && *it < scanEnd;
+                            };
+                            if (redefinedInWindow(lhs)) lhsRedefined = true;
+                            if (!lhsRedefined) {
+                                for (const auto& entry : rename) {
+                                    if (resolve(entry.first) == lhs && redefinedInWindow(entry.first)) {
+                                        lhsRedefined = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (lhsKilled && !lhsRedefined) {
+                            ops[0].setReg(lhs);
+                            if (dstLiveLater) {
+                                rename[origDst] = {lhs, inst.width(), original.operands()[0]};
+                            }
+                        } else {
+                            MachineOperand src = original.operands()[1];
+                            src.setUse();
+                            const unsigned srcReg = resolve(original.operands()[1].reg());
+                            src.setReg(srcReg);
+                            MachineInstr copy(Op::Copy, inst.width());
+                            copy.addOperand(ops[0]);
+                            copy.addOperand(src);
+                            lowered.push_back(std::move(copy));
+                            ops[1] = MachineOperand::reg(dst)
+                                         .setValueWidth(ops[0].valueWidth())
+                                         .setFloat(ops[0].isFloat())
+                                         .setVector(ops[0].isVector())
+                                         .setVar(ops[0].isVar());
+                        }
                     }
                 }
                 lowered.push_back(std::move(inst));
             }
-            block.instrs() = std::move(lowered);
+
+            if (!rename.empty() && !lowered.empty()) {
+                std::vector<MachineInstr> trail;
+                std::unordered_set<unsigned> emitted;
+                for (const auto& entry : rename) {
+                    const unsigned dst = entry.first;
+                    const unsigned src = resolve(dst);
+                    if (dst == src || !liveOutHas(bi, dst) || !emitted.insert(dst).second) continue;
+                    trail.push_back(copyLike(dst, src, entry.second.proto, entry.second.width));
+                }
+                if (!trail.empty()) {
+                    const Op term = lowered.back().opcode();
+                    const bool hasTerm = term == Op::Jump || term == Op::CondJump || term == Op::Switch ||
+                                         term == Op::Ret || term == Op::Trap;
+                    if (hasTerm) {
+                        MachineInstr jump = std::move(lowered.back());
+                        lowered.pop_back();
+                        for (auto& copy : trail) lowered.push_back(std::move(copy));
+                        lowered.push_back(std::move(jump));
+                    } else {
+                        for (auto& copy : trail) lowered.push_back(std::move(copy));
+                    }
+                }
+            }
+            instrs = std::move(lowered);
+        }
+        return true;
+    }
+};
+
+// x86 可以把 base + (index << 1/2/3) 收成一条 lea。移位结果若只被这一次加法使用，
+// 就删掉移位，避免热环里先 shl 再 add。
+class CombineShiftAdd : public MachineFunctionPass {
+public:
+    const char* name() const override { return "combine-shift-add"; }
+    bool run(MachineFunction& function, std::string& error) override {
+        using Op = MachineInstr::Opcode;
+        (void)error;
+        std::unordered_map<unsigned, unsigned> uses;
+        for (const auto& block : function.blocks())
+            for (const auto& inst : block.instrs())
+                for (const auto& op : inst.operands())
+                    if (op.isVirtualReg() && !op.isDef()) ++uses[op.reg()];
+
+        for (auto& block : function.blocks()) {
+            auto& instrs = block.instrs();
+
+            std::unordered_map<unsigned, size_t> lastDef;
+            std::vector<char> dead(instrs.size(), 0);
+            for (size_t i = 0; i < instrs.size(); ++i) {
+                MachineInstr& inst = instrs[i];
+                if (inst.opcode() == Op::Add && inst.operands().size() == 3 &&
+                    inst.operands()[0].isVirtualReg() && inst.operands()[1].isVirtualReg() &&
+                    inst.operands()[2].isVirtualReg()) {
+                    const unsigned dst = inst.operands()[0].reg();
+                    unsigned base = inst.operands()[1].reg();
+                    unsigned shifted = inst.operands()[2].reg();
+                    auto tryShift = [&](unsigned candidate, unsigned other) -> bool {
+                        auto def = lastDef.find(candidate);
+                        if (def == lastDef.end() || uses[candidate] != 1) return false;
+                        const MachineInstr& shl = instrs[def->second];
+                        if (shl.opcode() != Op::Shl || shl.operands().size() != 3 ||
+                            !shl.operands()[1].isVirtualReg() ||
+                            shl.operands()[2].kind() != MachineOperand::Kind::Immediate)
+                            return false;
+                        const int64_t amount = shl.operands()[2].imm();
+                        if (amount != 1 && amount != 2 && amount != 3) return false;
+                        const unsigned index = shl.operands()[1].reg();
+                        for (size_t j = def->second + 1; j < i; ++j) {
+                            for (const auto& op : instrs[j].operands())
+                                if (op.isVirtualReg() && op.isDef() && op.reg() == index)
+                                    return false;
+                        }
+                        MachineInstr lea(Op::LEA, inst.width());
+                        lea.addOperand(MachineOperand::reg(dst).setDef()
+                                           .setValueWidth(inst.operands()[0].valueWidth()));
+                        lea.addOperand(MachineOperand::reg(other)
+                                           .setValueWidth(inst.operands()[1].valueWidth()));
+                        lea.addOperand(MachineOperand::reg(index)
+                                           .setValueWidth(shl.operands()[1].valueWidth()));
+                        lea.addOperand(MachineOperand::imm(int64_t{1} << amount));
+                        inst = std::move(lea);
+                        dead[def->second] = 1;
+                        uses[candidate] = 0;
+                        return true;
+                    };
+                    if (!tryShift(shifted, base)) tryShift(base, shifted);
+                }
+                for (const auto& op : inst.operands())
+                    if (op.isVirtualReg() && op.isDef()) lastDef[op.reg()] = i;
+            }
+
+            std::vector<MachineInstr> kept;
+            kept.reserve(instrs.size());
+            for (size_t i = 0; i < instrs.size(); ++i)
+                if (!dead[i]) kept.push_back(std::move(instrs[i]));
+            instrs = std::move(kept);
         }
         return true;
     }
@@ -254,6 +608,491 @@ bool verifyMachineCFG(const MachineFunction& function, std::string& error) {
     return true;
 }
 
+// 分配之后做块内物理拷贝传播。
+//
+// 二地址化会留下大量 `Copy dst, src`。若 src 在拷贝后已死，且在 dst
+// 的最后一次使用前不会被重定义，就可以删掉拷贝，并把后续的 dst 改回 src。
+// dst 若在块出口仍活跃，就在终结指令前补回一条拷贝，保证后继看到的寄存器不变。
+class PropagatePhysicalCopies : public MachineFunctionPass {
+public:
+    const char* name() const override { return "propagate-physical-copies"; }
+    bool run(MachineFunction& function, std::string& error) override {
+        using Op = MachineInstr::Opcode;
+        (void)error;
+        const size_t n = function.blocks().size();
+        if (n == 0) return true;
+
+        auto eachPhys = [](const MachineInstr& inst, bool defs, auto&& fn) {
+            for (const auto& op : inst.operands()) {
+                if (op.isPhysicalReg() && op.isDef() == defs) fn(op.reg());
+                if (!defs && op.isMemory() &&
+                    MachineOperand::isPhysicalRegister(op.memoryBase()))
+                    fn(op.memoryBase());
+            }
+        };
+
+        unsigned maxPhys = 0;
+        for (size_t bi = 0; bi < n; ++bi) {
+            for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
+                eachPhys(inst, true, [&](unsigned reg) {
+                    const unsigned slot = reg - MachineOperand::kFirstPhysicalRegister;
+                    if (slot > maxPhys) maxPhys = slot;
+                });
+                eachPhys(inst, false, [&](unsigned reg) {
+                    const unsigned slot = reg - MachineOperand::kFirstPhysicalRegister;
+                    if (slot > maxPhys) maxPhys = slot;
+                });
+            }
+        }
+        const unsigned physCount = maxPhys + 1;
+        auto physSlot = [&](unsigned reg) {
+            return reg - MachineOperand::kFirstPhysicalRegister;
+        };
+        std::vector<std::vector<char>> liveIn(n, std::vector<char>(physCount, 0));
+        std::vector<std::vector<char>> liveOut(n, std::vector<char>(physCount, 0));
+        std::vector<std::vector<char>> blockDef(n, std::vector<char>(physCount, 0));
+        std::vector<std::vector<unsigned>> liveInList(n);
+        for (size_t bi = 0; bi < n; ++bi) {
+            std::vector<char> seenDef(physCount, 0);
+            for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
+                eachPhys(inst, false, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot >= physCount || seenDef[slot] || liveIn[bi][slot]) return;
+                    liveIn[bi][slot] = 1;
+                    liveInList[bi].push_back(reg);
+                });
+                eachPhys(inst, true, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot >= physCount) return;
+                    seenDef[slot] = 1;
+                    blockDef[bi][slot] = 1;
+                });
+            }
+        }
+        std::vector<std::vector<size_t>> predecessors(n);
+        for (size_t bi = 0; bi < n; ++bi)
+            for (size_t succ : function.blocks()[bi].successors())
+                if (succ < n) predecessors[succ].push_back(bi);
+        std::vector<std::vector<unsigned>> pending = liveInList;
+        std::deque<size_t> work;
+        std::vector<char> queued(n, 0);
+        for (size_t bi = n; bi-- > 0;) {
+            if (pending[bi].empty()) continue;
+            queued[bi] = 1;
+            work.push_back(bi);
+        }
+        std::vector<unsigned> delta;
+        while (!work.empty()) {
+            const size_t bi = work.front();
+            work.pop_front();
+            queued[bi] = 0;
+            delta.swap(pending[bi]);
+            for (size_t pred : predecessors[bi]) {
+                for (unsigned reg : delta) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot >= physCount) continue;
+                    liveOut[pred][slot] = 1;
+                    if (!blockDef[pred][slot] && !liveIn[pred][slot]) {
+                        liveIn[pred][slot] = 1;
+                        pending[pred].push_back(reg);
+                    }
+                }
+                if (!queued[pred] && !pending[pred].empty()) {
+                    queued[pred] = 1;
+                    work.push_back(pred);
+                }
+            }
+            delta.clear();
+        }
+        auto liveOutHas = [&](size_t bi, unsigned reg) {
+            if (!MachineOperand::isPhysicalRegister(reg)) return false;
+            const unsigned slot = physSlot(reg);
+            return slot < physCount && liveOut[bi][slot];
+        };
+
+        for (size_t bi = 0; bi < n; ++bi) {
+            auto& instrs = function.blocks()[bi].instrs();
+            if (instrs.empty()) continue;
+
+            std::vector<std::vector<char>> liveAfter(instrs.size(), std::vector<char>(physCount, 0));
+            std::vector<char> live(physCount, 0);
+            std::vector<unsigned> liveList;
+            for (unsigned slot = 0; slot < physCount; ++slot) {
+                if (!liveOut[bi][slot]) continue;
+                live[slot] = 1;
+                liveList.push_back(slot);
+            }
+            std::vector<std::vector<size_t>> useSites(physCount), defSites(physCount);
+            for (size_t ii = 0; ii < instrs.size(); ++ii) {
+                eachPhys(instrs[ii], false, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot < physCount) useSites[slot].push_back(ii);
+                });
+                eachPhys(instrs[ii], true, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot < physCount) defSites[slot].push_back(ii);
+                });
+            }
+            for (size_t ii = instrs.size(); ii-- > 0;) {
+                for (unsigned slot : liveList) liveAfter[ii][slot] = 1;
+                eachPhys(instrs[ii], true, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot < physCount) live[slot] = 0;
+                });
+                size_t keptLive = 0;
+                for (unsigned slot : liveList)
+                    if (live[slot]) liveList[keptLive++] = slot;
+                liveList.resize(keptLive);
+                eachPhys(instrs[ii], false, [&](unsigned reg) {
+                    const unsigned slot = physSlot(reg);
+                    if (slot >= physCount || live[slot]) return;
+                    live[slot] = 1;
+                    liveList.push_back(slot);
+                });
+            }
+            auto liveAfterHas = [&](size_t ii, unsigned reg) {
+                if (!MachineOperand::isPhysicalRegister(reg)) return false;
+                const unsigned slot = physSlot(reg);
+                return ii < liveAfter.size() && slot < physCount && liveAfter[ii][slot];
+            };
+
+            struct CopyAlias {
+                unsigned src = 0;
+                unsigned width = 64;
+                bool isFloat = false;
+                bool isVector = false;
+            };
+            std::unordered_map<unsigned, CopyAlias> rename;
+            auto resolve = [&](unsigned reg) {
+                unsigned cur = reg;
+                for (int hop = 0; hop < 8; ++hop) {
+                    auto found = rename.find(cur);
+                    if (found == rename.end() || found->second.src == cur) break;
+                    cur = found->second.src;
+                }
+                return cur;
+            };
+            auto applyRename = [&](MachineInstr& inst) {
+                for (auto& op : inst.operands()) {
+                    if (op.isPhysicalReg()) {
+                        const unsigned next = resolve(op.reg());
+                        if (next != op.reg()) op.setReg(next);
+                    } else if (op.isMemory()) {
+                        const unsigned next = resolve(op.memoryBase());
+                        if (next != op.memoryBase())
+                            op = MachineOperand::memory(next, op.memoryDisp());
+                    }
+                }
+            };
+            auto invalidate = [&](unsigned reg) {
+                rename.erase(reg);
+                for (auto it = rename.begin(); it != rename.end();) {
+                    if (it->second.src == reg) it = rename.erase(it);
+                    else ++it;
+                }
+            };
+
+            std::vector<MachineInstr> kept;
+            kept.reserve(instrs.size() + 4);
+            for (size_t ii = 0; ii < instrs.size(); ++ii) {
+                const MachineInstr& original = instrs[ii];
+                const bool isCopy = original.opcode() == Op::Copy && original.operands().size() == 2 &&
+                                    original.operands()[0].isPhysicalReg() &&
+                                    original.operands()[1].isPhysicalReg();
+                if (isCopy) {
+                    const unsigned dst = original.operands()[0].reg();
+                    const unsigned src = original.operands()[1].reg();
+                    if (dst == src) continue;
+                    // 浮点/向量寄存器和通用寄存器之间的复制是类别转换，
+                    // 不能把后续通用寄存器使用改成 SIMD 寄存器。
+                    auto fpBank = [](unsigned reg) {
+                        if (reg >= MachineRegisterInfo::PHYS_XMM0 &&
+                            reg < MachineRegisterInfo::PHYS_XMM0 + 16)
+                            return true;
+                        const unsigned v0 = MachineOperand::kFirstPhysicalRegister + 256 + 32;
+                        return reg >= v0 && reg < v0 + 32;
+                    };
+                    const bool sameBank = fpBank(dst) == fpBank(src);
+
+                    const bool srcKilled = !liveAfterHas(ii, src);
+                    size_t lastUse = ii;
+                    const bool dstLiveOut = liveOutHas(bi, dst);
+                    bool dstLiveLater = dstLiveOut;
+                    if (MachineOperand::isPhysicalRegister(dst)) {
+                        const unsigned slot = physSlot(dst);
+                        if (slot < physCount) {
+                            const auto& sites = useSites[slot];
+                            auto it = std::upper_bound(sites.begin(), sites.end(), ii);
+                            if (it != sites.end()) {
+                                lastUse = sites.back();
+                                dstLiveLater = true;
+                            }
+                        }
+                    }
+                    // 源寄存器在 dst 仍被使用期间若被重定义，就不能把 dst 改回 src。
+                    // dst 若活到块外，这段窗口一直延伸到块尾。
+                    if (dstLiveOut) lastUse = instrs.size();
+                    bool srcRedefined = false;
+                    if (srcKilled && dstLiveLater && MachineOperand::isPhysicalRegister(src)) {
+                        const size_t scanEnd = dstLiveOut ? instrs.size() : lastUse + 1;
+                        const unsigned slot = physSlot(src);
+                        if (slot < physCount) {
+                            const auto& sites = defSites[slot];
+                            auto it = std::upper_bound(sites.begin(), sites.end(), ii);
+                            if (it != sites.end() && *it < scanEnd) srcRedefined = true;
+                        }
+                    }
+                    if (sameBank && srcKilled && dstLiveLater && !srcRedefined) {
+                        const unsigned home = resolve(src);
+                        invalidate(dst);
+                        rename[dst] = {home, original.width(), original.operands()[0].isFloat(),
+                                       original.operands()[0].isVector()};
+                        continue;
+                    }
+                }
+
+                std::vector<unsigned> originalDefs;
+                eachPhys(original, true, [&](unsigned reg) { originalDefs.push_back(reg); });
+                // home 若被一条无关指令重定义，先把仍活跃的别名 dst 写回 dst，
+                // 再作废别名。否则后继仍按 dst 取数时会读到被覆盖前的旧值。
+                std::vector<unsigned> clobberedHomes;
+                for (unsigned reg : originalDefs) {
+                    if (!rename.count(reg)) clobberedHomes.push_back(reg);
+                }
+                if (!clobberedHomes.empty()) {
+                    std::vector<unsigned> restore;
+                    for (const auto& entry : rename) {
+                        const unsigned home = resolve(entry.first);
+                        bool hit = false;
+                        for (unsigned reg : clobberedHomes)
+                            if (home == reg || entry.second.src == reg) hit = true;
+                        if (!hit) continue;
+                        const bool liveLater = liveAfterHas(ii, entry.first) ||
+                                               liveOutHas(bi, entry.first);
+                        if (liveLater) restore.push_back(entry.first);
+                    }
+                    for (unsigned dst : restore) {
+                        const CopyAlias& alias = rename[dst];
+                        const unsigned src = resolve(dst);
+                        if (dst == src) continue;
+                        MachineInstr copy(Op::Copy, alias.width);
+                        copy.addOperand(MachineOperand::reg(dst).setDef()
+                                            .setValueWidth(alias.isVector ? 128u : alias.width)
+                                            .setFloat(alias.isFloat)
+                                            .setVector(alias.isVector));
+                        copy.addOperand(MachineOperand::reg(src)
+                                            .setValueWidth(alias.isVector ? 128u : alias.width)
+                                            .setFloat(alias.isFloat)
+                                            .setVector(alias.isVector));
+                        kept.push_back(std::move(copy));
+                    }
+                    for (unsigned reg : clobberedHomes) invalidate(reg);
+                }
+                MachineInstr inst = original;
+                applyRename(inst);
+                if (inst.opcode() == Op::Copy && inst.operands().size() == 2 &&
+                    inst.operands()[0].isPhysicalReg() && inst.operands()[1].isPhysicalReg() &&
+                    inst.operands()[0].reg() == inst.operands()[1].reg())
+                    continue;
+                kept.push_back(std::move(inst));
+            }
+
+            if (!rename.empty() && !kept.empty()) {
+                std::vector<MachineInstr> trail;
+                std::unordered_set<unsigned> emitted;
+                for (const auto& entry : rename) {
+                    const unsigned dst = entry.first;
+                    const unsigned src = resolve(dst);
+                    if (dst == src || !liveOutHas(bi, dst) || !emitted.insert(dst).second)
+                        continue;
+                    const CopyAlias& alias = rename[dst];
+                    MachineInstr copy(Op::Copy, alias.width);
+                    MachineOperand destOp = MachineOperand::reg(dst).setDef()
+                                                .setValueWidth(alias.isVector ? 128u : alias.width)
+                                                .setFloat(alias.isFloat)
+                                                .setVector(alias.isVector);
+                    MachineOperand srcOp = MachineOperand::reg(src)
+                                               .setValueWidth(alias.isVector ? 128u : alias.width)
+                                               .setFloat(alias.isFloat)
+                                               .setVector(alias.isVector);
+                    copy.addOperand(destOp);
+                    copy.addOperand(srcOp);
+                    trail.push_back(std::move(copy));
+                }
+                if (!trail.empty()) {
+                    const bool hasTerm = kept.back().opcode() == Op::Jump ||
+                                         kept.back().opcode() == Op::CondJump ||
+                                         kept.back().opcode() == Op::Switch ||
+                                         kept.back().opcode() == Op::Ret ||
+                                         kept.back().opcode() == Op::Trap;
+                    if (hasTerm) {
+                        MachineInstr term = std::move(kept.back());
+                        kept.pop_back();
+                        for (auto& copy : trail) kept.push_back(std::move(copy));
+                        kept.push_back(std::move(term));
+                    } else {
+                        for (auto& copy : trail) kept.push_back(std::move(copy));
+                    }
+                }
+            }
+            instrs = std::move(kept);
+        }
+        return true;
+    }
+};
+
+// 帧布局之后，把「lea dst, [base+disp]；随后只拿 dst 做访存」收成
+// [base+disp]。地址运算还要留给指针更新时，lea 本身保留。
+class FoldLeaAddresses : public MachineFunctionPass {
+public:
+    const char* name() const override { return "fold-lea-addresses"; }
+    bool run(MachineFunction& function, std::string& error) override {
+        using Op = MachineInstr::Opcode;
+        (void)error;
+        for (auto& block : function.blocks()) {
+            std::unordered_map<unsigned, std::pair<unsigned, int32_t>> known;
+            auto kill = [&](unsigned reg) {
+                known.erase(reg);
+                for (auto it = known.begin(); it != known.end();) {
+                    if (it->second.first == reg) it = known.erase(it);
+                    else ++it;
+                }
+            };
+            for (auto& inst : block.instrs()) {
+                if (inst.opcode() == Op::Call || inst.opcode() == Op::RawMC) known.clear();
+                if ((inst.opcode() == Op::Load || inst.opcode() == Op::Store) &&
+                    inst.operands().size() == 2) {
+                    MachineOperand& addr = inst.operands()[1];
+                    if (addr.isPhysicalReg()) {
+                        auto found = known.find(addr.reg());
+                        if (found != known.end())
+                            addr = MachineOperand::memory(found->second.first, found->second.second);
+                    }
+                }
+                for (const auto& op : inst.operands()) {
+                    if (op.isPhysicalReg() && op.isDef()) kill(op.reg());
+                }
+                if (inst.opcode() == Op::LEA && inst.operands().size() == 3 &&
+                    inst.operands()[0].isPhysicalReg() && inst.operands()[1].isPhysicalReg() &&
+                    inst.operands()[2].kind() == MachineOperand::Kind::Immediate) {
+                    const unsigned dest = inst.operands()[0].reg();
+                    const unsigned base = inst.operands()[1].reg();
+                    const int64_t disp = inst.operands()[2].imm();
+                    // dest 与 base 同寄存器时，lea 已经改写了 base。
+                    // 再记成 [base+disp] 会把位移加第二次。
+                    if (dest != base && disp >= INT32_MIN && disp <= INT32_MAX) {
+                        known[dest] = {base, static_cast<int32_t>(disp)};
+                    }
+                }
+            }
+        }
+
+        for (auto& block : function.blocks()) {
+            auto& instrs = block.instrs();
+            std::vector<char> dead(instrs.size(), 0);
+            for (size_t i = 0; i < instrs.size(); ++i) {
+                if (instrs[i].opcode() != Op::LEA || instrs[i].operands().empty() ||
+                    !instrs[i].operands()[0].isPhysicalReg())
+                    continue;
+                const unsigned dest = instrs[i].operands()[0].reg();
+                bool used = false;
+                bool redefined = false;
+                for (size_t j = i + 1; j < instrs.size(); ++j) {
+                    for (const auto& op : instrs[j].operands()) {
+                        if (op.isPhysicalReg() && op.reg() == dest && !op.isDef()) used = true;
+                        if (op.isMemory() && op.memoryBase() == dest) used = true;
+                    }
+                    if (used) break;
+                    for (const auto& op : instrs[j].operands()) {
+                        if (op.isPhysicalReg() && op.reg() == dest && op.isDef()) {
+                            redefined = true;
+                            break;
+                        }
+                    }
+                    if (redefined) break;
+                }
+                if (!used && redefined) dead[i] = 1;
+            }
+            std::vector<MachineInstr> kept;
+            kept.reserve(instrs.size());
+            for (size_t i = 0; i < instrs.size(); ++i) {
+                if (!dead[i]) kept.push_back(std::move(instrs[i]));
+            }
+            instrs = std::move(kept);
+        }
+        return true;
+    }
+};
+
+// 分配前把 `lea dst, [base+disp]` 且 dst 只作访存地址的用法收成 [base+disp]。
+// 这样四路向量装载不必各自占一个地址寄存器，归纳变量也能留在寄存器里。
+class FoldVirtualLeaAddresses : public MachineFunctionPass {
+public:
+    const char* name() const override { return "fold-virtual-lea-addresses"; }
+    bool run(MachineFunction& function, std::string& error) override {
+        using Op = MachineInstr::Opcode;
+        (void)error;
+        for (auto& block : function.blocks()) {
+            std::unordered_map<unsigned, std::pair<unsigned, int32_t>> known;
+            auto kill = [&](unsigned reg) {
+                known.erase(reg);
+                for (auto it = known.begin(); it != known.end();) {
+                    if (it->second.first == reg) it = known.erase(it);
+                    else ++it;
+                }
+            };
+            for (auto& inst : block.instrs()) {
+                if (inst.opcode() == Op::Call || inst.opcode() == Op::RawMC) known.clear();
+                if ((inst.opcode() == Op::Load || inst.opcode() == Op::Store) &&
+                    inst.operands().size() == 2) {
+                    MachineOperand& addr = inst.operands()[1];
+                    if (addr.isVirtualReg()) {
+                        auto found = known.find(addr.reg());
+                        if (found != known.end())
+                            addr = MachineOperand::memory(found->second.first, found->second.second);
+                    }
+                }
+                for (const auto& op : inst.operands()) {
+                    if (op.isVirtualReg() && op.isDef()) kill(op.reg());
+                }
+                if (inst.opcode() == Op::LEA && inst.operands().size() == 3 &&
+                    inst.operands()[0].isVirtualReg() && inst.operands()[1].isVirtualReg() &&
+                    inst.operands()[2].kind() == MachineOperand::Kind::Immediate) {
+                    const unsigned dest = inst.operands()[0].reg();
+                    const unsigned base = inst.operands()[1].reg();
+                    const int64_t disp = inst.operands()[2].imm();
+                    if (dest != base && disp >= INT32_MIN && disp <= INT32_MAX)
+                        known[dest] = {base, static_cast<int32_t>(disp)};
+                }
+            }
+        }
+
+        std::unordered_set<unsigned> used;
+        for (const auto& block : function.blocks()) {
+            for (const auto& inst : block.instrs()) {
+                for (const auto& op : inst.operands()) {
+                    if (op.isVirtualReg() && !op.isDef()) used.insert(op.reg());
+                    if (op.isMemory() && MachineOperand::isVirtualRegister(op.memoryBase()))
+                        used.insert(op.memoryBase());
+                }
+            }
+        }
+        for (auto& block : function.blocks()) {
+            std::vector<MachineInstr> kept;
+            kept.reserve(block.instrs().size());
+            for (auto& inst : block.instrs()) {
+                if (inst.opcode() == Op::LEA && !inst.operands().empty() &&
+                    inst.operands()[0].isVirtualReg() &&
+                    !used.count(inst.operands()[0].reg()))
+                    continue;
+                kept.push_back(std::move(inst));
+            }
+            block.instrs() = std::move(kept);
+        }
+        return true;
+    }
+};
+
 // Check the representation before handing it to a stage that cannot
 // resolve virtual registers or choose stack addresses.
 class CheckMachineOperands : public MachineFunctionPass {
@@ -300,16 +1139,29 @@ void markBranchOnlyCompares(MachineFunction& function) {
 
     for (auto& block : function.blocks()) {
         auto& instructions = block.instrs();
-        for (size_t i = 1; i < instructions.size(); ++i) {
-            auto& compare = instructions[i - 1];
-            const auto& branch = instructions[i];
-            if (compare.opcode() != Op::ICmp || compare.operands().empty() ||
-                branch.opcode() != Op::CondJump || branch.operands().empty()) continue;
+        for (size_t i = 0; i < instructions.size(); ++i) {
+            auto& compare = instructions[i];
+            if (compare.opcode() != Op::ICmp || compare.operands().empty()) continue;
             const auto& result = compare.operands().front();
-            const auto& condition = branch.operands().front();
-            if (result.isVirtualReg() && condition.isVirtualReg() &&
-                result.reg() == condition.reg() && uses[result.reg()] == 1)
-                compare.setBranchOnlyCompare();
+            if (!result.isVirtualReg() || uses[result.reg()] != 1) continue;
+            for (size_t j = i + 1; j < instructions.size(); ++j) {
+                const auto& next = instructions[j];
+                const auto op = next.opcode();
+                const bool flagSafe = op == Op::Copy || op == Op::Load ||
+                                      op == Op::Store || op == Op::LEA;
+                if (flagSafe) {
+                    if (!next.operands().empty() && next.operands().front().isDef() &&
+                        next.operands().front().isVirtualReg() &&
+                        next.operands().front().reg() == result.reg())
+                        break;
+                    continue;
+                }
+                if (op == Op::CondJump && !next.operands().empty() &&
+                    next.operands().front().isVirtualReg() &&
+                    next.operands().front().reg() == result.reg())
+                    compare.setBranchOnlyCompare();
+                break;
+            }
         }
     }
 }
@@ -354,10 +1206,13 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     // 以及出参区要预留多少字节。
     X86CallLowering callLowering(windowsX64_);
     X86TwoAddressLowering twoAddressLowering;
+    CombineShiftAdd combineShiftAdd;
     AllocaAddressFold allocaFold;
     RAGreedy registerAllocation;
     X86FrameLowering frameLowering;
     BlockLayout blockLayout;
+    FoldLeaAddresses foldLea;
+    PropagatePhysicalCopies propagateCopies;
     CheckMachineOperands checkAllocation(false);
     CheckMachineOperands checkFrame(true);
     aarch64::CallLowering armCalls(darwin_);
@@ -366,16 +1221,21 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     if (arm_) passManager.addMachineFunctionPass(&armCalls);
     else {
         passManager.addMachineFunctionPass(&callLowering);
+        passManager.addMachineFunctionPass(&combineShiftAdd);
         passManager.addMachineFunctionPass(&twoAddressLowering);
     }
     // 必须在寄存器分配之前：分配器要看到的是「栈地址只有一条指令的活跃区间」，
     // 否则它会把栈地址放进被调用者保存寄存器或溢出槽，跨调用存活。
     passManager.addMachineFunctionPass(&allocaFold);
+    FoldVirtualLeaAddresses foldVirtualLea;
+    if (!arm_) passManager.addMachineFunctionPass(&foldVirtualLea);
     if (arm_) passManager.addMachineFunctionPass(&armRegisters);
     else passManager.addMachineFunctionPass(&registerAllocation);
     passManager.addMachineFunctionPass(&checkAllocation);
+    passManager.addMachineFunctionPass(&propagateCopies);
     if (arm_) passManager.addMachineFunctionPass(&armFrames);
     else passManager.addMachineFunctionPass(&frameLowering);
+    passManager.addMachineFunctionPass(&foldLea);
     passManager.addMachineFunctionPass(&checkFrame);
     // 帧布局之后、指令选择之前：按 fallthrough 重排块，消冗余 jmp。
     passManager.addMachineFunctionPass(&blockLayout);

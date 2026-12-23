@@ -2,55 +2,29 @@
 
 本页记录当前版本已确认、尚未解决的问题。已修复的问题不在此列。
 
-## 1. 大量挂起任务的内存占用高
+## 1. 大量挂起任务的内存占用仍高
 
-每个挂起任务都会保留一块宿主栈（POSIX 128 KiB、Windows 512 KiB，只占用实际写过的页）和一块语言栈（初始预算 16 KiB）。百万级挂起任务时：
+本轮检查当前运行时路径，未发现每个挂起任务都会分配宿主栈的调用点（`takeHost` 当前不在任务生命周期路径）；主要成本是语言栈、任务控制块和 GC 存活对象。
 
-- `fanout_d10`（约 100 万任务，16 worker）最大 RSS 约 4.5–5.7 GB。
+- Linux x86-64 上，修复栈 arena、关闭透明大页并去掉每任务整块 `madvise` 后：`depth 9`（349,525 个任务、8 worker）最大 RSS 约 **0.73–0.76 GB**；`depth 10`（1,048,576 叶子、1,398,101 个任务、8 worker）最大 RSS 约 **2.7–2.8 GB**、`/proc/<pid>/maps` 行数 174。
+- 内存仍随并发挂起任务数增长，百万任务仍是 GB 级；早期 `fanout_d10` 16 worker 的 4.5–5.7 GB 记录没有在同一环境重测。
+- 空闲栈块保留最小窗口页以复用，进程空闲时不会立即把页归还系统；这是避免每任务 `madvise` 的取舍。
+- 计划：用固定挂起任务数的微基准拆分语言栈、Task 控制块、GC 存活对象和分配器保留量，再决定是否进一步缩栈或复用任务块。
 
-原因尚未用计数确认。候选方向：宿主栈的固定成本、语言栈按页对齐造成的浪费、运行中不缩栈导致语言栈变大（当前只在任务结束时缩回 `kStackMin`）。
+## 2. 工作线程增多后变慢
 
-计划：用固定挂起任务数的微基准测量每个挂起任务的 RSS，并加临时统计确认各类块的构成。
+栈 arena 修复后，`depth 9`（349,525 个任务）的实测反而不随 worker 数改善：
 
-## 2. 工作线程增多后略有变慢
+- Linux x86-64 上去掉每任务整块 `madvise` 后，`depth 9` 的 1/2/4/8 worker：**2.47 / 4.44 / 5.04 / 6.27 秒**；系统时间、上下文切换仍随 worker 数快速上升。macOS 没有 Linux 栈 arena，仍需单独测量。
 
-`fanout_d8`（约 6.5 万任务）在默认 16 worker 下约 1.8 秒，2–8 worker 约 1.0–1.15 秒。扩展性已明显改善，但仍未达到单调。
+单 worker 最快说明任务创建/完成路径仍存在随并发放大的调度、分配或 GC 开销；这是性能收口保留项，当前用户已确认本轮可暂不处理，不阻塞其余项。
 
 ## 3. 大规模扇出耗时长
 
-- `fanout_d10`（约 100 万任务）：2 worker 约 19 秒，16 worker 约 26–31 秒。
-- `fanout_d11`（约 400 万任务）：约 157 秒。
+- Linux x86-64 上 `depth 10`（约 100 万叶子、139.8 万个任务，8 worker）：**约 50–52 秒，最大 RSS 约 2.7–2.8 GB，maps 174**；此前的 macOS 记录约 268 秒，不能用这组 Linux 数字替代。
+- 相比修复前记录（8 worker 约 268 秒），栈映射与 THP 修复大幅降低了时间；但绝对耗时长，且 worker 扩展性仍未解决。
 
-与第 1 项相关。
-
-## 4. 诊断信息不够精确
-
-- 超大数组分配失败时，错误位置显示为 `<unknown location>`，而不是源码位置。
-
-## 5. 嵌套深度上限未写入语言文档
-
-有两道**相互独立**的深度限制（不是同一个计数器的两半，各自防一种栈溢出），
-目前只在代码中，尚未写入语言规格：
-
-- 解析期（递归下降）：表达式、一元运算符与块语句的嵌套合计 1000 层，超过时报
-  `嵌套层数超过上限 1000（解析期），请拆分代码`。
-- 语义期（AST 递归）：`a + b + c + ...` 这类左深链在解析阶段用 while 循环
-  拼装、不递归，但类型推导按树递归，因此单独限制 2000 层，超过时报
-  `表达式嵌套过深，请拆分成多条语句`。谁先被撞到取决于源码形状：
-  纯嵌套的块语句先在解析期触发，长链式表达式先在语义期触发。
-  没有这道限制时，数万项的加法链会在语义分析阶段耗尽编译器栈。
-  这道限制覆盖**所有**表达式形状，不只是二元运算：成员访问链 `a.b.c...`、
-  下标链 `a[i][j]...`、调用链 `f()()...` 同样在解析阶段用循环拼装，
-  类型推导时递归。
-
-## 5a. 诊断措辞的已知不足
-
-- `m.member` 里 `member` 不是该模块的 public 成员时，能给出精确提示
-  （`模块成员 X 不是 public，无法通过别名 m 访问`）；但成员**完全不存在**时
-  仍然报 `未声明的变量 m`（因为别名 `m` 确实没有被声明成一个可见变量）。
-- `C.member` 想写静态成员时，会提示 `C 是类名，静态成员要写成 C::成员名`。
-
-## 5b. 一个编译单元最多 255 个源文件
+## 4. 一个编译单元最多 255 个源文件
 
 源文件编号用 1 字节保存（每个语法节点都要存它，加宽会让所有节点变大），
 所以整个编译单元最多容纳 255 个 `.c--` 文件。超过时报告
@@ -58,13 +32,22 @@
 按目标拆分。注意这是**总文件数**，不是同时打开数：即使源文件已经解析完，
 它占用的编号也会保留到本次编译结束。
 
-## 6. Linux 上同时挂起的任务数受 `vm.max_map_count` 限制
+## 5. Windows 运行时 sanitizer：C++ 核心 ASan 已建立，TSan 与生成程序 ASan 仍缺
 
-每个挂起任务有两块栈：语言栈（初始预算 16 KiB，预留 256 KiB 地址空间，只有软件保护区，没有 `PROT_NONE` 页）和宿主栈（POSIX 128 KiB / Windows 512 KiB，低位带一个 `PROT_NONE` 保护页）。每块栈单独占用内核映射项。Linux 对进程映射数有上限（`vm.max_map_count`，常见默认 65530，Docker Desktop 为 262144），所以同时挂起的任务数大约只能到上限的 1/4 到 1/3。macOS 没有这个限制。
+Windows 11 x64 / MSYS2 CLANG64 上：
 
-- 超过上限时程序以退出码 70 结束，并输出 `fatal runtime error: cannot allocate a stack ... raise vm.max_map_count`。
-- 在 Fedora 42（x86_64 容器，262144）上，`fanout_d10`（约 100 万任务）会触发该错误；把 `vm.max_map_count` 调到 4194304 后正常完成（约 34 秒，最大 RSS 约 6.6 GB）。
-- `test/extreme/ok/stack_fanout_workers`（26 万叶子任务，峰值约 22.5 万个映射项）在 Linux 上需要 `vm.max_map_count >= 300000`，通过 `.needs` 旁路文件声明；不满足时 `extreme_lang` 输出 `SKIP` 与原因，不计失败。macOS 不受影响。
-- 调整方法：`sudo sysctl -w vm.max_map_count=4194304`（持久化写入 `/etc/sysctl.d/`）。
+- 编译器 ASan：219 项 compiler/CLI/e2e 测试通过，已接入 CI。
+- 运行时 C++ 核心 ASan：`test/run_runtime_asan_cases.sh` 用 ASan 构建 `runtime_cases`，运行 58 个 GC/Scheduler/C ABI/stack map/语言栈边界用例（含 `stackful_capacity_queue`/`stackful_nested`）；新增 `runtime-sanitizer-windows` CI job，Linux CI 也运行同一脚本。
+- 自定义语言栈直接访问栈内存的 `fabricateEntry` 与 `visitLanguageStack` 在 ASan 下会被误判为 `stack-buffer-underflow`；已用 `CM_NO_RAW_STACK_ASAN` 关闭这两个栈内建函数的地址插桩，其余运行时逻辑仍由 ASan 检查。
+- MSYS2/Clang 当前没有可用 TSan 路径。
+- 用 ASan 运行时链接生成 C-- 程序尚未打通：当前生成的链接命令没有带 `-fsanitize=address`，代表性 e2e 在链接阶段以未定义 `__asan_stack_malloc_6`/`__asan_stack_free_6` 等失败；编译器 ASan 只插桩编译器，不插桩生成代码。
 
-可能的改进：把宿主栈和小语言栈放进大块 `mmap` 区域，只在必要时设置保护页，减少映射项。需要权衡保护页带来的安全性。
+因此 Windows 门禁覆盖正常构建的完整测试、编译器 ASan 和运行时 C++ 核心 ASan；TSan 和生成程序 ASan 仍未建立。
+
+## 6. 完整 runtime_test 不能稳定跑在 TSan 下
+
+Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 56 个 `runtime_cases`（排除 `edgeMigration` 和语言栈 `sched_soak`），3 轮通过并接入 CI；修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。
+
+## 7. macOS 完整 runtime ASan 矩阵会触发 ASan 工具内部错误
+
+Apple Clang 16 上给 `runtime_cases` 构建 ASan 后运行完整的 58 个运行时用例，其中 38 个以 `AddressSanitizer: CHECK failed: sanitizer_common.cpp:81 "((0 && \"unable to unmmap\")) != (0)"` 结束，随后是空栈和模块映射，不是内存错误报告。现有的 Heap GC ASan 用例仍通过，编译器 ASan 也不受影响。该现象与 macOS Apple Clang 的 ASan 运行时和自定义栈/线程生命周期的交互有关；当前 macOS 运行时 ASan 门禁只保留 Heap GC 用例，不把完整 `runtime_cases` ASan 矩阵接入 CI。

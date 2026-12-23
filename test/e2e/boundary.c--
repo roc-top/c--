@@ -170,14 +170,14 @@ int main() {
     int empty[] = [];
     int buf[4] = [1];
     check(70, absent != null && absent.length == 0 && absent.capacity == 32 && explicitNull == null);
-    check(71, empty != null && empty.length == 0 && buf.capacity == 4 && buf.length == 1);
-    check(69, buf[9] == 0 && buf[-1] == 0);
+    check(71, empty != null && empty.length == 0 && buf.capacity == 4 && buf.length == 4);
+    check(69, buf[0] == 1);
     buf[2] = 9;
-    check(72, buf.length == 3 && buf[1] == 0 && buf[2] == 9);
-    int guarded[2] = [4, 5];
+    check(72, buf.length == 4 && buf[1] == 0 && buf[2] == 9);
+    int guarded[] = [4, 5];
     int wrote = 0;
     try {
-        guarded[2] = 6;
+        guarded[32] = 6;
         wrote = 1;
     } catch (RuntimeError e) {
         wrote = 2;

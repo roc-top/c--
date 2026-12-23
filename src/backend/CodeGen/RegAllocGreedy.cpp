@@ -3,8 +3,6 @@
 #include "MachineFunction.h"
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -47,10 +45,17 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
     const TargetRegisterClass& gpr = function.regInfo().generalPurpose();
     const TargetRegisterClass& xmm = function.regInfo().xmm();
     std::unordered_set<unsigned> xmmVirtual;
+    std::unordered_set<unsigned> vectorVirtual;
+    std::unordered_set<unsigned> wideVirtual;
     for (const auto& block : function.blocks()) {
         for (const auto& inst : block.instrs()) {
             for (const auto& op : inst.operands()) {
-                if (op.isVirtualReg() && op.isFloat()) xmmVirtual.insert(op.reg());
+                if (!op.isVirtualReg()) continue;
+                if (op.isVector()) vectorVirtual.insert(op.reg());
+                if (op.isVar() || op.valueWidth() == 128)
+                    wideVirtual.insert(op.reg());
+                if (op.isFloat() || op.isVector() || op.inXmmClass())
+                    xmmVirtual.insert(op.reg());
             }
         }
     }
@@ -58,13 +63,167 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
     // Each physical register has an ordered union of non-overlapping segments.
     std::unordered_map<unsigned, std::map<Slot, Slot>> physOccupied;
 
+    // 同一条指令上，被杀死的源和新生的目的可以共用寄存器：源在指令槽结束，
+    // 目的从该槽开始。区间在这一槽重叠，但不妨碍复用。
+    auto handoff = [](Slot leftBegin, Slot leftEnd, Slot rightBegin, Slot rightEnd) {
+        (void)leftBegin;
+        (void)leftEnd;
+        (void)rightBegin;
+        (void)rightEnd;
+        return false;
+    };
+
+    struct CopySite {
+        unsigned dst = 0;
+        unsigned src = 0;
+        Slot slot = 0;
+    };
+    std::vector<CopySite> copySites;
+    std::unordered_map<unsigned, std::vector<Slot>> defSlots;
+    for (const MachineBasicBlock& block : function.blocks()) {
+        for (const MachineInstr& inst : block.instrs()) {
+            const Slot slot = LiveSegment::instructionSlot(inst.id());
+            for (const MachineOperand& op : inst.operands())
+                if (op.isVirtualReg() && op.isDef()) defSlots[op.reg()].push_back(slot);
+            if (inst.opcode() == MachineInstr::Opcode::Copy && inst.operands().size() == 2 &&
+                inst.operands()[0].isVirtualReg() && inst.operands()[1].isVirtualReg() &&
+                inst.operands()[0].reg() != inst.operands()[1].reg()) {
+                copySites.push_back({inst.operands()[0].reg(), inst.operands()[1].reg(), slot});
+            }
+            // lea dst, [base+disp] 先读 base 再写 dst。base 在这条指令上被杀死时，
+            // dst 可以复用 base 的寄存器，指针归纳就能留在同一个寄存器里。
+            if (inst.opcode() == MachineInstr::Opcode::LEA && inst.operands().size() >= 2 &&
+                inst.operands()[0].isVirtualReg() && inst.operands()[0].isDef() &&
+                inst.operands()[1].isVirtualReg() &&
+                inst.operands()[0].reg() != inst.operands()[1].reg()) {
+                copySites.push_back({inst.operands()[0].reg(), inst.operands()[1].reg(), slot});
+            }
+        }
+    }
+
+    std::unordered_map<unsigned, std::unordered_map<unsigned, std::unordered_set<Slot>>> copyIndex;
+    for (const CopySite& copy : copySites) copyIndex[copy.dst][copy.src].insert(copy.slot);
+    auto covers = [](const LiveInterval& interval, Slot slot) {
+        const auto& segments = interval.segments;
+        auto it = std::upper_bound(segments.begin(), segments.end(), slot,
+                                   [](Slot value, const LiveSegment& segment) {
+                                       return value < segment.begin;
+                                   });
+        if (it == segments.begin()) return false;
+        --it;
+        return it->begin <= slot && slot < it->end;
+    };
+    auto copiedFrom = [&](unsigned dst, unsigned src, Slot slot) {
+        auto dstIt = copyIndex.find(dst);
+        if (dstIt == copyIndex.end()) return false;
+        auto srcIt = dstIt->second.find(src);
+        return srcIt != dstIt->second.end() && srcIt->second.count(slot);
+    };
+    auto stableAgainst = [&](unsigned reg, unsigned partner, const LiveInterval& partnerInterval) {
+        auto found = defSlots.find(reg);
+        if (found == defSlots.end()) return true;
+        for (Slot slot : found->second) {
+            if (!covers(partnerInterval, slot)) continue;
+            if (!copiedFrom(reg, partner, slot)) return false;
+        }
+        return true;
+    };
+    auto beginsAtCopyFrom = [&](const LiveInterval& dest, unsigned src) {
+        if (dest.segments.empty()) return false;
+        const Slot start = dest.segments.front().begin;
+        return copiedFrom(dest.reg, src, start);
+    };
+    auto segmentBeginsAt = [](const LiveInterval& interval, Slot slot) {
+        const auto& segments = interval.segments;
+        auto it = std::lower_bound(segments.begin(), segments.end(), slot,
+                                   [](const LiveSegment& segment, Slot value) {
+                                       return segment.begin < value;
+                                   });
+        return it != segments.end() && it->begin == slot;
+    };
+    auto segmentEndsAt = [](const LiveInterval& interval, Slot slot) {
+        for (const LiveSegment& segment : interval.segments)
+            if (segment.end == slot) return true;
+        return false;
+    };
+    auto segmentsOverlap = [](const LiveInterval& left, const LiveInterval& right) {
+        // Most previously assigned intervals lie completely outside the new
+        // range. Reject them before walking individual (sorted) segments.
+        if (left.segments.empty() || right.segments.empty() ||
+            left.segments.back().end <= right.segments.front().begin ||
+            right.segments.back().end <= left.segments.front().begin)
+            return false;
+        size_t i = 0, j = 0;
+        while (i < left.segments.size() && j < right.segments.size()) {
+            const LiveSegment& x = left.segments[i];
+            const LiveSegment& y = right.segments[j];
+            if (x.begin < y.end && y.begin < x.end) return true;
+            if (x.end <= y.begin) ++i;
+            else ++j;
+        }
+        return false;
+    };
+    auto canCoalesce = [&](const LiveInterval& left, const LiveInterval& right) {
+        // 只合并复制两端：重叠只能发生在这条复制上，且源值在复制处被杀死、
+        // 目的值在复制处写出。循环回边的 φ 复制属于这一类；源值复制后仍活
+        // 着时不能并，否则后写会盖掉还要用的源。
+        const bool linked =
+            (copyIndex.count(left.reg) && copyIndex.find(left.reg)->second.count(right.reg)) ||
+            (copyIndex.count(right.reg) && copyIndex.find(right.reg)->second.count(left.reg));
+        if (!linked) return false;
+        for (const LiveSegment& leftSeg : left.segments) {
+            for (const LiveSegment& rightSeg : right.segments) {
+                const Slot begin = std::max(leftSeg.begin, rightSeg.begin);
+                const Slot end = std::min(leftSeg.end, rightSeg.end);
+                if (begin >= end) continue;
+                if (end != begin + 1) return false;
+                const bool leftFromRight = copiedFrom(left.reg, right.reg, begin);
+                const bool rightFromLeft = copiedFrom(right.reg, left.reg, begin);
+                if (!leftFromRight && !rightFromLeft) return false;
+                if (leftFromRight &&
+                    !(segmentBeginsAt(left, begin) && segmentEndsAt(right, begin + 1)))
+                    return false;
+                if (rightFromLeft &&
+                    !(segmentBeginsAt(right, begin) && segmentEndsAt(left, begin + 1)))
+                    return false;
+            }
+        }
+        if (!stableAgainst(left.reg, right.reg, right) ||
+            !stableAgainst(right.reg, left.reg, left))
+            return false;
+        (void)beginsAtCopyFrom;
+        return true;
+    };
+
+    std::unordered_map<unsigned, std::vector<const LiveInterval*>> physOwners;
+
     auto isFree = [&](unsigned physical, const LiveInterval& interval) {
-        auto found = physOccupied.find(physical);
-        if (found == physOccupied.end()) return true;
-        const auto& occupied = found->second;
-        for (const LiveSegment& segment : interval.segments) {
-            auto it = occupied.lower_bound(segment.end);
-            if (it != occupied.begin() && std::prev(it)->second > segment.begin) return false;
+        auto found = physOwners.find(physical);
+        if (found == physOwners.end()) return true;
+        // 先看该物理寄存器已占用区间的并集。完全不重叠就可以直接分配，
+        // 不必再逐个 owner 比段。
+        auto occupied = physOccupied.find(physical);
+        if (occupied != physOccupied.end()) {
+            bool overlapUnion = false;
+            for (const LiveSegment& segment : interval.segments) {
+                auto it = occupied->second.lower_bound(segment.begin);
+                if (it != occupied->second.begin()) {
+                    auto prev = std::prev(it);
+                    if (prev->second > segment.begin) {
+                        overlapUnion = true;
+                        break;
+                    }
+                }
+                if (it != occupied->second.end() && it->first < segment.end) {
+                    overlapUnion = true;
+                    break;
+                }
+            }
+            if (!overlapUnion) return true;
+        }
+        for (const LiveInterval* owner : found->second) {
+            if (!segmentsOverlap(interval, *owner)) continue;
+            if (!canCoalesce(interval, *owner)) return false;
         }
         return true;
     };
@@ -74,6 +233,27 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         for (const LiveSegment& segment : interval.segments) {
             Slot begin = segment.begin;
             Slot end = segment.end;
+            for (auto it = occupied.begin(); it != occupied.end();) {
+                if (it->first >= end) break;
+                if (it->second <= begin ||
+                    !handoff(begin, end, it->first, it->second)) {
+                    ++it;
+                    continue;
+                }
+                // 把交接槽留给后写入的区间，已占用区间让出这一槽。
+                if (it->second == begin + 1 && it->first < begin) {
+                    const Slot keptBegin = it->first;
+                    it = occupied.erase(it);
+                    if (keptBegin < begin) occupied.emplace(keptBegin, begin);
+                } else if (it->first + 1 == end && begin < it->first) {
+                    const Slot keptEnd = it->second;
+                    const Slot keptBegin = end;
+                    it = occupied.erase(it);
+                    if (keptBegin < keptEnd) occupied.emplace(keptBegin, keptEnd);
+                } else {
+                    ++it;
+                }
+            }
             auto it = occupied.lower_bound(begin);
             if (it != occupied.begin()) {
                 auto previous = std::prev(it);
@@ -87,6 +267,35 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                 it = occupied.erase(it);
             }
             occupied.emplace_hint(it, begin, end);
+        }
+        physOwners[physical].push_back(&interval);
+    };
+
+    auto rebuildOccupied = [&](unsigned physical) {
+        auto& occupied = physOccupied[physical];
+        occupied.clear();
+        auto found = physOwners.find(physical);
+        if (found == physOwners.end()) return;
+        for (const LiveInterval* owner : found->second) {
+            for (const LiveSegment& segment : owner->segments) {
+                Slot begin = segment.begin;
+                Slot end = segment.end;
+                auto it = occupied.lower_bound(begin);
+                if (it != occupied.begin()) {
+                    auto previous = std::prev(it);
+                    if (previous->second >= begin) {
+                        begin = std::min(begin, previous->first);
+                        end = std::max(end, previous->second);
+                        occupied.erase(previous);
+                        it = occupied.lower_bound(begin);
+                    }
+                }
+                while (it != occupied.end() && it->first <= end) {
+                    end = std::max(end, it->second);
+                    it = occupied.erase(it);
+                }
+                occupied.emplace_hint(it, begin, end);
+            }
         }
     };
 
@@ -189,7 +398,11 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
     // 做法：记录 dst -> src 的偏好，并把分配顺序改成「先分配被复制的那个」。
     // 只做偏好（best-effort），不做区间合并；偏好不成立时照旧分配，
     // 正确性不依赖它。
-    std::unordered_map<unsigned, unsigned> hints;   // dst -> src
+    std::unordered_map<unsigned, std::vector<unsigned>> hints;
+    auto addHint = [&](unsigned reg, unsigned partner) {
+        auto& list = hints[reg];
+        if (std::find(list.begin(), list.end(), partner) == list.end()) list.push_back(partner);
+    };
     for (const MachineBasicBlock& block : function.blocks())
         for (const MachineInstr& inst : block.instrs()) {
             if (inst.opcode() != MachineInstr::Opcode::Copy || inst.operands().size() != 2)
@@ -198,12 +411,16 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                 continue;
             const unsigned dst = inst.operands()[0].reg();
             const unsigned src = inst.operands()[1].reg();
-            if (dst != src) hints.emplace(dst, src);
+            if (dst == src) continue;
+            addHint(dst, src);
+            addHint(src, dst);
         }
 
-    // 按「源先于目的」重排分配顺序，让 hint 在目的分配时已经可用。
+    // 按「复制伙伴先于自身」重排分配顺序，让 hint 在分配时已经可用。
     std::vector<const Candidate*> allocationOrder;
     {
+        std::unordered_map<unsigned, const Candidate*> candidateOf;
+        for (const Candidate& candidate : order) candidateOf[candidate.interval->reg] = &candidate;
         std::unordered_set<unsigned> emitted, onStack;
         std::function<void(const Candidate*)> emit = [&](const Candidate* candidate) {
             const unsigned reg = candidate->interval->reg;
@@ -211,8 +428,10 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             onStack.insert(reg);
             auto hint = hints.find(reg);
             if (hint != hints.end()) {
-                for (const Candidate& other : order)
-                    if (other.interval->reg == hint->second) { emit(&other); break; }
+                for (unsigned partner : hint->second) {
+                    auto found = candidateOf.find(partner);
+                    if (found != candidateOf.end()) emit(found->second);
+                }
             }
             onStack.erase(reg);
             if (!emitted.insert(reg).second) return;
@@ -228,11 +447,18 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
 
         auto hint = hints.find(interval.reg);
         if (hint != hints.end()) {
-            auto partner = result_.assigned.find(hint->second);
-            if (partner != result_.assigned.end() &&
-                satisfiesAbi(interval, partner->second) &&
-                isFree(partner->second, interval))
-                chosen = partner->second;
+            for (unsigned partnerReg : hint->second) {
+                auto partner = result_.assigned.find(partnerReg);
+                if (partner == result_.assigned.end()) continue;
+                bool sameClass = false;
+                for (unsigned physical : rc.registers())
+                    if (physical == partner->second) { sameClass = true; break; }
+                if (sameClass && satisfiesAbi(interval, partner->second) &&
+                    isFree(partner->second, interval)) {
+                    chosen = partner->second;
+                    break;
+                }
+            }
         }
 
         if (!chosen)
@@ -242,12 +468,92 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                 chosen = physical;
                 break;
             }
+        // 热值分不到寄存器时，挤掉一个权重更低的重叠值。循环归纳变量
+        // 往往在长寿命冷值之后才分配，直接溢出就会让热环每轮读写栈。
+        if (!chosen) {
+            unsigned victim = 0;
+            unsigned victimPhys = 0;
+            double victimWeight = interval.weight;
+            for (unsigned physical : rc.registers()) {
+                if (!satisfiesAbi(interval, physical)) continue;
+                auto found = physOwners.find(physical);
+                if (found == physOwners.end()) continue;
+                unsigned blocker = 0;
+                unsigned blockers = 0;
+                for (const LiveInterval* owner : found->second) {
+                    if (!segmentsOverlap(interval, *owner) || canCoalesce(interval, *owner)) continue;
+                    blocker = owner->reg;
+                    ++blockers;
+                    if (blockers > 1) break;
+                }
+                if (blockers != 1) continue;
+                const LiveInterval* owner = liveIntervals_.get(blocker);
+                if (!owner || owner->weight >= victimWeight) continue;
+                victim = blocker;
+                victimPhys = physical;
+                victimWeight = owner->weight;
+            }
+            if (victim) {
+                auto found = physOwners.find(victimPhys);
+                if (found != physOwners.end()) {
+                    auto& owners = found->second;
+                    owners.erase(std::remove_if(owners.begin(), owners.end(),
+                                                [&](const LiveInterval* owner) {
+                                                    return owner->reg == victim;
+                                                }),
+                                 owners.end());
+                }
+                result_.assigned.erase(victim);
+                rebuildOccupied(victimPhys);
+                spill(victim);
+                chosen = victimPhys;
+            }
+        }
         if (chosen) {
             occupy(chosen, interval);
             result_.assigned[interval.reg] = chosen;
         } else {
             spill(interval.reg);
         }
+    }
+
+    // 初次分配时，复制的一端可能先拿到与另一端冲突的寄存器。
+    // 若两端可以合并，就把尚未定下来的那一端改到对方的寄存器上。
+    auto forgetOwner = [&](unsigned physical, unsigned reg) {
+        auto found = physOwners.find(physical);
+        if (found == physOwners.end()) return;
+        auto& owners = found->second;
+        owners.erase(std::remove_if(owners.begin(), owners.end(),
+                                    [&](const LiveInterval* owner) { return owner->reg == reg; }),
+                     owners.end());
+    };
+    for (unsigned round = 0; round < 4; ++round) {
+        bool moved = false;
+        for (const CopySite& copy : copySites) {
+            auto dst = result_.assigned.find(copy.dst);
+            auto src = result_.assigned.find(copy.src);
+            if (dst == result_.assigned.end() || src == result_.assigned.end()) continue;
+            if (dst->second == src->second) continue;
+            const LiveInterval* dstInterval = liveIntervals_.get(copy.dst);
+            const LiveInterval* srcInterval = liveIntervals_.get(copy.src);
+            if (!dstInterval || !srcInterval || !canCoalesce(*dstInterval, *srcInterval)) continue;
+            auto tryRecolor = [&](unsigned moving, const LiveInterval& movingInterval,
+                                  unsigned targetPhys) {
+                if (!satisfiesAbi(movingInterval, targetPhys)) return false;
+                if (!isFree(targetPhys, movingInterval)) return false;
+                const unsigned oldPhys = result_.assigned[moving];
+                forgetOwner(oldPhys, moving);
+                result_.assigned[moving] = targetPhys;
+                physOwners[targetPhys].push_back(&movingInterval);
+                rebuildOccupied(oldPhys);
+                rebuildOccupied(targetPhys);
+                return true;
+            };
+            if (tryRecolor(copy.dst, *dstInterval, src->second) ||
+                tryRecolor(copy.src, *srcInterval, dst->second))
+                moved = true;
+        }
+        if (!moved) break;
     }
 
     // 溢出槽着色。两个溢出值的活跃段不重叠就可以共用同一个槽，
@@ -266,9 +572,18 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             // 没有活跃区间的值不会被读写，但仍给它独立位置，
             // 避免「本来没有区间、后来却出现访存」这类假设失效。
             if (!left || !right) return true;
-            for (const LiveSegment& x : left->segments)
-                for (const LiveSegment& y : right->segments)
-                    if (x.begin < y.end && y.begin < x.end) return true;
+            if (left->segments.empty() || right->segments.empty()) return false;
+            if (left->segments.back().end <= right->segments.front().begin ||
+                right->segments.back().end <= left->segments.front().begin)
+                return false;
+            size_t i = 0, j = 0;
+            while (i < left->segments.size() && j < right->segments.size()) {
+                const LiveSegment& x = left->segments[i];
+                const LiveSegment& y = right->segments[j];
+                if (x.begin < y.end && y.begin < x.end) return true;
+                if (x.end <= y.begin) ++i;
+                else ++j;
+            }
             return false;
         };
 
@@ -307,8 +622,19 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         std::unordered_map<unsigned, unsigned> slotOfColor;
         for (const auto& entry : colorOf) {
             auto inserted = slotOfColor.emplace(entry.second, 0u);
-            if (inserted.second)
-                inserted.first->second = function.allocateStackSlot(8);
+            if (inserted.second) {
+                bool vectorSlot = false;
+                bool wideSlot = false;
+                for (unsigned member : colorMembers[entry.second])
+                    if (vectorVirtual.count(member)) vectorSlot = true;
+                for (unsigned member : colorMembers[entry.second])
+                    if (vectorVirtual.count(member) || wideVirtual.count(member))
+                        wideSlot = true;
+                inserted.first->second = function.allocateStackSlot(
+                    vectorSlot ? 16u : 8u, vectorSlot ? 16u : 8u);
+                function.markStackSlotGcPrecise(inserted.first->second,
+                                                vectorSlot || wideSlot ? 2u : 1u);
+            }
             result_.spilled[entry.first] = inserted.first->second;
         }
         result_.spillSlotsBefore = needsSlot.size();
@@ -357,6 +683,64 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             if (replacement) {
                 result_.assigned[reg] = replacement;
                 if (interval) occupy(replacement, *interval);
+            } else if (interval) {
+                unsigned victim = 0;
+                unsigned victimPhys = 0;
+                double victimWeight = interval->weight;
+                for (unsigned physical : gpr.registers()) {
+                    if (physical == scratch) continue;
+                    if (!satisfiesAbi(*interval, physical)) continue;
+                    auto found = physOwners.find(physical);
+                    if (found == physOwners.end()) continue;
+                    unsigned blocker = 0;
+                    unsigned blockers = 0;
+                    for (const LiveInterval* owner : found->second) {
+                        if (!segmentsOverlap(*interval, *owner) || canCoalesce(*interval, *owner)) continue;
+                        blocker = owner->reg;
+                        ++blockers;
+                        if (blockers > 1) break;
+                    }
+                    if (blockers != 1) continue;
+                    const LiveInterval* owner = liveIntervals_.get(blocker);
+                    if (!owner || owner->weight >= victimWeight) continue;
+                    victim = blocker;
+                    victimPhys = physical;
+                    victimWeight = owner->weight;
+                }
+                if (victim) {
+                    forgetOwner(victimPhys, victim);
+                    rebuildOccupied(victimPhys);
+                    result_.assigned.erase(victim);
+                    auto victimDef = immediateDefs.find(victim);
+                    if (victimDef != immediateDefs.end() && !cannotRematerialize.count(victim)) {
+                        rematerialized.emplace(victim, *victimDef->second);
+                    } else if (!result_.spilled.count(victim)) {
+                        const bool vectorSlot = vectorVirtual.count(victim) != 0;
+                        const bool wideSlot = vectorSlot || wideVirtual.count(victim);
+                        const unsigned slot = function.allocateStackSlot(
+                            vectorSlot ? 16u : 8u, vectorSlot ? 16u : 8u);
+                        function.markStackSlotGcPrecise(slot, wideSlot ? 2u : 1u);
+                        result_.spilled[victim] = slot;
+                        ++result_.spillSlotsAfter;
+                    }
+                    forgetOwner(scratch, reg);
+                    result_.assigned[reg] = victimPhys;
+                    occupy(victimPhys, *interval);
+                    continue;
+                }
+                result_.assigned.erase(reg);
+                auto def = immediateDefs.find(reg);
+                if (def != immediateDefs.end() && !cannotRematerialize.count(reg)) {
+                    rematerialized.emplace(reg, *def->second);
+                } else if (!result_.spilled.count(reg)) {
+                    const bool vectorSlot = vectorVirtual.count(reg) != 0;
+                    const bool wideSlot = vectorSlot || wideVirtual.count(reg);
+                    const unsigned slot = function.allocateStackSlot(
+                        vectorSlot ? 16u : 8u, vectorSlot ? 16u : 8u);
+                    function.markStackSlotGcPrecise(slot, wideSlot ? 2u : 1u);
+                    result_.spilled[reg] = slot;
+                    ++result_.spillSlotsAfter;
+                }
             } else {
                 // 着色已完成：不能再走 needsSlot 延迟路径，否则会丢掉
                 // assigned 又进不了 result_.spilled，留下未解析虚拟寄存器
@@ -366,7 +750,12 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                 if (def != immediateDefs.end() && !cannotRematerialize.count(reg)) {
                     rematerialized.emplace(reg, *def->second);
                 } else if (!result_.spilled.count(reg)) {
-                    result_.spilled[reg] = function.allocateStackSlot(8);
+                    const bool vectorSlot = vectorVirtual.count(reg) != 0;
+                    const bool wideSlot = vectorSlot || wideVirtual.count(reg);
+                    const unsigned slot = function.allocateStackSlot(
+                        vectorSlot ? 16u : 8u, vectorSlot ? 16u : 8u);
+                    function.markStackSlotGcPrecise(slot, wideSlot ? 2u : 1u);
+                    result_.spilled[reg] = slot;
                     ++result_.spillSlotsAfter;
                 }
             }
@@ -452,23 +841,99 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         }
     }
 
-    // 哪些虚拟寄存器有定义指令。必须在改写操作数**之前**统计：
-    // 改写之后所有虚拟寄存器都变成物理寄存器，就再也分不出
-    // 「指令定义的值」和「ABI 传入的参数」了。
-    std::unordered_map<unsigned, bool> hasDef;
-    for (const MachineBasicBlock& block : function.blocks())
-        for (const MachineInstr& inst : block.instrs())
-            for (const MachineOperand& op : inst.operands())
-                if (op.isVirtualReg() && op.isDef()) hasDef[op.reg()] = true;
+    // 逐 PC 根图的第一层：在重写操作数之前，记录每个原始指令边界处仍存活的
+    // GC 指针 vreg 位于哪个物理寄存器或溢出槽。指令 id 由 LiveIntervals 在
+    // 分配前统一编号；后续阶段再把这张表映射到最终 PC 编码。
+    {
+        auto covers = [](const LiveInterval& interval, LiveSegment::Slot slot) {
+            const auto& segments = interval.segments;
+            auto it = std::upper_bound(
+                segments.begin(), segments.end(), slot,
+                [](LiveSegment::Slot value, const LiveSegment& segment) {
+                    return value < segment.begin;
+                });
+            if (it == segments.begin()) return false;
+            --it;
+            return it->begin <= slot && slot < it->end;
+        };
+        std::vector<MachineFunction::GcRootPoint> points;
+        points.reserve(function.blocks().size() * 8);
+        const bool hasPointerRegs = !function.gcPointerRegs().empty();
+        for (MachineBasicBlock& block : function.blocks()) {
+            for (MachineInstr& inst : block.instrs()) {
+                if (!inst.hasGcPoint()) continue;
+                const LiveSegment::Slot before =
+                    LiveSegment::instructionSlot(inst.id()) - 1;
+                MachineFunction::GcRootPoint point;
+                point.gcPointId = inst.gcPointId();
+                if (hasPointerRegs) {
+                    for (unsigned reg : function.gcPointerRegs()) {
+                        const LiveInterval* interval = liveIntervals_.get(reg);
+                        if (!interval || !covers(*interval, before)) continue;
+                        auto spilled = result_.spilled.find(reg);
+                        if (spilled != result_.spilled.end()) {
+                            point.stackSlots.push_back(spilled->second);
+                            continue;
+                        }
+                        auto assigned = result_.assigned.find(reg);
+                        if (assigned != result_.assigned.end())
+                            point.registers.push_back(assigned->second);
+                    }
+                }
+                // var/string/按值聚合的字段可能以普通 i64 或宽 vreg 溢出，
+                // 仅按 AS1 指针 vreg 记录会漏掉这些条件载荷。对这类函数：
+                // - 把根点上所有仍存活的已分配 GPR 都写进逐 PC 寄存器根；
+                // - 宽 vreg 落在 GPR 时该点无法确定两个字的位置，标 allGpr；
+                // - 所有仍存活的溢出 vreg 都写进逐 PC 溢出槽表。
+                if (function.hasGcAggregateValues()) {
+                    auto isGpr = [&](unsigned reg) {
+                        const auto& regs = gpr.registers();
+                        return std::find(regs.begin(), regs.end(), reg) != regs.end();
+                    };
+                    for (const auto& entry : liveIntervals_.intervals()) {
+                        const LiveInterval& interval = entry.second;
+                        if (!covers(interval, before)) continue;
+                        auto assigned = result_.assigned.find(entry.first);
+                        if (assigned == result_.assigned.end()) continue;
+                        if (!isGpr(assigned->second)) continue;
+                        point.registers.push_back(assigned->second);
+                        if (wideVirtual.count(entry.first)) point.allGpr = true;
+                    }
+                    for (const auto& entry : result_.spilled) {
+                        const LiveInterval* interval = liveIntervals_.get(entry.first);
+                        if (!interval || !covers(*interval, before)) continue;
+                        point.stackSlots.push_back(entry.second);
+                    }
+                }
+                std::sort(point.registers.begin(), point.registers.end());
+                point.registers.erase(
+                    std::unique(point.registers.begin(), point.registers.end()),
+                    point.registers.end());
+                std::sort(point.stackSlots.begin(), point.stackSlots.end());
+                point.stackSlots.erase(
+                    std::unique(point.stackSlots.begin(), point.stackSlots.end()),
+                    point.stackSlots.end());
+                // 空根点也保留：它们定义“这里可以异步停靠”，运行时用空掩码。
+                points.push_back(std::move(point));
+            }
+        }
+        function.setGcRootPoints(std::move(points));
+    }
 
     // 第二步：把已分配的操作数直接换成物理寄存器。
     // 溢出的先只记录，稍后统一插访存。
     for (MachineBasicBlock& block : function.blocks()) {
         for (MachineInstr& inst : block.instrs()) {
             for (MachineOperand& op : inst.operands()) {
-                if (!op.isVirtualReg()) continue;
-                auto assigned = result_.assigned.find(op.reg());
-                if (assigned != result_.assigned.end()) op.setReg(assigned->second);
+                if (op.isVirtualReg()) {
+                    auto assigned = result_.assigned.find(op.reg());
+                    if (assigned != result_.assigned.end()) op.setReg(assigned->second);
+                } else if (op.isMemory() &&
+                           MachineOperand::isVirtualRegister(op.memoryBase())) {
+                    auto assigned = result_.assigned.find(op.memoryBase());
+                    if (assigned != result_.assigned.end())
+                        op = MachineOperand::memory(assigned->second, op.memoryDisp());
+                }
             }
         }
     }
@@ -486,8 +951,8 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         unsigned xmmIndex = 0;
         unsigned stackIndex = 0;
         for (size_t i = 0; i < args.size(); ++i) {
-            if (hasDef.count(args[i])) continue;
-
+            // 形参即使后来被二地址改写重新定义，入口仍要从 ABI 寄存器搬入。
+            // 跳过有定义的形参会漏搬，还会让后续形参对错 ABI 寄存器。
             const bool isFloat = function.argumentIsFloat(i);
             const unsigned width = function.argumentWidth(i);
             auto assigned = result_.assigned.find(args[i]);
@@ -585,6 +1050,33 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         }
     }
 
+    // 形参溢出按实参位宽落栈（i1 只写 1 字节）。重装必须用同一位宽并零扩展，
+    // 否则会把槽里未写过的高位当成真值。
+    std::unordered_map<unsigned, unsigned> spillWidth;
+    for (size_t i = 0; i < function.argumentRegisters().size(); ++i) {
+        const unsigned reg = function.argumentRegisters()[i];
+        if (!result_.spilled.count(reg)) continue;
+        const unsigned width = function.argumentWidth(i);
+        spillWidth[reg] = width ? width : 64u;
+    }
+    for (const auto& block : function.blocks()) {
+        for (const auto& inst : block.instrs()) {
+            for (const auto& op : inst.operands()) {
+                if (!op.isVirtualReg() || !op.isDef() || !result_.spilled.count(op.reg()))
+                    continue;
+                if (op.isVector() || op.valueWidth() == 128)
+                    spillWidth[op.reg()] = 128;
+                else if (op.valueWidth() && !spillWidth.count(op.reg()))
+                    spillWidth[op.reg()] = op.valueWidth();
+            }
+        }
+    }
+    auto spilledWidth = [&](unsigned reg) -> unsigned {
+        auto it = spillWidth.find(reg);
+        if (it != spillWidth.end()) return it->second;
+        return vectorVirtual.count(reg) ? 128u : 64u;
+    };
+
     // 第三步：为溢出的虚拟寄存器插入真实的访存。
     //
     // 关键点：
@@ -608,6 +1100,29 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             if (successor < blockCount) ++predecessorCount[successor];
 
     unsigned resident[2] = {};
+    // 物理寄存器占用只跟分配结果有关，不必在每个块里重扫全部虚拟区间。
+    std::unordered_map<unsigned, std::vector<LiveSegment>> physicalLive;
+    for (const auto& entry : result_.assigned) {
+        const LiveInterval* interval = liveIntervals_.get(entry.first);
+        if (!interval) continue;
+        auto& segments = physicalLive[entry.second];
+        segments.insert(segments.end(), interval->segments.begin(), interval->segments.end());
+    }
+    for (auto& entry : physicalLive) {
+        auto& segments = entry.second;
+        std::sort(segments.begin(), segments.end(),
+                  [](const LiveSegment& left, const LiveSegment& right) {
+                      return left.begin < right.begin;
+                  });
+        size_t count = 0;
+        for (const LiveSegment segment : segments) {
+            if (count != 0 && segment.begin <= segments[count - 1].end)
+                segments[count - 1].end = std::max(segments[count - 1].end, segment.end);
+            else
+                segments[count++] = segment;
+        }
+        segments.resize(count);
+    }
     for (size_t index = 0; index < blockCount; ++index) {
         auto& block = function.blocks()[index];
         if (index == 0 || predecessorCount[index] != 1 ||
@@ -632,19 +1147,17 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
         // 判据用 LiveIntervals：一个物理寄存器在槽 s 空闲 ⟺ 没有已分配区间
         // 覆盖 s。这样哪怕寄存器在全函数范围内被用过，只要不覆盖这一条指令
         // 就可以安全借用（Load 紧贴在指令前、指令读完后立即失效）。
-        std::unordered_map<unsigned, std::vector<LiveSegment>> physicalLive;
-        for (const auto& entry : result_.assigned) {
-            const LiveInterval* interval = liveIntervals_.get(entry.first);
-            if (!interval) continue;
-            auto& segments = physicalLive[entry.second];
-            segments.insert(segments.end(), interval->segments.begin(), interval->segments.end());
-        }
         auto physicallyFreeAt = [&](unsigned physical, LiveSegment::Slot position) {
             auto found = physicalLive.find(physical);
             if (found == physicalLive.end()) return true;
-            for (const LiveSegment& segment : found->second)
-                if (segment.begin <= position && position < segment.end) return false;
-            return true;
+            const auto& segments = found->second;
+            auto it = std::upper_bound(segments.begin(), segments.end(), position,
+                                       [](LiveSegment::Slot slot, const LiveSegment& segment) {
+                                           return slot < segment.begin;
+                                       });
+            if (it == segments.begin()) return true;
+            --it;
+            return !(it->begin <= position && position < it->end);
         };
 
         for (const MachineInstr& inst : block.instrs()) {
@@ -657,8 +1170,13 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             // 出现在 use 位置，把 def 当作 use 处理会把它的 def 标记覆盖掉，
             // 结果就是存储指令一条也插不出来（定义直接丢了）。
             std::vector<size_t> spilledUses;
+            std::vector<size_t> spilledBases;
             for (size_t i = 0; i < inst.operands().size(); ++i) {
                 const MachineOperand& op = inst.operands()[i];
+                if (op.isMemory() && MachineOperand::isVirtualRegister(op.memoryBase()) &&
+                    (result_.spilled.count(op.memoryBase()) ||
+                     rematerialized.count(op.memoryBase())))
+                    spilledBases.push_back(i);
                 if (!op.isVirtualReg() || op.isDef()) continue;
                 if (result_.spilled.count(op.reg()) || rematerialized.count(op.reg()))
                     spilledUses.push_back(i);
@@ -677,15 +1195,25 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                         const auto found = splits.find(op.reg());
                         if (found != splits.end() && found->second.physical) {
                             const auto& split = found->second;
-                            if (split.first == LiveSegment::instructionSlot(inst.id())) {
-                                MachineInstr load(MachineInstr::Opcode::Load, 64);
-                                load.addOperand(MachineOperand::reg(split.physical).setDef());
-                                load.addOperand(MachineOperand::frameIndex(result_.spilled.at(op.reg())));
-                                rebuilt.push_back(std::move(load));
-                                ++result_.spillLoads;
+                            const Slot position = LiveSegment::instructionSlot(inst.id());
+                            // 一块里只保留使用次数最多的那一段。段外的使用、以及
+                            // 中间隔了 Call 之后的使用，都不能再假定拆分寄存器里
+                            // 还是这个值：调用会毁掉 caller-saved，后面的指令也会
+                            // 把同一物理寄存器派给别的地址。
+                            if (position >= split.first && position <= split.last) {
+                                if (split.first == position) {
+                                    MachineInstr load(MachineInstr::Opcode::Load, spilledWidth(op.reg()));
+                                    MachineOperand splitDest = MachineOperand::reg(split.physical).setDef();
+                                    if (vectorVirtual.count(op.reg())) splitDest.setVector();
+                                    else if (xmmVirtual.count(op.reg())) splitDest.setFloat();
+                                    load.addOperand(splitDest);
+                                    load.addOperand(MachineOperand::frameIndex(result_.spilled.at(op.reg())));
+                                    rebuilt.push_back(std::move(load));
+                                    ++result_.spillLoads;
+                                }
+                                loaded.emplace(op.reg(), split.physical);
+                                continue;
                             }
-                            loaded.emplace(op.reg(), split.physical);
-                            continue;
                         }
                     }
                     const size_t slot = scratchCount++;
@@ -700,8 +1228,12 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                         // 必须排除本指令已经用到的寄存器，否则会把同一指令的
                         // 另一个操作数冲掉。
                         std::unordered_set<unsigned> inUse;
-                        for (const MachineOperand& other : inst.operands())
+                        for (const MachineOperand& other : inst.operands()) {
                             if (other.isPhysicalReg()) inUse.insert(other.reg());
+                            if (other.isMemory() &&
+                                MachineOperand::isPhysicalRegister(other.memoryBase()))
+                                inUse.insert(other.memoryBase());
+                        }
                         for (const auto& entry : loaded) inUse.insert(entry.second);
                         const unsigned firstReload = MachineRegisterInfo::kFirstReloadRegister;
                         const unsigned secondReload = MachineRegisterInfo::kSecondReloadRegister;
@@ -736,10 +1268,11 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                         materialize.operands()[0].setReg(reload);
                         rebuilt.push_back(std::move(materialize));
                     } else {
-                        MachineInstr load(MachineInstr::Opcode::Load, 64);
+                        MachineInstr load(MachineInstr::Opcode::Load, spilledWidth(op.reg()));
                         MachineOperand dest = MachineOperand::reg(reload);
                         dest.setDef();
-                        if (floatValue) dest.setFloat();
+                        if (vectorVirtual.count(op.reg())) dest.setVector();
+                        else if (floatValue) dest.setFloat();
                         load.addOperand(dest);
                         load.addOperand(MachineOperand::frameIndex(result_.spilled.at(op.reg())));
                         rebuilt.push_back(std::move(load));
@@ -750,7 +1283,62 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
                 }
             }
 
+            for (size_t operandIndex : spilledBases) {
+                const unsigned base = inst.operands()[operandIndex].memoryBase();
+                if (loaded.count(base)) continue;
+                const size_t slot = scratchCount++;
+                unsigned reload = 0;
+                if (slot < 2) {
+                    reload = reloadRegs[slot];
+                } else {
+                    std::unordered_set<unsigned> inUse;
+                    for (const MachineOperand& other : inst.operands()) {
+                        if (other.isPhysicalReg()) inUse.insert(other.reg());
+                        if (other.isMemory() &&
+                            MachineOperand::isPhysicalRegister(other.memoryBase()))
+                            inUse.insert(other.memoryBase());
+                    }
+                    for (const auto& entry : loaded) inUse.insert(entry.second);
+                    inUse.insert(reloadRegs[0]);
+                    inUse.insert(reloadRegs[1]);
+                    inUse.insert(MachineRegisterInfo::PHYS_RSP);
+                    inUse.insert(MachineRegisterInfo::PHYS_RBP);
+                    const LiveSegment::Slot position = LiveSegment::instructionSlot(inst.id());
+                    for (unsigned candidate : gpr.registers()) {
+                        if (inUse.count(candidate)) continue;
+                        if (!physicallyFreeAt(candidate, position)) continue;
+                        reload = candidate;
+                        break;
+                    }
+                    if (!reload) {
+                        error = "寄存器分配: 指令的溢出地址超出可用中转寄存器";
+                        return false;
+                    }
+                }
+                if (slot < 2) resident[slot] = base;
+                auto constant = rematerialized.find(base);
+                if (constant != rematerialized.end()) {
+                    MachineInstr materialize = constant->second;
+                    materialize.operands()[0].setReg(reload);
+                    rebuilt.push_back(std::move(materialize));
+                } else {
+                    MachineInstr load(MachineInstr::Opcode::Load, spilledWidth(base));
+                    MachineOperand dest = MachineOperand::reg(reload);
+                    dest.setDef();
+                    load.addOperand(dest);
+                    load.addOperand(MachineOperand::frameIndex(result_.spilled.at(base)));
+                    rebuilt.push_back(std::move(load));
+                    result_.spillLoads++;
+                }
+                loaded[base] = reload;
+            }
+
             MachineInstr copy = inst;
+            for (size_t index : spilledBases) {
+                const MachineOperand& op = inst.operands()[index];
+                copy.operands()[index] =
+                    MachineOperand::memory(loaded.at(op.memoryBase()), op.memoryDisp());
+            }
             for (size_t index : spilledUses) {
                 const MachineOperand& op = inst.operands()[index];
                 if (isCall && index >= 2)
@@ -809,8 +1397,10 @@ bool RAGreedy::run(MachineFunction& function, std::string& error) {
             rebuilt.push_back(copy);
 
             for (unsigned reg : spilledDefs) {
-                MachineInstr store(MachineInstr::Opcode::Store, 64);
-                if (xmmVirtual.count(reg)) {
+                MachineInstr store(MachineInstr::Opcode::Store, spilledWidth(reg));
+                if (vectorVirtual.count(reg)) {
+                    store.addOperand(MachineOperand::reg(MachineRegisterInfo::PHYS_XMM15).setVector());
+                } else if (xmmVirtual.count(reg)) {
                     store.addOperand(MachineOperand::reg(MachineRegisterInfo::PHYS_XMM15).setFloat());
                 } else {
                     store.addOperand(MachineOperand::reg(scratch));

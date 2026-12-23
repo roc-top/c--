@@ -197,7 +197,7 @@ int main() {
         rangeSum += k;
     }
     check(77, rangeSum == 6);
-    int arr[4] = [1, 2, 3, 4];
+    int arr[] = [1, 2, 3, 4];
     arr[] = 5;
     int arrSum = 0;
     for (int v : arr) {
@@ -342,7 +342,7 @@ int main() {
     for (var item : bag) {
         bagN++;
     }
-    check(111, bagN == 3 && (int)bag[0] == 1 && (string)bag[1] == "two" && bag[2] is bool);
+    check(111, bagN == 4 && (int)bag[0] == 1 && (string)bag[1] == "two" && bag[2] is bool && bag[3] is null);
 
     // ---- 字符串拼接、下标、UFCS、for(;;)、多变量 for、while continue ----
     check(112, "n" ~ 3 == "n3" && 3 ~ "n" == "3n" && "ab"[1] == 'b');

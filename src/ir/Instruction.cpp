@@ -183,6 +183,9 @@ const char* opcodeName(Opcode op) {
         case Opcode::Freeze:       return "freeze";
         case Opcode::ExtractValue: return "extractvalue";
         case Opcode::InsertValue:  return "insertvalue";
+        case Opcode::InsertElement: return "insertelement";
+        case Opcode::ExtractElement: return "extractelement";
+        case Opcode::ShuffleVector: return "shufflevector";
     }
     return "<invalid>";
 }
@@ -320,6 +323,8 @@ unsigned fixedOperandCount(Opcode op) {
         case Opcode::Freeze: case Opcode::Load:
         case Opcode::CondBr:      // 条件；目标记在 successors()
             return 1;
+        case Opcode::ExtractElement:
+            return 2;
         // 二元
         case Opcode::Add: case Opcode::Sub: case Opcode::Mul:
         case Opcode::UDiv: case Opcode::SDiv: case Opcode::URem: case Opcode::SRem:
@@ -330,6 +335,8 @@ unsigned fixedOperandCount(Opcode op) {
         case Opcode::Store:       // 值 + 地址
             return 2;
         case Opcode::Select:      // 条件 + 两个候选
+        case Opcode::InsertElement:
+        case Opcode::ShuffleVector:
             return 3;
         default:
             return 0;             // 变长指令由调用方给个数
@@ -487,6 +494,23 @@ void Instruction::appendInstructionText(std::string& out) const {
             os << "insertvalue " << operand(0)->type()->toString() << " " << operand(0)
                << ", " << operand(1)->type()->toString() << " " << operand(1)
                << ", " << imm();
+            return;
+
+        case Opcode::ExtractElement:
+            os << "extractelement " << operand(0)->type()->toString() << " " << operand(0)
+               << ", " << operand(1)->type()->toString() << " " << operand(1);
+            return;
+
+        case Opcode::InsertElement:
+            os << "insertelement " << operand(0)->type()->toString() << " " << operand(0)
+               << ", " << operand(1)->type()->toString() << " " << operand(1)
+               << ", " << operand(2)->type()->toString() << " " << operand(2);
+            return;
+
+        case Opcode::ShuffleVector:
+            os << "shufflevector " << operand(0)->type()->toString() << " " << operand(0)
+               << ", " << operand(1)->type()->toString() << " " << operand(1)
+               << ", " << operand(2)->type()->toString() << " " << operand(2);
             return;
 
         case Opcode::Select:

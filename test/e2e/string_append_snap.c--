@@ -1,0 +1,28 @@
+int main() {
+    string s = "ab";
+    string t = s;
+    s = s ~ "c";
+    println(t);
+    println(s);
+    t = t ~ "d";
+    println(t);
+    println(s);
+    string u = "";
+    for (int i = 0; i < 40; i++) {
+        u = u ~ "x";
+    }
+    println("" ~ u.byteLength);
+    string saved = u;
+    u ~= "yz";
+    println("" ~ saved.byteLength);
+    println("" ~ u.byteLength);
+    println(saved[0:3] ~ " " ~ u[38:]);
+    string piece = "zz";
+    u ~= piece;
+    println(u[42:]);
+    u = u ~ "汉";
+    println(u[44:]);
+    println("" ~ u.length);
+    println("" ~ saved.byteLength);
+    return 0;
+}

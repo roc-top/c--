@@ -44,6 +44,42 @@ public class GcStats {
     public int64 poolReservedBytes;
     public int64 poolFreeBytes;
     public int64 tasksLive;
+    public int64 gcCycles;
+    public int64 markStartStws;
+    public int64 markStartStwFallbacks;
+    public int64 markFinishStws;
+    public int64 markFinishStwFallbacks;
+    public int64 markNanos;
+    public int64 sweepNanos;
+    public int64 minorCycles;
+    public int64 majorCycles;
+    public int64 rememberedRecorded;
+    public int64 rememberedDrained;
+    public int64 rememberedOverflowEvents;
+    public int64 rememberedForcedMajors;
+    public int64 rememberedCurrent;
+    public int64 majorFirstCycles;
+    public int64 majorExplicitCycles;
+    public int64 majorMinorLimitCycles;
+    public int64 majorMemoryLimitCycles;
+    public int64 majorRememberedOverflowCycles;
+    public int64 lastMinorPromotedObjects;
+    public int64 lastMinorCollectedObjects;
+    public int64 youngPromotedTotal;
+    public int64 youngCollectedTotal;
+    public int64 gcCpuNanos;
+    public int64 gcWorkerCpuNanos;
+    public int64 gcAssistCpuNanos;
+    public int64 gcParallelCpuNanos;
+    public int64 gcMonitorCpuNanos;
+    public int64 gcOtherCpuNanos;
+    public int64 processCpuNanos;
+    public int64 markStartStwWaitNanos;
+    public int64 markStartStwPauseNanos;
+    public int64 markStartStwMaxPauseNanos;
+    public int64 markFinishStwWaitNanos;
+    public int64 markFinishStwPauseNanos;
+    public int64 markFinishStwMaxPauseNanos;
 
     // 采一次快照。各字段分次读取，不保证跨字段严格同一瞬间，空闲时可当作一致。
     public static GcStats sample() {
@@ -77,6 +113,42 @@ public class GcStats {
         s.poolReservedBytes = __runtime_stat(27);
         s.poolFreeBytes = __runtime_stat(28);
         s.tasksLive = __runtime_stat(29);
+        s.gcCycles = __runtime_stat(30);
+        s.markStartStws = __runtime_stat(31);
+        s.markStartStwFallbacks = __runtime_stat(32);
+        s.markFinishStws = __runtime_stat(33);
+        s.markFinishStwFallbacks = __runtime_stat(34);
+        s.markNanos = __runtime_stat(35);
+        s.sweepNanos = __runtime_stat(36);
+        s.minorCycles = __runtime_stat(37);
+        s.majorCycles = __runtime_stat(38);
+        s.rememberedRecorded = __runtime_stat(39);
+        s.rememberedDrained = __runtime_stat(40);
+        s.rememberedOverflowEvents = __runtime_stat(41);
+        s.rememberedForcedMajors = __runtime_stat(42);
+        s.rememberedCurrent = __runtime_stat(43);
+        s.majorFirstCycles = __runtime_stat(44);
+        s.majorExplicitCycles = __runtime_stat(45);
+        s.majorMinorLimitCycles = __runtime_stat(46);
+        s.majorMemoryLimitCycles = __runtime_stat(47);
+        s.majorRememberedOverflowCycles = __runtime_stat(48);
+        s.lastMinorPromotedObjects = __runtime_stat(49);
+        s.lastMinorCollectedObjects = __runtime_stat(50);
+        s.youngPromotedTotal = __runtime_stat(51);
+        s.youngCollectedTotal = __runtime_stat(52);
+        s.gcCpuNanos = __runtime_stat(53);
+        s.gcWorkerCpuNanos = __runtime_stat(54);
+        s.gcAssistCpuNanos = __runtime_stat(55);
+        s.gcParallelCpuNanos = __runtime_stat(56);
+        s.gcMonitorCpuNanos = __runtime_stat(57);
+        s.gcOtherCpuNanos = __runtime_stat(58);
+        s.processCpuNanos = __runtime_stat(59);
+        s.markStartStwWaitNanos = __runtime_stat(60);
+        s.markStartStwPauseNanos = __runtime_stat(61);
+        s.markStartStwMaxPauseNanos = __runtime_stat(62);
+        s.markFinishStwWaitNanos = __runtime_stat(63);
+        s.markFinishStwPauseNanos = __runtime_stat(64);
+        s.markFinishStwMaxPauseNanos = __runtime_stat(65);
         return s;
     }
 }
@@ -85,4 +157,18 @@ public class GcStats {
 // 后续分配或调度会推进；不会暂停所有任务等待收尾。
 public void gcCollect() {
     __gc_collect();
+}
+
+// 弱引用：handle 不是 GC 根；目标死亡后 weakGet 返回 null var。
+// weakCreate 接收 var，因此可直接传类/数组/字符串引用（调用处会装箱）。
+public int64 weakCreate(var value) {
+    return __weak_create(value);
+}
+
+public var weakGet(int64 handle) {
+    return __weak_get(handle);
+}
+
+public void weakRemove(int64 handle) {
+    __weak_remove(handle);
 }

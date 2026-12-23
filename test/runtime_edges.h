@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -170,7 +172,10 @@ inline void edgeGcInterior() {
     void* box = nullptr;
     runtime::Heap::Root root(heap, box);
     auto scan = [](void* payload, const std::function<void(void*)>& visit) {
-        visit(*static_cast<void**>(payload));
+        // GC 线程扫描时 mutator 可以用 Heap::store 原子替换这个槽；
+        // 测试扫描器本身也必须原子读取，否则 TSan 会报告测试代码的数据竞争。
+        if (void* child = __atomic_load_n(static_cast<void**>(payload), __ATOMIC_ACQUIRE))
+            visit(child);
     };
     heap.allocateInto(box, sizeof(void*), scan);
     void* victim = heap.allocate(16);
@@ -410,7 +415,9 @@ inline void edgeMigration() {
 inline void edgeGcPBuffer() {
     runtime::Heap heap;
     auto scan = [](void* payload, const std::function<void(void*)>& visit) {
-        visit(*static_cast<void**>(payload));
+        // GC 线程扫描时 mutator 可以通过 Heap::store 原子替换这个槽。
+        if (void* child = __atomic_load_n(static_cast<void**>(payload), __ATOMIC_ACQUIRE))
+            visit(child);
     };
     void* box = nullptr;
     runtime::Heap::Root root(heap, box);
@@ -1177,33 +1184,148 @@ inline void edgeStatusFlow() {
     EDGE_CHECK(scheduler.blockingCall([&] { std::rethrow_exception(original); }) == original);
 }
 
+inline void edgeMainExclusive() {
+    using S = runtime::Scheduler;
+    const auto caller = std::this_thread::get_id();
+    for (int workers : {1, 4}) {
+        S scheduler(static_cast<size_t>(workers));
+        std::atomic<int> childRan{0};
+        std::atomic<bool> childOnCaller{false};
+        std::thread::id seen[3]{};
+        auto mainTask = scheduler.submitExclusive([&, step = 0]() mutable {
+            seen[step] = std::this_thread::get_id();
+            if (step == 0) {
+                ++step;
+                scheduler.submit([&] {
+                    if (std::this_thread::get_id() == caller)
+                        childOnCaller.store(true, std::memory_order_relaxed);
+                    childRan.fetch_add(1, std::memory_order_release);
+                    return edgeDone();
+                });
+                return S::Action{S::Action::Ready};
+            }
+            if (step == 1) {
+                ++step;
+                return S::Action{S::Action::Sleep, std::chrono::milliseconds(50)};
+            }
+            return edgeDone();
+        });
+        EDGE_CHECK(bool(mainTask));
+        scheduler.runExclusive(mainTask);
+        EDGE_CHECK(bool(scheduler.join(mainTask)));
+        for (int i = 0; i < 50 && childRan.load(std::memory_order_acquire) == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EDGE_CHECK(childRan.load(std::memory_order_acquire) == 1);
+        EDGE_CHECK(!childOnCaller.load(std::memory_order_relaxed));
+        EDGE_CHECK(seen[0] == caller && seen[1] == caller && seen[2] == caller);
+    }
+}
+
+inline void edgeSchedulerSoak() {
+    int rounds = 4;
+    if (const char* setting = std::getenv("CMINUS_SOAK_ROUNDS")) {
+        const int parsed = std::atoi(setting);
+        if (parsed > 0 && parsed <= 1000) rounds = parsed;
+    }
+    constexpr int perRound = 128;
+    for (int round = 0; round < rounds; ++round) {
+        runtime::Scheduler scheduler(4);
+        std::atomic<int> done{0};
+        std::vector<runtime::Scheduler::Handle> tasks;
+        tasks.reserve(perRound);
+        for (int i = 0; i < perRound; ++i) {
+            tasks.push_back(scheduler.submit([&, i] {
+                if (!runtime::Scheduler::languageReturned()) {
+                    return runtime::Scheduler::callGeneratedOnce([&, i] {
+                        runtime::Scheduler::sleep(std::chrono::milliseconds(i % 3));
+                    });
+                }
+                done.fetch_add(1, std::memory_order_relaxed);
+                return edgeDone();
+            }));
+        }
+        for (auto& task : tasks) EDGE_CHECK(bool(scheduler.join(task)));
+        EDGE_CHECK(done.load() == perRound);
+    }
+}
+
 inline void runAll() {
-    edgeEntryRelocation();
-    edgeStatusFlow();
-    edgeGcSize();
-    edgeGcInterior();
-    edgeGcMarkStore();
-    edgeGcBarrierBuffer();
-    edgeGcPBuffer();
-    edgeGcWideChain();
-    edgeGcMutators();
-    edgeGcOversize();
-    edgeStackOverflow();
-    edgeStackMap();
-    edgeStackGuardSyscall();
-    edgeStackOffLanguage();
-    edgeStackParkedRoot();
-    edgeStackSafepointCollect();
-    edgeWait();
-    edgeEventWaiters();
-    edgeCancelCrowd();
-    edgeMigration();
-    edgeGcPerGParking();
-    edgeLanguageExceptions();
-    edgeSchedulerZero();
-    edgeGroup();
-    edgeAtomic();
-    edgeCleanup();
+    const bool trace = std::getenv("CMINUS_EDGE_TRACE") != nullptr;
+#define EDGE_TRACE(name) do { if (trace) { std::fprintf(stderr, "[edge] %s\n", name); std::fflush(stderr); } } while (0)
+    // 测试/调试用：只运行指定边界，便于 sanitizer 分进程隔离和定位。
+    const char* only = std::getenv("CMINUS_EDGE_ONLY");
+    if (only && *only) {
+        const std::string wanted(only);
+        if (wanted == "edgeMainExclusive") { edgeMainExclusive(); return; }
+        if (wanted == "edgeEntryRelocation") { edgeEntryRelocation(); return; }
+        if (wanted == "edgeStatusFlow") { edgeStatusFlow(); return; }
+        if (wanted == "edgeGcSize") { edgeGcSize(); return; }
+        if (wanted == "edgeGcInterior") { edgeGcInterior(); return; }
+        if (wanted == "edgeGcMarkStore") { edgeGcMarkStore(); return; }
+        if (wanted == "edgeGcBarrierBuffer") { edgeGcBarrierBuffer(); return; }
+        if (wanted == "edgeGcPBuffer") { edgeGcPBuffer(); return; }
+        if (wanted == "edgeGcWideChain") { edgeGcWideChain(); return; }
+        if (wanted == "edgeGcMutators") { edgeGcMutators(); return; }
+        if (wanted == "edgeGcOversize") { edgeGcOversize(); return; }
+        if (wanted == "edgeStackOverflow") { edgeStackOverflow(); return; }
+        if (wanted == "edgeStackMap") { edgeStackMap(); return; }
+        if (wanted == "edgeStackGuardSyscall") { edgeStackGuardSyscall(); return; }
+        if (wanted == "edgeStackOffLanguage") { edgeStackOffLanguage(); return; }
+        if (wanted == "edgeStackParkedRoot") { edgeStackParkedRoot(); return; }
+        if (wanted == "edgeStackSafepointCollect") { edgeStackSafepointCollect(); return; }
+        if (wanted == "edgeWait") { edgeWait(); return; }
+        if (wanted == "edgeEventWaiters") { edgeEventWaiters(); return; }
+        if (wanted == "edgeCancelCrowd") { edgeCancelCrowd(); return; }
+        if (wanted == "edgeMigration") { edgeMigration(); return; }
+        if (wanted == "edgeGcPerGParking") { edgeGcPerGParking(); return; }
+        if (wanted == "edgeLanguageExceptions") { edgeLanguageExceptions(); return; }
+        if (wanted == "edgeSchedulerZero") { edgeSchedulerZero(); return; }
+        if (wanted == "edgeGroup") { edgeGroup(); return; }
+        if (wanted == "edgeAtomic") { edgeAtomic(); return; }
+        if (wanted == "edgeCleanup") { edgeCleanup(); return; }
+        return;
+    }
+
+    EDGE_TRACE("edgeMainExclusive"); edgeMainExclusive();
+    EDGE_TRACE("edgeEntryRelocation"); edgeEntryRelocation();
+    EDGE_TRACE("edgeStatusFlow"); edgeStatusFlow();
+    EDGE_TRACE("edgeGcSize"); edgeGcSize();
+    EDGE_TRACE("edgeGcInterior"); edgeGcInterior();
+    EDGE_TRACE("edgeGcMarkStore"); edgeGcMarkStore();
+    EDGE_TRACE("edgeGcBarrierBuffer"); edgeGcBarrierBuffer();
+    EDGE_TRACE("edgeGcPBuffer"); edgeGcPBuffer();
+    EDGE_TRACE("edgeGcWideChain"); edgeGcWideChain();
+    EDGE_TRACE("edgeGcMutators"); edgeGcMutators();
+    EDGE_TRACE("edgeGcOversize"); edgeGcOversize();
+    EDGE_TRACE("edgeStackOverflow"); edgeStackOverflow();
+    EDGE_TRACE("edgeStackMap"); edgeStackMap();
+    EDGE_TRACE("edgeStackGuardSyscall"); edgeStackGuardSyscall();
+    EDGE_TRACE("edgeStackOffLanguage"); edgeStackOffLanguage();
+    EDGE_TRACE("edgeStackParkedRoot"); edgeStackParkedRoot();
+    EDGE_TRACE("edgeStackSafepointCollect"); edgeStackSafepointCollect();
+    EDGE_TRACE("edgeWait"); edgeWait();
+#if !CM_THREAD_SANITIZER
+    // 256 个 task 同时注册 poll waiter 的路径在 macOS TSan 下会偶发卡在
+    // 调度/系统调用交互中；该边界仍由常规构建与压力套件覆盖，
+    // TSan 门禁覆盖其余调度/迁移/GC 边界。
+    EDGE_TRACE("edgeEventWaiters"); edgeEventWaiters();
+    EDGE_TRACE("edgeSchedulerSoak"); edgeSchedulerSoak();
+    // 大量并发取消在 TSan 下会触发工具自身的 DEADLYSIGNAL/SEGV（未见数据竞争
+    // 报告）；由常规构建和 ASan/UBSan 覆盖，不纳入 TSan 门禁。
+    EDGE_TRACE("edgeCancelCrowd"); edgeCancelCrowd();
+#endif
+#if !CM_THREAD_SANITIZER
+    // TSan 对自定义语言栈的重定位 + 频繁异常展开组合仍会在工具内部崩溃；
+    // 这条边界由常规构建和 ASan/UBSan 覆盖，不能把 TSan 内部崩溃当成语言错误。
+    EDGE_TRACE("edgeMigration"); edgeMigration();
+#endif
+    EDGE_TRACE("edgeGcPerGParking"); edgeGcPerGParking();
+    EDGE_TRACE("edgeLanguageExceptions"); edgeLanguageExceptions();
+    EDGE_TRACE("edgeSchedulerZero"); edgeSchedulerZero();
+    EDGE_TRACE("edgeGroup"); edgeGroup();
+    EDGE_TRACE("edgeAtomic"); edgeAtomic();
+    EDGE_TRACE("edgeCleanup"); edgeCleanup();
+#undef EDGE_TRACE
 }
 
 #undef EDGE_CHECK

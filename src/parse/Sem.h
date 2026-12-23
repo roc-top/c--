@@ -140,6 +140,10 @@ bool applyConstUnary(Parser* p, Loc at, TokEnum op, const ConstInt& in, ConstInt
 void checkConstArithmetic(Parser* p, const ExprNode* e);
 void checkShiftAmount(Parser* p, const Type& promotedLeft, ExprNode* right);
 void checkLiteralInit(Parser* p, BlockExprNode* b, ArrayLiteralExpr* list, const Type& dst, Loc at);
+// 声明维写了长度时，字面量元素个数不能超过该长度。
+void checkFixedLiteralLength(Parser* p, VarDeclarator* d, ArrayLiteralExpr* list, Loc at);
+// 能从声明看出结果是定长数组时返回真。形参、调用和切片看不出来。
+bool knownFixedArray(ExprNode* e);
 Type unifyArrayElements(Parser* p, BlockExprNode* b, ExprSpan elements, Loc at);
 bool blockCanComplete(const StmtList& body);
 bool canComplete(Node* s);

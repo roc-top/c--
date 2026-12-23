@@ -1,0 +1,42 @@
+// 默认优化：常量移位、内联叶函数、定长数组下标。
+
+uint add1(uint x) {
+    return x + 1;
+}
+
+uint mix(uint s, uint i) {
+    s = s + i;
+    s = s ^ (s << 5);
+    s = s + (s >> 3);
+    return s;
+}
+
+uint rotr32(uint x) {
+    return (x >> 8) | (x << 24);
+}
+
+int main() {
+    uint s = 1;
+    for (uint i = 0; i < 8; i++) {
+        s = add1(mix(s, i));
+    }
+    if (s == 0) {
+        return 1;
+    }
+    int a[256];
+    for (int i = 0; i < 256; i++) {
+        a[i] = i + 1;
+    }
+    int sum = 0;
+    for (int i = 0; i < 256; i++) {
+        sum = sum + a[i];
+    }
+    if (sum != 32896) {
+        return 3;
+    }
+    if (rotr32((uint)sum) != 2147483776) {
+        return 2;
+    }
+    println("ok");
+    return 0;
+}

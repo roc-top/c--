@@ -313,7 +313,7 @@ src/backend/
 └── Passes/         Module / MachineFunction pass 管理
 ```
 
-**默认产物是原生可执行文件（`--type=cli`）**；文本 IR 需 `--emit-llvm`。
+**默认产物是原生可执行文件（`--type=cli`）**；文本 IR 需 `--emit-ir`。
 前后端诊断与对照仍可用环境变量开启原生管线的中间阶段：
 
 | 开关 | 做到哪一步 |

@@ -1,0 +1,93 @@
+# GC 生产化基准
+
+这些程序不在 CTest 中运行：它们是观测工具而不是通过/失败的测试。构建编译器与运行时后运行：
+
+```sh
+cmake --build build-test --target c-- cminus_rt -j 8
+python3 test/bench/run_gc_bench.py --compiler build-test/c-- --runs 5 \
+    --json /tmp/gc-bench.json
+```
+
+脚本按宿主平台编译三个单文件程序，并取多次运行的中位数。默认配置都是 `CMINUS_WORKERS` 明确指定、`CMINUS_GC_GROWTH=0`；增长设为 0 是为了保持 4 MiB 目标、让回收周期和以下指标稳定出现，生产默认增长仍是 100。`steady_memlimit` 额外设置 16 MiB 软内存上限。
+
+| 负载 | 目的 |
+| --- | --- |
+| `gc_churn` | 高分配率；全局 holder 持续写引用/`var`/`string` 字段。观察分配压过并发标记时的首次 major、堆增长与高晋升量。 |
+| `gc_steady` | 每轮加少量整数计算，让并发 GC 跟得上分配；观察多轮 minor、minor-limit major 与分代存活率。 |
+| `gc_remember_storm` | 先显式 major 把 holder 提升到 old，再无分配地写 800k 次 old→old 引用，撑满 remembered 缓冲区；最后分配触发自动回收，观察 overflow 与强制 major。 |
+
+## 字段与口径
+
+- `gc_ns` 是 `GcStats.gcCpuNanos`；`gc%` 用 `gc_ns / process_ns`。`process_ns` 是进程累计 CPU 时间。
+- `start_wait`/`finish_wait` 是申请停世界（STW）前等待的时间，不是暂停本身；`pause_max_us` 列显示开始/终结 STW 成功时的最大停世界时长（微秒）。超时回退会单独计入回退计数。
+- `overw`/`forced` 是 remembered 溢出事件数与因此强制升级 major 的次数；`major_reasons` 是完成轮次的原因分类。
+- `live`/`target` 是 `GcStats` 快照；`GcStats` 字段是分次读取的，跨字段不保证同一瞬间。脚本会先等 `phase == 0`，但采样本身仍可能触发新一轮回收，所以把它们当作近似观测。
+- 墙钟 `wall_ms` 由 Python 子进程计时，包含进程启动/退出；程序内的 `elapsed_ms` 另存于 JSON 原始记录。
+
+## 2026-12-23 本机 5 次中位数
+
+宿主：macOS x86_64，Apple Clang，`build-test`（RelWithDebInfo），`--no-debug-info`。这是当前机器的一次记录，不是绝对性能承诺。
+
+| config | wall_ms | proc_ms | gc_ms | gc% | cycles | minor | major | pause max (us) start/finish | start_wait_ms | finish_wait_ms | live_mb | target_mb | overw | forced | major reasons |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| churn_1w | 1363.4 | 1078.7 | 96.9 | 9.0 | 3 | 2 | 1 | 3.3 / 40.4 | 54.9 | 87.3 | 41.8 | 41.8 | 0 | 0 | first=1 |
+| churn_4w | 840.2 | 686.5 | 75.8 | 11.0 | 2 | 1 | 1 | 2.0 / 29.8 | 43.8 | 80.8 | 68.4 | 68.4 | 0 | 0 | first=1 |
+| steady_1w | 1753.8 | 1578.1 | 251.5 | 15.9 | 10 | 8 | 2 | 6.2 / 68.7 | 43.4 | 40.0 | 34.1 | 14.8 | 0 | 0 | explicit=1, minor_limit=1 |
+| steady_4w | 2111.2 | 1978.5 | 312.7 | 15.8 | 10 | 8 | 2 | 6.4 / 84.3 | 33.1 | 47.3 | 13.3 | 4.0 | 0 | 0 | explicit=1, minor_limit=1 |
+| steady_memlimit | 1621.6 | 1623.6 | 303.0 | 18.7 | 16 | 2 | 13 | 7.6 / 84.8 | 69.8 | 87.8 | 7.6 | 4.0 | 0 | 0 | explicit=1, memory_limit=12 |
+| storm_1w | 222.7 | 133.3 | 11.6 | 8.7 | 2 | 0 | 2 | 2.3 / 5.0 | 10.8 | 0.2 | 2.2 | 4.0 | 1 | 1 | explicit=1, remembered_overflow=1 |
+
+观察：
+
+- 高分配率 `churn` 更容易出现“标记期间出生即存活”的对象，导致 old 晋升和堆存活量明显高于稳态；`steady` 在每轮加入计算后出现 8 个 minor 和一次 minor-limit major。
+- 16 MiB 软上限把稳态存活量压到约 7.6 MiB（中位数），代价是 12 次 memory-limit major 与更高的 GC CPU 占比。
+- `storm` 精确验证 remembered 缓冲区溢出后，下一轮自动回收被强制升级为 major；`rememberedOverflowEvents=1`、`rememberedForcedMajors=1`。
+- 本记录中 STW 成功的最大暂停在微秒量级，而等待任务停靠的 `start/finish_wait` 在几十毫秒量级；两者不能混称为暂停时间。
+- 当前基准来自单机、短运行，适合比较改动方向和发现回归，不作为硬性 SLA。
+
+## Sanitizer 与压力验证
+
+Heap 侧的 remembered/old-skip/weak/finalizer 压力用例可在 ASan/TSan 下运行：
+
+```sh
+test/run_gc_sanitizers.sh
+```
+
+`runtime_cases` 的 Scheduler 语言栈用例会切换/搬迁自定义栈，scheduler 没有接入 TSan/ASan 的 fiber 标注，因此脚本只覆盖不改语言的 Heap/GC 核心；Scheduler 的完整行为仍由常规 `runtime_core` 和异步 e2e 覆盖。
+
+## 扇出 await 任务规模探针
+
+`run_fanout_bench.py` 编译一个四叉递归 fanout 程序：每个内部任务启动 4 个子任务并等待它们。depth D 产生 `(4^(D+1)-1)/3` 个任务和 `4^D` 个叶子。它不在 CTest 中运行，用来观测调度器/GC 的规模行为：
+
+```sh
+cmake --build build-test --target c-- cminus_rt -j 8
+python3 test/bench/run_fanout_bench.py --compiler build-test/c-- \
+    --depth 10 --workers 1,2,8 --timeout 600
+
+# Linux 上同时采样 maps / RSS，并可设置硬门禁：
+python3 test/bench/run_fanout_bench.py --compiler build-test/c-- \
+    --depth 8 --workers 8 --timeout 120 --max-maps 1000 --max-rss-mb 1024
+```
+
+`--max-maps` / `--max-rss-mb` 只在提供 `/proc` 的 Linux 上生效，超过阈值时脚本退出非零。CI 的 `stack-map-linux` job 使用 depth 8 的这两项门禁，防止语言栈重新退化成每任务独立映射或重新引入大页 RSS 膨胀；它不依赖提高 `vm.max_map_count`。
+
+2026-12-23 macOS x86_64 本机观测（修复 `RunQueue::stealTo` 任务溢出丢失之后）：
+
+| 配置 | 结果 |
+| --- | --- |
+| depth 10 / 1 worker（1,048,576 叶子；单 worker 不触发窃取，修复前测量） | 293.41 秒，最大 RSS 约 2.76 GB，输出 `leaves 1048576` |
+| depth 10 / 2 worker | 259.23 秒，最大 RSS 约 2.82 GB，输出 `leaves 1048576` |
+| depth 10 / 8 worker | 268.45 秒，最大 RSS 约 2.87 GB，输出 `leaves 1048576` |
+| depth 9 / 8 worker（262,144 叶子） | 20.55 秒，最大 RSS 约 762 MB |
+| depth 8 / 8 worker（65,536 叶子） | 5 次均通过，约 1.6–2.0 秒，最大 RSS 约 212 MB |
+
+高扇出多 worker 挂起的根因是工作窃取一次搬运超过目标队列容量的任务，`overflow[64]` 放满后剩余任务被丢弃；修复见 [Scheduler.h](../../src/runtime/Scheduler.h) 的 `RunQueue::stealTo` 限额。多 worker 时间仍几乎不随 worker 数改善（1/2/8 worker 分别约 293/259/268 秒），属于已知的性能问题，不是本次挂起问题的残留。
+
+Linux x86-64 容器（栈 arena、无每任务整块 `madvise`）的新观测；这些优化只作用于 Linux，macOS 上表仍是另一组环境：
+
+| 配置 | 结果 |
+| --- | --- |
+| depth 8 / 8 worker | 约 1.1 s，最大 RSS 约 0.17–0.19 GB，maps 83 |
+| depth 9 / 8 worker | 约 5.1–6.3 s，最大 RSS 约 0.73–0.76 GB，maps 91 |
+| depth 9 / 1,2,4,8 worker | 约 2.47 / 4.44 / 5.04 / 6.27 s |
+| depth 10 / 8 worker | 约 50–52 s，最大 RSS 约 2.7–2.8 GB，maps 174 |

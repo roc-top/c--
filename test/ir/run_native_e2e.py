@@ -176,7 +176,7 @@ def main():
             passed += 1
 
         text_ir = os.path.join(work, "explicit.ll")
-        rc, _, _ = run([args.compiler, "--emit-llvm", probe, "-o", text_ir], env=env)
+        rc, _, _ = run([args.compiler, "--emit-ir", probe, "-o", text_ir], env=env)
         if rc or not os.path.isfile(text_ir):
             failures.append("explicit_ir: 未生成 LLVM IR")
         else:

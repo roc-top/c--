@@ -15,11 +15,12 @@
 | 原地增长 | 窗口向下翻倍，直到 `kStackWindow` |
 | 搬迁增长 | 新块容量 = 旧容量的 2 倍（按 2 的幂对齐），没有深度上限 |
 | 硬上限 | `kStackMax` = 4 MiB：只用来在耗尽内存前给出干净的栈溢出 |
-| 缩小 | 仅在任务结束时收回初始窗口；运行中不缩栈 |
+| 缩小 | 任务结束时收回超过最小入口窗口的部分；归还到栈池时再缩到 `kStackMin`；运行中不缩栈 |
 
 窗口锚在栈顶：`StackBlock` 的 `hi` 固定，`lo` 随窗口变化，`guard = lo + kStackGuard`。
 `StackPool` 借出时预留 `reserved`（2 的幂，至少 `kStackWindow`）地址空间、提交自栈顶起的窗口；
-归还时收回窗口并把物理页还给系统。同一块预留可跨任务复用，池里最多缓存 `kStackCacheBlocks`（8）块。
+归还时收回超过最小入口窗口的物理页；进入栈池空闲链表时再缩到 `kStackMin`。同一块预留可跨任务复用，
+池里最多缓存 `kStackCacheBlocks`（8）块。
 容量更大的块（搬迁产生的）也进同一个缓存，按容量匹配复用。
 
 预留几乎不占物理内存：POSIX 用 `MAP_NORESERVE` 映射，页面在首次触达时才分配；Windows 只做
@@ -54,15 +55,17 @@
 ## 谁触发增长
 
 生成代码在序言调用 `cm_function_enter(frameBytes)`（叶函数为 `cm_cancel_enter`）。入口是一个
-裸汇编跳板，它把只有汇编才知道的三个量交给 C++ 实现：
+裸汇编跳板。x86-64 的快路径直接在跳板里读 R15 上下文，慢路径才把只有汇编才知道的三个量交给 C++ 实现：
 
 ```text
-cm_function_enter:  call cm_enter_probe
-                    返回空：栈够、pollEpoch 未变、预算还在，直接 ret
-                    返回 1：push rbx,r12-r15 ; mov %rsp,%rsi ; mov %rbp,%rdx ; mov 40(%rsp),%rcx
-                            call cm_function_enter_impl ; pop r15-r12,rbx ; ret
-                     x86-64 慢路径: sp = 保存区底部（返回地址在 40(%rsp)），fp = 生成帧帧指针
-cm_stack_check:     只含上面的保存区跳板（供原生调用者和旧目标文件使用）
+cm_function_enter:
+    x86-64: 从 R15 的 LanguageFastContext 读栈槽、pollEpoch 与预算；
+            栈够、epoch 未变、预算还在 → 直接 ret 空值
+            否则: push rbx,r12-r15 ; mov %rsp,%rsi ; mov %rbp,%rdx ; mov 40(%rsp),%rcx
+                  call cm_function_enter_impl ; pop r15-r12,rbx ; ret
+            慢路径: sp = 保存区底部（返回地址在 40(%rsp)），fp = 生成帧帧指针
+    AArch64: call cm_enter_probe；返回空则 ret，否则走上面的保存区
+cm_stack_check:     目前仍是调用 cm_stack_probe 的保存区跳板（供大帧序言检查）
 ```
 
 快路径不压那 5 个寄存器。慢路径才保存**被调用者保存寄存器**（x86-64 的 `rbx`/`r12-r15`，arm64 的 `x19-x28`/`x30`），
@@ -73,7 +76,7 @@ cm_stack_check:     只含上面的保存区跳板（供原生调用者和旧目
 最终以 `stack overflow` 或段错误结束。保存区紧贴返回地址下方，属于 `[sp, hi)` 的一部分，
 搬迁时随栈一起复制，`cm_stack_relocated_return` 从新栈弹回后跳过保存区 `ret`。
 
-`cm_function_enter_impl` 比较 `frameBytes + kGrowReserve` 与 `sp - guard`，不足时进入增长路径。
+慢路径的 `cm_function_enter_impl` 比较 `frameBytes + kGrowReserve` 与 `sp - guard`，不足时进入增长路径。
 生成代码还在进入会消耗较深 C++ 帧的运行时调用前检查 1024 字节桥接容量；错误路径在调用
 `cm_panic` 前也检查 1024 字节。任何检查都不足以容纳时，在系统栈上报告 `stack overflow` 并终止，
 不在语言栈上抛 C++ 异常。
@@ -120,7 +123,9 @@ cm_stack_check:     只含上面的保存区跳板（供原生调用者和旧目
 
 - **运行中不缩栈。** 递归深度上下波动时反复收缩/扩大（以及搬迁）代价很高。
 - **任务结束收回窗口。** `releaseStack` 先 `drainRetired()` 归还搬迁留下的旧块，再
-  `StackPool::normalize` 把窗口收回 `kStackMin` 并归还物理页；块随后进入当前 M 的缓存或栈池。
+  把窗口收回最小入口窗口（`kStackMinWindow`）并归还多出的物理页；进入当前 M 的缓存。
+  缓存块转交栈池时再缩到 `kStackMin`。最小入口窗口保留保护区与增长储备，避免下一次入口还要
+  为这几 KiB 重新扩窗并撤销提交。
 - **每个 M 缓存一块空闲栈**，任务切换时优先复用；容量不够时还给池重新借。
 - **挂起任务保留自己的栈块**，恢复时继续使用；迁移到其他 M 不改变任何地址。
 

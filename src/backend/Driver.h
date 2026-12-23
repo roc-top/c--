@@ -12,7 +12,7 @@ namespace backend {
 
 enum class Emit {
     Auto,      // 旧路径：未指定产物时写 LLVM IR；现已改为默认 cli，仅诊断保留。
-    LLVMIR,    // 显式文本 LLVM IR（--emit-llvm）
+    IRText,    // 显式文本 IR（--emit-ir）
     None,      // 只检查，不生成产物（--check）
     Object,    // 只写目标文件（--type=obj）
     Executable // 链接成可执行文件（--type=cli）
@@ -29,11 +29,12 @@ struct Options {
     bool objectCacheHit = false;
     // 调试元数据开关：-1 默认（输出，CM_NO_DEBUG_INFO 可关闭），0 关闭，1 开启。
     irgen::DebugInfo debugInfo = irgen::DebugInfo::Default;
-    // 默认不在循环头插安全点，只靠函数入口协作。空转 while 要响应取消时用 --safepoints=poll|always。
+    // 默认不在循环头插完整安全点；写过根槽的循环回边 poll。空转 while 要响应取消时用 --safepoints=poll|always。
     bool loopSafepoints = false;
-    // 深度优化：mid-end 内联/化简 + SelectionDAG 位运算惯用法（ror/rol…）；前端不碰。
+    // 深度优化：在默认管线之后加重内联，并在 SelectionDAG 收位运算惯用法。
     bool deepOptimize = false;
     bool pollSafepoints = true; // loopSafepoints 时：true=Poll，false=每轮 cm_safepoint
+    bool loopBackedgePoll = true; // 默认根槽回边 poll；--safepoints=off 关闭
     // iOS / iOS 模拟器：链完后打成没有窗口的 .app。
     bool bundleApp = false;
 };

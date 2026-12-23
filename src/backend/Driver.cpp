@@ -8,6 +8,7 @@
 #include "IRTranslator/IRTranslator.h"
 #include "CodeGen/CodeGenPassPipeline.h"
 #include "Passes/DeepOptimize.h"
+#include "Passes/DefaultOptimize.h"
 #include "X86/X86InstrSelect.h"
 #include "MC/MCObject.h"
 #include "MC/MachOWriter.h"
@@ -155,6 +156,20 @@ NativeFamily nativeFamily(const std::string& target) {
 #else
     return NativeFamily::Linux;
 #endif
+}
+
+// 运行时只在 x86-64 POSIX（macOS/Linux/iOS 模拟器）启用了信号异步抢占。
+// 其余目标仍靠循环回边轮询维持 GC 与时间片进度，不能把生成代码里的轮询关掉。
+bool asyncPreemptTarget(const std::string& target) {
+    const NativeFamily family = nativeFamily(target);
+    if (useArm64(target)) {
+        // AArch64 POSIX 使用信号 + setcontext；Windows ARM64 使用 SuspendThread + RtlRestoreContext。
+        return family == NativeFamily::Linux || family == NativeFamily::MacOS ||
+               family == NativeFamily::Windows;
+    }
+    return family == NativeFamily::MacOS || family == NativeFamily::Linux ||
+           family == NativeFamily::Android || family == NativeFamily::IOS ||
+           family == NativeFamily::IOSSimulator || family == NativeFamily::Windows;
 }
 
 bool supportsNativeOutput(const std::string& target, bool objectOnly) {
@@ -430,9 +445,14 @@ int compile(const Options& options) {
                 irgen::LoopSafepoints loops;
                 loops.enabled = options.loopSafepoints;
                 loops.poll = options.pollSafepoints;
+                loops.backedgePoll = options.loopBackedgePoll &&
+                                     !(asyncPreemptTarget(options.target) && !options.loopSafepoints);
+                loops.asyncPreempt = asyncPreemptTarget(options.target);
+                loops.allLoopPolls = !loops.asyncPreempt;
                 irgen::generateModule([&](cminus::ir::Module& module) {
                     std::string error;
-                    // mid-end deep：内联+化简；惯用法收指令在 SelectionDAG（setDeepOptimize）。
+                    // 默认管线按 LLVM -O2 始终开启；--deep-optimize 再追加加重内联与位运算惯用法。
+                    runDefaultOptimize(module);
                     if (options.deepOptimize) runDeepOptimize(module);
                     const bool arm = useArm64(options.target);
                     if (emitNative && !checkNativeABI(module, error))
@@ -473,6 +493,8 @@ int compile(const Options& options) {
                                 selectError = "后端 Pass 管线失败: " + selectError;
                                 return false;
                             }
+                            // IRTranslator 会重建 MachineFunction，目标级标志在管线之后再写入。
+                            fn.setAsyncEntry(loops.asyncPreempt);
                             if (arm ? aarch64::select(fn, mc, selectError) : selector.select(fn, mc, selectError)) return true;
                             selectError = "指令选择失败（" + fn.name() + "）: " + selectError;
                             return false;
@@ -560,6 +582,10 @@ int compile(const Options& options) {
         irgen::LoopSafepoints loops;
         loops.enabled = options.loopSafepoints;
         loops.poll = options.pollSafepoints;
+        loops.backedgePoll = options.loopBackedgePoll &&
+                             !(asyncPreemptTarget(options.target) && !options.loopSafepoints);
+        loops.asyncPreempt = asyncPreemptTarget(options.target);
+        loops.allLoopPolls = !loops.asyncPreempt;
         irgen::generate(os, options.debugInfo, loops);
         os.close();
         if (!os) {

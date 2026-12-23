@@ -20,41 +20,40 @@ int total(int xs[]) {
 }
 
 int main() {
-    // 容量、长度与追加
+    // 定长数组长度不变；可增长数组才能追加
     int a[8];
     println("a " ~ a.length ~ " " ~ a.capacity);
     a[3] = 40;
     println("a " ~ a.length ~ " " ~ a[0] ~ a[3]);
-    a[] = 50;
+    a[4] = 50;
     println("a " ~ a.length ~ " " ~ a.capacity ~ " " ~ a[4]);
     int d[];
     println("d " ~ d.length ~ " " ~ d.capacity);
 
     // 自动扩容：翻倍直到放下
-    int g[2] = [10, 20];
+    int g[] = [10, 20];
     g[] = 30;
     println("g " ~ g.length ~ " " ~ g.capacity);
     g[] = 40;
     println("g " ~ g.length ~ " " ~ g.capacity);
     g[] = 50;
     println("g " ~ g.length ~ " " ~ g.capacity);
-    int c[2] = [10, 20, 30];
+    int c[] = [10, 20, 30];
     println("c " ~ c.length ~ " " ~ c.capacity);
     int b[] = g;
     b[] = 60;
     println("alias " ~ g.length ~ " " ~ g[5]);
-    int h[3] = [1, 2, 3];
+    int h[] = [1, 2, 3];
     h[] = 4;
     h[] = 5;
     h[] = 6;
     h[] = 7;
     println("h " ~ h.length ~ " " ~ h.capacity);
 
-    // 越界读返回零值，越界写抛异常
-    println("oob " ~ h[100] ~ " " ~ h[-1]);
+    // 可增长数组写下标超出容量时抛异常。定长数组与 C 一样直接写，不检查越界。
     try {
-        int z[2];
-        z[2] = 30;
+        int z[] = [1, 2];
+        z[32] = 30;
         println("no");
     } catch (RuntimeError err1) {
         println("write oob caught");
@@ -88,7 +87,7 @@ int main() {
     println("mk " ~ mk.length ~ " " ~ total(mk));
 
     // 多维数组每层单独管理容量
-    int m[2][2] = [[1, 2], [3, 4]];
+    int m[][] = [[1, 2], [3, 4]];
     m[1][] = 5;
     println("m " ~ m.length ~ " " ~ m[1].length ~ " " ~ m[1][2] ~ " " ~ m[0].length);
     int rows[][];
@@ -109,8 +108,8 @@ int main() {
     boxes[0].v = 5;
     println("box " ~ boxes.length ~ " " ~ boxes[0].v);
     Holder hd = new Holder();
-    hd.items[] = 1;
-    hd.items[] = 2;
+    hd.items[0] = 1;
+    hd.items[1] = 2;
     println("holder " ~ hd.items.length ~ " " ~ hd.items.capacity);
 
     // 范围遍历的次数在进入循环时确定

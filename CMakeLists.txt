@@ -118,6 +118,9 @@ set(CMINUS_SANITIZE "" CACHE STRING "编译器 sanitizer：address/thread/undefi
 
 if(CMINUS_SANITIZE)
     set(CMINUS_SANITIZE_FLAGS -fsanitize=${CMINUS_SANITIZE} -fno-omit-frame-pointer)
+    # cminus_ir 是独立静态库，不能只靠主目标的编译选项；否则向量/IR 代码不受检测，
+    # 还会让未插桩的修改被插桩代码误报为 container-overflow。
+    target_compile_options(cminus_ir PRIVATE ${CMINUS_SANITIZE_FLAGS})
 endif()
 
 if(CMINUS_WARNINGS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

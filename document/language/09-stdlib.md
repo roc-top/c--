@@ -140,10 +140,24 @@ import @std.gc;
 
 gcCollect();
 GcStats s = GcStats::sample();
-// s 含存活字节等统计字段（见 std/gc.c--）
+// s 含存活字节、major 触发原因、remembered 溢出、STW 延迟和 GC CPU 归因等字段
 ```
 
-通常不必手动调用；压力测试或诊断时有用。
+通常不必手动调用；压力测试或诊断时有用。`GcStats` 的字段（含暂停延迟、分代存活率、remembered 溢出和 GC CPU）见 `std/gc.c--` 与[GC 实现](../impl/gc.md#观测)。调试期可用 `CMINUS_GC_VERIFY=1` 对每轮标记做独立全图重追，并检查 C ABI 输出槽不指向堆对象。类若定义零参数、返回 `void` 的 `finalize()`，会在对象不可达后作为异步任务自动执行一次；见[类](03-classes.md)。
+
+弱引用：
+
+```cpp
+class Box { public int value; }
+
+Box b = new Box();
+int64 h = weakCreate(b);       // 接受 var；类/数组/长字符串引用可装箱传入
+var v = weakGet(h);           // 目标死亡后返回 null var
+if (v != null) { Box x = (Box)v; }
+weakRemove(h);
+```
+
+弱句柄不是 GC 根；只有把对象从别处强引用移除后，回收才会清除弱条目的目标。局部变量、调用参数装箱临时值或内联帧都可能暂时保留强引用，验证时可在独立函数中创建目标并返回句柄。
 
 ## @std.random — 随机字节
 

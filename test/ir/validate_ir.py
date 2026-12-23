@@ -68,7 +68,7 @@ def main():
             expect_err = "_err_" in stem
             out = os.path.join(work, stem + ".ll")
 
-            rc, log = run([args.compiler, "--emit-llvm", src, "-o", out])
+            rc, log = run([args.compiler, "--emit-ir", src, "-o", out])
             if rc != 0:
                 if expect_err:
                     skipped += 1

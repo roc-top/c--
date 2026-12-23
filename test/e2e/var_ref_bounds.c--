@@ -186,7 +186,7 @@ int main() {
     held = live;
     check(40, !(held is null) && asCond(held) == 2 ? false : asCond(held) == 1);
 
-    // 类字段和全局数组未写初值时会分配成长度 0 的数组，不是 null。
+    // 类字段和全局的可增长数组未写初值时会分配成长度 0 的数组，不是 null。
     Box bag = new Box();
     var fieldCells = bag.cells;
     var fieldSamples = bag.samples;
@@ -247,7 +247,7 @@ int main() {
     int pickedObj = missing ? 1 : 0;
     check(49, pickedObj == 0);
 
-    // 没写初值的数组会分配成长度 0；只有显式 = null 才是空引用。
+    // 没写初值的可增长数组会分配成长度 0；只有显式 = null 才是空引用。
     int localBare[];
     var localVar = localBare;
     var clearedGlobal = globalNull;

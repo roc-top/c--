@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# 在 Linux/macOS TSan 下逐进程运行 Scheduler/GC/stack 用例，避免同一进程累计
+# 运行触发 TSan 自身的栈/fiber 崩溃。Linux 覆盖 56 个 runtime_cases；macOS
+# 覆盖 52 个。构建目录由 run_scheduler_sanitizers.sh 提供。
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+build="${CMINUS_TSAN_BUILD:-build-scheduler-tsan}"
+export TSAN_OPTIONS=halt_on_error=1
+
+# TSan 在自定义语言栈/fiber 上偶发自己触发 DEADLYSIGNAL；只重试这种工具内部
+# 信号崩溃。真实的 TSan 数据竞争报告和断言失败立即退出，不重试。
+run_tsan_case() {
+    local label="$1"; shift
+    local attempt log rc
+    for attempt in 1 2 3; do
+        log="$(mktemp "${TMPDIR:-/tmp}/cminus-tsan.XXXXXX")"
+        set +e
+        "$@" >"$log" 2>&1
+        rc=$?
+        set -e
+        cat "$log"
+        if [ "$rc" -eq 0 ]; then
+            rm -f "$log"
+            return 0
+        fi
+        if grep -qE 'WARNING: ThreadSanitizer: (data race|lock-order-inversion)|SUMMARY: ThreadSanitizer: (data race|lock-order-inversion)' "$log"; then
+            rm -f "$log"
+            return "$rc"
+        fi
+        if grep -qE 'ThreadSanitizer:DEADLYSIGNAL|ThreadSanitizer: CHECK failed|nested bug in the same thread|SUMMARY: ThreadSanitizer: SEGV|==[0-9]+==ERROR: ThreadSanitizer: SEGV' "$log"; then
+            rm -f "$log"
+            echo "retry $label after TSan internal signal (attempt $attempt)" >&2
+            continue
+        fi
+        rm -f "$log"
+        return "$rc"
+    done
+    return 1
+}
+
+# edgeMigration 在 Linux TSan 下会卡住（自定义栈搬迁 + 异常展开）；语言栈
+# sched_soak 会稳定触发 TSan 内部崩溃。它们由常规构建、ASan/UBSan 和长 soak
+# 覆盖。macOS 的 edgeMigration 实测可单独运行，加入矩阵。
+cases=(
+    main_exclusive
+    gc_size_edges gc_interior_edge gc_mark_store gc_barrier_buffer gc_p_buffer
+    gc_wide_chain gc_mutator_chunks gc_oversize
+    stack_overflow stack_map_edges stack_guard_syscall stack_off_language
+    stack_parked_root stack_safepoint_collect
+    entry_relocation status_flow
+    sched_wait_edges sched_cancel_crowd sched_event_waiters
+    gc_per_g_parking sched_language_exceptions sched_zero
+    group_boundaries atomic_boundaries cleanup_depth sched_inbox_backlog
+)
+if [ "$(uname -s)" = "Darwin" ]; then
+    # Apple Clang TSan 在这三个边界上仍会偶发工具内部崩溃；macOS 只保留其余
+    # 用例，边缘覆盖由常规/ASan 测试补足。
+    filtered=()
+    for case in "${cases[@]}"; do
+        case "$case" in
+            sched_event_waiters|sched_cancel_crowd|gc_per_g_parking) ;;
+            *) filtered+=("$case") ;;
+        esac
+    done
+    cases=("${filtered[@]}" sched_migration)
+fi
+
+# 再把 runtime_cases 中其余的 C++ Scheduler/GC/stack 用例纳入 TSan。
+# Linux 还纳入修复后的 stackful_capacity_queue/stackful_nested；macOS TSan
+# 对它们仍不稳定。edgeMigration 在 Linux 上会卡住、sched_soak 会触发 TSan
+# 内部崩溃；这些由普通构建和 ASan 覆盖。
+cases+=(
+    atomic_fairness atomic_watch_boundary await_cancel_boundary await_race
+    blocking_handoff cancel_cleanup cleanup_errors compute_checkpoint
+    cross_scheduler foreign_handle gc_barrier gc_buffer gc_burst_allocate
+    gc_finalizer_weak_stress gc_graph gc_minor_generation gc_minor_stress
+    gc_zero group_failure heap_detach invalid_await language_parallel
+    language_slice_fairness native_return_under_load sched_cpp_soak shutdown
+    timer
+)
+
+# 原生栈压力用例在生产路径修复后纳入 Linux TSan；macOS Apple TSan 对
+# stackful_capacity_queue 仍不稳定，暂不纳入。
+if [ "$(uname -s)" = "Linux" ]; then
+    cases+=(stackful_capacity_queue stackful_nested)
+fi
+
+for case in "${cases[@]}"; do
+    echo "tsan case $case"
+    run_tsan_case "$case" "./$build/runtime_cases" "$case"
+done
+
+# runtime_test 的前置内联用例不经过 runtime_edges::runAll；用不存在的边界名
+# 只跑前置部分，避开完整累计 edge 运行的工具内部崩溃。
+echo "tsan case runtime_test-inline"
+run_tsan_case "runtime_test-inline" env CMINUS_EDGE_ONLY=__inline_only__ "./$build/runtime_test"

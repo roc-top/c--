@@ -1,0 +1,27 @@
+int sumGrow(int a[]) {
+    int s = 0;
+    for (int i = 0; i < 8; i++) {
+        s = s ^ a[i];
+        a[i] = a[i] + 1;
+    }
+    return s;
+}
+
+int main() {
+    int a[] = [];
+    for (int i = 0; i < 8; i++) {
+        a[] = i + 1;
+    }
+    int alias[] = a;
+    println("" ~ sumGrow(a));
+    println("" ~ a[0] ~ " " ~ a[7] ~ " " ~ alias[3]);
+    a[] = 99;
+    println("" ~ a.length ~ " " ~ alias.length ~ " " ~ a[8]);
+    int b[] = [];
+    for (int i = 0; i < 4; i++) {
+        b[] = 10 + i;
+    }
+    b[6] = 70;
+    println("" ~ b.length ~ " " ~ b[6]);
+    return 0;
+}

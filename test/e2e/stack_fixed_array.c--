@@ -11,7 +11,7 @@ int main() {
     sparse[3] = 1;
     if (sparse[0] != 0) { return 2; }
     if (sparse[3] != 1) { return 3; }
-    if (sparse.length != 4) { return 4; }
+    if (sparse.length != 8) { return 4; }
     if (buf.capacity != 8) { return 5; }
     int lit[3] = [1, 2, 3];
     if (lit.length != 3) { return 6; }

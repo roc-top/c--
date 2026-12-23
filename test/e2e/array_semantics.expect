@@ -1,15 +1,14 @@
 0
-a 0 8
-a 4 040
-a 5 8 50
+a 8 8
+a 8 040
+a 8 8 50
 d 0 32
-g 3 4
-g 4 4
-g 5 8
-c 3 4
+g 3 32
+g 4 32
+g 5 32
+c 3 32
 alias 6 60
-h 7 12
-oob 0 0
+h 7 32
 write oob caught
 slice 2 20 3 20
 sl 2 2 5 0 5
@@ -23,7 +22,7 @@ rows 1 2 32 32
 dup 10
 names 3 c
 box 1 5
-holder 2 4
+holder 4 4
 loop 3 6
 inc 2 1 6
 joined 3 3

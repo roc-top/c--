@@ -20,6 +20,25 @@ bool alreadyLowered(const MachineInstr& inst) {
     return false;
 }
 
+// 聚合返回值由调用后的 Copy 从 rax/rdx 回收。寄存器分配目前没有把固定返回
+// 寄存器当成跨多条 Copy 的物理活跃区间，若把紧随其后的异常检查也展开成
+// 普通指令，可能把两个 Copy 的目标分到互相覆盖的寄存器上。检测到这种
+// 回收 Copy 时先保留运行时检查；等 Copy 并行搬运修正后再放开。
+bool hasFixedReturnCopy(const MachineFunction& function) {
+    for (const MachineBasicBlock& block : function.blocks()) {
+        for (const MachineInstr& inst : block.instrs()) {
+            if (inst.opcode() != MachineInstr::Opcode::Copy || inst.operands().size() != 2)
+                continue;
+            const MachineOperand& src = inst.operands()[1];
+            if (!src.isPhysicalReg()) continue;
+            if (src.reg() == MachineRegisterInfo::PHYS_RAX ||
+                src.reg() == MachineRegisterInfo::PHYS_RDX)
+                return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool X86CallLowering::run(MachineFunction& function, std::string& error) {
@@ -28,6 +47,7 @@ bool X86CallLowering::run(MachineFunction& function, std::string& error) {
     // cm_ffi_call 以 sysv_abi 把 slots 指针放在 rdi。
     const bool win64Extern =
         windowsX64Extern_ && function.name().rfind("cm_ffi_thunk_", 0) == 0;
+    const bool fixedReturnCopies = hasFixedReturnCopy(function);
     if (win64Extern) function.setWin64Shadow(32);
     static const unsigned kWin64Gpr[4] = {
         MachineRegisterInfo::PHYS_RCX, MachineRegisterInfo::PHYS_RDX,
@@ -82,6 +102,34 @@ bool X86CallLowering::run(MachineFunction& function, std::string& error) {
 
             if (original.opcode() != MachineInstr::Opcode::Call) {
                 rebuilt.push_back(original);
+                continue;
+            }
+
+            // x86-64 的生成代码把语言快速上下文放在 R15，LanguageFastContext
+            // 的首字段就是 pendingSlot。调用点异常检查只有两次装载；把它
+            // 内联掉，既省掉 call/ret，也让寄存器分配不必再看到这个调用的
+            // caller-saved clobber。AArch64 没有常驻上下文寄存器，继续调用
+            // 运行时实现。
+            if (original.operands().size() == 2 &&
+                original.operands()[0].isDef() &&
+                original.operands()[0].isVirtualReg() &&
+                original.operands()[1].kind() ==
+                    MachineOperand::Kind::FunctionAddress &&
+                original.operands()[1].symbol() == "cm_exc_pending_fast" &&
+                !fixedReturnCopies) {
+                const MachineOperand result = original.operands()[0];
+                // 中间值用独立虚拟寄存器，避免同一条寄存器既做地址又做
+                // 目标时，活跃区间/溢出重载把它误当成读后写。
+                const unsigned temp = function.allocateVirtualRegister();
+                MachineInstr first(MachineInstr::Opcode::Load, 64);
+                first.addOperand(MachineOperand::reg(temp).setDef().setValueWidth(64));
+                first.addOperand(MachineOperand::reg(MachineRegisterInfo::PHYS_R15)
+                                     .setValueWidth(64));
+                MachineInstr second(MachineInstr::Opcode::Load, 64);
+                second.addOperand(result);
+                second.addOperand(MachineOperand::reg(temp).setValueWidth(64));
+                rebuilt.push_back(first);
+                rebuilt.push_back(second);
                 continue;
             }
 

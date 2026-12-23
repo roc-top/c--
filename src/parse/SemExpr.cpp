@@ -642,6 +642,7 @@ Type ArrayAppendExpr::inferType(Parser* p, BlockExprNode* b) const {
     require(p, bracket(), assignTarget(), "追加写法 a[] 只能作为 = 赋值的左侧");
     Type arr = array->keepType(p, b);
     require(p, bracket(), arr.isArray(), arr.toString() + " 不能使用追加写法 a[]");
+    require(p, bracket(), !knownFixedArray(array), "定长数组不能追加");
     return arr.element();
 }
 bool ArrayAppendExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {

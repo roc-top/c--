@@ -4,7 +4,9 @@
 #include "runtime_edges.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <atomic>
+#include <memory>
 int main() {
  runtime::Heap h;
  void* root = h.allocate(32); runtime::Heap::Root guard(h, root);
@@ -408,11 +410,51 @@ int main() {
  collector.join();
  concurrent.collect();
 
+ // 通用 std::function 扫描器的持有者：对象被清扫和堆析构时都必须释放。
+ {
+   int scanDestroyed = 0;
+   runtime::Heap heap;
+   {
+     auto token = std::shared_ptr<int>(new int(0), [&scanDestroyed](int* p) {
+       ++scanDestroyed;
+       delete p;
+     });
+     runtime::Heap::Scanner scan = [token](void*, const std::function<void(void*)>&) {};
+     heap.allocate(16, scan);
+   }
+   assert(scanDestroyed == 0);
+   heap.collect();
+   assert(scanDestroyed == 1);
+ }
+ {
+   int scanDestroyed = 0;
+   {
+     runtime::Heap heap;
+     void* holderRoot = nullptr;
+     runtime::Heap::Root guard(heap, holderRoot);
+     {
+       auto token = std::shared_ptr<int>(new int(0), [&scanDestroyed](int* p) {
+         ++scanDestroyed;
+         delete p;
+       });
+       runtime::Heap::Scanner scan = [token](void*, const std::function<void(void*)>&) {};
+       holderRoot = heap.allocate(16, scan);
+     }
+     assert(scanDestroyed == 0);
+     heap.collect();
+     assert(scanDestroyed == 0);
+   }
+   assert(scanDestroyed == 1);
+ }
+
  try {
+   if (std::getenv("CMINUS_EDGE_TRACE")) {
+     std::fprintf(stderr, "[runtime_test] inline tests done, entering runAll\n");
+     std::fflush(stderr);
+   }
    runtime_edges::runAll();
  } catch (const std::exception& ex) {
    std::fprintf(stderr, "runtime edge failed: %s\n", ex.what());
    assert(false);
  }
 }
-

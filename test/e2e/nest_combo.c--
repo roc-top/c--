@@ -189,7 +189,8 @@ int main() {
     }
     check(23, want == 1);
 
-    // await 接收 var；失败组不提交，任务里改过的对象字段留下。
+    // await 接收 var；失败组不提交。同组另一任务若已改共享字段，改动留下；
+    // 若它在启动前就被取消，字段保持原值。
     var keptA = box(0);
     var keptB = boxStr("old");
     await {
@@ -214,7 +215,7 @@ int main() {
         failed = e.message == "side" ? 1 : 3;
     }
     check(31, failed == 1 && (int)rollA == 9 && (string)rollB == "汉" &&
-        (int)cell.v == 5 && hits == 100);
+        hits == 100 && ((int)cell.v == 5 || (int)cell.v == 1));
 
     // do-while 里 continue 仍检查条件；未选中的三元分支不执行。
     var n = box(0);
@@ -242,7 +243,7 @@ int main() {
     check(40, acc == "23" && (int)n == 3 && guard == 3 &&
         picked == "汉" && other == "abc" && hits == 0);
 
-    int grid[2][3] = [[1, 2, 3], [4, 5, 6]];
+    int grid[][] = [[1, 2, 3], [4, 5, 6]];
     var r = box(1);
     var c = box(2);
     grid[(int)r][] = 7;

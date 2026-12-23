@@ -1,6 +1,6 @@
 # 协程调度
 
-调度器采用 Go 风格 G/M/P 模型：任务（G）、工作线程（M）和执行资格（P）分开。当前实现是**有栈、M:N、协作式**调度：任务只在函数入口让出或检查时间片，不依赖信号或挂起线程的异步抢占。`go`、`await`、取消与结果提交的语言规则见 [coroutine.md](coroutine.md)，栈增长见 [growable-stack.md](growable-stack.md)，GC 协作详见 [gc.md](gc.md)。
+调度器采用 Go 风格 G/M/P 模型：任务（G）、工作线程（M）和执行资格（P）分开。当前实现是**有栈、M:N** 调度：x86-64 POSIX 上由监控线程通过 SIGURG 异步抢占生成代码；Windows x86-64 通过 SuspendThread/上下文注入异步抢占；AArch64 Linux/macOS 由监控线程通过 SIGURG 异步抢占，Windows ARM64 通过 SuspendThread/上下文注入异步抢占；未接入的回落目标仍由函数入口/显式循环安全点协作切换。`go`、`await`、取消与结果提交的语言规则见 [coroutine.md](coroutine.md)，栈增长见 [growable-stack.md](growable-stack.md)，GC 协作详见 [gc.md](gc.md)，异步落地区见 [async-preemption.md](async-preemption.md)。
 
 ## G、M、P
 
@@ -13,6 +13,7 @@
 - P 数量启动时取 `std::thread::hardware_concurrency()`，可用 `CMINUS_WORKERS=1..256` 覆盖，至少为 1。
 - 真正创建的原生线程数最多为 `maxM = max(2n, n+4)`；每个 M 自带 1 MiB 的 OS/g0 栈（`G0Thread::stackBytes`）。
 - M 必须持有 P 才能执行语言代码；P 不固定属于某个 M，任务也可以在不同 M 之间迁移。
+- `CMINUS_MAIN_EXCLUSIVE=1` 时，调用 `cm_rt_run` 的线程只执行语言 `main`。`main` 挂起或进入原生调用后，这条线程等待它自己变成就绪，不从本地队列、全局队列或其他 P 取任务。`go` 出去的任务由工人线程执行。未设置或设为 `0` 时，`main` 与其他任务一样可以迁移。`--type=app` 的入口在进入运行时之前把这个变量设为 `1`。
 - 运行时代码在 g0 系统栈上执行；语言调用通过栈切换进入可增长语言栈（地址在任务存活期间不变）。外部 C 调用使用独立的稳定宿主栈（POSIX 128 KiB，Windows 512 KiB）。
 
 ## 任务生命周期
@@ -67,13 +68,12 @@
 
 ## 时间片与协作切换
 
-- 函数入口先走快路径：栈还够、任务的 `pollEpoch` 没变、并且交帧/让出预算还在，就直接返回。预算用完，或 `pollEpoch` 变了（取消、独占门闩、任务绑定），才检查有没有其他任务在等。检查范围包括全局队列、当前 P 的收件箱和待分发批次、`runnext`、本地环以及当前 M 的 `pinned` 队列。Windows 上绑定到当前 M 的续体只有在当前任务让出后才能恢复。
-- 出现竞争时按需启用 10 ms 时间片。时间片到期时任务以 `Action::Preempted` 挂起并排到本地环尾部。若栈指针距保护区不足 `CM_ASYNC_LANDING_MIN`（2 KiB），先尝试扩栈。
-- CLI 默认不在循环头插安全点。`--safepoints=poll` 和 `--safepoints=always` 当前均在循环头调用 `cm_safepoint`。`--safepoints=off` 与默认相同，无调用的循环可能无法响应取消。
+- 异步目标的函数入口只比较栈余量（以及取消哨兵）；不再读 `pollEpoch`、交帧/让出预算或做 GC 检查。回落平台仍由入口快路径检查栈、任务代号和预算，再决定是否进入 GC/取消/时间片慢路径。
+- 异步目标出现可运行竞争时，由监控线程惰性武装 10 ms 时间片；到期后置 `AsyncYield` 并投递 SIGURG。信号落地区调用 `parkHere(Action::Preempted)`，任务排到本地环尾部。若距保护区不足 `CM_ASYNC_LANDING_MIN`（2 KiB），先尝试扩栈。
+- 异步目标默认不在循环头插完整安全点，也不在循环回边 poll；`--safepoints=poll|always` 仍显式生成对照检查。未接入异步的回落目标仍对每个循环回边 poll。`--safepoints=off` 关闭显式循环检查。
+- sysmon 线程在有任务 sleep、套接字期限、GC 标记、执行门闩独占请求或可运行竞争时抬高运行中任务的 `pollEpoch`，并收回到期 sleep；同一轮在 POSIX 上给需要让出/交帧的 M 投递 SIGURG、在 Windows x86-64 上挂起目标线程并注入异步落地区，在标记期调用 `heap->step` 和 `tryFinishMark`。`AsyncPreempt.h` 在 x86-64 POSIX、Windows x86-64、AArch64 Linux/macOS 和 Windows ARM64 上把 `CM_ASYNC_PREEMPT` 置 1，未接入平台置 0。
 
-- 没有信号处理、没有监控线程、没有 `SuspendThread`。`AsyncPreempt.h` 中的异步宏已固定为 0，共享跳板只作为链接兼容保留。
-
-取消、`sleep`、`await`、网络等待和执行门闩请求都会在最近的函数入口被观察到。无法中断的外部 C 调用只能等它自己返回。
+取消、`sleep`、`await`、网络等待和执行门闩请求仍按语言规则在函数入口/等待点检查；异步时间片和 GC 交帧可以打断生成代码，但不注入取消。无法中断的外部 C 调用只能等它自己返回。
 
 ## 执行门闩
 
@@ -81,21 +81,21 @@
 
 - 每个 OS 线程在按 32 个槽位分块的缓存行对齐数组中持有一个读租约槽；共享快速路径是无锁原子读。
 - 语言调用、帧公布/移除和栈增长持有共享租约；栈帧搬迁或诊断式栈操作可申请独占租约，GC 收尾不再使用独占租约停顿整个进程。
-- 独占请求通过 `publishPollRequest` 发布：递增全局 `cm_poll_epoch` 并通知 Poll 订阅者，使正在等待网络或处于长时间循环中的线程能察觉。
+- 独占请求通过 `publishPollRequest` 发布：递增全局 `cm_poll_epoch` 并通知 Poll 订阅者；异步目标的监控线程还会从 `executionGate().exclusivePending()` 看到请求，给运行任务置 `AsyncYield` 并投递信号。
 - 挂起时 `dropShared` 交还租约，恢复时 `restoreShared` 重新登记；线程升级为独占前会暂时交还自己的读租约，返回后恢复。
 - 函数入口的 `checkpointGateIfNeeded` 只用于响应真正的栈或诊断独占操作，不是 GC 收尾所需的全局停顿。
 
 ## GC 如何协调任务
 
-自动 GC 不停世界，按帧协作：
+自动 GC 的标记开始和终结在异步目标上由独立 GC 线程用 `stopTheWorld(timeout)`/`resumeTheWorld()` 短暂停住任务；标记开始会门闩暂停标记工作，回落平台按帧协作：
 
-1. 开标时只等待正在写引用的 mutator 完成，不等待所有任务停在安全点；
-2. 交表留在语言栈上：前几层用任务自带的空表，更深的层从任务自己的空表链取，链空了才一次做一批。交表不上色，只把本代发布作废。函数入口的慢路径和挂起前把本线程帧链上落后的帧着色，并合并线程屏障暂存。慢路径按预算触发，取消和独占门闩通过 `pollEpoch` 立刻触发；返回时只摘掉当前帧；
-3. 调度循环在每轮任务执行后刷新屏障，调用 `tryFinishMark`；
-4. 收尾要求每个存活任务的已发布帧链在当前代际都已读过；还没交帧的任务会让收尾等待，直到它到达函数入口或挂起；不会用 STW 扫栈兜底；
-5. 帧链的发布、移除都在执行门闩下进行，扫描不会读到更新到一半的链。
+1. 开标时只等待正在写引用的 mutator 完成；随后自动开始检查点门闩暂停标记工作，等 GC 线程停下任务并扫描根后放行；
+2. 生成代码不在入口挂帧链。异步目标上，监控线程对 `frameScanEpoch` 落后的运行任务投递 SIGURG（Windows 用 SuspendThread/上下文注入），异步落地区保存寄存器快照并停在根点；扫描时按精确根图、精确帧图和逐 PC 溢出槽扫描，缺失时回退整栈 + 全 GPR/XMM 保守扫描；回落平台仍由函数入口/分配/循环安全点交帧；
+3. 调度循环在每轮任务执行后刷新屏障；异步目标的独立 `gcWorker_` 线程推进 `heap->step`，标记期监控线程也会辅助推进；
+4. 收尾要求每个存活任务的栈根在当前代际都已读过；异步目标的 GC worker 在标记终结时发起有界短 STW，停住任务后调用 `rootsReadyForSweep` 再 `finishMark`，开始/终结超时都回退协作扫描；
+5. 别的线程只扫已经停住的任务，并且先排除恢复。正在跑的栈只有它自己的线程读。
 
-挂起任务的帧保持发布状态；没有 P 的原生回调必须重新取得执行资格后才能进入语言代码。
+没有 P 的原生回调必须重新取得执行资格后才能进入语言代码。
 
 ## 阻塞与 P 交接
 

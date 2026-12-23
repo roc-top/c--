@@ -1,0 +1,43 @@
+import @std.exception { RuntimeError };
+
+int g[4];
+
+class Box {
+    public int items[4];
+}
+
+int sumFixed(int xs[]) {
+    int s = 0;
+    for (int i = 0; i < xs.length; i++) {
+        s = s + xs[i];
+    }
+    return s;
+}
+
+int main() {
+    int a[4];
+    println("len " ~ a.length ~ " " ~ a.capacity ~ " " ~ a[0] ~ a[3]);
+    a[3] = 9;
+    println("write " ~ a.length ~ " " ~ a[3]);
+    int alias[] = a;
+    bool threw = false;
+    try {
+        alias[] = 1;
+    } catch (RuntimeError e) {
+        threw = true;
+    }
+    println("alias " ~ threw ~ " " ~ a.length);
+    int grown[] = [1, 2];
+    grown[] = 3;
+    println("grow " ~ grown.length ~ " " ~ grown[2]);
+    g[1] = 4;
+    g[2] = 5;
+    a[0] = 1;
+    a[1] = 2;
+    a[2] = 3;
+    println("direct " ~ g[1] ~ g[2] ~ " " ~ sumFixed(a) ~ " " ~ a[0]);
+    Box box = new Box();
+    box.items[3] = 8;
+    println("field " ~ box.items[0] ~ box.items[3]);
+    return 0;
+}

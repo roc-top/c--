@@ -1,5 +1,581 @@
-// 链接兼容空桩：异步信号抢占已移除，旧目标文件若仍引用此符号则安全返回。
+// 异步抢占的运行时落地区：信号/线程挂起、恢复块和调度桥。
+// x86-64 POSIX 使用 SIGURG；Windows x86-64 使用 SuspendThread/上下文改写。
+// 其它平台保留空入口以兼容旧目标文件。
 
 #include "../AsyncPreempt.h"
 
+#if CM_ASYNC_PREEMPT
+
+#include "../Scheduler.h"
+
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#elif defined(__linux__)
+#include <ucontext.h>
+#endif
+#endif
+
+// 落地区/Hook。调用约定与生成语言代码一致：x86-64 SysV，在语言栈上运行。
+// 入口由信号处理器或监控线程改写 RIP 进入；它保存的是任务上下文，
+// 不需要原调用者的返回地址。
+#if defined(__APPLE__)
+#define CM_ASYNC_ENTRY_SYM "_cm_async_preempt_entry"
+#define CM_ASYNC_HOOK_SYM "_cm_async_preempt_hook"
+#else
+#define CM_ASYNC_ENTRY_SYM "cm_async_preempt_entry"
+#define CM_ASYNC_HOOK_SYM "cm_async_preempt_hook"
+#endif
+#if defined(_WIN32)
+// 生成代码在 Win64 上也使用 SysV 语言 ABI；从汇编进入的 hook 必须声明为 SysV。
+#define CM_ASYNC_HOOK_ABI __attribute__((sysv_abi))
+#else
+#define CM_ASYNC_HOOK_ABI
+#endif
+
+#if defined(__x86_64__)
+asm(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl " CM_ASYNC_ENTRY_SYM "\n"
+    CM_ASYNC_ENTRY_SYM ":\n"
+    // RDI 是信号处理器写入的 CmAsyncContext 地址；RBX 由 C++ hook 按 ABI 保留。
+    "movq %rdi, %rbx\n\t"
+    "call " CM_ASYNC_HOOK_SYM "\n\t"
+    "movq %rbx, %rdi\n\t"
+    "jmp .Lcm_async_restore\n\t"
+    ".p2align 4\n"
+    ".Lcm_async_restore:\n\t"
+    // RDI 仍指向 CmAsyncContext；在语言栈上构造 512 字节恢复块。
+    "movq 120(%rdi), %rsp\n\t"
+    "subq $512, %rsp\n\t"
+    "movdqu 160(%rsp), %xmm0\n\t"
+    "movdqu 176(%rsp), %xmm1\n\t"
+    "movdqu 192(%rsp), %xmm2\n\t"
+    "movdqu 208(%rsp), %xmm3\n\t"
+    "movdqu 224(%rsp), %xmm4\n\t"
+    "movdqu 240(%rsp), %xmm5\n\t"
+    "movdqu 256(%rsp), %xmm6\n\t"
+    "movdqu 272(%rsp), %xmm7\n\t"
+    "movdqu 288(%rsp), %xmm8\n\t"
+    "movdqu 304(%rsp), %xmm9\n\t"
+    "movdqu 320(%rsp), %xmm10\n\t"
+    "movdqu 336(%rsp), %xmm11\n\t"
+    "movdqu 352(%rsp), %xmm12\n\t"
+    "movdqu 368(%rsp), %xmm13\n\t"
+    "movdqu 384(%rsp), %xmm14\n\t"
+    "movdqu 400(%rsp), %xmm15\n\t"
+    "ldmxcsr 144(%rsp)\n\t"
+    // RFLAGS 通过临时栈槽恢复；随后所有 GPR 从块里读回。
+    "movq 136(%rsp), %r11\n\t"
+    "pushq %r11\n\t"
+    "popfq\n\t"
+    "movq 0(%rsp), %rax\n\t"
+    "movq 8(%rsp), %rbx\n\t"
+    "movq 16(%rsp), %rcx\n\t"
+    "movq 24(%rsp), %rdx\n\t"
+    "movq 32(%rsp), %rsi\n\t"
+    "movq 40(%rsp), %rdi\n\t"
+    "movq 48(%rsp), %rbp\n\t"
+    "movq 56(%rsp), %r8\n\t"
+    "movq 64(%rsp), %r9\n\t"
+    "movq 72(%rsp), %r10\n\t"
+    "movq 80(%rsp), %r11\n\t"
+    "movq 88(%rsp), %r12\n\t"
+    "movq 96(%rsp), %r13\n\t"
+    "movq 104(%rsp), %r14\n\t"
+    "movq 112(%rsp), %r15\n\t"
+    // 块末 8 字节是原 RIP；ret 同时把 rsp 恢复成原 sp。
+    "leaq 504(%rsp), %rsp\n\t"
+    "ret\n\t"
+);
+
+extern "C" CM_ASYNC_HOOK_ABI void cm_async_preempt_hook() noexcept {
+    try {
+        runtime::Scheduler::asyncPreemptHook();
+    } catch (...) {
+        std::terminate();
+    }
+}
+#elif defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__))
+// AArch64 不使用手写恢复汇编：落地区是普通 C++ 函数，恢复交给 setcontext。
+// 信号处理器把 PC 重定向到这里、x0 指向保存的 ucontext；该函数不返回。
+#if defined(__APPLE__)
+// Darwin 的 ucontext 函数被 deprecated 但仍在 libSystem；用 sys/ucontext 拿类型，
+// 避免引入要求 _XOPEN_SOURCE 的 <ucontext.h>。
+extern "C" int setcontext(const ucontext_t*);
+#endif
+extern "C" [[noreturn]] void cm_async_preempt_entry(CmAsyncContext* ctx) {
+    try {
+        runtime::Scheduler::asyncPreemptHook();
+    } catch (...) {
+        std::terminate();
+    }
+    if (!ctx) std::abort();
+    setcontext(&ctx->uc);
+    std::abort();
+}
+#elif defined(_WIN32) && defined(__aarch64__)
+// Windows ARM64：落地区从保存的 CONTEXT 恢复到原 RIP/SP/全部寄存器。
+// RtlRestoreContext 直接跳回原 PC，因此不需要手写寄存器恢复汇编。
+extern "C" [[noreturn]] void cm_async_preempt_entry(CmAsyncContext* ctx) {
+    try {
+        runtime::Scheduler::asyncPreemptHook();
+    } catch (...) {
+        std::terminate();
+    }
+    if (!ctx) std::abort();
+    static_assert(sizeof(CONTEXT) <= sizeof(ctx->raw), "Windows ARM64 CONTEXT too large");
+    auto* restore = reinterpret_cast<CONTEXT*>(ctx->raw);
+    RtlRestoreContext(restore, nullptr);
+    std::abort();
+}
+#endif
+
+namespace runtime {
+static_assert(kGrowReserve >= CM_ASYNC_SIGNAL_RESERVE, "signal landing reserve too small");
+namespace {
+
+#if defined(__x86_64__) && !defined(_WIN32)
+std::atomic<bool> g_asyncSignalInstalled{false};
+std::mutex g_asyncSignalMutex;
+
+inline void copyGprs(CmAsyncContext& out, uint64_t rax, uint64_t rbx, uint64_t rcx,
+                     uint64_t rdx, uint64_t rsi, uint64_t rdi, uint64_t rbp,
+                     uint64_t r8, uint64_t r9, uint64_t r10, uint64_t r11,
+                     uint64_t r12, uint64_t r13, uint64_t r14, uint64_t r15) {
+    out.gpr[CM_ASYNC_GPR_RAX] = rax;
+    out.gpr[CM_ASYNC_GPR_RBX] = rbx;
+    out.gpr[CM_ASYNC_GPR_RCX] = rcx;
+    out.gpr[CM_ASYNC_GPR_RDX] = rdx;
+    out.gpr[CM_ASYNC_GPR_RSI] = rsi;
+    out.gpr[CM_ASYNC_GPR_RDI] = rdi;
+    out.gpr[CM_ASYNC_GPR_RBP] = rbp;
+    out.gpr[CM_ASYNC_GPR_R8] = r8;
+    out.gpr[CM_ASYNC_GPR_R9] = r9;
+    out.gpr[CM_ASYNC_GPR_R10] = r10;
+    out.gpr[CM_ASYNC_GPR_R11] = r11;
+    out.gpr[CM_ASYNC_GPR_R12] = r12;
+    out.gpr[CM_ASYNC_GPR_R13] = r13;
+    out.gpr[CM_ASYNC_GPR_R14] = r14;
+    out.gpr[CM_ASYNC_GPR_R15] = r15;
+}
+
+// 修改 ucontext 的返回 PC/SP/RDI。各平台的 mcontext 布局不同，集中在这里。
+inline void redirectAsyncPreempt(void* raw, CmAsyncContext& context, uintptr_t sp,
+                                 uintptr_t pc) {
+    auto* uc = static_cast<ucontext_t*>(raw);
+    uintptr_t trampolineSp = (sp - 512 - 256) & ~uintptr_t(15);
+    const uintptr_t entry = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
+#if defined(__APPLE__)
+    auto& ss = uc->uc_mcontext->__ss;
+    ss.__rip = entry;
+    ss.__rsp = trampolineSp;
+    ss.__rdi = reinterpret_cast<uintptr_t>(&context);
+    (void)pc;
+#elif defined(__linux__)
+    auto& gr = uc->uc_mcontext.gregs;
+    gr[REG_RIP] = static_cast<greg_t>(entry);
+    gr[REG_RSP] = static_cast<greg_t>(trampolineSp);
+    gr[REG_RDI] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&context));
+    (void)pc;
+#endif
+}
+
+static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
+    auto* uc = static_cast<ucontext_t*>(raw);
+    if (!uc) return;
+
+    uintptr_t pc = 0;
+    uintptr_t sp = 0;
+    uintptr_t r15 = 0;
+    uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0, rsi = 0, rdi = 0, rbp = 0;
+    uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0;
+    uint64_t rflags = 0;
+    uint32_t mxcsr = 0;
+    unsigned char xmm[256] = {};
+
+#if defined(__APPLE__)
+    auto& ss = uc->uc_mcontext->__ss;
+    auto& fs = uc->uc_mcontext->__fs;
+    pc = static_cast<uintptr_t>(ss.__rip);
+    sp = static_cast<uintptr_t>(ss.__rsp);
+    r15 = static_cast<uintptr_t>(ss.__r15);
+    rax = ss.__rax; rbx = ss.__rbx; rcx = ss.__rcx; rdx = ss.__rdx;
+    rsi = ss.__rsi; rdi = ss.__rdi; rbp = ss.__rbp;
+    r8 = ss.__r8; r9 = ss.__r9; r10 = ss.__r10; r11 = ss.__r11;
+    r12 = ss.__r12; r13 = ss.__r13; r14 = ss.__r14;
+    rflags = ss.__rflags;
+    mxcsr = fs.__fpu_mxcsr;
+    std::memcpy(xmm, &fs.__fpu_xmm0, sizeof(xmm));
+#elif defined(__linux__)
+    auto& gr = uc->uc_mcontext.gregs;
+    pc = static_cast<uintptr_t>(gr[REG_RIP]);
+    sp = static_cast<uintptr_t>(gr[REG_RSP]);
+    r15 = static_cast<uintptr_t>(gr[REG_R15]);
+    rax = static_cast<uint64_t>(gr[REG_RAX]);
+    rbx = static_cast<uint64_t>(gr[REG_RBX]);
+    rcx = static_cast<uint64_t>(gr[REG_RCX]);
+    rdx = static_cast<uint64_t>(gr[REG_RDX]);
+    rsi = static_cast<uint64_t>(gr[REG_RSI]);
+    rdi = static_cast<uint64_t>(gr[REG_RDI]);
+    rbp = static_cast<uint64_t>(gr[REG_RBP]);
+    r8 = static_cast<uint64_t>(gr[REG_R8]);
+    r9 = static_cast<uint64_t>(gr[REG_R9]);
+    r10 = static_cast<uint64_t>(gr[REG_R10]);
+    r11 = static_cast<uint64_t>(gr[REG_R11]);
+    r12 = static_cast<uint64_t>(gr[REG_R12]);
+    r13 = static_cast<uint64_t>(gr[REG_R13]);
+    r14 = static_cast<uint64_t>(gr[REG_R14]);
+    rflags = static_cast<uint64_t>(gr[REG_EFL]);
+    const auto* fp = uc->uc_mcontext.fpregs;
+    if (!fp) return;
+    mxcsr = fp->mxcsr;
+    // glibc (and musl) x86-64 expose the SSE save area as _xmm[16].
+    std::memcpy(xmm, &fp->_xmm[0], sizeof(xmm));
+#endif
+
+    if (!isAsyncSafePc(pc)) return;
+
+    auto* lang = reinterpret_cast<LanguageFastContext*>(r15);
+    if (!lang) return;
+    auto* task = static_cast<Scheduler::Task*>(lang->task);
+    auto* thread = static_cast<StackThread*>(lang->stackThread);
+    if (!task || !thread || lang != &task->fastContext) return;
+    if (thread->task != task || !thread->onLanguage || thread->hostActive) return;
+    if (task->state.load(std::memory_order_relaxed) != Scheduler::Task::Running) return;
+    if (task->asyncRequests.load(std::memory_order_acquire) == 0) return;
+    if (!Scheduler::asyncSignalContextMatches(task, thread)) return;
+    auto* stack = thread->stack;
+    if (!stack) return;
+    if (sp < stack->guard || sp > stack->hi) return;
+    if ((sp & 7) != 0) return;
+    if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
+
+    CmAsyncContext& out = task->asyncContext;
+    copyGprs(out, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15);
+    out.rsp = sp;
+    out.rip = pc;
+    out.rflags = rflags;
+    out.mxcsr = mxcsr;
+    std::memcpy(out.xmm, xmm, sizeof(out.xmm));
+    redirectAsyncPreempt(raw, out, sp, pc);
+}
+
+#elif defined(__aarch64__) && defined(__APPLE__)
+std::atomic<bool> g_asyncSignalInstalled{false};
+std::mutex g_asyncSignalMutex;
+
+static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
+    auto* uc = static_cast<ucontext_t*>(raw);
+    if (!uc || !uc->uc_mcontext) return;
+    StackThread* thread = stackThreadCache;
+    if (!thread) return;
+    auto* task = static_cast<Scheduler::Task*>(thread->task);
+    if (!task) return;
+    const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__pc);
+    const uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext->__ss.__sp);
+    if (!isAsyncSafePc(pc)) return;
+    if (thread->task != task || !thread->onLanguage || thread->hostActive) return;
+    if (task->state.load(std::memory_order_relaxed) != Scheduler::Task::Running) return;
+    if (task->asyncRequests.load(std::memory_order_acquire) == 0) return;
+    if (!Scheduler::asyncSignalContextMatches(task, thread)) return;
+    auto* stack = thread->stack;
+    if (!stack) return;
+    if (sp < stack->guard || sp > stack->hi) return;
+    if ((sp & 15) != 0) return;
+    if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
+
+    CmAsyncContext& out = task->asyncContext;
+    out.uc = *uc;
+    out.mc = *uc->uc_mcontext;
+    out.uc.uc_mcontext = &out.mc;
+    uc->uc_mcontext->__ss.__x[0] = reinterpret_cast<uintptr_t>(&out);
+    uc->uc_mcontext->__ss.__pc = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
+}
+
+#elif defined(__aarch64__) && defined(__linux__)
+std::atomic<bool> g_asyncSignalInstalled{false};
+std::mutex g_asyncSignalMutex;
+
+static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
+    auto* uc = static_cast<ucontext_t*>(raw);
+    if (!uc) return;
+    // 信号只投递给已绑定语言栈的 M；initial-exec TLS 在 Linux AArch64 上是直接 TLS 访问。
+    StackThread* thread = stackThreadCache;
+    if (!thread) return;
+    auto* task = static_cast<Scheduler::Task*>(thread->task);
+    if (!task) return;
+    const uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    const uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+    if (!isAsyncSafePc(pc)) return;
+    if (thread->task != task || !thread->onLanguage || thread->hostActive) return;
+    if (task->state.load(std::memory_order_relaxed) != Scheduler::Task::Running) return;
+    if (task->asyncRequests.load(std::memory_order_acquire) == 0) return;
+    if (!Scheduler::asyncSignalContextMatches(task, thread)) return;
+    auto* stack = thread->stack;
+    if (!stack) return;
+    if (sp < stack->guard || sp > stack->hi) return;
+    if ((sp & 15) != 0) return;
+    if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
+
+    CmAsyncContext& out = task->asyncContext;
+    // 先保存完整原始上下文，再修改当前信号返回的上下文。
+    out.uc = *uc;
+    // 落地区是 C++ 函数：x0 传任务上下文；原 x0/x30 等全部在 out.uc 中。
+    uc->uc_mcontext.regs[0] = reinterpret_cast<uintptr_t>(&out);
+    uc->uc_mcontext.pc = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
+}
+
+#endif
+} // namespace
+
+#if defined(_WIN32)
+namespace {
+std::mutex g_asyncSuspendMutex;
+}
+
+#if defined(__x86_64__)
+void Scheduler::interruptWindowsThread(Machine* machine, Task* task, uintptr_t threadId) {
+    if (!machine || !task || !threadId) return;
+    // SuspendThread 是异步的；两次挂起可能互相卡住，必须串行。
+    std::lock_guard<std::mutex> suspend(g_asyncSuspendMutex);
+    HANDLE handle = OpenThread(
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+        FALSE, static_cast<DWORD>(threadId));
+    if (!handle) return;
+    struct CloseHandleGuard {
+        HANDLE h;
+        ~CloseHandleGuard() { if (h) CloseHandle(h); }
+    } closeGuard{handle};
+    if (SuspendThread(handle) == static_cast<DWORD>(-1)) return;
+    bool resumed = false;
+    struct ResumeGuard {
+        HANDLE h;
+        bool& resumed;
+        ~ResumeGuard() { if (!resumed) ResumeThread(h); }
+    } resumeGuard{handle, resumed};
+
+    CONTEXT ctx{};
+    // 需要控制/整数/浮点寄存器和例外状态报告；线程处于内核或异常处理时不能改写。
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT |
+                       CONTEXT_EXCEPTION_REQUEST;
+    if (!GetThreadContext(handle, &ctx)) return;
+    const bool reporting = (ctx.ContextFlags & CONTEXT_EXCEPTION_REPORTING) != 0;
+    const bool kernelOrException =
+        (ctx.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE)) != 0;
+    if (!reporting || kernelOrException) return;
+
+    const uintptr_t pc = static_cast<uintptr_t>(ctx.Rip);
+    const uintptr_t sp = static_cast<uintptr_t>(ctx.Rsp);
+    if (!isAsyncSafePc(pc)) return;
+    auto* lang = reinterpret_cast<LanguageFastContext*>(static_cast<uintptr_t>(ctx.R15));
+    if (!lang) return;
+    auto* target = static_cast<Task*>(lang->task);
+    auto* thread = static_cast<StackThread*>(lang->stackThread);
+    if (!target || target != task || !thread || lang != &target->fastContext) return;
+    if (thread->task != target || !thread->onLanguage || thread->hostActive) return;
+    if (target->state.load(std::memory_order_relaxed) != Task::Running) return;
+    if (target->asyncRequests.load(std::memory_order_acquire) == 0) return;
+    if (!asyncSignalContextMatches(target, thread)) return;
+    auto* stack = thread->stack;
+    if (!stack) return;
+    if (sp < stack->guard || sp > stack->hi) return;
+    if ((sp & 7) != 0) return;
+    if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
+
+    CmAsyncContext& out = target->asyncContext;
+    out.gpr[CM_ASYNC_GPR_RAX] = ctx.Rax;
+    out.gpr[CM_ASYNC_GPR_RBX] = ctx.Rbx;
+    out.gpr[CM_ASYNC_GPR_RCX] = ctx.Rcx;
+    out.gpr[CM_ASYNC_GPR_RDX] = ctx.Rdx;
+    out.gpr[CM_ASYNC_GPR_RSI] = ctx.Rsi;
+    out.gpr[CM_ASYNC_GPR_RDI] = ctx.Rdi;
+    out.gpr[CM_ASYNC_GPR_RBP] = ctx.Rbp;
+    out.gpr[CM_ASYNC_GPR_R8] = ctx.R8;
+    out.gpr[CM_ASYNC_GPR_R9] = ctx.R9;
+    out.gpr[CM_ASYNC_GPR_R10] = ctx.R10;
+    out.gpr[CM_ASYNC_GPR_R11] = ctx.R11;
+    out.gpr[CM_ASYNC_GPR_R12] = ctx.R12;
+    out.gpr[CM_ASYNC_GPR_R13] = ctx.R13;
+    out.gpr[CM_ASYNC_GPR_R14] = ctx.R14;
+    out.gpr[CM_ASYNC_GPR_R15] = ctx.R15;
+    out.rsp = sp;
+    out.rip = pc;
+    out.rflags = ctx.EFlags;
+    out.mxcsr = ctx.MxCsr;
+    static_assert(sizeof(out.xmm) == 16 * 16, "async XMM layout");
+    for (unsigned i = 0; i < 16; ++i)
+        std::memcpy(out.xmm + i * 16, &ctx.FltSave.XmmRegisters[i], 16);
+
+    // 与 POSIX 信号落地区相同的恢复块协议：线程从 trampoline 进入，最终恢复
+    // 原 RIP/SP/全部寄存器。语言栈预留由上面的 guard 检查保证。
+    ctx.Rip = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
+    ctx.Rsp = (sp - 512 - 256) & ~uintptr_t(15);
+    ctx.Rdi = reinterpret_cast<uintptr_t>(&out);
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+    if (SetThreadContext(handle, &ctx)) {
+        // 调用方在恢复线程后由挂起的线程进入调度器；先 ResumeThread。
+    }
+    ResumeThread(handle);
+    resumed = true;
+}
+
+#elif defined(__aarch64__)
+void Scheduler::interruptWindowsThread(Machine* machine, Task* task, uintptr_t threadId) {
+    if (!machine || !task || !threadId) return;
+    std::lock_guard<std::mutex> suspend(g_asyncSuspendMutex);
+    HANDLE handle = OpenThread(
+        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+        FALSE, static_cast<DWORD>(threadId));
+    if (!handle) return;
+    struct CloseHandleGuard {
+        HANDLE h;
+        ~CloseHandleGuard() { if (h) CloseHandle(h); }
+    } closeGuard{handle};
+    if (SuspendThread(handle) == static_cast<DWORD>(-1)) return;
+    bool resumed = false;
+    struct ResumeGuard {
+        HANDLE h;
+        bool& resumed;
+        ~ResumeGuard() { if (!resumed) ResumeThread(h); }
+    } resumeGuard{handle, resumed};
+
+    CONTEXT ctx{};
+    // 控制/整数/浮点寄存器、x18 和例外状态报告都必须完整。
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT |
+                       CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+    if (!GetThreadContext(handle, &ctx)) return;
+    const bool reporting = (ctx.ContextFlags & CONTEXT_EXCEPTION_REPORTING) != 0;
+    const bool kernelOrException =
+        (ctx.ContextFlags & (CONTEXT_EXCEPTION_ACTIVE | CONTEXT_SERVICE_ACTIVE)) != 0;
+    if (!reporting || kernelOrException) return;
+
+    const uintptr_t pc = static_cast<uintptr_t>(ctx.Pc);
+    const uintptr_t sp = static_cast<uintptr_t>(ctx.Sp);
+    if (!isAsyncSafePc(pc)) return;
+    // AArch64 没有 x86-64 的 R15 快速上下文寄存器；任务由机器/Task 参数确认，
+    // 再用 fastContext.stackThread 验证它仍是当前绑定到该 M 的执行线程。
+    auto* target = task;
+    auto* thread = static_cast<StackThread*>(target->fastContext.stackThread);
+    if (!thread) return;
+    if (thread->task != target || !thread->onLanguage || thread->hostActive) return;
+    if (target->state.load(std::memory_order_relaxed) != Task::Running) return;
+    if (target->asyncRequests.load(std::memory_order_acquire) == 0) return;
+    if (!asyncSignalContextMatches(target, thread)) return;
+    auto* stack = thread->stack;
+    if (!stack) return;
+    if (sp < stack->guard || sp > stack->hi) return;
+    if ((sp & 15) != 0) return;
+    if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
+
+    CmAsyncContext& out = target->asyncContext;
+    static_assert(sizeof(CONTEXT) <= sizeof(out.raw), "Windows ARM64 CONTEXT too large");
+    // raw 是 GetThreadContext 得到的真实现场，供 RtlRestoreContext 原样恢复。
+    std::memcpy(out.raw, &ctx, sizeof(CONTEXT));
+    reinterpret_cast<CONTEXT*>(out.raw)->ContextFlags =
+        CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT | CONTEXT_ARM64_X18;
+    for (unsigned i = 0; i < 31; ++i) out.x[i] = ctx.X[i];
+    out.sp = sp;
+    out.pc = pc;
+    out.cpsr = ctx.Cpsr;
+    out.fpcr = ctx.Fpcr;
+    out.fpsr = ctx.Fpsr;
+    std::memcpy(out.v, ctx.V, sizeof(out.v));
+
+    ctx.Pc = reinterpret_cast<uintptr_t>(&cm_async_preempt_entry);
+    ctx.X[0] = reinterpret_cast<uintptr_t>(&out);
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT |
+                       CONTEXT_ARM64_X18;
+    if (SetThreadContext(handle, &ctx)) {
+        // 挂起的线程恢复后从落地区进入调度器；由落地区负责恢复原上下文。
+    }
+    ResumeThread(handle);
+    resumed = true;
+}
+
+#endif
+
+bool installAsyncPreemptSignal() { return true; }
+
+void* asyncPreemptThreadPrepare(bool& ready) {
+    ready = true;
+    return nullptr;
+}
+
+void asyncPreemptThreadCleanup(void* handle) { (void)handle; }
+
+#else
+bool installAsyncPreemptSignal() {
+    std::lock_guard<std::mutex> guard(g_asyncSignalMutex);
+    if (g_asyncSignalInstalled.load(std::memory_order_acquire)) return true;
+    struct sigaction previous {};
+    if (sigaction(SIGURG, nullptr, &previous) != 0) return false;
+    if ((previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction == asyncPreemptSignal) {
+        g_asyncSignalInstalled.store(true, std::memory_order_release);
+        return true;
+    }
+    // 嵌入宿主可能已经拥有 SIGURG；不能直接覆盖。
+    if (previous.sa_flags & SA_SIGINFO) return false;
+    if (previous.sa_handler != SIG_DFL) return false;
+    struct sigaction action {};
+    action.sa_sigaction = asyncPreemptSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART | SA_ONSTACK | SA_SIGINFO;
+    if (sigaction(SIGURG, &action, nullptr) != 0) return false;
+    g_asyncSignalInstalled.store(true, std::memory_order_release);
+    return true;
+}
+
+void* asyncPreemptThreadPrepare(bool& ready) {
+    ready = false;
+    if (!installAsyncPreemptSignal()) return nullptr;
+    constexpr size_t kAltStackSize = 64 * 1024;
+    void* mem = std::malloc(kAltStackSize);
+    if (!mem) return nullptr;
+    stack_t ss {};
+    ss.ss_sp = mem;
+    ss.ss_size = kAltStackSize;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, nullptr) != 0) {
+        std::free(mem);
+        return nullptr;
+    }
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGURG);
+    if (pthread_sigmask(SIG_UNBLOCK, &set, nullptr) != 0) {
+        stack_t disable {};
+        disable.ss_flags = SS_DISABLE;
+        sigaltstack(&disable, nullptr);
+        std::free(mem);
+        return nullptr;
+    }
+    ready = true;
+    return mem;
+}
+
+void asyncPreemptThreadCleanup(void* handle) {
+    if (!handle) return;
+    stack_t disable {};
+    disable.ss_flags = SS_DISABLE;
+    sigaltstack(&disable, nullptr);
+    std::free(handle);
+}
+#endif
+
+} // namespace runtime
+
+#else
+
+// 旧目标文件仍可能引用此符号；非异步目标上安全返回。
 extern "C" void cm_async_preempt_entry(void) {}
+
+#endif

@@ -99,9 +99,14 @@ public string join(string parts[], string separator) {
     }
     if (total == 0) { return ""; }
     char out[total];
+    int64 at = 0;
     for (int64 i = 0; i < n; i++) {
-        if (i > 0) { __text_append_bytes(separator, out, out.length); }
-        __text_append_bytes(parts[i], out, out.length);
+        if (i > 0) {
+            __text_append_bytes(separator, out, at);
+            at = at + separator.byteLength;
+        }
+        __text_append_bytes(parts[i], out, at);
+        at = at + parts[i].byteLength;
     }
     return __text_slice_valid(out, 0, total);
 }

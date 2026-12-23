@@ -233,13 +233,24 @@ bool isBuildChild() {
     return value && *value && std::strcmp(value, "0") != 0;
 }
 
-// 运行固定命令（不经过 shell），返回退出码。
-int runProcess(const std::vector<std::string>& argv) {
+// 运行固定命令（不经过 shell），返回退出码。quiet 时丢弃 stdout/stderr，
+// 用于签名校验这类只需退出码、不应污染构建输出的辅助命令。
+int runProcess(const std::vector<std::string>& argv, bool quiet = false) {
     std::vector<char*> args;
     for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     args.push_back(nullptr);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_t* fileActions = nullptr;
+    if (quiet) {
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        fileActions = &actions;
+    }
     pid_t pid;
-    if (posix_spawnp(&pid, args[0], nullptr, nullptr, args.data(), environ) != 0) {
+    const int spawnError = posix_spawnp(&pid, args[0], fileActions, nullptr, args.data(), environ);
+    if (quiet) posix_spawn_file_actions_destroy(&actions);
+    if (spawnError != 0) {
         std::cerr << "无法启动 " << argv[0] << "\n";
         return 127;
     }
@@ -449,13 +460,83 @@ std::string hubRoot() {
 // ---------- 远端 Hub ----------
 
 // 官方注册表地址，可用 CMINUS_HUB_URL 覆盖（镜像或本地测试）。
-const char* defaultHubURL = "http://cminus.roc.top/";
+const char* defaultHubURL = "https://cminus.roc.top/";
 
 std::string hubURL() {
     const char* env = std::getenv("CMINUS_HUB_URL");
     std::string base = env && *env ? env : defaultHubURL;
     while (!base.empty() && base.back() == '/') base.pop_back();
     return base;
+}
+
+bool startsWith(const std::string& text, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    return text.size() >= n && text.compare(0, n, prefix) == 0;
+}
+
+bool insecureHubHTTPAllowed() {
+    const char* env = std::getenv("CMINUS_HUB_INSECURE_HTTP");
+    return env && *env && std::strcmp(env, "0") != 0;
+}
+
+// 远端 Hub 的传输边界：默认只允许 HTTPS；file:// 供本地测试/内网镜像；
+// 明文 HTTP 必须显式设置 CMINUS_HUB_INSECURE_HTTP=1，并在 stderr 留下警告。
+bool validateHubTransport(const std::string& base, std::string& error) {
+    if (startsWith(base, "https://") || startsWith(base, "file://")) return true;
+    if (startsWith(base, "http://")) {
+        if (insecureHubHTTPAllowed()) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::cerr << "warning: 远端 Hub 使用明文 HTTP（CMINUS_HUB_INSECURE_HTTP=1），只应用于本地测试/受信内网\n";
+            }
+            return true;
+        }
+        error = "远端 Hub 默认要求 HTTPS；拒绝明文地址 " + base +
+                note("CMINUS_HUB_URL 应为 https://..., 本地测试可用 file:// 或显式设置 CMINUS_HUB_INSECURE_HTTP=1",
+                     "绝不应对公网依赖使用明文 HTTP");
+        return false;
+    }
+    error = "不支持的 CMINUS_HUB_URL 协议（只支持 https://、http://（需显式允许）和 file://）: " + base;
+    return false;
+}
+
+// 受信任的注册表公钥：CMINUS_HUB_PUBKEY_FILE 优先；发行包可以把官方公钥
+// 放在标准库目录的 hub-public.pem，使默认构建无需环境变量。
+std::string hubPublicKeyFile() {
+    const char* env = std::getenv("CMINUS_HUB_PUBKEY_FILE");
+    if (env && *env) return absolutePath(currentDirectory(), env);
+#ifdef CMINUS_STD_DIR
+    const std::string installed = std::string(CMINUS_STD_DIR) + "/hub-public.pem";
+    if (isRegularFile(installed)) return installed;
+#endif
+    return {};
+}
+
+// 清单签名使用 detached RSA/ECDSA 签名（openssl dgst -sha256 -verify）。
+// 签名覆盖清单原始字节；必须在解析清单/信任 archive 摘要之前完成。
+bool verifyManifestSignature(const std::string& manifestPath, const std::string& signaturePath,
+                             std::string& error) {
+    const std::string key = hubPublicKeyFile();
+    if (key.empty()) {
+        error = "远端 Hub 缺少受信任公钥：" +
+                note("设置 CMINUS_HUB_PUBKEY_FILE 指向发行方公钥 PEM，或把 hub-public.pem 放在标准库目录",
+                     "不信任未签名清单");
+        return false;
+    }
+    if (!isRegularFile(key)) {
+        error = "CMINUS_HUB_PUBKEY_FILE 不是可读的普通文件: " + key;
+        return false;
+    }
+    const int rc = runProcess({"openssl", "dgst", "-sha256", "-verify", key,
+                               "-signature", signaturePath, manifestPath}, true);
+    if (rc == 0) return true;
+    if (rc == 127) {
+        error = "找不到 openssl 命令；远端 Hub 清单签名校验需要 OpenSSL CLI";
+        return false;
+    }
+    error = "版本清单签名校验失败（公钥 " + key + "，清单 " + manifestPath + "）";
+    return false;
 }
 
 // 清单中的归档路径只能是注册表内的相对路径。
@@ -577,8 +658,21 @@ bool fetchFromRemote(const std::string& hub, const std::string& name, const std:
     static unsigned long sequence = 0;
     const std::string suffix = std::to_string(getpid()) + "." + std::to_string(sequence++);
     const std::string manifestPath = pkgDir + "/." + version + ".manifest." + suffix;
+    const std::string signaturePath = pkgDir + "/." + version + ".manifest.sig." + suffix;
     const std::string archivePath = pkgDir + "/." + version + ".archive." + suffix;
     const std::string staging = pkgDir + "/." + version + ".staging." + suffix;
+
+    std::string transportError;
+    if (!validateHubTransport(base, transportError)) {
+        error = transportError;
+        return false;
+    }
+    if (hubPublicKeyFile().empty()) {
+        error = "远端 Hub 缺少受信任公钥：" +
+                note("设置 CMINUS_HUB_PUBKEY_FILE 指向发行方公钥 PEM，或把 hub-public.pem 放在标准库目录",
+                     "不信任未签名清单");
+        return false;
+    }
 
     bool ok = false;
     std::string detail;
@@ -586,6 +680,8 @@ bool fetchFromRemote(const std::string& hub, const std::string& name, const std:
         makeDirs(pkgDir);
         do {
             if (!downloadFile(base + "/packages/" + name + "/" + version + ".json", manifestPath, detail)) break;
+            if (!downloadFile(base + "/packages/" + name + "/" + version + ".json.sig", signaturePath, detail)) break;
+            if (!verifyManifestSignature(manifestPath, signaturePath, detail)) break;
             std::string text;
             if (!readFile(manifestPath, text)) { detail = "无法读取下载的版本清单"; break; }
             RemoteManifest m;
@@ -621,6 +717,7 @@ bool fetchFromRemote(const std::string& hub, const std::string& name, const std:
 
     try {
         std::remove(manifestPath.c_str());
+        std::remove(signaturePath.c_str());
         std::remove(archivePath.c_str());
         removeTree(staging);
     } catch (const std::runtime_error&) {
@@ -838,6 +935,7 @@ struct OptionSet {
     bool check = false;
     bool loopSafepoints = false;
     bool pollSafepoints = true;
+    bool loopBackedgePoll = true;
     bool deepOptimize = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string type;                 // 空表示未指定，默认 cli
@@ -894,6 +992,7 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
             const auto mode = valueOf("--safepoints=");
             if (mode == "off" || mode == "none") {
                 o.loopSafepoints = false;
+                o.loopBackedgePoll = false;
             } else if (mode == "poll" || mode == "always") {
                 o.loopSafepoints = true;
                 o.pollSafepoints = mode == "poll";
@@ -923,6 +1022,7 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
 struct ResolvedTarget {
     bool loopSafepoints = false;
     bool pollSafepoints = true;
+    bool loopBackedgePoll = true;
     bool deepOptimize = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string target;               // 内部目标名，如 linux-x64；空表示宿主
@@ -968,6 +1068,7 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
     r.check = o.check;
     r.pollSafepoints = o.pollSafepoints;
     r.loopSafepoints = o.loopSafepoints;
+    r.loopBackedgePoll = o.loopBackedgePoll;
     r.deepOptimize = o.deepOptimize;
     r.debugInfo = o.debugInfo;
     if (r.check) return r;
@@ -1193,6 +1294,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     opts.links = r.links;
     opts.pollSafepoints = r.pollSafepoints;
     opts.loopSafepoints = r.loopSafepoints;
+    opts.loopBackedgePoll = r.loopBackedgePoll;
     opts.deepOptimize = r.deepOptimize;
     opts.debugInfo = r.debugInfo < 0 ? irgen::DebugInfo::Default
                    : (r.debugInfo == 0 ? irgen::DebugInfo::Off : irgen::DebugInfo::On);
@@ -1217,7 +1319,9 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
         h.update(compiler);
         h.update("\n");
         h.update(opts.target);
-        h.update(!opts.loopSafepoints ? "\ncall\n" : opts.pollSafepoints ? "\npoll\n" : "\nalways\n");
+        h.update(opts.loopSafepoints ? (opts.pollSafepoints ? "\npoll\n" : "\nalways\n")
+                                    : (opts.loopBackedgePoll ? "\ncall\n" : "\noff\n"));
+        h.update("default-opt-o2-v2\n");
         if (opts.deepOptimize) h.update("deep-inline+bit-idiom-ror-rol\n");
         h.update(opts.debugInfo == irgen::DebugInfo::Off ? "\nnodebug\n"
                : opts.debugInfo == irgen::DebugInfo::On ? "\ndebug\n" : "\ndefault\n");

@@ -5,4 +5,12 @@ cmake-build-debug/
 .DS_Store
 # c-- 项目构建的生成缓存
 .cminus/
-cminus.lock 
+cminus.lock
+# UI 引擎的第三方源码和本地构建
+
+/ui
+/artifacts
+
+
+
+
