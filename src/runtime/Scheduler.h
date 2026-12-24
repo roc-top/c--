@@ -2325,6 +2325,27 @@ private:
     static void shiftStackPointer(uintptr_t& value, uintptr_t lo, uintptr_t hi, uintptr_t delta) {
         if (value >= lo && value < hi) value += delta;
     }
+    // 自定义语言栈不在 ASan 的栈模型里。ASan 的 memcpy 拦截器仍会
+    // 检查整块复制区间，把合法的栈搬迁误报成 stack-buffer-underflow；用
+    // volatile 字节循环直接复制，既不触发拦截器，也不会被优化回 memcpy。
+    static CM_NO_RAW_STACK_ASAN void copyRawStack(void* dst, const void* src, size_t bytes) {
+#if defined(__SANITIZE_ADDRESS__)
+#  define CM_RAW_STACK_COPY_BYTE_LOOP 1
+#elif defined(__clang__)
+#  if __has_feature(address_sanitizer)
+#    define CM_RAW_STACK_COPY_BYTE_LOOP 1
+#  endif
+#endif
+#if defined(CM_RAW_STACK_COPY_BYTE_LOOP)
+        auto* d = static_cast<volatile unsigned char*>(dst);
+        const auto* s = static_cast<const volatile unsigned char*>(src);
+        for (size_t i = 0; i < bytes; ++i) d[i] = s[i];
+#else
+        // 普通构建不需要绕过拦截器，保持 memcpy 的正常性能。
+        std::memcpy(dst, src, bytes);
+#endif
+#undef CM_RAW_STACK_COPY_BYTE_LOOP
+    }
     // 扩栈：优先原地扩窗（地址不变、不复制）；窗口已经到预留上限时搬迁到更大的块。
     // 两种路径都不会改写在语言栈上的 C++ 帧里的局部指针 —— 所以「运行时回调里
     // 进了生成代码」（pinned）时只允许原地扩窗，需要搬迁则干净地报栈溢出。
@@ -2375,6 +2396,7 @@ private:
     //
     // 这个函数**绝不返回**：调用它的 C++ 帧都压在旧栈上，随旧栈一起作废。
     // 因此调用前必须确认没有需要析构/解锁的状态（执行到这里的路上没有持锁）。
+    // 整块语言栈复制走 copyRawStack；函数内其余仍由 ASan 检查。
     [[noreturn]] void relocateStack(StackThread* thread, StackBlock* old, uintptr_t sp,
                                     uintptr_t fp, uintptr_t entry, size_t used, size_t need) {
         StackPool* pool = thread->pool;
@@ -2382,8 +2404,8 @@ private:
         pool->drainRetired();
         StackBlock* fresh = pool->alloc(need);
         const uintptr_t delta = fresh->hi - old->hi;
-        std::memcpy(reinterpret_cast<void*>(fresh->hi - used),
-                    reinterpret_cast<const void*>(sp), used);
+        copyRawStack(reinterpret_cast<void*>(fresh->hi - used),
+                     reinterpret_cast<const void*>(sp), used);
         // RBP 链：生成代码的每一帧都把调用者的帧指针存在 [rbp]。
         // 步长严格向上（地址递增），走到最外层生成帧为止 —— 再往上就是
         // 语言栈根部的 C++ 跳板帧，它的帧指针由最外层生成帧保存的那一格修正。
@@ -2392,10 +2414,10 @@ private:
             if (cursor >= sp) {
                 const uintptr_t moved = cursor + delta;
                 uintptr_t next = 0;
-                std::memcpy(&next, reinterpret_cast<const void*>(moved), sizeof(next));
+                copyRawStack(&next, reinterpret_cast<const void*>(moved), sizeof(next));
                 if (next >= old->lo && next < old->hi && next > cursor) {
                     const uintptr_t shifted = next + delta;
-                    std::memcpy(reinterpret_cast<void*>(moved), &shifted, sizeof(shifted));
+                    copyRawStack(reinterpret_cast<void*>(moved), &shifted, sizeof(shifted));
                 }
                 if (next <= cursor || next >= old->hi || next == thread->rootFp) break;
                 cursor = next;

@@ -25,6 +25,10 @@ public:
         std::string minVersion;
         std::string sdkVersion;
         std::string sdkPath;
+        // 宿主运行时库用 sanitizer 构建时，生成程序的链接命令必须带同一组
+        // -fsanitize 参数，否则运行时里的 __asan_* 引用会链接失败。
+        // 生成 C-- 源码本身不经过 clang 插桩；这里只负责链接 sanitizer 运行时。
+        std::string sanitize;
     };
 
     // 链接成功返回 0。失败时 stderr 已输出诊断并返回非 0。

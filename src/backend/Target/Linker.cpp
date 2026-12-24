@@ -388,6 +388,8 @@ int Linker::link(const Input& input) {
             input.objectPath,
             input.runtimeLib,
         };
+        if (!input.sanitize.empty())
+            argv.push_back("-fsanitize=" + input.sanitize);
         argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
         argv.insert(argv.end(), {"-lc++", "-framework", "Foundation", "-framework", "UIKit"});
         std::string err;
@@ -418,6 +420,8 @@ int Linker::link(const Input& input) {
             input.objectPath,
             input.runtimeLib,
         };
+        if (!input.sanitize.empty())
+            argv.push_back("-fsanitize=" + input.sanitize);
         argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
         std::string err;
         const int rc = capture(argv, err);
@@ -434,9 +438,11 @@ int Linker::link(const Input& input) {
         "-o", input.outputPath,
         input.objectPath,
         input.runtimeLib,
-        "-lstdc++", "-lpthread", "-lws2_32",
     };
-    argv.insert(argv.end() - 3, extraObjects.begin(), extraObjects.end());
+    if (!input.sanitize.empty())
+        argv.push_back("-fsanitize=" + input.sanitize);
+    argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
+    argv.insert(argv.end(), {"-lstdc++", "-lpthread", "-lws2_32"});
     std::string err;
     int rc = runCaptureWin(argv, err);
     if (rc != 0) {
@@ -471,6 +477,33 @@ int Linker::link(const Input& input) {
     if (sdkVersion.empty()) sdkVersion = "14.0";
     const std::string minVersion = input.minVersion.empty() ? "14.0.0" : input.minVersion;
 
+    if (!input.sanitize.empty()) {
+        // ASan/TSan 的运行时由 clang 驱动选择与链接；ld 不认识 -fsanitize。
+        // 只有启用 CMINUS_RUNTIME_SANITIZE 时改走 clang++，正常构建仍直接用 ld。
+        std::vector<std::string> argv = {
+            "xcrun", "--sdk", "macosx", "clang++",
+            "-arch", input.arch,
+            "-isysroot", sdk,
+            "-mmacosx-version-min=" + minVersion,
+            "-fsanitize=" + input.sanitize,
+            "-fno-omit-frame-pointer",
+            "-o", input.outputPath,
+            input.objectPath,
+            input.runtimeLib,
+        };
+        argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
+        argv.push_back("-lc++");
+        std::string err;
+        const int rc = runCapture(argv, err);
+        if (rc != 0) {
+            std::cerr << "链接失败（退出码 " << rc << "）\n";
+            if (!err.empty()) std::cerr << err;
+            else std::cerr << "  原因: 找不到 xcrun/clang++，或 sanitizer 运行时不可用。\n";
+            return 1;
+        }
+        return 0;
+    }
+
     // Let xcrun resolve and execute the selected SDK's linker in one step.
     std::vector<std::string> argv = {
         "xcrun", "--sdk", "macosx", "ld",
@@ -503,9 +536,11 @@ int Linker::link(const Input& input) {
         "-o", input.outputPath,
         input.objectPath,
         input.runtimeLib,
-        "-lstdc++", "-lpthread", "-lm",
     };
-    argv.insert(argv.end() - 4, extraObjects.begin(), extraObjects.end());
+    if (!input.sanitize.empty())
+        argv.push_back("-fsanitize=" + input.sanitize);
+    argv.insert(argv.end(), extraObjects.begin(), extraObjects.end());
+    argv.insert(argv.end(), {"-lstdc++", "-lpthread", "-lm"});
     std::string err;
     int rc = runCapture(argv, err);
     if (rc != 0) {

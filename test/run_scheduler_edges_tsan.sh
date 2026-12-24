@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # 在 Linux/macOS TSan 下逐进程运行 Scheduler/GC/stack 用例，避免同一进程累计
-# 运行触发 TSan 自身的栈/fiber 崩溃。Linux 覆盖 56 个 runtime_cases；macOS
-# 覆盖 52 个。构建目录由 run_scheduler_sanitizers.sh 提供。
+# 运行触发 TSan 自身的栈/fiber 崩溃。Linux 覆盖 57 个 runtime_cases；macOS
+# 覆盖 53 个。构建目录由 run_scheduler_sanitizers.sh 提供。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "TSan 在 Windows/MSYS2 上没有可用工具链（MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，MinGW GCC 没有 libtsan）。" >&2
+        echo "Windows 覆盖改由 test/run_runtime_asan_cases.sh 与 test/run_generated_asan.sh 提供；TSan 门禁只在 Linux/macOS 运行。" >&2
+        exit 1
+        ;;
+esac
+if [ "${OS:-}" = "Windows_NT" ]; then
+    echo "TSan 在 Windows 上没有可用工具链；TSan 门禁只在 Linux/macOS 运行。" >&2
+    exit 1
+fi
 
 build="${CMINUS_TSAN_BUILD:-build-scheduler-tsan}"
 export TSAN_OPTIONS=halt_on_error=1

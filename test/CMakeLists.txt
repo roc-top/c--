@@ -454,9 +454,36 @@ target_compile_definitions(c-- PRIVATE CMINUS_STD_DIR="${CMINUS_ROOT}/std")
 target_include_directories(c-- PRIVATE "${CMINUS_ROOT}/src")
 # 测试工程也提供编译器本体 sanitizer（不插桩测试运行库/生成的程序）。
 set(CMINUS_SANITIZE "" CACHE STRING "编译器 sanitizer：address/thread/undefined，空表示关闭")
+if(WIN32 AND CMINUS_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR
+        "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+        "CMINUS_SANITIZE=thread。\n"
+        "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+        "MinGW GCC 也没有 libtsan。\n"
+        "  编译器 ASan、运行时 ASan 等 address 构建仍可用；TSan 门禁只在 "
+        "Linux/macOS 运行。")
+endif()
 if(CMINUS_SANITIZE)
     target_compile_options(c-- PRIVATE -fsanitize=${CMINUS_SANITIZE} -fno-omit-frame-pointer)
     target_link_options(c-- PRIVATE -fsanitize=${CMINUS_SANITIZE})
+endif()
+# 宿主运行时库与生成程序链接使用的 sanitizer。与 CMINUS_SANITIZE 独立：
+# 前者插桩 libcminus_rt.a 并让生成程序链接 sanitizer 运行时，后者只插桩编译器。
+set(CMINUS_RUNTIME_SANITIZE "" CACHE STRING
+    "宿主运行时库与生成程序链接的 sanitizer：address 等，空表示关闭")
+if(WIN32 AND CMINUS_RUNTIME_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR
+        "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+        "CMINUS_RUNTIME_SANITIZE=thread。\n"
+        "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+        "MinGW GCC 也没有 libtsan。\n"
+        "  Windows 仍可使用 address；TSan 门禁只在 Linux/macOS 运行。")
+endif()
+if(CMINUS_RUNTIME_SANITIZE)
+    target_compile_definitions(c-- PRIVATE
+        CMINUS_RUNTIME_SANITIZE="${CMINUS_RUNTIME_SANITIZE}")
+    message(STATUS "宿主运行时与生成程序 sanitizer: ${CMINUS_RUNTIME_SANITIZE}"
+                   "（生成的 C-- 源码仍不经过 clang 插桩）")
 endif()
 
 find_package(Threads REQUIRED)

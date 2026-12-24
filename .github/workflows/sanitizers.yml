@@ -1,0 +1,286 @@
+name: Sanitizers
+
+# Required quality gate: sanitized compiler checks, Heap GC ASan/TSan cases,
+# the Scheduler TSan cases that Apple Clang 16 can isolate reliably, runtime C++
+# core ASan on all three desktop hosts, and generated-program ASan.
+on:
+  pull_request:
+  push:
+    branches: [app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compiler-sanitizer:
+    name: compiler ASan/UBSan (macOS x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          command -v cmake || brew install cmake
+          command -v ninja || brew install ninja
+      - name: Configure and build sanitized compiler
+        run: |
+          cmake -S test -B build-san -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMINUS_SANITIZE=address,undefined
+          cmake --build build-san --target c-- --parallel 2
+      - name: Verify root CMake instruments cminus_ir
+        run: |
+          cmake -S . -B build-san-ir -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMINUS_SANITIZE=address,undefined
+          cmake --build build-san-ir --target cminus_ir --parallel 2
+      - name: Frontend, CLI and representative e2e under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build-san --output-on-failure -j 4 --timeout 180 -R \
+            '^(src_.*|cli_.*|e2e_(objects|array_ops|strings|exceptions|tasks|async_gc_deep|var_stack_poll|gc_weak_finalizer)|package_hub_signature|json_depth_limit)$'
+
+  compiler-sanitizer-windows:
+    name: compiler ASan (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Configure and build ASan compiler
+        run: |
+          cmake -S test -B build-win-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMINUS_SANITIZE=address
+          cmake --build build-win-asan --target c-- --parallel 2
+      - name: Frontend, CLI and representative e2e under ASan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+        run: |
+          ctest --test-dir build-win-asan --output-on-failure -j 2 --timeout 180 -R \
+            '^(src_.*|cli_.*|e2e_(objects|array_ops|strings|exceptions|tasks|async_gc_deep|var_stack_poll|gc_weak_finalizer)|package_hub_signature|json_depth_limit)$'
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-compiler-asan-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: build-win-asan/Testing/Temporary/LastTest.log
+
+  generated-asan:
+    name: generated program ASan (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, cxx: g++ }
+          - { name: macos-x64, os: macos-15-intel, cxx: clang++ }
+          - { name: windows-x64, os: windows-2022, cxx: clang++, msystem: CLANG64, pkgs: 'git mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python' }
+    defaults:
+      run:
+        shell: ${{ startsWith(matrix.os, 'windows') && 'msys2 {0}' || 'bash' }}
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Windows toolchain
+        if: startsWith(matrix.os, 'windows')
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.pkgs }}
+      - name: Linux tools
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ ninja-build python3-venv
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: macOS tools
+        if: startsWith(matrix.os, 'macos')
+        run: command -v ninja || brew install ninja
+      - name: Build generated programs with an ASan runtime and run them
+        run: ./test/run_generated_asan.sh
+
+  runtime-sanitizer-windows:
+    name: runtime ASan C++ core (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Runtime C++ ASan cases
+        run: ./test/run_runtime_asan_cases.sh
+
+  windows-tsan-probe:
+    name: Windows TSan probe (${{ matrix.msystem }})
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { msystem: CLANG64, pkgs: 'git mingw-w64-clang-x86_64-toolchain' }
+          - { msystem: UCRT64, pkgs: 'git mingw-w64-ucrt-x86_64-toolchain' }
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: MSYS2 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: ${{ matrix.pkgs }}
+      - name: Probe TSan availability (reports SKIP when the toolchain lacks TSan)
+        run: ./test/run_windows_tsan_probe.sh
+
+  compiler-sanitizer-linux:
+    name: compiler ASan/UBSan (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make ninja-build python3-venv openssl curl
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: Configure and build sanitized compiler
+        run: |
+          cmake -S test -B build-san -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMINUS_SANITIZE=address,undefined
+          cmake --build build-san --target c-- --parallel 2
+      - name: Frontend, CLI and representative e2e under ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          ctest --test-dir build-san --output-on-failure -j 4 --timeout 180 -R \
+            '^(src_.*|cli_.*|e2e_(objects|array_ops|strings|exceptions|tasks|async_gc_deep|var_stack_poll|gc_weak_finalizer)|package_hub_signature|json_depth_limit)$'
+
+  runtime-sanitizer-linux:
+    name: runtime ASan/TSan (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make ninja-build python3-venv openssl curl
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: Heap GC ASan/TSan cases
+        run: ./test/run_gc_sanitizers.sh
+      - name: Runtime C++ ASan cases
+        run: ./test/run_runtime_asan_cases.sh
+      - name: Scheduler/atomic TSan gate
+        run: ./test/run_scheduler_sanitizers.sh
+      - name: Per-case scheduler/GC TSan matrix
+        run: ./test/run_scheduler_edges_tsan.sh
+      - name: Long C++ Scheduler soak under TSan
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          CMINUS_CPP_SOAK_ROUNDS: '1000'
+        run: ./build-scheduler-tsan/runtime_cases sched_cpp_soak
+
+  runtime-sanitizer:
+    name: runtime ASan/TSan (macOS x86_64)
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          command -v cmake || brew install cmake
+          command -v ninja || brew install ninja
+      - name: Heap GC ASan/TSan cases
+        run: ./test/run_gc_sanitizers.sh
+      - name: Runtime C++ ASan cases
+        run: ./test/run_runtime_asan_cases.sh
+      - name: Scheduler/atomic TSan gate
+        run: ./test/run_scheduler_sanitizers.sh
+      - name: Per-case scheduler/GC TSan matrix
+        run: ./test/run_scheduler_edges_tsan.sh
+
+  stack-map-linux:
+    name: stack map/RSS gate (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ make ninja-build python3-venv openssl curl
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: Configure and build release compiler
+        run: |
+          cmake -S test -B build-map -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-map --target c-- cminus_rt --parallel 2
+      - name: Fanout map/RSS gate
+        run: |
+          python3 test/bench/run_fanout_bench.py \
+            --compiler build-map/c-- --depth 8 --workers 8 --timeout 120 \
+            --max-maps 1000 --max-rss-mb 1024

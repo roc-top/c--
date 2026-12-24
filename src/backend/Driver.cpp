@@ -561,6 +561,13 @@ int compile(const Options& options) {
             else if (family == NativeFamily::IOS) linkInput.platform = "ios";
             else if (family == NativeFamily::IOSSimulator) linkInput.platform = "ios-simulator";
 
+#ifdef CMINUS_RUNTIME_SANITIZE
+            // 只有与随编译器构建的宿主 libcminus_rt.a 对应的宿主链接使用
+            // sanitizer；Android/iOS 交叉运行时是另外构建的，不带插桩。
+            if (linkInput.platform.empty())
+                linkInput.sanitize = CMINUS_RUNTIME_SANITIZE;
+#endif
+
             if (!linkInput.platform.empty() && !std::ifstream(linkInput.runtimeLib).good()) {
                 std::cerr << "找不到 " << linkInput.runtimeLib << "\n"
                           << "  原因: 这个目标的运行时还没编出来。\n"

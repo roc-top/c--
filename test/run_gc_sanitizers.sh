@@ -27,4 +27,17 @@ build_and_run() {
 }
 
 build_and_run address build-gc-asan
-build_and_run thread build-gc-tsan
+
+windows_host=0
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*) windows_host=1 ;;
+esac
+if [ "${OS:-}" = "Windows_NT" ]; then
+    windows_host=1
+fi
+if [ "$windows_host" -eq 1 ]; then
+    echo "SKIP: TSan 在 Windows/MSYS2 上没有可用工具链；已运行 Heap/GC 的 ASan 部分。" >&2
+    echo "Windows 运行时 TSan 未建立；完整覆盖由 test/run_runtime_asan_cases.sh 和 test/run_generated_asan.sh 提供。" >&2
+else
+    build_and_run thread build-gc-tsan
+fi

@@ -58,13 +58,14 @@ cmake --install build-macos --prefix dist/cminus-macos
 
 ### 构建期质量门禁
 
-构建配置里还有几个只影响编译器自身、不改变发布产物的选项：
+构建配置里还有几个质量门禁相关选项；其中 `CMINUS_RUNTIME_SANITIZE` 会改变宿主运行时和生成程序链接参数，其余只影响编译器构建：
 
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未显式指定时给出明确的优化 + 调试信息默认值，避免裸 `cmake -B build` 得到无优化且 `assert` 生效的构建 |
 | `CMINUS_WARNINGS` | `ON` | 给编译器源文件打开 `-Wall -Wextra`，构建期暴露未使用变量、字段初始化顺序等问题 |
 | `CMINUS_SANITIZE` | 空 | 为编译器主体及内部 IR 库插桩（测试工程中编译器目标直接包含 IR 源码），取值如 `address`、`undefined`、`thread` |
+| `CMINUS_RUNTIME_SANITIZE` | 空 | 用 sanitizer 构建宿主 `libcminus_rt.a`，并让生成宿主程序的链接命令带同一组 `-fsanitize` 参数；取值如 `address`。生成的 C-- 源码本身不经过 clang 插桩 |
 
 ```sh
 cmake -S test -B build-san -DCMINUS_SANITIZE=address,undefined
@@ -73,17 +74,34 @@ ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-san --output-on-failure \
   -R '^(src_|cli_|e2e_(objects|array_ops|strings|exceptions|tasks))'
 ```
 
-语言运行时静态库不会被编译器 sanitizer 插桩：它会被链接进生成的程序，插桩后会缺少 `__asan_*` 等符号。`cminus_ir` 是独立静态库，根构建会单独传播同一组编译器 sanitizer 选项；否则 IR 向量/指令代码会漏检，还会造成 `container-overflow` 误报。
+`CMINUS_SANITIZE` 只插桩编译器，不会自动插桩生成的程序或语言运行时。`cminus_ir` 是独立静态库，根构建会单独传播同一组编译器 sanitizer 选项；否则 IR 向量/指令代码会漏检，还会造成 `container-overflow` 误报。
+
+需要检查运行时 C++ 核心时，显式设置 `CMINUS_RUNTIME_SANITIZE=address`：
+
+- 宿主 `libcminus_rt.a` 用 `-fsanitize=address` 构建；
+- 编译器给生成的宿主程序链接命令补上同一组 `-fsanitize=address`；Linux 由系统 `cc`、Windows 由 MinGW/Clang 驱动接收，macOS 此时改走 `xcrun clang++`（`ld` 不认识 `-fsanitize`，未启用时仍直接调用 `ld`）；
+- 编译器本体不被插桩，Android/iOS 交叉运行时也不随之改变；
+- 生成的 C-- 源码由本项目后端直接翻译，**不经过 clang 插桩**。ASan 覆盖的是随程序链接的运行时 C++ 核心以及分配器/内存访问拦截，不是生成代码的每一帧。
+
+```sh
+cmake -S test -B build-gen-asan -DCMINUS_RUNTIME_SANITIZE=address
+cmake --build build-gen-asan --target c-- cminus_rt -j 4
+./test/run_generated_asan.sh
+```
+
+`test/run_generated_asan.sh` 会重新配置并编译、运行代表性生成程序；链接成功即证明生成程序的链接命令确实带有 sanitizer 参数：运行时缺少这组参数时，`libcminus_rt.a` 里的 `__asan_*` 引用会在链接阶段失败。
 
 运行时的 sanitizer 门禁单独走 TSan/ASan 脚本：
 
 - [test/run_gc_sanitizers.sh](../../test/run_gc_sanitizers.sh)：Heap/GC 核（remembered、old-skip、weak/finalizer）的 ASan 与 TSan 用例；
 - [test/run_scheduler_sanitizers.sh](../../test/run_scheduler_sanitizers.sh)：Scheduler 的 C++ 任务/队列/stack map、默认 8 轮纯 C++ soak 与 C ABI atomic 并发 Scheduler 任务的 TSan 用例，并构建供 Linux CI 运行的 `runtime_test`；Linux CI 另跑 1000 轮 C++ soak。
-- [test/run_runtime_asan_cases.sh](../../test/run_runtime_asan_cases.sh)：Linux/Windows 运行时 C++ 核心 ASan，运行 58 个 GC/Scheduler/C ABI/stack map/语言栈边界用例。
+- [test/run_runtime_asan_cases.sh](../../test/run_runtime_asan_cases.sh)：Linux/Windows/macOS 运行时 C++ 核心 ASan，运行 59 个 GC/Scheduler/C ABI/stack map/语言栈边界用例；脚本末尾的运行控制用例验证 macOS 的 `use_sigaltstack=0` 规避没有关闭真实越界报告。
+- [test/run_generated_asan.sh](../../test/run_generated_asan.sh)：用 ASan 运行时构建并运行代表性生成 C-- 程序，覆盖生成程序链接路径；macOS 同样使用上面的 `use_sigaltstack=0` 规避选项。
+- [test/run_windows_tsan_probe.sh](../../test/run_windows_tsan_probe.sh)：在 Windows 上逐个探测已安装的 Clang/GCC 驱动是否真的能编译、链接并运行 TSan；缺少 TSan 时打印明确的 `SKIP` 与工具链原因，`--require` 可把缺失变成失败。
 
-Windows 11 x64 / MSYS2 CLANG64 上完整 440 项测试已通过，编译器 ASan 和运行时 C++ 核心 ASan 已接入 CI；运行时 C++ ASan 覆盖 58 个 `runtime_cases` 用例。MSYS2/Clang 仍没有可用的 TSan 路径，生成 C-- 程序与 ASan 运行时的链接路径尚未验证。
+Windows 11 x64 / MSYS2 CLANG64 上完整 440 项测试已通过，编译器 ASan、运行时 C++ 核心 ASan（59 个 `runtime_cases` 用例）和生成程序 ASan 均已接入 CI。MSYS2/Clang 当前没有可用 TSan 路径：Clang 对 Windows 目标直接拒绝 `-fsanitize=thread`，MinGW GCC/ld 则缺少 `libtsan`；`test/run_windows_tsan_probe.sh` 和 CI 的 `windows-tsan-probe`（CLANG64 与 UCRT64）会显式记录这一限制。
 
-CI 的 [.github/workflows/sanitizers.yml](../../.github/workflows/sanitizers.yml) 在 macOS、Ubuntu 24.04 / GCC 13 和 Windows 2022 / MSYS2 CLANG64 上运行编译器 ASan/UBSan、运行时 C++ ASan 和运行时 TSan 门禁。Linux/macOS 还运行 Heap/GC 与 Scheduler/atomic 的 ASan/TSan、逐用例独立进程 TSan 矩阵和 1000 轮纯 C++ soak；Windows 还运行运行时 C++ 核心 ASan（58 个 `runtime_cases` 用例）。完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`（累计运行边界），只作诊断，不作为必需门禁；Linux TSan 门禁覆盖 56 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`。这些边界由常规/压力构建和 ASan/UBSan 覆盖。Apple Clang 16 的 TSan 在 macOS 上仍有工具内部不稳定。Windows 目前没有 TSan 路径；生成 C-- 程序与 ASan 运行时的链接因缺少 `-fsanitize=address` 也尚未打通。Linux 另有 `stack-map-linux` job 运行 `test/bench/run_fanout_bench.py`，以 depth 8/8 worker 在默认映射上限下检查 `max-maps <= 1000`、`max-rss-mb <= 1024`，防止语言栈映射或大页 RSS 回归。第一阶段结果见[生产化加固记录](../prod-hardening-2026-12-23.md)，Linux 跨平台阶段见[第二阶段记录](../prod-hardening-phase2-2026-12-23.md)。
+CI 的 [.github/workflows/sanitizers.yml](../../.github/workflows/sanitizers.yml) 在 macOS、Ubuntu 24.04 / GCC 13 和 Windows 2022 / MSYS2 CLANG64 上运行编译器 ASan/UBSan、运行时 C++ ASan、生成程序 ASan 和运行时 TSan 门禁。Linux/macOS 还运行 Heap/GC 与 Scheduler/atomic 的 ASan/TSan、逐用例独立进程 TSan 矩阵和 1000 轮纯 C++ soak；Windows 还运行运行时 C++ 核心 ASan（59 个 `runtime_cases` 用例）和生成程序 ASan。完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`（累计运行边界），只作诊断，不作为必需门禁；Linux TSan 门禁覆盖 57 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`。这些边界由常规/压力构建和 ASan/UBSan 覆盖。Apple Clang 16 的 TSan 在 macOS 上仍有工具内部不稳定。macOS 的完整运行时 ASan 矩阵通过 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:use_sigaltstack=0` 规避 Apple ASan 与自定义语言栈/信号抢占的工具内部错误，已接入 CI。Windows 目前没有 TSan 路径，探测脚本会明确报告不可用；生成的 C-- 源码仍不经过 clang 插桩。Linux 另有 `stack-map-linux` job 运行 `test/bench/run_fanout_bench.py`，以 depth 8/8 worker 在默认映射上限下检查 `max-maps <= 1000`、`max-rss-mb <= 1024`，防止语言栈映射或大页 RSS 回归。第一阶段结果见[生产化加固记录](../prod-hardening-2026-12-23.md)，Linux 跨平台阶段见[第二阶段记录](../prod-hardening-phase2-2026-12-23.md)。
 
 开发构建中的 SDK 路径可能是本机符号链接；分发时使用安装后的整个目录，不要直接复制开发构建目录。安装流程会收集链接器、动态库和 SDK 链接描述。
 

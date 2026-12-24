@@ -73,8 +73,10 @@ GC 生产化观测见 `test/bench/README.md`；`python3 test/bench/run_gc_bench.
 Sanitizer 门禁：
 
 - `test/run_gc_sanitizers.sh`：Heap/GC 核的 ASan 与 TSan 用例；
-- `test/run_scheduler_sanitizers.sh`：Scheduler 的 C++ 任务/队列/stack map、1000 轮纯 C++ soak 与 C ABI atomic 任务的 TSan 用例；
-- `test/run_runtime_asan_cases.sh`：Linux/Windows 运行时 C++ 核心 ASan，59 个 `runtime_cases` 用例（含 `sched_deterministic`）；
+- `test/run_scheduler_sanitizers.sh`：Scheduler 的 C++ 任务/队列/stack map、默认 8 轮纯 C++ soak（Linux CI 另跑 1000 轮）与 C ABI atomic 任务的 TSan 用例；
+- `test/run_runtime_asan_cases.sh`：Linux/Windows/macOS 运行时 C++ 核心 ASan，59 个 `runtime_cases` 用例（含 `sched_deterministic`）；macOS 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:use_sigaltstack=0` 规避 Apple ASan 的工具内部错误，末尾控制用例确认真实 `heap-buffer-overflow` 仍会被报告；
+- `test/run_generated_asan.sh`：用 `CMINUS_RUNTIME_SANITIZE=address` 构建 ASan 运行时并运行代表性生成 C-- 程序；生成的 C-- 源码本身不经过 clang 插桩，只覆盖运行时 C++ 核心与分配器拦截；macOS 也使用 `use_sigaltstack=0`；
+- `test/run_windows_tsan_probe.sh`：Windows 上逐个探测已安装的 Clang/GCC 驱动是否支持 TSan；工具链缺少 TSan 时打印 `SKIP` 和精确原因（Clang 不支持 Windows 目标 `-fsanitize=thread`，MinGW GCC 没有 `libtsan`），TSan 脚本本身在 Windows 会立即失败并提示限制；
 - Linux CI 在上述脚本后运行 `test/run_scheduler_edges_tsan.sh`：每个 Scheduler/GC/stack 用例在独立进程中用 TSan 执行，避免同一进程累计运行触发 TSan 自身崩溃。Linux 矩阵覆盖 57 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 矩阵覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`（Apple TSan 下仍不稳定）。这些边界仍由常规构建、ASan/UBSan 和长 soak 覆盖。完整 `runtime_test` 在 TSan 下只作诊断。
 
-CI 配置在 `.github/workflows/sanitizers.yml`，运行 Linux（Ubuntu 24.04 / GCC 13）、macOS x86_64 与 Windows 2022 / MSYS2 CLANG64 的编译器 ASan/UBSan 以及运行时 sanitizer 门禁；Linux/macOS 运行逐边界 TSan 矩阵，Windows 运行运行时 C++ 核心 ASan。Debian 13 / GCC 14 原生 VM 的普通 `runtime_test` 通过，但完整 TSan 仍不稳定（见第二阶段记录）。Apple Clang 16 的 TSan 对自定义语言栈/异常展开和多 Scheduler 同进程组合仍会触发工具内部栈回溯崩溃，所以 macOS 保留平台排除并为工具内部信号增加有限重试。更长的常规浸泡（语言栈 1000 轮 + 纯 C++ 1000 轮）用 `test/run_long_soak.sh`；Linux CI 单独跑 1000 轮纯 C++ TSan soak，macOS TSan 默认只跑 8 轮以避开 Apple Clang 的长跑内部不稳定。`CMINUS_EDGE_ONLY=<edge>` 可用于单独重跑边界。
+CI 配置在 `.github/workflows/sanitizers.yml`，运行 Linux（Ubuntu 24.04 / GCC 13）、macOS x86_64 与 Windows 2022 / MSYS2 CLANG64 的编译器 ASan/UBSan 以及运行时 sanitizer 门禁；Linux/macOS 运行逐边界 TSan 矩阵，Windows 运行运行时 C++ 核心 ASan、生成程序 ASan 和显式的 TSan 探测（CLANG64/UCRT64）。macOS 也运行完整的运行时 C++ ASan 矩阵。Debian 13 / GCC 14 原生 VM 的普通 `runtime_test` 通过，但完整 TSan 仍不稳定（见第二阶段记录）。Apple Clang 16 的 TSan 对自定义语言栈/异常展开和多 Scheduler 同进程组合仍会触发工具内部栈回溯崩溃，所以 macOS 保留平台排除并为工具内部信号增加有限重试。更长的常规浸泡（语言栈 1000 轮 + 纯 C++ 1000 轮）用 `test/run_long_soak.sh`；Linux CI 单独跑 1000 轮纯 C++ TSan soak，macOS TSan 默认只跑 8 轮以避开 Apple Clang 的长跑内部不稳定。`CMINUS_EDGE_ONLY=<edge>` 可用于单独重跑边界。

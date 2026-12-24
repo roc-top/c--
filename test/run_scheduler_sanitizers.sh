@@ -9,6 +9,18 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "TSan 在 Windows/MSYS2 上没有可用工具链（MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，MinGW GCC 没有 libtsan）。" >&2
+        echo "Windows 覆盖改由 test/run_runtime_asan_cases.sh 与 test/run_generated_asan.sh 提供；TSan 门禁只在 Linux/macOS 运行。" >&2
+        exit 1
+        ;;
+esac
+if [ "${OS:-}" = "Windows_NT" ]; then
+    echo "TSan 在 Windows 上没有可用工具链；TSan 门禁只在 Linux/macOS 运行。" >&2
+    exit 1
+fi
+
 build=build-scheduler-tsan
 cmake -S test -B "$build" -DCMAKE_BUILD_TYPE=Debug \
     -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \

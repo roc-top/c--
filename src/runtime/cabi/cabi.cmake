@@ -34,6 +34,16 @@ function(cminus_add_rt_library root)
     # 语言栈是自定义栈，Darwin/Windows 的原生栈探测会按 OS 栈假设越界探测。
     # 帧指针链用于栈复制后改写保存的 rbp，必须保留。
     target_compile_options(${_rt_target} PRIVATE -fno-omit-frame-pointer)
+    # 与根/测试工程的 CMINUS_RUNTIME_SANITIZE 一致：运行时本身插桩，调用方
+    # （测试可执行文件或生成程序）链接时也需要同一组 sanitizer 运行时。
+    # 生成程序不走 CMake 链接，由编译器的 Linker 补参数；这里的 INTERFACE
+    # 链接选项保证测试/工具可执行文件也能链接通过。
+    if(CMINUS_RUNTIME_SANITIZE)
+        target_compile_options(${_rt_target} PRIVATE
+            -fsanitize=${CMINUS_RUNTIME_SANITIZE} -fno-omit-frame-pointer)
+        target_link_options(${_rt_target} INTERFACE
+            -fsanitize=${CMINUS_RUNTIME_SANITIZE})
+    endif()
     if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${_rt_target} PRIVATE -fno-stack-check)
     endif()

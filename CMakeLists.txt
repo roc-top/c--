@@ -115,6 +115,20 @@ add_subdirectory(src/ir)
 # ---------------------------------------------------------------------------
 option(CMINUS_WARNINGS "为编译器源文件打开 -Wall -Wextra" ON)
 set(CMINUS_SANITIZE "" CACHE STRING "编译器 sanitizer：address/thread/undefined，空表示关闭")
+if(WIN32 AND CMINUS_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR
+        "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+        "CMINUS_SANITIZE=thread。\n"
+        "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+        "MinGW GCC 也没有 libtsan。\n"
+        "  编译器 ASan、运行时 ASan 等 address 构建仍可用；TSan 门禁只在 "
+        "Linux/macOS 运行。")
+endif()
+# 生成程序的宿主运行时库可以单独用 ASan 构建。编译器本身不会因此被插桩；
+# 但生成 C-- 代码仍由本编译器翻译，不经过 clang 插桩。这里只影响随编译器
+# 发布的宿主 libcminus_rt.a 以及生成程序的链接参数，交叉目标运行时不变。
+set(CMINUS_RUNTIME_SANITIZE "" CACHE STRING
+    "宿主运行时库与生成程序链接的 sanitizer：address 等，空表示关闭")
 
 if(CMINUS_SANITIZE)
     set(CMINUS_SANITIZE_FLAGS -fsanitize=${CMINUS_SANITIZE} -fno-omit-frame-pointer)
@@ -161,6 +175,24 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CMINUS_STD_DIR="${CMAKE
 if(CMINUS_SANITIZE)
     target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE ${CMINUS_SANITIZE_FLAGS})
     target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -fsanitize=${CMINUS_SANITIZE})
+endif()
+
+if(CMINUS_RUNTIME_SANITIZE)
+    if(WIN32 AND CMINUS_RUNTIME_SANITIZE MATCHES "thread")
+        message(FATAL_ERROR
+            "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+            "CMINUS_RUNTIME_SANITIZE=thread。\n"
+            "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+            "MinGW GCC 也没有 libtsan。\n"
+            "  Windows 仍可使用 address：编译器 ASan 与运行时 C++ 核心 ASan "
+            "由 test/run_runtime_asan_cases.sh 覆盖；\n"
+            "  TSan 门禁只在 Linux/macOS 运行。")
+    endif()
+    # 编译器据此在生成宿主程序的链接命令行里补上同一组 -fsanitize 参数。
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
+        CMINUS_RUNTIME_SANITIZE="${CMINUS_RUNTIME_SANITIZE}")
+    message(STATUS "宿主运行时与生成程序 sanitizer: ${CMINUS_RUNTIME_SANITIZE}"
+                   "（生成的 C-- 源码仍不经过 clang 插桩）")
 endif()
 
 # 运行时 C ABI 静态库 libcminus_rt.a:生成的目标文件与它链接。

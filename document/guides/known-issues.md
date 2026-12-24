@@ -32,22 +32,18 @@
 按目标拆分。注意这是**总文件数**，不是同时打开数：即使源文件已经解析完，
 它占用的编号也会保留到本次编译结束。
 
-## 5. Windows 运行时 sanitizer：C++ 核心 ASan 已建立，TSan 与生成程序 ASan 仍缺
+## 5. Windows 运行时 sanitizer：生成程序 ASan 已建立，TSan 仍缺
 
 Windows 11 x64 / MSYS2 CLANG64 上：
 
 - 编译器 ASan：219 项 compiler/CLI/e2e 测试通过，已接入 CI。
-- 运行时 C++ 核心 ASan：`test/run_runtime_asan_cases.sh` 用 ASan 构建 `runtime_cases`，运行 58 个 GC/Scheduler/C ABI/stack map/语言栈边界用例（含 `stackful_capacity_queue`/`stackful_nested`）；新增 `runtime-sanitizer-windows` CI job，Linux CI 也运行同一脚本。
-- 自定义语言栈直接访问栈内存的 `fabricateEntry` 与 `visitLanguageStack` 在 ASan 下会被误判为 `stack-buffer-underflow`；已用 `CM_NO_RAW_STACK_ASAN` 关闭这两个栈内建函数的地址插桩，其余运行时逻辑仍由 ASan 检查。
-- MSYS2/Clang 当前没有可用 TSan 路径。
-- 用 ASan 运行时链接生成 C-- 程序尚未打通：当前生成的链接命令没有带 `-fsanitize=address`，代表性 e2e 在链接阶段以未定义 `__asan_stack_malloc_6`/`__asan_stack_free_6` 等失败；编译器 ASan 只插桩编译器，不插桩生成代码。
+- 运行时 C++ 核心 ASan：`test/run_runtime_asan_cases.sh` 用 ASan 构建 `runtime_cases`，脚本包含 59 个 GC/Scheduler/C ABI/stack map/语言栈边界用例（含 `stackful_capacity_queue`/`stackful_nested`）；新增 `runtime-sanitizer-windows` CI job，Linux/macOS CI 也运行同一脚本。macOS 上用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:use_sigaltstack=0` 规避 Apple ASan 与自定义语言栈/信号抢占的工具内部 `failed to munmap`；脚本末尾的控制用例仍能报告真实的 `heap-buffer-overflow`。
+- 自定义语言栈直接访问栈内存的 `fabricateEntry`、`visitLanguageStack`，以及栈搬迁时的整块语言栈复制在 ASan 下会被误判为 `stack-buffer-underflow`；已用 `CM_NO_RAW_STACK_ASAN` 关闭 `fabricateEntry`、`visitLanguageStack` 和复制辅助 `copyRawStack` 的地址插桩（`relocateStack` 通过它做 volatile 字节复制，避开 `memcpy` 拦截器），其余运行时逻辑仍由 ASan 检查。
+- 生成程序 ASan 已打通：设置 `CMINUS_RUNTIME_SANITIZE=address` 会用 ASan 构建宿主 `libcminus_rt.a`，并让编译器在生成宿主程序的链接命令里带 `-fsanitize=address`；Linux 由 `cc`、Windows 由 MinGW/Clang 驱动接收，macOS 此时改走 `xcrun clang++`。生成的 C-- 源码仍不经过 clang 插桩，ASan 只覆盖运行时 C++ 核心和分配器/内存访问拦截。`test/run_generated_asan.sh` 运行代表性生成程序，CI 的 `generated-asan` job 覆盖 Linux/macOS/Windows。
+- MSYS2/Clang 当前没有可用 TSan 路径：Clang 对 `x86_64-w64-windows-gnu` 目标报 `unsupported option '-fsanitize=thread' for target`；MinGW GCC 能接收编译选项，但工具链不带 `libtsan`，链接报 `cannot find -ltsan`。已增加 `test/run_windows_tsan_probe.sh` 与 CI 的 `windows-tsan-probe`（CLANG64/UCRT64），显式打印 `SKIP` 和具体原因；TSan 脚本在 Windows 会直接失败并说明限制。
 
-因此 Windows 门禁覆盖正常构建的完整测试、编译器 ASan 和运行时 C++ 核心 ASan；TSan 和生成程序 ASan 仍未建立。
+因此 Windows 门禁覆盖正常构建的完整测试、编译器 ASan、运行时 C++ 核心 ASan 和生成程序 ASan；TSan 仍未建立，但缺失会被探测脚本和 CI 显式记录，不再静默省略。
 
 ## 6. 完整 runtime_test 不能稳定跑在 TSan 下
 
-Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 56 个 `runtime_cases`（排除 `edgeMigration` 和语言栈 `sched_soak`），3 轮通过并接入 CI；修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。
-
-## 7. macOS 完整 runtime ASan 矩阵会触发 ASan 工具内部错误
-
-Apple Clang 16 上给 `runtime_cases` 构建 ASan 后运行完整的 58 个运行时用例，其中 38 个以 `AddressSanitizer: CHECK failed: sanitizer_common.cpp:81 "((0 && \"unable to unmmap\")) != (0)"` 结束，随后是空栈和模块映射，不是内存错误报告。现有的 Heap GC ASan 用例仍通过，编译器 ASan 也不受影响。该现象与 macOS Apple Clang 的 ASan 运行时和自定义栈/线程生命周期的交互有关；当前 macOS 运行时 ASan 门禁只保留 Heap GC 用例，不把完整 `runtime_cases` ASan 矩阵接入 CI。
+Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 57 个 `runtime_cases`（排除 `edgeMigration` 和语言栈 `sched_soak`），3 轮通过并接入 CI；修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。Windows 没有可用 TSan 工具链，由 `test/run_windows_tsan_probe.sh` 显式记录。
