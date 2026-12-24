@@ -1,113 +1,107 @@
-name: Six-end extreme smoke
+name: Release packages
 
 on:
+  push:
+    tags: ['v*']
   workflow_dispatch:
     inputs:
-      repeat:
-        description: Runtime repetitions (1-1000)
-        default: '100'
-        required: true
-      tasks:
-        description: Tasks per stress sample (1-1000000)
-        default: '1000000'
-        required: true
-      test_filter:
-        description: Optional CTest regex for focused diagnosis (empty runs all)
-        default: ''
+      version:
+        description: Release version (defaults to the tag or branch name)
+        required: false
 
 permissions:
   contents: read
 
 jobs:
-  smoke:
-    name: ${{ matrix.name }}
+  package:
+    name: Package ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64, os: ubuntu-24.04, arch: x64, cxx: g++ }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, arch: arm64, cxx: g++ }
-          - { name: macos-x64, os: macos-15-intel, arch: x64, cxx: clang++ }
-          - { name: macos-arm64, os: macos-15, arch: arm64, cxx: clang++ }
-          - { name: windows-x64, os: windows-2022, arch: x64, cxx: clang++, msystem: CLANG64, pkgs: 'git mingw-w64-clang-x86_64-toolchain mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python' }
-          - { name: windows-arm64, os: windows-11-arm, arch: arm64, cxx: clang++, msystem: CLANGARM64, pkgs: 'git mingw-w64-clang-aarch64-toolchain mingw-w64-clang-aarch64-cmake mingw-w64-clang-aarch64-ninja mingw-w64-clang-aarch64-python' }
+          - name: linux-x64
+            os: ubuntu-24.04
+            platform: linux
+            shell: bash
+            cc: gcc
+            cxx: g++
+          - name: macos-arm64
+            os: macos-15
+            platform: macos
+            shell: bash
+            cc: clang
+            cxx: clang++
+          - name: windows-x64
+            os: windows-2022
+            platform: windows
+            shell: msys2 {0}
+            msystem: CLANG64
+            cc: clang
+            cxx: clang++
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     defaults:
       run:
-        shell: ${{ startsWith(matrix.os, 'windows') && 'msys2 {0}' || 'bash' }}
+        shell: ${{ matrix.shell }}
     env:
+      CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
-      SMOKE_ARCH: ${{ matrix.arch }}
-      SMOKE_REPEAT: ${{ inputs.repeat }}
-      SMOKE_TASKS: ${{ inputs.tasks }}
-      SMOKE_TEST_FILTER: ${{ inputs.test_filter }}
-      PYTHONUNBUFFERED: '1'
+      RELEASE_VERSION: ${{ github.event.inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Windows toolchain
-        if: startsWith(matrix.os, 'windows')
+      - name: MSYS2 CLANG64 toolchain
+        if: matrix.platform == 'windows'
         uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.msystem }}
           update: true
-          install: ${{ matrix.pkgs }}
-      - name: Linux tools and core dumps
-        if: startsWith(matrix.os, 'ubuntu')
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Linux CMake and Ninja
+        if: matrix.platform == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y g++ ninja-build python3-venv gdb
           python3 -m venv "$RUNNER_TEMP/build-tools"
-          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10'
+          "$RUNNER_TEMP/build-tools/bin/pip" install 'cmake==3.31.10' ninja
           echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
-          mkdir -p ci-results/dumps
-          sudo sysctl -w "kernel.core_pattern=$GITHUB_WORKSPACE/ci-results/dumps/core.%e.%p"
-          # The 4-way recursive fanout probe requires at least 300000 mappings.
-          current_maps=$(sysctl -n vm.max_map_count)
-          if (( current_maps < 1048576 )); then
-            sudo sysctl -w vm.max_map_count=1048576
-          fi
-      - name: macOS tools and core dumps
-        if: startsWith(matrix.os, 'macos')
+      - name: macOS Ninja
+        if: matrix.platform == 'macos'
+        run: command -v ninja || brew install ninja
+      - name: Resolve version and source date
         run: |
-          command -v ninja || brew install ninja
-          mkdir -p ci-results/dumps
-          sudo sysctl -w "kern.corefile=$GITHUB_WORKSPACE/ci-results/dumps/core.%N.%P"
-      - name: Windows crash dumps
-        if: startsWith(matrix.os, 'windows')
-        shell: pwsh
+          VERSION="${RELEASE_VERSION#v}"
+          VERSION="${VERSION//\//-}"
+          if [ -z "$VERSION" ]; then VERSION="dev"; fi
+          echo "CMINUS_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Configure
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMINUS_VERSION="${CMINUS_VERSION}" -DCMINUS_MOBILE_RT=OFF
+      - name: Build compiler and runtime
+        run: cmake --build build-release --parallel 2
+      - name: Install
+        run: cmake --install build-release --prefix "dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+      - name: Smoke-test installed compiler
         run: |
-          $folder = Join-Path $env:GITHUB_WORKSPACE 'ci-results/dumps'
-          New-Item -ItemType Directory -Force $folder | Out-Null
-          $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item -Path $key -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpFolder -Value $folder -PropertyType ExpandString -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
-      - name: Run full regression and extreme smoke
+          BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          "$BIN" --help > /dev/null
+      - name: Deterministic release archives and checksums
         run: |
-          ulimit -c unlimited || true
-          python3 test/ci/arm64_smoke.py --arch "$SMOKE_ARCH"
-      - name: Upload logs and reproduction evidence
-        if: always()
+          python3 scripts/make-release.py \
+            --input "dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}" \
+            --name "cminus-${CMINUS_VERSION}-${{ matrix.name }}" \
+            --version "${CMINUS_VERSION}" \
+            --platform "${{ matrix.platform }}" \
+            --output dist/release
+          cat dist/release/SHA256SUMS
+      - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: six-end-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: release-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
-          include-hidden-files: true
-          path: |
-            ci-results/
-            build-arm64-smoke/Testing/
-            build-arm64-smoke/CMakeCache.txt
-            build-arm64-smoke/CMakeFiles/CMakeConfigureLog.yaml
-            build-arm64-smoke/compile_commands.json
-            build-arm64-smoke/*test*
-            build-arm64-smoke/runtime*
-            build-arm64-smoke/stack_large_regression*
-            build-arm64-smoke/c--*
-            build-arm64-smoke/*.a
-            build-arm64-smoke/objfmt/
-            build-arm64-smoke/e2e/
-            build-arm64-smoke/fault-runtime/
-            build-arm64-smoke/error-flow/
+          path: dist/release/
