@@ -72,6 +72,7 @@ def main():
     pattern = os.getenv('SMOKE_TEST_FILTER')
     if pattern:
         ctest.extend(['-R', pattern])
+    ctest.extend(['--repeat', 'until-fail:50'])
     run('regression', *ctest, timeout=2400)
     run('runtime-build', os.getenv('CXX') or 'c++', '-O2', '-std=c++17', '-pthread',
         '-fno-omit-frame-pointer', '-fno-stack-check', 'test/runtime_test.cpp',
