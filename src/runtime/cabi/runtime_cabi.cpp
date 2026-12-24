@@ -1919,7 +1919,14 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
                 return Scheduler::callGenerated([entry, &result] {
+#if defined(__aarch64__) && !defined(_WIN32)
+                    // AArch64 POSIX 的生成入口桥同时安装上下文/固定生成任务；
+                    // Windows 由执行器固定，x86-64 的上下文寄存器原本就在
+                    // 语言入口处建立，直接调用保持原有 ABI/栈形状。
                     result = callGeneratedMain(entry, languageContextForCurrentTask());
+#else
+                    result = entry();
+#endif
                 }, languageEntryBudget());
             }
             if (testFault("main")) return Scheduler::Action{Scheduler::Action::Failed};
