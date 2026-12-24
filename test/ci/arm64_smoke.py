@@ -81,8 +81,13 @@ def main():
     for i in range(repeat):
         # The C++ test watchdog exits well before the Python timeout, leaving a
         # core/LocalDump plus the watchdog marker in the job log.
+        # Exit instead of dumping a multi-GB core from a C++ test process; the
+        # edge trace in the captured log identifies where it stopped.
         run(f'runtime-{i}', build / ('runtime-test' + exe), timeout=120,
-            env_updates={'CMINUS_WATCHDOG_MS': '90000'})
+            env_updates={'CMINUS_WATCHDOG_MS': '90000',
+                         'CMINUS_WATCHDOG_MODE': 'exit',
+                         'CMINUS_WATCHDOG_EXIT_CODE': '124',
+                         'CMINUS_EDGE_TRACE': '1'})
     sample = build / 'tasks.c--'
     sample.write_text('int identity(int n) { return n; }\n'
                       'int main() { for (int i=0; i<' + str(tasks) + '; i++) {'
