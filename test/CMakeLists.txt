@@ -513,8 +513,21 @@ cminus_add_watchdog_env(runtime_cabi_atomic_stress 105000)
 add_executable(runtime_io_bench runtime_io_bench.cpp)
 target_link_libraries(runtime_io_bench PRIVATE cminus_rt cminus_runtime)
 
+set(CMINUS_EXTRA_CHECK_DEPS "")
 if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    if(UNIX)
+        add_executable(signal_conflict_test signal_conflict_test.cpp)
+        list(APPEND CMINUS_EXTRA_CHECK_DEPS signal_conflict_test)
+        target_link_libraries(signal_conflict_test PRIVATE runtime_test_support)
+        foreach(_mode default ignored custom)
+            add_test(NAME runtime_sigurg_${_mode}
+                     COMMAND signal_conflict_test ${_mode})
+            set_tests_properties(runtime_sigurg_${_mode} PROPERTIES
+                TIMEOUT 30 LABELS "runtime;signal")
+            cminus_add_watchdog_env(runtime_sigurg_${_mode} 25000)
+        endforeach()
+    endif()
     add_test(NAME fault_injection COMMAND ${Python3_EXECUTABLE}
         ${CMINUS_ROOT}/test/fault/run.py
         --compiler $<TARGET_FILE:c-->
@@ -550,7 +563,7 @@ if(UNIX OR WIN32)
     endif()
 endif()
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS c-- cminus_rt_fault runtime_test runtime_cases)
+    DEPENDS c-- cminus_rt_fault runtime_test runtime_cases ${CMINUS_EXTRA_CHECK_DEPS})
 
 # ---- e2e ----
 function(cminus_add_e2e_test e2e_file)
