@@ -59,3 +59,7 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 ## 8. Windows COFF 尚未生成 `.pdata`/`.xdata`
 
 生成代码的 `.eh_frame` 已在 ELF 与 Mach-O 上生成并由 CI 验证；Windows COFF 使用 `.pdata`/`.xdata`，不是 `.eh_frame`。当前 COFF 目标文件不生成 Windows 展开表，因此 Windows 原生调试器/采样链路的逐帧栈回溯仍受限制；`.eh_frame` 本身在 Windows 上不适用。
+
+## 9. macOS AArch64 lldb 在 FFI 系统栈断点处停止回溯
+
+生成代码的 `.eh_frame` 在 macOS AArch64 上通过对象校验和 `_Unwind_Backtrace` 实测；但在 C FFI 回调里用 lldb 断下时，lldb 的栈回溯停在 `cm_ffi_thunk`/`callGeneratedFfiThunkRaw` 一带，看不到语言栈上的生成帧。该断点位于 `callOnSystem` 的系统栈，lldb 没有沿用 libgcc 的 x29 CFA 桥接。x86-64 macOS 的 lldb 断点实测仍通过；AArch64 的 `eh_frame_unwind` 保留 `_Unwind_Backtrace` 实测并跳过 lldb 断点回退验证。

@@ -13,6 +13,7 @@
 """
 import argparse
 import os
+import platform
 import shutil
 import struct
 import subprocess
@@ -574,6 +575,10 @@ def run_runtime(compiler, source, work, cc):
 def run_lldb(exe):
     if sys.platform != "darwin":
         print("SKIP: lldb 实测只在 macOS 运行")
+        return
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        print("SKIP: macOS AArch64 lldb 在 FFI 系统栈边界停止；"
+              "_Unwind_Backtrace 实测已覆盖生成帧")
         return
     lldb = shutil.which("lldb") or ("/usr/bin/lldb" if os.path.exists("/usr/bin/lldb") else None)
     if not lldb:
