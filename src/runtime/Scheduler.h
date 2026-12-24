@@ -1780,7 +1780,12 @@ private:
                 } clear{&shard};
                 shard.events->clearWake();
                 shard.deadlineNs.store(INT64_MAX, std::memory_order_seq_cst);
+                // nativeReturnPending_ 可能在发布 shard.waiter 之前就已置位并
+                // 调用过 wakeMachine；那时没有 poll waiter 可打断。注册 waiter
+                // 后再查一次，否则持有 P 的线程会带着 P 睡死在 kevent 里，
+                // leaveNative() 的原生调用者永远等不到 P。
                 if (stopping_.load(std::memory_order_acquire) ||
+                    nativeReturnPending_.load(std::memory_order_acquire) ||
                     self->pinnedCount.load(std::memory_order_acquire) > 0 ||
                     (self->p && self->p->inbox.load(std::memory_order_acquire)) ||
                     globalSize_.load(std::memory_order_acquire) > 0) return;
