@@ -57,3 +57,7 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 ## 8. Windows COFF 尚未生成 `.pdata`/`.xdata`
 
 生成代码的 `.eh_frame` 已在 ELF 与 Mach-O 上生成并由 CI 验证；Windows COFF 使用 `.pdata`/`.xdata`，不是 `.eh_frame`。当前 COFF 目标文件不生成 Windows 展开表，因此 Windows 原生调试器/采样链路的逐帧栈回溯仍受限制；`.eh_frame` 本身在 Windows 上不适用。
+
+## 9. AArch64 上无法用 DWARF 展开跨过 FFI 系统栈
+
+C-- 生成代码的 `.eh_frame` 已在 AArch64 上生成，并通过对象文件中的 CIE/FDE 规则与重定位校验；但在真实调用链中，`cm_ffi_call` 会经 `callOnSystem` 切到独立的系统栈。GCC AArch64 为这些运行时 C++ 帧生成的是 SP 相对 CFA；从系统栈开始的 `_Unwind_Backtrace` 在 `callOnSystem` 处停止，不能跨回语言栈看到生成代码帧。x86-64 上 GCC 使用 RBP 相对 CFA，恰好可跨栈；AArch64 的实际展开探针因此只测 x86-64。若需要 AArch64 原生采样/回溯跨 FFI，必须在系统栈切换处提供额外的展开桥接信息，而不只是生成帧的 `.eh_frame`。
