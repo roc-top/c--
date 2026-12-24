@@ -49,6 +49,7 @@ def objects():
 
 
 def main():
+    os.environ['CMINUS_EDGE_TRACE'] = '1'
     parser = argparse.ArgumentParser()
     parser.add_argument('--arch', choices=['arm64', 'x64'], default='arm64')
     args = parser.parse_args()
