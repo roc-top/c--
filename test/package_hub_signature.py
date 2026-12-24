@@ -30,7 +30,8 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def run(args, cwd, env, timeout=30):
     return subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, timeout=timeout)
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout)
 
 
 def make_keypair(openssl: str, root: pathlib.Path):

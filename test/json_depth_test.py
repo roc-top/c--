@@ -26,7 +26,7 @@ def main() -> int:
             '"args":"--check","blob":' + nested + "}}}")
         result = subprocess.run([str(compiler), "build", "--config=config.json"],
                                 cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=60)
+                                text=True, encoding="utf-8", errors="replace", timeout=60)
         text = result.stdout + result.stderr
         if result.returncode == 0 or "嵌套层数超过上限" not in text:
             print(f"unexpected result rc={result.returncode}\n{text}", file=sys.stderr)
