@@ -76,6 +76,7 @@ def main():
     run('runtime-build', os.getenv('CXX') or 'c++', '-O2', '-std=c++17', '-pthread',
         '-fno-omit-frame-pointer', '-fno-stack-check', 'test/runtime_test.cpp',
         'test/runtime_async_stubs.cpp', 'src/runtime/cabi/runtime_async_entry.cpp',
+        'src/runtime/cabi/stack_switch_arm64_linux.cpp',
         'src/runtime/HeapTls.cpp', '-o', build / ('runtime-test' + exe),
         *(['-lws2_32', '-lwinmm', '-lntdll'] if exe else []))
     for i in range(repeat):
