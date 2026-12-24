@@ -81,6 +81,19 @@ static void* languageContextForCurrentTask() {
     return task ? static_cast<void*>(&task->fastContext) : nullptr;
 }
 
+#if defined(__aarch64__) && !defined(_WIN32) && CM_ASYNC_PREEMPT
+// AArch64 的异步落地区/桥帧在 M 之间迁移不安全。只有真正进入生成代码的
+// 任务才需要固定；纯 C++ 的语言回调不设置这个绑定，因而仍可搬迁。
+static void pinGeneratedTask() {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.machine) return;
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (task) task->boundMachine.store(thread.machine, std::memory_order_release);
+}
+#else
+static void pinGeneratedTask() {}
+#endif
+
 #if defined(__x86_64__)
 // Win64 上生成代码及其入口使用 SysV 调用约定，因此桥本身也标成 CM_LANG_ABI；
 // 这样 Win64 调用方会按 SysV 规则保存可能被破坏的寄存器。
@@ -110,7 +123,7 @@ int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
 // x28 是 AArch64 的被调用者保存寄存器，生成代码在 Darwin 上不再分配它。
 // 桥负责保存调用者的 x28，安装当前任务的上下文指针；返回时恢复。
 static CM_LANG_ABI __attribute__((naked, noinline, used))
-void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+void callGeneratedTaskRaw(CmTaskFn fn, void* arg, void* context) {
     __asm__ __volatile__(
         "stp x29, x30, [sp, #-32]!\n\t"
         "str x28, [sp, #16]\n\t"
@@ -125,7 +138,7 @@ void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
 }
 
 static CM_LANG_ABI __attribute__((naked, noinline, used))
-int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+int callGeneratedMainRaw(int (CM_LANG_ABI *fn)(void), void* context) {
     __asm__ __volatile__(
         "stp x29, x30, [sp, #-32]!\n\t"
         "str x28, [sp, #16]\n\t"
@@ -139,7 +152,7 @@ int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
 }
 
 static CM_LANG_ABI __attribute__((naked, noinline, used))
-void callGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots, void* context) {
+void callGeneratedFfiThunkRaw(CmFfiThunk thunk, uint64_t* slots, void* context) {
     __asm__ __volatile__(
         "stp x29, x30, [sp, #-32]!\n\t"
         "str x28, [sp, #16]\n\t"
@@ -152,22 +165,36 @@ void callGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots, void* context) {
         "ldp x29, x30, [sp], #32\n\t"
         "ret\n\t");
 }
+
+static CM_LANG_ABI void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+    pinGeneratedTask();
+    callGeneratedTaskRaw(fn, arg, context);
+}
+
+static CM_LANG_ABI int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+    pinGeneratedTask();
+    return callGeneratedMainRaw(fn, context);
+}
 #else
 static CM_LANG_ABI void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
     (void)context;
+    pinGeneratedTask();
     fn(arg);
 }
 
 static CM_LANG_ABI int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
     (void)context;
+    pinGeneratedTask();
     return fn();
 }
 #endif
 
 static void invokeGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots) {
 #if defined(__APPLE__) && defined(__aarch64__)
-    callGeneratedFfiThunk(thunk, slots, languageContextForCurrentTask());
+    pinGeneratedTask();
+    callGeneratedFfiThunkRaw(thunk, slots, languageContextForCurrentTask());
 #else
+    pinGeneratedTask();
     thunk(slots);
 #endif
 }

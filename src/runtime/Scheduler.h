@@ -3682,10 +3682,8 @@ private:
                     bool resumeLang = resumeParked && task->savedOnLanguage && task->stack;
                     bool freshLang = task->langFn && !task->langDone;
                     if (resumeLang || freshLang) {
-#if defined(_WIN32) || (defined(__aarch64__) && CM_ASYNC_PREEMPT)
-                        // Windows 的 TEB/宿主栈，以及 AArch64 的异步落地区（C++ 桥帧在
-                        // 语言栈上），都需要在同一个 M 上恢复，避免把线程相关的上下文
-                        // 带到另一条线程。
+#if defined(_WIN32)
+                        // Windows 的 TEB/宿主栈需要固定在同一个 M 上恢复。
                         task->boundMachine.store(self, std::memory_order_release);
 #endif
                         driveLanguage(self, task, resumeLang, action, error, yielded);

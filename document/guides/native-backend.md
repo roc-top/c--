@@ -72,7 +72,7 @@ int main() {
 }
 ```
 
-协程使用 M:N 多工作线程、有栈、协作式调度；挂起任务的对象根继续受到 GC 保护。支持受限 await 并发清单、结果统一提交、try/catch/throw、defer 和一次性 Canceller；失败或取消先收束后代并完成清理。macOS、Linux、Windows 的 x86-64 构建都使用 16 KiB 预算起步、256 KiB 原地扩窗、之后整块搬迁（上限 4 MiB）的可增长语言栈，普通原生调用使用每工作线程的 g0 栈，外部 C 调用保留独立的地址稳定宿主栈；已支持标准流、文件和 TCP/UDP 异步等待；x86-64 POSIX 与 AArch64 Linux 默认启用信号式异步抢占，Windows x86-64 默认启用 SuspendThread/上下文注入异步抢占；AArch64 macOS 与 Windows ARM64 同样默认异步；未接入异步的回落目标在每个循环回边 poll，`--safepoints=poll` 或 `--safepoints=always` 可显式控制检查，`--safepoints=off` 关闭默认轮询；任务可在不同工作线程上恢复；Windows 与 AArch64 把正在执行语言栈/宿主栈的任务固定在其 M 上。用法见 [await 指南](await.md)。详见 [协程设计](../impl/coroutine.md) 和 [GC 协议](../impl/gc.md)。
+协程使用 M:N 多工作线程、有栈、协作式调度；挂起任务的对象根继续受到 GC 保护。支持受限 await 并发清单、结果统一提交、try/catch/throw、defer 和一次性 Canceller；失败或取消先收束后代并完成清理。macOS、Linux、Windows 的 x86-64 构建都使用 16 KiB 预算起步、256 KiB 原地扩窗、之后整块搬迁（上限 4 MiB）的可增长语言栈，普通原生调用使用每工作线程的 g0 栈，外部 C 调用保留独立的地址稳定宿主栈；已支持标准流、文件和 TCP/UDP 异步等待；x86-64 POSIX 与 AArch64 Linux 默认启用信号式异步抢占，Windows x86-64 默认启用 SuspendThread/上下文注入异步抢占；AArch64 macOS 与 Windows ARM64 同样默认异步；未接入异步的回落目标在每个循环回边 poll，`--safepoints=poll` 或 `--safepoints=always` 可显式控制检查，`--safepoints=off` 关闭默认轮询；任务可在不同工作线程上恢复；Windows 把正在执行语言栈/宿主栈的任务固定在其 M 上；AArch64 在进入生成代码时固定，纯 C++ 的语言回调仍可迁移。用法见 [await 指南](await.md)。详见 [协程设计](../impl/coroutine.md) 和 [GC 协议](../impl/gc.md)。
 
 后端阅读顺序：`src/irgen/Generator.cpp`（AST 到 LLVM 兼容 IR）→ `src/backend/SelectionDAG/`（SelectionDAG 构建）→ `src/backend/IRTranslator/`（DAG 到 MachineFunction）→ `src/backend/X86/`（x86/x86-64 目标下沉）→ `src/backend/MC/`（机器码与目标文件输出）。所有模块先通过语义检查，后端不修改 AST。
 

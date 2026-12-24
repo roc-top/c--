@@ -116,8 +116,8 @@ return
 | --- | --- | --- |
 | macOS/Linux/iOS 模拟器 x86-64 | 是 | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；由 SIGURG 监控交帧 |
 | Windows x86-64 | 是（SuspendThread/上下文注入） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；由监控线程挂起目标线程并注入异步落地区 |
-| AArch64 Linux | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；语言栈任务固定在当前 M 上恢复 |
-| AArch64 macOS | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；语言栈任务固定在当前 M 上恢复 |
+| AArch64 Linux | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；进入生成代码的任务固定在当前 M 上恢复 |
+| AArch64 macOS | 是（POSIX 信号 + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；进入生成代码的任务固定在当前 M 上恢复 |
 | Windows ARM64 | 是（SuspendThread + x8 恢复块） | 无循环 poll、无栈根 dirty、无分配/入口 GC 交帧；语言栈任务固定在当前 M 上恢复 |
 
 `CM_ASYNC_PREEMPT` 由 `AsyncPreempt.h` 按目标平台定义；x86-64 POSIX、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 为 1。目标支持异步时，编译器把 `LoopSafepoints::asyncPreempt` 置真，`Driver` 关闭默认回边轮询，生成器关闭根槽 dirty 调用；非异步目标关闭异步抢占，并默认在每个循环回边发射 poll。`cm$async$funcs` 表仍会被所有目标发射，运行时只在 `CM_ASYNC_PREEMPT` 为真时读取它。
@@ -135,7 +135,7 @@ return
 - 没有完整逐 PC 栈槽活跃图；`cm$gc$preciseframes` 仍是静态槽类型图，会扫描已被释放或暂时死亡的指针槽。所有函数的 RA 溢出槽都已改为按 `cm$gc$stackroots` 的根点扫描（调用者用严格早于 return PC 的最后一个根点）；含 var/string/按值聚合的函数会记录所有存活溢出 vreg（含普通标量和宽槽），运行时保守扫描这些槽。这些函数已按逐点存活区间记录寄存器根；活着的宽 vreg 落在 GPR 的点仍退化全 GPR，生成器显式根槽仍是静态帧类型位图。XMM 仍全量保守扫描，并跳过 C++ 帧的栈槽。没有根表的旧目标文件仍回退全部 GPR 和整栈。
 - 自动标记开始和终结都已由独立 GC worker 用有界 `stopTheWorld` 接入；开始边界会门闩住标记工作，终结边界在根扫描后 `finishMark`。超时会回退到协作 `rootsReadyForSweep`。原生 C++/长 FFI 调用可能让停世界等待超时。
 - 没有异步取消冷落地；取消仍在函数入口、等待和显式安全点/循环 poll 观察。完整 six-end 仍受既有的 AArch64 `await_group`/运行测试问题影响；`--safepoints=off` 时取消又回到入口/等待点观察。
-- Windows ARM64 没有 SIGURG，使用外部线程挂起/上下文注入；AArch64 落地区使用 x8 恢复块，且 AArch64 语言栈任务固定在当前 M 上恢复。若目标在异常处理或内核态会跳过本次注入并重试。POSIX 上 SIGURG 被宿主持有时，异步目标只报错，没有运行时自动降级到轮询构建。
+- Windows ARM64 没有 SIGURG，使用外部线程挂起/上下文注入；AArch64 落地区使用 x8 恢复块，且 AArch64 在进入生成代码时固定在当前 M 上恢复；纯 C++ 的语言回调仍可迁移。若目标在异常处理或内核态会跳过本次注入并重试。POSIX 上 SIGURG 被宿主持有时，异步目标只报错，没有运行时自动降级到轮询构建。
 - 任务入口快路径不再调用 `cm_function_enter`：栈/取消检查内联，只有慢路径（扩栈、取消或大帧 `cm_stack_check` 之后）才落到函数尾 stub 中的运行时调用。
 - 类引用根写按标记色跳过置脏的尝试曾因编译器优化 Pass 未同步处理而回退；当前生成器不再在异步目标发射根脏调用，不再依赖该优化。
 
