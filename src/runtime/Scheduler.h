@@ -2800,7 +2800,7 @@ private:
         task->savedFp = thread.fp;
         task->savedHost = thread.hostActive;
         task->savedOnLanguage = thread.onLanguage;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__aarch64__)
         // A suspended C++ language/host frame must resume on its original M.
         task->boundMachine.store(machine, std::memory_order_release);
 #endif
@@ -3690,8 +3690,9 @@ private:
                     bool resumeLang = resumeParked && task->savedOnLanguage && task->stack;
                     bool freshLang = task->langFn && !task->langDone;
                     if (resumeLang || freshLang) {
-#if defined(_WIN32)
-                        // Windows 的 TEB/宿主栈需要固定在同一个 M 上恢复。
+#if defined(_WIN32) || defined(__aarch64__)
+                        // Windows 的 TEB/宿主栈需要固定，AArch64 上编译器可能缓存
+                        // tpidr_el0；带 C++ 帧的语言栈必须回到同一个 M 恢复。
                         task->boundMachine.store(self, std::memory_order_release);
 #endif
                         driveLanguage(self, task, resumeLang, action, error, yielded);

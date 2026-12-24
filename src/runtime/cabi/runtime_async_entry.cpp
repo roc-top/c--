@@ -632,7 +632,9 @@ bool installAsyncPreemptSignal() {
     // 但 SIG_IGN 经常由父进程（例如 CI runner/Node）继承给子进程；
     // ignored disposition 在 exec 后保留，直接继承会让运行时误判为冲突。
     // 子进程自行安装处理器不会影响父进程，因此允许覆盖 SIG_IGN。
-    if (previous.sa_flags & SA_SIGINFO) return false;
+    // SIG_IGN 也可能带着 SA_SIGINFO 标记（例如 CI runner 用 sigaction
+    // 安装忽略处置）。忽略处置同样可以覆盖；只有真正的自定义处理器
+    // 才需要拒绝。
     if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN)
         return false;
     struct sigaction action {};
