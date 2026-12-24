@@ -40,6 +40,8 @@ def host_target() -> tuple[str, str]:
         return "macos", arch
     if system == "Linux":
         return "linux", arch
+    if system == "Windows":
+        return "windows", arch
     raise SystemExit(f"unsupported host platform: {system}")
 
 
@@ -60,9 +62,10 @@ def parse_metrics(stdout: str) -> dict[str, str]:
 
 def compile_benchmarks(compiler: Path, outdir: Path) -> dict[str, Path]:
     target, arch = host_target()
+    suffix = ".exe" if platform.system() == "Windows" else ""
     binaries: dict[str, Path] = {}
     for name, source in SOURCES.items():
-        binary = outdir / name
+        binary = outdir / (name + suffix)
         command = [
             str(compiler), "--type=cli", f"--platform={target}", f"--arch={arch}",
             "--no-debug-info", str(source), "-o", str(binary),

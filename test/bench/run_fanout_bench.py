@@ -14,6 +14,7 @@ turn those into hard gates (used by CI).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import subprocess
@@ -104,6 +105,7 @@ def main() -> int:
                         help="fail if max /proc/<pid>/maps lines exceeds this (Linux)")
     parser.add_argument("--max-rss-mb", type=float, default=0.0,
                         help="fail if max VmRSS exceeds this many MiB (Linux)")
+    parser.add_argument("--json", type=Path, help="write per-run records as JSON")
     args = parser.parse_args()
     if (args.depth < 0 or args.runs < 1 or args.timeout <= 0 or
             args.sample_interval <= 0 or args.max_maps < 0 or args.max_rss_mb < 0):
@@ -121,10 +123,11 @@ def main() -> int:
     print(f"fanout depth={args.depth} leaves={4 ** args.depth} "
           f"total_tasks={(4 ** (args.depth + 1) - 1) // 3}")
     failed = False
+    records = []
     with tempfile.TemporaryDirectory(prefix="cminus-fanout-") as scratch:
         directory = Path(scratch)
         source = directory / "fanout.c--"
-        binary = directory / "fanout"
+        binary = directory / ("fanout" + (".exe" if platform.system() == "Windows" else ""))
         source.write_text(TEMPLATE.replace("__DEPTH__", str(args.depth)), encoding="utf-8")
         subprocess.run([
             str(compiler), "--type=cli", f"--platform={target}", f"--arch={arch}",
@@ -163,11 +166,23 @@ def main() -> int:
                 if timed_out:
                     print(f"workers={worker_count} run={run} TIMEOUT "
                           f"sec={elapsed:.2f}{metrics}")
+                    records.append({"workers": worker_count, "run": run,
+                                    "timed_out": True, "ok": False,
+                                    "seconds": elapsed, "max_maps": max_maps,
+                                    "max_rss_kb": max_rss_kb,
+                                    "output": "TIMEOUT"})
                     failed = True
                     continue
                 ok = proc.returncode == 0 and output == f"leaves {4 ** args.depth}"
                 print(f"workers={worker_count} run={run} rc={proc.returncode} "
                       f"sec={elapsed:.2f}{metrics} out={output}")
+                records.append({"workers": worker_count, "run": run,
+                                "rc": proc.returncode, "timed_out": False,
+                                "ok": ok and not (measure and args.max_maps and max_maps > args.max_maps)
+                                      and not (measure and args.max_rss_mb and
+                                               max_rss_kb / 1024.0 > args.max_rss_mb),
+                                "seconds": elapsed, "max_maps": max_maps,
+                                "max_rss_kb": max_rss_kb, "output": output})
                 if not ok:
                     failed = True
                     if err:
@@ -181,6 +196,14 @@ def main() -> int:
                     print(f"max RSS {max_rss_kb / 1024.0:.1f} MiB exceeds limit "
                           f"{args.max_rss_mb} MiB", file=sys.stderr)
                     failed = True
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps({
+            "schema_version": 1,
+            "depth": args.depth,
+            "memory_measured": measure,
+            "records": records,
+        }, indent=2) + "\n", encoding="utf-8")
     return 1 if failed else 0
 
 

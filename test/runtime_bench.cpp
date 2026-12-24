@@ -9,6 +9,20 @@
 #include <vector>
 
 namespace {
+std::string jsonEscape(const char* text) {
+    std::string out;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        switch (*p) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out.push_back(static_cast<char>(*p)); break;
+        }
+    }
+    return out;
+}
 struct Sample {
     const char* name;
     double ns;
@@ -50,9 +64,20 @@ void scanOneRef(void* payload, void*, uint32_t, uint32_t, uint32_t,
 
 int main(int argc, char** argv) {
     installTestWatchdog();
-    const bool gcOnly = argc > 1 && std::strcmp(argv[1], "--gc-only") == 0;
-    std::puts("运行时性能剖析（-O2，单次耗时含该路径上的锁和分配）");
-    if (gcOnly) std::puts("仅运行 GC/分配与引用写入样本（--gc-only）");
+    bool gcOnly = false;
+    bool json = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gc-only") == 0) gcOnly = true;
+        else if (std::strcmp(argv[i], "--json") == 0) json = true;
+        else {
+            std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!json) {
+        std::puts("运行时性能剖析（-O2，单次耗时含该路径上的锁和分配）");
+        if (gcOnly) std::puts("仅运行 GC/分配与引用写入样本（--gc-only）");
+    }
 
     bench("malloc 64B", "对照：裸分配", 200000, [](int n) {
         for (int i = 0; i < n; ++i) {
@@ -253,6 +278,20 @@ int main(int argc, char** argv) {
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {
         return a.ns > b.ns;
     });
+
+    if (json) {
+        std::puts("{\"samples\":[");
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const Sample& sample = samples[i];
+            std::printf(
+                "  {\"name\":\"%s\",\"where\":\"%s\",\"ns\":%.3f,\"ops_per_sec\":%.3f,\"objects\":%zu}%s\n",
+                jsonEscape(sample.name).c_str(), jsonEscape(sample.where).c_str(),
+                sample.ns, sample.ns > 0 ? 1e9 / sample.ns : 0.0,
+                sample.objects, i + 1 == samples.size() ? "" : ",");
+        }
+        std::puts("]}");
+        return 0;
+    }
 
     std::puts("");
     std::printf("%-4s %-28s %12s %12s  %s\n", "排名", "路径", "ns/次", "次/秒", "时间花在");

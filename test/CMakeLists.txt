@@ -468,7 +468,7 @@ target_compile_options(runtime_test_support PUBLIC -UNDEBUG -fno-omit-frame-poin
 if(WIN32)
     target_link_libraries(runtime_test_support PUBLIC ws2_32 winmm ntdll)
 endif()
-foreach(_bin runtime_test runtime_cases runtime_bench)
+foreach(_bin runtime_test runtime_cases runtime_bench runtime_idle_bench)
     add_executable(${_bin} ${_bin}.cpp)
     target_link_libraries(${_bin} PRIVATE runtime_test_support)
 endforeach()

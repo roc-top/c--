@@ -55,6 +55,29 @@ test/run_gc_sanitizers.sh
 
 `runtime_cases` 的 Scheduler 语言栈用例会切换/搬迁自定义栈，scheduler 没有接入 TSan/ASan 的 fiber 标注，因此脚本只覆盖不改语言的 Heap/GC 核心；Scheduler 的完整行为仍由常规 `runtime_core` 和异步 e2e 覆盖。
 
+## 生产性能基线（统一 JSON）
+
+`test/bench/run_production_bench.py` 把 GC、调度器微基准、空闲 CPU、任务吞吐、异步抢占延迟和扇出规模收集到一个 schema 稳定的 JSON 产物中：
+
+```sh
+cmake --build build-test --target c-- runtime_bench runtime_idle_bench -j 8
+python3 test/bench/run_production_bench.py \
+    --compiler build-test/c-- --build build-test \
+    --runs 3 --task-count 200000 \
+    --json perf-results/production.json
+```
+
+- `results.gc`：`run_gc_bench.py` 的原始记录（每次回收的 STW max、GC CPU、存活/目标字节、remembered 统计等）。`start_max_ns`/`finish_max_ns` 是每个配置在采样运行内观察到的最大停世界暂停。
+- `results.scheduler`：`runtime_bench --json` 的任务提交、唤醒、语言栈入口、原生 P 交接和 atomic 路径微基准。
+- `results.idle`：256 个事件等待者下，无堆和有堆（后台 GC worker 存活）两种调度器的 1 秒窗口进程 CPU 时间。
+- `results.task_throughput`：4 worker 下 20 万次 `await` 的墙钟、峰值 RSS 和吞吐。
+- `results.async_preempt`：单 worker 下 50 次无回边安全点自旋任务的异步抢占，`ms_per_preemption` 直接反映 POSIX 信号或 Windows SuspendThread 路径的延迟。
+- `results.fanout`：`run_fanout_bench.py` 的 depth 8/8 worker 记录；Linux 带 maps/RSS，其他平台 `memory_measured` 为 false。
+
+`.github/workflows/performance.yml` 在六个目标上手动触发同一采集并上传 JSON artifact（保留 90 天）。需要把历史数据接入定时任务时，可在默认分支给这个 workflow 添加 `schedule`；当前不自动占用 runner。`test/bench/compare_production_bench.py --baseline old.json --current new.json` 会按调度器、GC、空闲/吞吐/抢占等稳定字段输出变化；加 `--max-regression-percent N` 可对延迟、内存和吞吐指标设回归门限。
+
+峰值内存是运行期采样值（Linux `/proc`、macOS `ps`、Windows `GetProcessMemoryInfo`），不是 allocator 内部统计；Linux 扇出另有精确的 `/proc/<pid>/maps` 行数门禁（见下节）。
+
 ## 扇出 await 任务规模探针
 
 `run_fanout_bench.py` 编译一个四叉递归 fanout 程序：每个内部任务启动 4 个子任务并等待它们。depth D 产生 `(4^(D+1)-1)/3` 个任务和 `4^D` 个叶子。它不在 CTest 中运行，用来观测调度器/GC 的规模行为：
