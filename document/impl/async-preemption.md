@@ -124,7 +124,7 @@ return
 
 ## 验证与性能
 
-- 完整套件 `ctest --test-dir build-test --output-on-failure -j 4`：**461/461 通过**，包含 `async_preempt_loop`、`async_gc_loop` 和 `async_gc_deep` 各默认/单 M 两档，以及宽图并行标记的 `gc_parallel_mark` 两档。`async_gc_deep` 在深层调用链的自旋任务祖先帧里同时保留 `var`、`string` 和类对象根，验证精确帧栈扫描沿 RBP 链跨帧取根。
+- 完整套件 `ctest --test-dir build-test --output-on-failure -j 4`：**462/462 通过**，包含 `async_preempt_loop`、`async_gc_loop` 各默认/单 M 两档、`async_gc_deep` 的默认/单 M/双 M 三档，以及宽图并行标记的 `gc_parallel_mark` 两档。`async_gc_deep` 在深层调用链的自旋任务祖先帧里同时保留 `var`、`string` 和类对象根，验证精确帧栈扫描沿 RBP 链跨帧取根。
 - 与同源、关闭异步的旧构建（`CM_ASYNC_PREEMPT=0`，保留旧入口/分配/循环检查）在 `CMINUS_WORKERS=1` 下交替 A/B：最终 fib36 用户 CPU 中位数从 0.3123 s 降到 0.1929 s（约 -38.2%），objects500k 从 0.1011 s 降到 0.0416 s（约 -58.9%）。绝对时间随机器状态波动，详细分步结果见性能记录。输出保持 `48` 与 `sum 2250000`。
 - x86-64 异步目标的函数入口快检查已内联到生成代码，慢路径才调用运行时；大帧的 `cm_stack_check`、`cm_alloc` 和堆字段 `cm_store_ref` 仍在。测试与性能记录见 [perf-2026-12-22-intrusion.md](../perf-2026-12-22-intrusion.md)。
 - AArch64 Linux 交叉编译后由 `qemu-aarch64` 运行：`async_preempt_loop`、`async_gc_loop`、`async_gc_deep`、`atomic_var`（单 worker）和 `tasks` 通过；多 worker GC 用例在任务固定到当前 M 后稳定。Windows x86-64 全量 CTest 通过，包含同一组异步用例。AArch64 macOS 与 Windows ARM64 已通过编译器/运行时编译检查，原生运行由 GitHub Actions ARM64 six-end 验证。

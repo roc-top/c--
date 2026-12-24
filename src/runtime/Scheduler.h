@@ -1505,8 +1505,16 @@ private:
                 wakeMachine(owner);
         }
         lock.lock();
-        changed_.wait(lock, [&] { return self->p != nullptr; });
-        return self->p != nullptr;
+        changed_.wait(lock, [&] {
+            return self->p != nullptr || stopping_.load(std::memory_order_acquire);
+        });
+        if (!self->p) {
+            auto it = std::find(nativeWaiters_.begin(), nativeWaiters_.end(), self);
+            if (it != nativeWaiters_.end()) nativeWaiters_.erase(it);
+            nativeReturnPending_.store(!nativeWaiters_.empty(), std::memory_order_release);
+            return false;
+        }
+        return true;
     }
     void waitExclusive(Machine* self) {
         std::unique_lock<std::mutex> lock(self->sleepMu);
@@ -3793,6 +3801,14 @@ private:
             if (!self->p) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!self->p) acquireP(self);
+            }
+            if (!self->p && self->pinnedCount.load(std::memory_order_acquire) > 0) {
+                // A machine can own a pinned continuation while it has no P
+                // (for example after a native handoff or a world stop). It
+                // cannot park idle because there is pinned work, but it also
+                // cannot run that work without a P; borrow one instead of
+                // spinning forever while other idle machines hold their Ps.
+                (void)borrowP(self);
             }
             if (!self->p) {
                 if (shouldExit()) break;

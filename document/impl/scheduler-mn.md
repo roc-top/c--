@@ -104,6 +104,7 @@
 - 定时休眠使用全局到期表（受 `timerMutex_` 保护）和每 P 的定时器堆；到期任务由取任务的 P 批量收走并分发。
 - 普通外部阻塞调用通过 `enterNative`/`blockingCall` 交出 P，返回时重新取得空闲 P；期间最多 `maxM` 个 M，等待线程数由 `nativeWaiters_` 预留。
 - Windows 上，正在执行语言栈或宿主栈的任务固定在自己的 `boundMachine` 上，避免跨线程恢复 Win64 的 TEB 与宿主栈状态；其他平台任务可自由迁移。
+- 一个 M 可能暂时没有 P 却持有 pinned 任务（例如 native handoff 或短停世界之后）。它不能进入停泊，也不能在没有 P 时执行该任务，因此通过 native waiter 借用 P；等待对 `stopping_` 可中断。`async_gc_deep` 的双 M 回归用例覆盖该路径。
 
 ## 休眠与唤醒
 
