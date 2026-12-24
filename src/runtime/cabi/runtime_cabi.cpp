@@ -577,6 +577,31 @@ struct PendingState {
     }
 };
 
+// Most tasks have no unhandled child error. Keep the whole 80-byte state off
+// the per-task allocation until an error actually crosses the group boundary.
+class LazyPendingState {
+public:
+    PendingState& ensure() {
+        if (!state_) state_ = std::make_unique<PendingState>();
+        return *state_;
+    }
+    bool hasRealError() const { return state_ && state_->hasRealError(); }
+    void clearAll() {
+        if (state_) state_->clearAll();
+    }
+    void moveFrom(PendingState& other) {
+        if (!other.primary.exception && other.secondary.empty()) return;
+        ensure().moveFrom(other);
+    }
+    void mergeIncoming(const PendingState& other) {
+        if (!other.primary.exception) return;
+        ensure().mergeIncoming(other);
+    }
+
+private:
+    std::unique_ptr<PendingState> state_;
+};
+
 struct TaskCtx;
 struct GroupCtx;
 
@@ -653,7 +678,7 @@ struct TaskCtx {
     bool observed = false;
     std::atomic<bool> cancelledEnded{false};
     PendingState pendingState;
-    PendingState unhandled;
+    LazyPendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
     std::vector<std::shared_ptr<GroupCtx>> activeGroups;
     std::shared_ptr<TaskCtx> singleAwaited;
@@ -663,7 +688,7 @@ struct TaskCtx {
     std::vector<std::unique_ptr<DeferFrame>> deferFree;
     // catch 接管期间的异常对象的根。catch 体里可能分配并触发 GC，
     // 而语言栈帧尚未参与扫描，所以由运行时持根。
-    SingleError held;
+    std::unique_ptr<SingleError> held;
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
@@ -1032,10 +1057,10 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
                 c->observed = true;
                 if (c->unhandled.hasRealError()) {
                     if (isRootMain) {
-                        reportPendingBundle(c->unhandled);
+                        reportPendingBundle(c->unhandled.ensure());
                         reportedAny = true;
                     } else {
-                        collected.mergeIncoming(c->unhandled);
+                        collected.mergeIncoming(c->unhandled.ensure());
                     }
                 }
             }
@@ -1101,10 +1126,10 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
                 c->observed = true;
                 if (c->unhandled.hasRealError()) {
                     if (isRootMain) {
-                        reportPendingBundle(c->unhandled);
+                        reportPendingBundle(c->unhandled.ensure());
                         reported = true;
                     } else {
-                        collected.mergeIncoming(c->unhandled);
+                        collected.mergeIncoming(c->unhandled.ensure());
                     }
                 }
             }
@@ -1191,9 +1216,10 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                         std::lock_guard<GroupMutex> lock(g_groupMutex);
                         if (failed) {
                             self->unhandled.moveFrom(self->pendingState);
-                            if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
+                            if (!self->unhandled.ensure().primary.created)
+                                self->unhandled.ensure().primary.created = self->createdAt;
                             if (auto pg = self->parentGroup.lock()) {
-                                pg->failure.mergeIncoming(self->unhandled);
+                                pg->failure.mergeIncoming(self->unhandled.ensure());
                                 cancelGroupLocked(pg, toCancel);
                             }
                         } else {
@@ -1221,9 +1247,9 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                         std::lock_guard<GroupMutex> lock(g_groupMutex);
                         self->unhandled.mergeIncoming(self->pendingState);
                         self->pendingState.clearAll();
-                        self->unhandled.primary.created = self->createdAt;
+                        self->unhandled.ensure().primary.created = self->createdAt;
                         if (auto pg = self->parentGroup.lock()) {
-                            pg->failure.mergeIncoming(self->unhandled);
+                            pg->failure.mergeIncoming(self->unhandled.ensure());
                             cancelGroupLocked(pg, toCancel);
                         }
                         if (!self->done.load(std::memory_order_acquire))
@@ -2932,8 +2958,9 @@ void* cm_exc_hold(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        task->held.moveFrom(task->pendingState.primary);
-        held = task->held.exception;
+        if (!task->held) task->held = std::make_unique<SingleError>();
+        task->held->moveFrom(task->pendingState.primary);
+        held = task->held->exception;
     });
     return held;
 }
@@ -2942,7 +2969,10 @@ void* cm_exc_hold(void) {
 void cm_exc_release(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (task) task->held.clear();
+        if (task && task->held) {
+            task->held->clear();
+            task->held.reset();
+        }
     });
 }
 
@@ -3016,7 +3046,8 @@ void cm_defer_leave(void) {
                 for (const auto& c : frame->shieldGroup->children) {
                     if (!c || c->observed) continue;
                     c->observed = true;
-                    if (c->unhandled.hasRealError()) cleanupErr.mergeIncoming(c->unhandled);
+                    if (c->unhandled.hasRealError())
+                        cleanupErr.mergeIncoming(c->unhandled.ensure());
                 }
                 closeGroupLocked(frame->shieldGroup, toCancel);
             }
@@ -3055,7 +3086,7 @@ void cm_task_join_implicit(void) {
     if (isRootMain && childFailed && !task->pendingState.hasRealError()) {
         // 根任务：隐式组已有未处理子任务错误报告，退出码须置非零。
         // 用取消哨兵标记? 不：cm_rt_run 里 joinTaskImplicitGroup 幂等跳过，所以把标志记在 unhandled 上！
-        onSystem([&] { task->unhandled.primary.set(g_cancelSentinel); });
+        onSystem([&] { task->unhandled.ensure().primary.set(g_cancelSentinel); });
     }
 }
 
@@ -3124,7 +3155,7 @@ int cm_await(void* task) {
         if (parent && parent->singleAwaited == child) parent->singleAwaited.reset();
         child->observed = true;
         if (child->unhandled.hasRealError()) {
-            pending().mergeIncoming(child->unhandled);
+            pending().mergeIncoming(child->unhandled.ensure());
             failed = 1;
         } else if (child->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
                    pending().primary.exception != nullptr) {
