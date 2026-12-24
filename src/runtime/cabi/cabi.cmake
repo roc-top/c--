@@ -12,6 +12,7 @@ function(cminus_add_rt_library root)
         "${root}/src/runtime/cabi/runtime_cabi.cpp"
         "${root}/src/runtime/cabi/runtime_async_defaults.cpp"
         "${root}/src/runtime/cabi/runtime_async_entry.cpp"
+        "${root}/src/runtime/cabi/stack_switch_arm64_linux.cpp"
         "${root}/src/runtime/HeapTls.cpp"
     )
     # iOS 应用入口是 UIKit 的 main，不能再链 runtime_main.cpp 里的那个 main。

@@ -3662,7 +3662,12 @@ private:
         stackThread().systemStackDealloc = stackThread().osStackDealloc;
 #endif
         useLanguageStackBounds(stackThread());
+#if defined(__aarch64__) && !defined(_WIN32)
+        if (resume) stackSwap(&self->g0Sp, task->hostSp);
+        else stackSwapEnter(&self->g0Sp, task->hostSp);
+#else
         stackSwap(&self->g0Sp, task->hostSp);
+#endif
         useOsStackBounds(stackThread());
         {
             Action& parked = task->parkedAction;

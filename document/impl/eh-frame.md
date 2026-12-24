@@ -181,8 +181,8 @@ CIE 的 `code_align = 4`、`return_reg = 30`，初始指令为
     检查 `__eh_frame`/`.eh_frame`、`.rela.eh_frame`、FDE 覆盖每个函数及 CFI 规则；
   - 另外编译一个真实向量化函数，要求 AArch64 FDE 出现 v8..v15 的 16 字节槽
     规则（`DW_CFA_offset_extended`），覆盖 `32+reg` 编码到 DWARF 72..79 的映射；
-  - 在 x86-64 宿主（Linux/macOS）上用 `_Unwind_Backtrace` 实测 7 层递归调用链的帧数；AArch64 上不做跨 FFI 系统栈的实际展开，原因见 known-issues：
-  - macOS x86-64 上用 `lldb` 在递归最深处断下，要求 `bt` 出现完整的 7 个 C-- 帧。
+  - 在 Linux/macOS 宿主（x86-64 与 AArch64）上用 `_Unwind_Backtrace` 实测 7 层递归调用链的帧数；
+  - macOS 上用 `lldb` 在递归最深处断下，要求 `bt` 出现完整的 7 个 C-- 帧。
   - 没有 C 编译器、`_Unwind_Backtrace` 不可用或 lldb 权限被拒时明确打印 `SKIP`；
     静态目标文件检查始终运行。
 

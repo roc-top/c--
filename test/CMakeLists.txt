@@ -511,6 +511,7 @@ endfunction()
 # frame map. Keep their support objects separate from production binaries.
 add_library(runtime_test_support OBJECT runtime_async_stubs.cpp
     "${CMINUS_ROOT}/src/runtime/cabi/runtime_async_entry.cpp"
+    "${CMINUS_ROOT}/src/runtime/cabi/stack_switch_arm64_linux.cpp"
     "${CMINUS_ROOT}/src/runtime/HeapTls.cpp")
 target_link_libraries(runtime_test_support PUBLIC cminus_runtime)
 target_compile_features(runtime_test_support PUBLIC cxx_std_17)

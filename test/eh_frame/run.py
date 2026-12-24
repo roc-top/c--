@@ -5,17 +5,14 @@
 1. 交叉编译四个目标（macOS/Linux x x86_64/AArch64）的真实 C-- 程序为目标文件，
    用本脚本自带的 Mach-O/ELF 解析器检查 __eh_frame/.eh_frame、.rela.eh_frame
    和 CIE/FDE 指令；不依赖 otool/readelf/llvm-*。
-2. 在当前 x86-64 宿主上把递归 C-- 程序与 C 探针链接，用 _Unwind_Backtrace
-   实测逐帧计数；AArch64 上只做第 1 部分的对象 CFI 校验（系统栈切换不是
-   标准 DWARF 展开边界，GCC 生成的运行时 CFI 使用 SP 相对 CFA，无法跨回
-   语言栈）。
+2. 在当前 Linux/macOS 宿主（x86-64 或 AArch64）上把递归 C-- 程序与 C 探针
+   链接，用 _Unwind_Backtrace 实测逐帧计数。
 3. macOS 上额外用 lldb 在递归最深处断下并检查 bt 中出现完整调用链。
 
 工具缺失或调试器权限受限时明确打印 SKIP；不会静默当成通过。
 """
 import argparse
 import os
-import platform
 import shutil
 import struct
 import subprocess
@@ -557,11 +554,6 @@ def run_runtime(compiler, source, work, cc):
         return None
     if not cc:
         print(f"SKIP: {label} 实际展开测试找不到 C 编译器")
-        return None
-    machine = platform.machine().lower()
-    if machine in ("arm64", "aarch64"):
-        print("SKIP: AArch64 实际展开测试受 FFI 系统栈切换限制；"
-              "对象文件的 CIE/FDE 校验仍已覆盖")
         return None
     probe_obj = work / "probe.o"
     result = run_command([cc, "-c", str(source.parent / "probe.c"), "-o", str(probe_obj)])

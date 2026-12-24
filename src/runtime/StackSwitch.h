@@ -4,6 +4,15 @@
 #include "Stack.h"
 
 namespace runtime {
+#if defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__)
+// Has its own x29-based CFI so a native unwind can cross the system-stack
+// switch. The inline path below cannot: GCC emits SP-relative CFA for the C++
+// frame around the switch, which becomes invalid once SP moves to the system
+// stack.
+extern "C" void cm_call_on_system_aarch64(void (*fn)(void*), void* arg,
+                                          StackThread* thread,
+                                          StackThread* (*getter)());
+#endif
 // 栈切换内联汇编改变 rsp 并手写固定寄存器约束；ASan/TSan 插桩会额外占用寄存器
 // 或插入栈检查，导致内联汇编无法编码。只关闭这两个汇编封装自身的插桩，被调用的
 // fn 仍在各自定义处插桩。
@@ -251,6 +260,9 @@ CM_NO_STACK_SWITCH_SANITIZE inline void callOnSystem(void (*fn)(void*), void* ar
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
           "r12", "r13", "r14", "r15", "memory", "cc");
+#elif defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__)
+    useSystemStackBounds(*thread);
+    cm_call_on_system_aarch64(fn, arg, thread, getter);
 #elif defined(__aarch64__)
     useSystemStackBounds(*thread);
     asm volatile(
@@ -442,6 +454,46 @@ __attribute__((naked, noinline)) inline void stackSwap(uintptr_t* save, uintptr_
         "ret\n\t"
     );
 }
+#if !defined(_WIN32)
+// New task entry: clear LR before jumping so a native DWARF walk terminates
+// at the fabricated frame instead of treating the trampoline as its own caller.
+__attribute__((naked, noinline)) inline void stackSwapEnter(uintptr_t* save, uintptr_t dest) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "mov x16, x30\n\t"
+        "mov x30, #0\n\t"
+        "br x16\n\t"
+    );
+}
+#endif
 #else
 // GCC AArch64 ignores naked and may inline basic asm with hard-coded x0/x1.
 // A real assembly entry keeps the ABI independent of compiler prologues and
@@ -496,6 +548,58 @@ asm(".text\n.p2align 2\n" CM_STACK_SWAP_HEADER CM_STACK_SWAP_SYMBOL ":\n"
 #undef CM_STACK_SWAP_HEADER
 #undef CM_STACK_SWAP_FOOTER
 inline void stackSwap(uintptr_t* save, uintptr_t dest) { cm_stack_swap_arm64(save, dest); }
+#if !defined(_WIN32)
+extern "C" void cm_stack_swap_enter_arm64(uintptr_t* save, uintptr_t dest);
+#if defined(__APPLE__)
+#define CM_STACK_SWAP_ENTER_SYMBOL "_cm_stack_swap_enter_arm64"
+#define CM_STACK_SWAP_ENTER_HEADER ".globl " CM_STACK_SWAP_ENTER_SYMBOL "\n.weak_definition " CM_STACK_SWAP_ENTER_SYMBOL "\n"
+#define CM_STACK_SWAP_ENTER_FOOTER ""
+#else
+#define CM_STACK_SWAP_ENTER_SYMBOL "cm_stack_swap_enter_arm64"
+#define CM_STACK_SWAP_ENTER_HEADER ".weak " CM_STACK_SWAP_ENTER_SYMBOL "\n.type " CM_STACK_SWAP_ENTER_SYMBOL ", %function\n"
+#define CM_STACK_SWAP_ENTER_FOOTER ".size " CM_STACK_SWAP_ENTER_SYMBOL ", .-" CM_STACK_SWAP_ENTER_SYMBOL "\n"
+#endif
+asm(".text\n.p2align 2\n" CM_STACK_SWAP_ENTER_HEADER CM_STACK_SWAP_ENTER_SYMBOL ":\n"
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "mov x16, x30\n\t"
+        "mov x30, #0\n\t"
+        "br x16\n\t"
+    CM_STACK_SWAP_ENTER_FOOTER);
+#undef CM_STACK_SWAP_ENTER_SYMBOL
+#undef CM_STACK_SWAP_ENTER_HEADER
+#undef CM_STACK_SWAP_ENTER_FOOTER
+inline void stackSwapEnter(uintptr_t* save, uintptr_t dest) {
+    cm_stack_swap_enter_arm64(save, dest);
+}
+#endif // !_WIN32
 
 #endif
 
