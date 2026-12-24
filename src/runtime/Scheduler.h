@@ -2636,6 +2636,11 @@ private:
     bool hasRunCompetition(Machine* machine) const {
         // 独占线程只跑 main，不因为别的任务在等就让出。
         if (machine && machine->exclusive) return false;
+        // 某台 M 没有 P、却拿着 pinned 续体（或刚从原生调用返回），会在
+        // borrowP()/nativeWaiters_ 中等待 P。持有 P 的纯计算循环看不到它自己
+        // 队列为空，也不会回到 worker 循环顶部的 releaseP 检查；这里必须把
+        // native 等待算作竞争，才能触发异步抢占把 P 交出来。
+        if (nativeReturnPending_.load(std::memory_order_acquire)) return true;
         // 全局积压：宿主线程提交、唤醒后回投的任务。
         if (globalSize_.load(std::memory_order_acquire) > 0) return true;
         if (!machine) return false;
