@@ -8,14 +8,25 @@
 #include <cstdlib>
 #include <atomic>
 #include <memory>
+
+static bool traceStages = false;
+static void traceStage(const char* stage) {
+ if (!traceStages) return;
+ std::fprintf(stderr, "[runtime_test] stage %s\n", stage);
+ std::fflush(stderr);
+}
+
 int main() {
  installTestWatchdog();
+ traceStages = std::getenv("CMINUS_EDGE_TRACE") != nullptr;
+ traceStage("start");
  runtime::Heap h;
  void* root = h.allocate(32); runtime::Heap::Root guard(h, root);
  h.allocate(8); h.collect(); assert(h.objects() == 1);
  h.store(root, static_cast<unsigned char*>(root) + 3);
  h.collect(); assert(h.objects() == 1);
  h.store(root, nullptr); h.collect(); assert(h.objects() == 0);
+ traceStage("scheduler-ready");
  runtime::Scheduler scheduler(2); std::atomic<int> count{0};
  std::vector<runtime::Scheduler::Handle> tasks;
  for (int i=0;i<100;++i) tasks.push_back(scheduler.submit([&, n=0]() mutable {
@@ -25,6 +36,7 @@ int main() {
  assert(count == 300);
  auto sleeper = scheduler.submit([] { return runtime::Scheduler::Action{runtime::Scheduler::Action::Sleep, std::chrono::hours(1)}; });
  scheduler.cancel(sleeper); scheduler.join(sleeper);
+ traceStage("scheduler-single");
  runtime::Scheduler single(1);
  std::atomic<int> stage{0};
  auto child = single.submit([&] { ++stage; return runtime::Scheduler::Action{runtime::Scheduler::Action::Done}; });
@@ -45,6 +57,7 @@ int main() {
  h.collect(); assert(h.objects() == 1);
  h.store(nested, nullptr); h.collect(); assert(h.objects() == 0);
 
+ traceStage("task-group");
  {
    runtime::TaskGroup group(single);
    std::atomic<int> finished{0};
@@ -53,6 +66,7 @@ int main() {
    group.commit([&] { result = 42; });
    assert(result == 42 && finished == 20);
  }
+ traceStage("task-group-failure");
  {
    runtime::TaskGroup group(single);
    group.spawn([]() -> runtime::Scheduler::Action { throw std::runtime_error("group failure"); });
@@ -60,6 +74,7 @@ int main() {
    failed = group.wait().status == runtime::Scheduler::ResumeStatus::Failed;
    assert(failed);
  }
+ traceStage("cleanup-stack");
  runtime::CleanupStack defers; std::vector<int> order;
  defers.push([&] { order.push_back(1); });
  defers.push([&] { order.push_back(2); throw std::runtime_error("cleanup"); });
@@ -72,6 +87,7 @@ int main() {
  isolation.release(1);
  assert(isolation.acquire(2,{20,30}));
  isolation.cancel(4); isolation.release(2); isolation.release(3);
+ traceStage("atomic-wakeups");
  runtime::AtomicDomain wakeups;
  assert(wakeups.acquire(1, {1}));
  assert(!wakeups.acquire(2, {1}));
@@ -82,6 +98,7 @@ int main() {
  assert(wakeups.acquire(2, {1}));
  wakeups.release(2);
 
+ traceStage("heap-grow");
  runtime::Heap growing;
  void* keep = nullptr;
  runtime::Heap::Root kept(growing, keep);
@@ -101,6 +118,7 @@ int main() {
  growing.collect();
  assert(growing.objects() == 1);
 
+ traceStage("scheduler-fair");
  runtime::Scheduler fair(1);
  std::atomic<int> turns{0}, second{0};
  auto first = fair.submit([&] {
@@ -111,6 +129,7 @@ int main() {
  fair.join(first); fair.join(other);
  assert(second == 1 && fair.stats().globalPulls > 0);
 
+ traceStage("scheduler-local");
  runtime::Scheduler local(2);
  std::atomic<int> ran{0};
  std::vector<runtime::Scheduler::Handle> kids;
@@ -124,6 +143,7 @@ int main() {
  for (auto& kid : kids) local.join(kid);
  assert(ran == 20 && local.stats().localSubmits >= 20);
 
+ traceStage("scheduler-native");
  runtime::Scheduler native(1);
  std::atomic<int> progressed{0};
  auto blocked = native.submit([&] {
@@ -138,6 +158,7 @@ int main() {
  native.join(mover); native.join(blocked);
  assert(progressed == 1 && native.stats().nativeHandoffs >= 1 && native.stats().machines >= 2);
 
+ traceStage("scheduler-stacked");
  runtime::Scheduler stacked(1);
  auto bornTask = stacked.submit([] {
    if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([] {
@@ -236,6 +257,7 @@ int main() {
    return runtime::Scheduler::Action{runtime::Scheduler::Action::Done};
  });
  stacked.join(grown);
+ traceStage("scheduler-rooted");
  runtime::Heap stackHeap;
  runtime::Scheduler rooted(1);
  rooted.attach(stackHeap);
@@ -257,6 +279,7 @@ int main() {
  rooted.join(stackRoot);
 
  // 缓冲区登记不得比其调度器存活更久，包括重新附加之后。
+ traceStage("scheduler-attach");
  runtime::Heap survivor, replacement;
  {
    runtime::Scheduler temporary(1);
@@ -266,6 +289,7 @@ int main() {
  }
  survivor.collect(); replacement.collect();
  // 可移动栈上的显式根在登记之前即被拒绝。
+ traceStage("scheduler-stable-roots");
  runtime::Scheduler stableRoots(1);
  std::atomic<bool> rejected{false};
  auto rejectedRoot = stableRoots.submit([&] {
@@ -277,6 +301,7 @@ int main() {
  });
  stableRoots.join(rejectedRoot);
  assert(rejected.load());
+ traceStage("scheduler-stackful");
  {
    runtime::Scheduler scheduler(1);
    int result = 0;
@@ -299,9 +324,10 @@ int main() {
      runtime::Scheduler::suspend({runtime::Scheduler::Action::Sleep, std::chrono::hours(1)});
    });
    while (!entered.load()) std::this_thread::yield();
-   scheduler.cancel(cancelled); scheduler.join(cancelled); assert(unwound == 1);
+ scheduler.cancel(cancelled); scheduler.join(cancelled); assert(unwound == 1);
  }
 
+ traceStage("scheduler-language");
  {
    runtime::Scheduler language(1);
    int value = 0;
@@ -387,6 +413,7 @@ int main() {
    assert(progressed == 1);
  }
 
+ traceStage("heap-many-threads");
  runtime::Heap many;
  std::atomic<int> stores{0};
  std::vector<std::thread> publishers;
@@ -401,6 +428,7 @@ int main() {
  many.collect();
  assert(many.objects() == 0);
 
+ traceStage("heap-concurrent");
  runtime::Heap concurrent;
  std::atomic<bool> started{false};
  std::thread collector([&] {
@@ -413,6 +441,7 @@ int main() {
  concurrent.collect();
 
  // 通用 std::function 扫描器的持有者：对象被清扫和堆析构时都必须释放。
+ traceStage("heap-scan-destroy");
  {
    int scanDestroyed = 0;
    runtime::Heap heap;
@@ -450,6 +479,7 @@ int main() {
  }
 
  try {
+   traceStage("inline-done");
    if (std::getenv("CMINUS_EDGE_TRACE")) {
      std::fprintf(stderr, "[runtime_test] inline tests done, entering runAll\n");
      std::fflush(stderr);

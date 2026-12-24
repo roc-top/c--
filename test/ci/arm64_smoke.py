@@ -79,8 +79,6 @@ def main():
         'src/runtime/HeapTls.cpp', '-o', build / ('runtime-test' + exe),
         *(['-lws2_32', '-lwinmm', '-lntdll'] if exe else []))
     for i in range(repeat):
-        # The C++ test watchdog exits well before the Python timeout, leaving a
-        # core/LocalDump plus the watchdog marker in the job log.
         # Exit instead of dumping a multi-GB core from a C++ test process; the
         # edge trace in the captured log identifies where it stopped.
         run(f'runtime-{i}', build / ('runtime-test' + exe), timeout=120,

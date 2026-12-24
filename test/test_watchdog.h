@@ -7,7 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 inline void installTestWatchdog() {
     const char* setting = std::getenv("CMINUS_WATCHDOG_MS");
@@ -31,11 +37,19 @@ inline void installTestWatchdog() {
             }
         }
     }
-    std::thread([milliseconds, exitMode, exitCode] {
+    // Prebuild the message and use the raw OS write at expiry: the main
+    // thread may be stuck holding the C stdio/allocation lock, and an
+    // fprintf() from the watchdog would then block forever instead of
+    // reporting the timeout.
+    std::string message = "=== CMINUS TEST WATCHDOG TIMEOUT after " +
+                          std::to_string(milliseconds) + " ms ===\n";
+    std::thread([message = std::move(message), milliseconds, exitMode, exitCode] {
         std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-        std::fprintf(stderr, "=== CMINUS TEST WATCHDOG TIMEOUT after %lld ms ===\n",
-                     milliseconds);
-        std::fflush(stderr);
+#if defined(_WIN32)
+        (void)::_write(2, message.data(), static_cast<unsigned>(message.size()));
+#else
+        (void)::write(STDERR_FILENO, message.data(), message.size());
+#endif
         if (exitMode) std::_Exit(exitCode);
         std::abort();
     }).detach();
