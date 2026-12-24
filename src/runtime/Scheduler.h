@@ -1067,21 +1067,34 @@ private:
     // 监控线程执行：为需要交帧/让出的运行任务投递信号，并推进被纯计算拖住的标记。
     void pollAsyncPreemption();
 #endif
-    // 固定环，Go 风格无锁：主人放尾，主人/窃贼都从头部 CAS 取。容量 2 的幂。
+    // 固定环，主人放尾，主人/窃贼都从头部取。容量 2 的幂。
+    // 取走一段任务时，主人不能再向被取走的槽位写入；这里用每 P 的小锁
+    // 保护 push/pop/steal 的整个操作，避免偷窃者尚未读取槽位时主人把新任务
+    // 覆盖进去，造成任务从所有队列消失。
     struct RunQueue {
+        mutable std::mutex mu;
         Task* slots[localCap]{};
         std::atomic<uint32_t> head{0};
         std::atomic<uint32_t> tail{0};
         bool empty() const {
+            std::lock_guard<std::mutex> lock(mu);
             return head.load(std::memory_order_relaxed) == tail.load(std::memory_order_relaxed);
         }
         size_t size() const {
+            std::lock_guard<std::mutex> lock(mu);
+            return sizeUnlocked();
+        }
+        size_t sizeUnlocked() const {
             uint32_t h = head.load(std::memory_order_relaxed);
             uint32_t t = tail.load(std::memory_order_relaxed);
             return static_cast<size_t>(t - h);
         }
         // 仅主人调用：无竞争写尾。
         bool push_back(Task* task) {
+            std::lock_guard<std::mutex> lock(mu);
+            return pushBackUnlocked(task);
+        }
+        bool pushBackUnlocked(Task* task) {
             uint32_t h = head.load(std::memory_order_relaxed);
             uint32_t t = tail.load(std::memory_order_relaxed);
             if (t - h >= localCap) return false;
@@ -1090,6 +1103,7 @@ private:
             return true;
         }
         Task* pop_front() {
+            std::lock_guard<std::mutex> lock(mu);
             for (;;) {
                 uint32_t h = head.load(std::memory_order_acquire);
                 uint32_t t = tail.load(std::memory_order_acquire);
@@ -1101,6 +1115,10 @@ private:
         }
         // 从头部一次 CAS 取走至多 maxTake 个；成功则 first 返回，其余推进 dst。
         Task* stealTo(RunQueue& dst, uint32_t maxTake, Task** overflow, size_t* overflowN, size_t overflowCap) {
+            if (this == &dst) return nullptr;
+            std::unique_lock<std::mutex> srcLock(mu, std::defer_lock);
+            std::unique_lock<std::mutex> dstLock(dst.mu, std::defer_lock);
+            std::lock(srcLock, dstLock);
             uint32_t h = head.load(std::memory_order_acquire);
             uint32_t t = tail.load(std::memory_order_acquire);
             uint32_t n = t - h;
@@ -1108,7 +1126,7 @@ private:
             // 不要一次偷走目标队列装不下的任务。stealTo 的 overflow 只有 64 格，
             // 大批量搬运时超出的任务会被静默丢掉（高扇出时表现为任务状态停在
             // Queued 但所有队列都为空、worker 全部 parkIdle）。
-            const size_t dstSize = dst.size();
+            const size_t dstSize = dst.sizeUnlocked();
             const size_t space = dstSize < localCap ? localCap - dstSize : 0;
             uint32_t take = std::min(maxTake, n);
             take = std::min<uint32_t>(take, static_cast<uint32_t>(space + 1));
@@ -1118,7 +1136,7 @@ private:
             Task* first = slots[h & (localCap - 1)];
             for (uint32_t i = 1; i < take; ++i) {
                 Task* task = slots[(h + i) & (localCap - 1)];
-                if (dst.push_back(task)) continue;
+                if (dst.pushBackUnlocked(task)) continue;
                 if (*overflowN < overflowCap) overflow[(*overflowN)++] = task;
             }
             return first;
@@ -1202,7 +1220,7 @@ private:
     mutable std::mutex sleepListMu_;   // 只保护 machines_ 的增减和停泊扫描。先于 sleepMu，不和 mutex_ 反着拿
     // 末端锁：只保护 runningTask 的发布/清除与监控读取，不获取其它锁。
     mutable std::mutex interruptMutex_;
-    std::mutex liveMutex_;
+    mutable std::mutex liveMutex_;
     std::condition_variable changed_;
     std::atomic<int> sleepers_{0};
     std::atomic<int> searchers_{0};
@@ -4455,6 +4473,7 @@ public:
         add("searchers", searchers_.load(std::memory_order_acquire));
         add("idle_processors", idlePCount_.load(std::memory_order_acquire));
         add("global_size", static_cast<long long>(globalSize_.load(std::memory_order_acquire)));
+        addPtr("awake_processor", awake_.load(std::memory_order_acquire));
         add("busy", busy_.load(std::memory_order_acquire));
         add("gc_worker_active", gcWorkerActive_.load(std::memory_order_acquire) ? 1 : 0);
         add("local_submits", localSubmits_.load(std::memory_order_relaxed));
@@ -4480,6 +4499,10 @@ public:
                     out += std::to_string(p.runq.size());
                     out += " inbox=";
                     out += (p.inbox.load(std::memory_order_acquire) ? '1' : '0');
+                    out += " inbox_pending=";
+                    out += (p.inboxPending.load(std::memory_order_acquire) ? '1' : '0');
+                    out += " runnext=";
+                    out += (p.runnext.load(std::memory_order_acquire) ? '1' : '0');
                     out += " bound=";
                     out += std::to_string(static_cast<long long>(
                         reinterpret_cast<uintptr_t>(p.bound.load(std::memory_order_acquire))));
@@ -4513,6 +4536,28 @@ public:
                     out += (m.signalReady.load(std::memory_order_acquire) ? '1' : '0');
                     out += '\n';
                 }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> live(liveMutex_, std::try_to_lock);
+            if (!live.owns_lock()) {
+                out += "live_tasks_mutex=busy\n";
+            } else {
+                long long queued = 0, running = 0, waiting = 0, completed = 0;
+                for (const auto& task : live_) {
+                    if (!task) continue;
+                    switch (task->state.load(std::memory_order_acquire)) {
+                        case Task::Queued: ++queued; break;
+                        case Task::Running: ++running; break;
+                        case Task::Waiting: ++waiting; break;
+                        case Task::Completed: ++completed; break;
+                    }
+                }
+                add("live_tasks", static_cast<long long>(live_.size()));
+                add("live_queued", queued);
+                add("live_running", running);
+                add("live_waiting", waiting);
+                add("live_completed", completed);
             }
         }
         return out;
