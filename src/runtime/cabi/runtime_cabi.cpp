@@ -1100,8 +1100,6 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     child->arg = arg;
     child->createdAt = createdAt;
     child->argRoot.reset(new Heap::Root(*g_heap, child->arg));
-    child->implicitGroup = std::make_shared<GroupCtx>();
-    child->implicitGroup->owner = child.get();
     if (group) child->parentGroup = group;
 
     bool preCancelled = false;
@@ -3047,6 +3045,21 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
                 targetGroup = deferShieldGroupLocked(parent);
             } else {
                 targetGroup = parent->implicitGroup;
+                if (!targetGroup) {
+                    // Leaf tasks never need an implicit group. Create it only
+                    // when the task actually starts children; the owner task is
+                    // the only writer, so the optimistic read above is safe.
+                    std::lock_guard<std::mutex> lock(g_groupMutex);
+                    if (!parent->implicitGroup) {
+                        auto created = std::make_shared<GroupCtx>();
+                        created->owner = parent;
+                        if (Scheduler::currentTaskCancelledNow() ||
+                            parent->pendingState.primary.exception != nullptr)
+                            created->stopped = true;
+                        parent->implicitGroup = std::move(created);
+                    }
+                    targetGroup = parent->implicitGroup;
+                }
             }
         }
         std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
