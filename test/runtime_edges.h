@@ -1051,13 +1051,17 @@ inline double processCpuSeconds() {
 
 inline void edgeEventWaiters() {
     constexpr int count = 256;
+    std::fprintf(stderr, "[ew] begin\n"); std::fflush(stderr);
     runtime::Scheduler scheduler(2);
+    std::fprintf(stderr, "[ew] scheduler\n"); std::fflush(stderr);
     std::array<std::array<int, 2>, count> fds;
     for (auto& pair : fds) EDGE_CHECK(edgeMakePipe(pair.data()) == 0);
+    std::fprintf(stderr, "[ew] pipes\n"); std::fflush(stderr);
     std::atomic<int> woke{0};
     std::vector<runtime::Scheduler::Handle> tasks;
     tasks.reserve(count);
     for (int i = 0; i < count; ++i) {
+        if ((i % 32) == 0) { std::fprintf(stderr, "[ew] submit %d\n", i); std::fflush(stderr); }
         tasks.push_back(scheduler.submit([&, i] {
             if (!runtime::Scheduler::languageReturned()) return runtime::Scheduler::callGeneratedOnce([&, i] {
                 runtime::Scheduler::waitFd(fds[i][0], POLLIN, std::chrono::seconds(10));
@@ -1068,16 +1072,24 @@ inline void edgeEventWaiters() {
             return edgeDone();
         }));
     }
+    std::fprintf(stderr, "[ew] submitted\n"); std::fflush(stderr);
     // 等所有任务进入等待，然后测量空闲期的 CPU 占用。
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::fprintf(stderr, "[ew] slept 200\n"); std::fflush(stderr);
     double before = processCpuSeconds();
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     double idle = processCpuSeconds() - before;
+    std::fprintf(stderr, "[ew] idle=%g\n", idle); std::fflush(stderr);
     EDGE_CHECK(idle < 0.2);
     EDGE_CHECK(woke == 0);
+    std::fprintf(stderr, "[ew] writing\n"); std::fflush(stderr);
     for (int i = 0; i < count; ++i) EDGE_CHECK(edgeWrite(fds[i][1], "e", 1) == 1);
-    for (auto& task : tasks) scheduler.join(task);
+    std::fprintf(stderr, "[ew] written\n"); std::fflush(stderr);
+    { int ji = 0; for (auto& task : tasks) { if ((ji++ % 32) == 0) { std::fprintf(stderr, "[ew] join %d\n", ji-1); std::fflush(stderr); } scheduler.join(task); } }
+    std::fprintf(stderr, "[ew] joined\n"); std::fflush(stderr);
+    std::fprintf(stderr, "[ew] woke=%d\n", woke.load()); std::fflush(stderr);
     EDGE_CHECK(woke == count);
+    std::fprintf(stderr, "[ew] closing\n"); std::fflush(stderr);
     for (auto& pair : fds) {
 #if defined(_WIN32)
         // All bytes have been consumed and tasks joined. Avoid accumulating
