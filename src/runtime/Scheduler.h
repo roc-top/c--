@@ -3915,10 +3915,6 @@ public:
             }
             while (interruptSetupDone_.load(std::memory_order_acquire) < n) std::this_thread::yield();
             sysmon_ = std::thread([this] { sysmonLoop(); });
-#if CM_ASYNC_PREEMPT
-            gcWorker_ = std::thread([this] { gcWorkerLoop(); });
-            gcWorkerActive_.store(true, std::memory_order_release);
-#endif
             // 只订阅代际通知（独占门闩 / Poll）；不在这里做异步打断。
             pollSubscriber_.context = this;
             pollSubscriber_.notify = &Scheduler::epochNotify;
@@ -3998,6 +3994,14 @@ public:
             stackScanner_.next = nullptr;
             heap.addStackScanner(&stackScanner_);
         }
+#if CM_ASYNC_PREEMPT
+        // 没有堆的调度器不需要后台 GC 线程；边等边测空闲 CPU 的用例也会
+        // 被每毫秒醒来的 GC worker 拖过阈值。堆附上之后再启动它。
+        if (!gcWorker_.joinable()) {
+            gcWorker_ = std::thread([this] { gcWorkerLoop(); });
+            gcWorkerActive_.store(true, std::memory_order_release);
+        }
+#endif
         for (auto& p : processors_) {
             heap.addBarrierBuffer(&p.barrier, &p.mu);
             heap.addRememberedBuffer(&p.remembered, &p.mu);

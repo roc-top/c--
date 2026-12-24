@@ -577,7 +577,9 @@ function(cminus_add_e2e_test e2e_file)
             if(WIN32 AND (_name STREQUAL "atomic_var" OR _name STREQUAL "atomic_concurrent"))
                 # Windows 上单 worker 的 atomic 用例在真正的挂起线程异步抢占下
                 # 每秒都要经历多次原子等待/唤醒；该用例在本地 VM 约需 176 秒。
-                set_tests_properties(${_test} PROPERTIES TIMEOUT 600)
+                # 不要让其它重型测试与它争抢异步抢占/调度线程，否则 CI 上
+                # 单进程可能被拖到十分钟以上而误判超时。
+                set_tests_properties(${_test} PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE)
             endif()
         endif()
     endforeach()
