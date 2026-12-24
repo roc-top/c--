@@ -648,9 +648,9 @@ struct TaskCtx {
     bool atEntry = true;
     bool implicitJoined = false;
     bool joinShield = false;
-    bool done = false;
+    std::atomic<bool> done{false};
     bool observed = false;
-    bool cancelledEnded = false;
+    std::atomic<bool> cancelledEnded{false};
     PendingState pendingState;
     PendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
@@ -869,7 +869,8 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
 __attribute__((noinline))
 bool taskFinished(const std::shared_ptr<TaskCtx>& child) {
     if (!child || !g_sched) return true;
-    return child->handle ? g_sched->done(child->handle) : child->done;
+    return child->handle ? g_sched->done(child->handle)
+                         : child->done.load(std::memory_order_acquire);
 }
 
 void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
@@ -1153,21 +1154,29 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 if (wait.kind != Scheduler::Action::Done) return wait;
                 onSystem([&] {
                     std::vector<Scheduler::Handle> toCancel;
-                    {
+                    const bool failed = self->pendingState.hasRealError();
+                    const bool cancelled = !failed &&
+                        (self->pendingState.primary.exception == g_cancelSentinel ||
+                         Scheduler::currentTaskCancelledNow());
+                    // Normal completion only publishes local done/cancel flags.
+                    // The group mutex is needed for error propagation and group
+                    // cancellation, not for the common successful path.
+                    if (failed || cancelled) {
                         std::lock_guard<std::mutex> lock(g_groupMutex);
-                        if (self->pendingState.hasRealError()) {
+                        if (failed) {
                             self->unhandled.moveFrom(self->pendingState);
                             if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
                             if (auto pg = self->parentGroup.lock()) {
                                 pg->failure.mergeIncoming(self->unhandled);
                                 cancelGroupLocked(pg, toCancel);
                             }
-                        } else if (self->pendingState.primary.exception == g_cancelSentinel ||
-                                   Scheduler::currentTaskCancelledNow()) {
-                            self->cancelledEnded = true;
+                        } else {
+                            self->cancelledEnded.store(true, std::memory_order_release);
                             self->pendingState.clearAll();
                         }
-                        self->done = true;
+                        self->done.store(true, std::memory_order_release);
+                    } else {
+                        self->done.store(true, std::memory_order_release);
                     }
                     applyCancels(toCancel);
                 });
@@ -1183,27 +1192,28 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     std::vector<Scheduler::Handle> toCancel;
                     if (nativeError) {
                         reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
-                    }
-                    {
                         std::lock_guard<std::mutex> lock(g_groupMutex);
-                        if (nativeError) {
-                            self->unhandled.mergeIncoming(self->pendingState);
-                            self->pendingState.clearAll();
-                            self->unhandled.primary.created = self->createdAt;
-                            if (auto pg = self->parentGroup.lock()) {
-                                pg->failure.mergeIncoming(self->unhandled);
-                                cancelGroupLocked(pg, toCancel);
-                            }
+                        self->unhandled.mergeIncoming(self->pendingState);
+                        self->pendingState.clearAll();
+                        self->unhandled.primary.created = self->createdAt;
+                        if (auto pg = self->parentGroup.lock()) {
+                            pg->failure.mergeIncoming(self->unhandled);
+                            cancelGroupLocked(pg, toCancel);
                         }
-                        if (!self->done) self->cancelledEnded = !nativeError && cancelled;
-                        self->done = true;
+                        if (!self->done.load(std::memory_order_acquire))
+                            self->cancelledEnded.store(false, std::memory_order_release);
+                        self->done.store(true, std::memory_order_release);
+                    } else {
+                        if (!self->done.load(std::memory_order_acquire))
+                            self->cancelledEnded.store(cancelled, std::memory_order_release);
+                        self->done.store(true, std::memory_order_release);
                     }
                     applyCancels(toCancel);
                 }
             });
         } catch (...) { submitError = std::current_exception(); }
         if (!child->handle) {
-            child->done = true;
+            child->done.store(true, std::memory_order_release);
             child->argRoot.reset();
             if (group) {
                 auto& children = group->children;

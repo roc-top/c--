@@ -747,6 +747,9 @@ public:
                    cancelShield.load(std::memory_order_acquire) == 0;
         }
         std::atomic<bool> hasWaiters{false};
+        // 宿主 join() 只等待自己指定的任务；与 await 的 waiters 分开统计，
+        // 任务完成时不必为无关的 join 广播调度器条件变量。
+        std::atomic<size_t> joinWaiters{0};
         std::exception_ptr error;
         std::atomic<bool> done{false};
         size_t liveIndex = 0;
@@ -1263,7 +1266,6 @@ private:
     std::atomic<bool> sealed_{false};
     std::atomic<bool> release_{false};
     std::atomic<int> busy_{0};
-    std::atomic<size_t> joiners_{0};
     Machine* exclusive_ = nullptr;
     std::mutex stopMutex_;
     std::atomic<size_t> submitCursor_{0};
@@ -2115,7 +2117,7 @@ private:
         published->retiredNext = retired_.load(std::memory_order_relaxed);
         while (!retired_.compare_exchange_weak(published->retiredNext, published,
                                                 std::memory_order_release, std::memory_order_relaxed)) {}
-        if (joiners_.load(std::memory_order_seq_cst) > 0) {
+        if (task->joinWaiters.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lock(mutex_);
             notifyWaiters();
         }
@@ -4342,14 +4344,14 @@ public:
             if (i > 64) sync::relax();
         }
         std::unique_lock<std::mutex> lock(mutex_);
-        joiners_.fetch_add(1, std::memory_order_seq_cst);
+        task->joinWaiters.fetch_add(1, std::memory_order_seq_cst);
         try {
             while (!task->done.load(std::memory_order_seq_cst)) changed_.wait(lock);
         } catch (...) {
-            joiners_.fetch_sub(1, std::memory_order_seq_cst);
+            task->joinWaiters.fetch_sub(1, std::memory_order_seq_cst);
             return {ResumeStatus::Failed, std::current_exception()};
         }
-        joiners_.fetch_sub(1, std::memory_order_seq_cst);
+        task->joinWaiters.fetch_sub(1, std::memory_order_seq_cst);
         return result();
     }
     Stats stats() const {
