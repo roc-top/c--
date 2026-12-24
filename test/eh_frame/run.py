@@ -559,8 +559,8 @@ def run_runtime(compiler, source, work, cc):
         print(f"SKIP: {label} 实际展开测试找不到 C 编译器")
         return None
     machine = platform.machine().lower()
-    if machine in ("arm64", "aarch64"):
-        print("SKIP: AArch64 实际展开测试受 FFI 系统栈切换限制；"
+    if sys.platform.startswith("linux") and machine in ("arm64", "aarch64"):
+        print("SKIP: Linux AArch64 GCC 的 SP 相对 CFA 无法跨 FFI 系统栈；"
               "对象文件的 CIE/FDE 校验仍已覆盖")
         return None
     probe_obj = work / "probe.o"
