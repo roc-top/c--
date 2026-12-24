@@ -576,16 +576,14 @@ def run_lldb(exe):
     if sys.platform != "darwin":
         print("SKIP: lldb 实测只在 macOS 运行")
         return
-    if platform.machine().lower() in ("arm64", "aarch64"):
-        print("SKIP: macOS AArch64 lldb 在 FFI 系统栈边界停止；"
-              "_Unwind_Backtrace 实测已覆盖生成帧")
-        return
     lldb = shutil.which("lldb") or ("/usr/bin/lldb" if os.path.exists("/usr/bin/lldb") else None)
     if not lldb:
         print("SKIP: 找不到 lldb")
         return
+    arch = platform.machine().lower()
+    condition = "$rdi == 0" if arch in ("amd64", "x86_64") else "$x0 == 0"
     command = [lldb, "-b",
-               "-o", "breakpoint set -n eh_unwind_break",
+               "-o", f'breakpoint set -n cm$eh_recursive_walk -c "{condition}"',
                "-o", "run",
                "-o", "bt",
                "-o", "quit",
