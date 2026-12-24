@@ -26,7 +26,7 @@ jobs:
             cc: gcc
             cxx: g++
           - name: macos-arm64
-            os: macos-15
+            os: macos-26
             platform: macos
             shell: bash
             cc: clang
@@ -80,11 +80,17 @@ jobs:
           echo "CMINUS_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Configure
-        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMINUS_VERSION="${CMINUS_VERSION}" -DCMINUS_MOBILE_RT=OFF
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMINUS_VERSION="${CMINUS_VERSION}" -DCMINUS_MOBILE_RT=ON
       - name: Build compiler and runtime
         run: cmake --build build-release --parallel 2
       - name: Install
         run: cmake --install build-release --prefix "dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+      - name: Show bundled mobile runtimes
+        run: |
+          PREFIX="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+          if [ -d "$PREFIX/rt" ]; then
+            find "$PREFIX/rt" -name libcminus_rt.a -print | sort
+          fi
       - name: Smoke-test installed compiler
         run: |
           BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"
