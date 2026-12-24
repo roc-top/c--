@@ -74,6 +74,21 @@ jobs:
             --task-count "${{ inputs.task_count }}" \
             --json "perf-results/production-${{ matrix.name }}.json" \
             --workdir "perf-results/work-${{ matrix.name }}"
+      - name: Fanout worker-scale baseline (linux-x64)
+        if: matrix.name == 'linux-x64'
+        run: |
+          python3 test/bench/run_fanout_bench.py \
+            --compiler "build-perf/c--${CMINUS_EXE}" \
+            --depth 9 --workers 1,2,4,8 --runs "${{ inputs.runs }}" \
+            --timeout 600 --max-rss-mb 900 --max-scaling-ratio 1.75 \
+            --json perf-results/fanout-scale-linux-x64.json
+      - name: Fanout depth10 baseline (linux-x64)
+        if: matrix.name == 'linux-x64'
+        run: |
+          python3 test/bench/run_fanout_bench.py \
+            --compiler "build-perf/c--${CMINUS_EXE}" \
+            --depth 10 --workers 8 --runs 1 --timeout 600 \
+            --json perf-results/fanout-depth10-linux-x64.json
       - name: Upload performance artifacts
         if: always()
         uses: actions/upload-artifact@v4

@@ -284,3 +284,15 @@ jobs:
           python3 test/bench/run_fanout_bench.py \
             --compiler build-map/c-- --depth 8 --workers 8 --timeout 120 \
             --max-maps 1000 --max-rss-mb 1024
+      - name: Fanout worker-scale gate
+        run: |
+          python3 test/bench/run_fanout_bench.py \
+            --compiler build-map/c-- --depth 9 --workers 1,8 --runs 3 \
+            --timeout 300 --max-rss-mb 900 --max-scaling-ratio 1.75 \
+            --json fanout-scale-linux.json
+      - name: Fanout depth10 memory gate
+        run: |
+          python3 test/bench/run_fanout_bench.py \
+            --compiler build-map/c-- --depth 10 --workers 8 --runs 1 \
+            --timeout 600 --max-rss-mb 2600 --max-maps 1000 \
+            --json fanout-depth10-linux.json

@@ -92,7 +92,9 @@ python3 test/bench/run_fanout_bench.py --compiler build-test/c-- \
     --depth 8 --workers 8 --timeout 120 --max-maps 1000 --max-rss-mb 1024
 ```
 
-`--max-maps` / `--max-rss-mb` 只在提供 `/proc` 的 Linux 上生效，超过阈值时脚本退出非零。CI 的 `stack-map-linux` job 使用 depth 8 的这两项门禁，防止语言栈重新退化成每任务独立映射或重新引入大页 RSS 膨胀；它不依赖提高 `vm.max_map_count`。
+`--max-maps` / `--max-rss-mb` 只在提供 `/proc` 的 Linux 上生效，超过阈值时脚本退出非零。原有 CI 门禁用 depth 8 的这两项防止语言栈重新退化成每任务独立映射或重新引入大页 RSS 膨胀；它不依赖提高 `vm.max_map_count`。
+
+`--max-scaling-ratio R` 要求至少两个 worker 数，用最大 worker 的中位数除以最小 worker 的中位数，超过阈值时退出非零；`--json` 会同时写入 `worker_medians` 与 `scaling_ratio`。这适合把“加 worker 反而更慢”的回归挡住，而不必相信单次绝对秒数。
 
 2026-12-23 macOS x86_64 本机观测（修复 `RunQueue::stealTo` 任务溢出丢失之后）：
 
@@ -114,3 +116,18 @@ Linux x86-64 容器（栈 arena、无每任务整块 `madvise`）的新观测；
 | depth 9 / 8 worker | 约 5.1–6.3 s，最大 RSS 约 0.73–0.76 GB，maps 91 |
 | depth 9 / 1,2,4,8 worker | 约 2.47 / 4.44 / 5.04 / 6.27 s |
 | depth 10 / 8 worker | 约 50–52 s，最大 RSS 约 2.7–2.8 GB，maps 174 |
+
+### 2026-12-24 运行时调度与内存收口
+
+本轮已把异步寄存器上下文移出 `Task` 控制块（仅运行中或异步停靠时持有，按 Machine 复用），正常 group 操作走共享锁，并把每个处理器 run queue 的 push/pop/steal 串行化以修复一个槽位覆盖竞态：窃贼先发布偷走的 head 范围再读取槽位时，主人可以回绕并覆盖这些槽位，表现为任务状态停在 `Queued`、所有队列为空、worker 全部休眠。Linux x86-64、GCC 13、同一 16 vCPU 容器上的最终观测：
+
+| 配置 | 结果 |
+| --- | --- |
+| depth 9 / 1,2,4,8 worker | 中位数约 **1.98 / 1.45 / 1.26 / 1.16 s**；8/1 worker 比约 **0.59** |
+| depth 9 / 8 worker | 最大 RSS 约 **0.56–0.67 GB**，maps 约 86 |
+| depth 10 / 8 worker | 约 **9.1 s**，最大 RSS 约 **2.19 GB**，maps 152 |
+| depth 9 / 8 worker 压力 | 按 10 秒 watchdog 连续 100 次退出码 0；修复前的同配置会间歇出现所有队列为空的挂起 |
+
+对照上一轮 Linux 记录，depth 9 的 1/2/4/8 worker 从约 2.47/4.44/5.04/6.27 秒降到约 1.98/1.45/1.26/1.16 秒，depth 10/8 worker 从约 50–52 秒降到约 9 秒，RSS 约降 20%。8 worker 的总 CPU 时间仍明显高于单 worker（本轮一次观测约 6.2 秒对 1.8 秒）；这是能效保留项，不是任务堆队列挂起。
+
+CI 的 `stack-map-linux` job 现在除 depth 8 映射/RSS 门禁外，还运行 depth 9 的 1/8 worker 扩展比门禁（`--max-scaling-ratio 1.75`、RSS 900 MiB）和 depth 10/8 worker 的 RSS 门禁（2600 MiB）。`performance.yml` 在 Linux x64 上额外保存 depth 9 扩展与 depth 10 的 JSON 产物。

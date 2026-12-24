@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import platform
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -105,15 +106,21 @@ def main() -> int:
                         help="fail if max /proc/<pid>/maps lines exceeds this (Linux)")
     parser.add_argument("--max-rss-mb", type=float, default=0.0,
                         help="fail if max VmRSS exceeds this many MiB (Linux)")
+    parser.add_argument("--max-scaling-ratio", type=float, default=0.0,
+                        help="fail if largest-worker median / smallest-worker median "
+                             "seconds exceeds this ratio (needs at least two worker counts)")
     parser.add_argument("--json", type=Path, help="write per-run records as JSON")
     args = parser.parse_args()
     if (args.depth < 0 or args.runs < 1 or args.timeout <= 0 or
-            args.sample_interval <= 0 or args.max_maps < 0 or args.max_rss_mb < 0):
+            args.sample_interval <= 0 or args.max_maps < 0 or args.max_rss_mb < 0 or
+            args.max_scaling_ratio < 0):
         parser.error("depth/runs/timeout/sampling/threshold out of range")
     compiler = args.compiler.resolve()
     if not compiler.is_file():
         parser.error(f"compiler not found: {compiler}")
     workers = parse_workers(args.workers)
+    if args.max_scaling_ratio and len(set(workers)) < 2:
+        parser.error("--max-scaling-ratio requires at least two distinct worker counts")
     measure = platform.system() == "Linux"
     if (args.max_maps or args.max_rss_mb) and not measure:
         print("--max-maps/--max-rss-mb require Linux /proc metrics", file=sys.stderr)
@@ -196,12 +203,35 @@ def main() -> int:
                     print(f"max RSS {max_rss_kb / 1024.0:.1f} MiB exceeds limit "
                           f"{args.max_rss_mb} MiB", file=sys.stderr)
                     failed = True
+    worker_medians = {}
+    scaling_ratio = None
+    for worker_count in sorted(set(workers)):
+        samples = [r["seconds"] for r in records
+                   if r.get("workers") == worker_count and not r.get("timed_out")
+                   and r.get("rc") == 0 and r.get("output") == f"leaves {4 ** args.depth}"]
+        if samples:
+            worker_medians[str(worker_count)] = statistics.median(samples)
+    if len(worker_medians) >= 2:
+        lo = min(int(k) for k in worker_medians)
+        hi = max(int(k) for k in worker_medians)
+        scaling_ratio = worker_medians[str(hi)] / worker_medians[str(lo)]
+        print(f"worker medians: {worker_medians}; "
+              f"scaling {hi}/{lo} = {scaling_ratio:.3f}")
+        if args.max_scaling_ratio and scaling_ratio > args.max_scaling_ratio:
+            print(f"worker scaling ratio {scaling_ratio:.3f} exceeds limit "
+                  f"{args.max_scaling_ratio}", file=sys.stderr)
+            failed = True
+    elif args.max_scaling_ratio:
+        print("not enough successful worker counts to check scaling", file=sys.stderr)
+        failed = True
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps({
             "schema_version": 1,
             "depth": args.depth,
             "memory_measured": measure,
+            "worker_medians": worker_medians,
+            "scaling_ratio": scaling_ratio,
             "records": records,
         }, indent=2) + "\n", encoding="utf-8")
     return 1 if failed else 0
