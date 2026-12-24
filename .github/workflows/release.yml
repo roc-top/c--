@@ -99,6 +99,19 @@ jobs:
             }
           done
           find "$PREFIX/rt" -name libcminus_rt.a -print | sort
+      - name: Smoke-test bundled mobile runtimes
+        run: |
+          PREFIX="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+          BIN="$PREFIX/c--"
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          for arch in arm64 x86_64; do
+            "$BIN" --type=cli --platform=android --arch="$arch" --no-debug-info \
+              test/ci/mobile_smoke.c-- -o "dist/mobile-smoke-android-$arch"
+          done
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            "$BIN" --type=app --platform=ios --arch=arm64 --no-debug-info \
+              test/ci/mobile_smoke.c-- -o "dist/mobile-smoke-ios.app"
+          fi
       - name: Smoke-test installed compiler
         run: |
           BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"

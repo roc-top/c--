@@ -55,7 +55,7 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 
 - Android 只产出可执行文件，没有 Android 清单、`aapt2`/`zipalign`/`apksigner` 链路，也不支持带界面的应用入口。
 - iOS 的 `--type=app` 只有 ad-hoc 签名，没有发行证书、描述文件与公证流程；真机和模拟器上的运行时验收也尚未完成。
-- 发行归档现在启用 `-DCMINUS_MOBILE_RT=ON`，会把已构建的 Android arm64/x86_64 运行时放入 Linux/Windows/macOS 包，并在 macOS 包中放入 iOS arm64 与两个模拟器运行时；但仍不包含 APK、发行签名或真机/模拟器验收结果。
+- 发行归档现在启用 `-DCMINUS_MOBILE_RT=ON`，会把已构建的 Android arm64/x86_64 运行时放入 Linux/Windows/macOS 包，并在 macOS 包中放入 iOS arm64 与两个模拟器运行时；发行任务还会做 Android arm64/x86_64 与 iOS arm64 的交叉链接冒烟。但仍不包含 APK、发行签名或真机/模拟器验收结果。
 
 ## 8. Windows COFF 尚未生成 `.pdata`/`.xdata`
 
