@@ -130,4 +130,4 @@ Linux x86-64 容器（栈 arena、无每任务整块 `madvise`）的新观测；
 
 对照上一轮 Linux 记录，depth 9 的 1/2/4/8 worker 从约 2.47/4.44/5.04/6.27 秒降到约 1.98/1.45/1.26/1.16 秒，depth 10/8 worker 从约 50–52 秒降到约 9 秒，RSS 约降 20%。8 worker 的总 CPU 时间仍明显高于单 worker（本轮一次观测约 6.2 秒对 1.8 秒）；这是能效保留项，不是任务堆队列挂起。
 
-CI 的 `stack-map-linux` job 现在除 depth 8 映射/RSS 门禁外，还运行 depth 9 的 1/8 worker 扩展比门禁（`--max-scaling-ratio 1.75`、RSS 900 MiB）和 depth 10/8 worker 的 RSS 门禁（2600 MiB）。`performance.yml` 在 Linux x64 上额外保存 depth 9 扩展与 depth 10 的 JSON 产物。
+CI 的 `stack-map-linux` job 现在除 depth 8 映射/RSS 门禁外，还运行 depth 9 的 1/4 worker 扩展比门禁（`--max-scaling-ratio 1.75`、RSS 900 MiB）和 depth 10/8 worker 的 RSS 门禁（2600 MiB）。GitHub 标准 `ubuntu-24.04` runner 只有 4 vCPU；在该环境上 8 worker 是超订阅，实测会比 1 worker 慢（约 2.69 秒对 1.46 秒），所以门禁只比较 1 与 4，扩展数据仍由 `performance.yml` 的 1,2,4,8 worker 记录保存。
