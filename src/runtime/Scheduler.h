@@ -262,12 +262,14 @@ inline const CmGcFrameInfo* findPreciseFrame(uintptr_t pc) {
 // 只读 [lo, hi) 里的字。调用方必须保证这条栈此刻没有人在跑。
 template <class Visit>
 CM_NO_RAW_STACK_ASAN inline void visitLanguageStack(uintptr_t fp, uintptr_t lo, uintptr_t hi, Visit&& visit) {
-#ifdef _WIN32
-    // Windows 上 Clang/GCC 的 C++ 帧在保存被调用者寄存器时，RBP 并不在
+#if defined(_WIN32) && !defined(__aarch64__)
+    // Windows x64 上 Clang/GCC 的 C++ 帧在保存被调用者寄存器时，RBP 并不在
     // 「[rbp] 是保存的调用者 RBP、[rbp+8] 是返回地址」的位置；从运行时
     // C++ 帧沿 RBP 链走不到生成代码帧。生成代码帧的根都在当前帧指针
-    // 之上，因此在 Windows 上保守扫描 [fp, hi) 作为根发现手段。这里只
+    // 之上，因此在 Windows x64 上保守扫描 [fp, hi) 作为根发现手段。这里只
     // 面向当前语言栈，不包含系统栈；代价是可能多保留已脱离的旧值。
+    // Windows ARM64 使用 AAPCS64 的 x29 帧链，可以走精确帧图，不能走这里
+    // 的保守扫描，否则已脱离的栈槽会延长对象寿命（弱引用终结器回归）。
     if (fp < lo || fp + 16 > hi) return;
     uintptr_t p = fp & ~uintptr_t(sizeof(uintptr_t) - 1);
     for (; p + sizeof(uintptr_t) <= hi; p += sizeof(uintptr_t)) {
@@ -3913,10 +3915,6 @@ public:
             }
             while (interruptSetupDone_.load(std::memory_order_acquire) < n) std::this_thread::yield();
             sysmon_ = std::thread([this] { sysmonLoop(); });
-#if CM_ASYNC_PREEMPT
-            gcWorker_ = std::thread([this] { gcWorkerLoop(); });
-            gcWorkerActive_.store(true, std::memory_order_release);
-#endif
             // 只订阅代际通知（独占门闩 / Poll）；不在这里做异步打断。
             pollSubscriber_.context = this;
             pollSubscriber_.notify = &Scheduler::epochNotify;
@@ -3996,6 +3994,14 @@ public:
             stackScanner_.next = nullptr;
             heap.addStackScanner(&stackScanner_);
         }
+#if CM_ASYNC_PREEMPT
+        // 没有堆的调度器不需要后台 GC 线程；边等边测空闲 CPU 的用例也会
+        // 被每毫秒醒来的 GC worker 拖过阈值。堆附上之后再启动它。
+        if (!gcWorker_.joinable()) {
+            gcWorker_ = std::thread([this] { gcWorkerLoop(); });
+            gcWorkerActive_.store(true, std::memory_order_release);
+        }
+#endif
         for (auto& p : processors_) {
             heap.addBarrierBuffer(&p.barrier, &p.mu);
             heap.addRememberedBuffer(&p.remembered, &p.mu);
