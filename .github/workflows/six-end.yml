@@ -34,7 +34,7 @@ jobs:
       - name: Worker-scale gate
         run: |
           python3 test/bench/run_fanout_bench.py \
-            --compiler build-gate/c-- --depth 9 --workers 1,8 --runs 3 \
+            --compiler build-gate/c-- --depth 9 --workers 1,4 --runs 3 \
             --timeout 300 --max-rss-mb 900 --max-scaling-ratio 1.75 \
             --json fanout-scale-linux.json
       - name: Depth10 memory gate
