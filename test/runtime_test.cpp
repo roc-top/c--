@@ -2,12 +2,14 @@
 #include "../src/runtime/TaskGroup.h"
 #include "../src/runtime/Atomic.h"
 #include "runtime_edges.h"
+#include "test_watchdog.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
 #include <memory>
 int main() {
+ installTestWatchdog();
  runtime::Heap h;
  void* root = h.allocate(32); runtime::Heap::Root guard(h, root);
  h.allocate(8); h.collect(); assert(h.objects() == 1);

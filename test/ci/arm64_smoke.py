@@ -18,12 +18,15 @@ exe = '.exe' if os.name == 'nt' else ''
 compiler = build / ('c--' + exe)
 
 
-def run(name, *cmd, timeout=600, expected=0):
+def run(name, *cmd, timeout=600, expected=0, env_updates=None):
     print('::group::' + name, flush=True)
     log = logs / (name + '.log')
+    env = os.environ.copy()
+    if env_updates:
+        env.update(env_updates)
     with log.open('wb') as out:
         result = subprocess.run(list(map(str, cmd)), cwd=root, stdout=out,
-                                stderr=subprocess.STDOUT, timeout=timeout)
+                                stderr=subprocess.STDOUT, timeout=timeout, env=env)
     text = log.read_text(encoding='utf-8', errors='replace')
     print(text[-24000:] if result.returncode != expected else text[-600:])
     print('::endgroup::', flush=True)
@@ -76,17 +79,22 @@ def main():
         'src/runtime/HeapTls.cpp', '-o', build / ('runtime-test' + exe),
         *(['-lws2_32', '-lwinmm', '-lntdll'] if exe else []))
     for i in range(repeat):
-        run(f'runtime-{i}', build / ('runtime-test' + exe), timeout=120)
+        # The C++ test watchdog exits well before the Python timeout, leaving a
+        # core/LocalDump plus the watchdog marker in the job log.
+        run(f'runtime-{i}', build / ('runtime-test' + exe), timeout=120,
+            env_updates={'CMINUS_WATCHDOG_MS': '90000'})
     sample = build / 'tasks.c--'
     sample.write_text('int identity(int n) { return n; }\n'
                       'int main() { for (int i=0; i<' + str(tasks) + '; i++) {'
                       'int r=await identity(i); if (r!=i) { return 1; } } return 0; }\n')
     run('stress-build', compiler, sample, '-o', build / ('stress' + exe))
-    run('stress', build / ('stress' + exe))
+    run('stress', build / ('stress' + exe), timeout=600,
+        env_updates={'CMINUS_WATCHDOG_MS': '300000'})
     run('server-build', compiler, 'document/examples/http_server.c--',
         '-o', build / ('server' + exe))
     run('http', sys.executable, 'test/http/run.py', '--server', build / ('server' + exe),
-        '--port', '8080', '--out', logs / 'http', timeout=240)
+        '--port', '8080', '--out', logs / 'http', timeout=240,
+        env_updates={'CMINUS_WATCHDOG_MS': '200000'})
 
 
 if __name__ == '__main__':

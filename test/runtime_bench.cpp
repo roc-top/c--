@@ -1,5 +1,6 @@
 #include "../src/runtime/Runtime.h"
 #include "../src/runtime/Atomic.h"
+#include "test_watchdog.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -48,6 +49,7 @@ void scanOneRef(void* payload, void*, uint32_t, uint32_t, uint32_t,
 }
 
 int main(int argc, char** argv) {
+    installTestWatchdog();
     const bool gcOnly = argc > 1 && std::strcmp(argv[1], "--gc-only") == 0;
     std::puts("运行时性能剖析（-O2，单次耗时含该路径上的锁和分配）");
     if (gcOnly) std::puts("仅运行 GC/分配与引用写入样本（--gc-only）");

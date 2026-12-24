@@ -1,0 +1,4 @@
+int main() {
+    println("quick-ok");
+    return 0;
+}

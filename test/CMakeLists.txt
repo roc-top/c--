@@ -447,6 +447,16 @@ target_link_libraries(c-- PRIVATE cminus_runtime)
 
 enable_testing()
 
+function(cminus_add_watchdog_env test milliseconds)
+    get_test_property(${test} ENVIRONMENT _env)
+    if(_env)
+        set(_env "${_env};CMINUS_WATCHDOG_MS=${milliseconds}")
+    else()
+        set(_env "CMINUS_WATCHDOG_MS=${milliseconds}")
+    endif()
+    set_tests_properties(${test} PROPERTIES ENVIRONMENT "${_env}")
+endfunction()
+
 # The standalone C++ tests share the runtime headers but have no generated
 # frame map. Keep their support objects separate from production binaries.
 add_library(runtime_test_support OBJECT runtime_async_stubs.cpp
@@ -473,6 +483,10 @@ endforeach()
 set_tests_properties(runtime_gc_minor_generation runtime_gc_minor_stress
                      runtime_gc_finalizer_weak_stress
                      PROPERTIES ENVIRONMENT "CMINUS_GC_VERIFY=1")
+cminus_add_watchdog_env(runtime_core 105000)
+foreach(_case gc_graph gc_barrier gc_burst_allocate sched_inbox_backlog stack_map_edges sched_soak sched_cpp_soak sched_deterministic gc_minor_generation gc_minor_stress gc_finalizer_weak_stress)
+    cminus_add_watchdog_env(runtime_${_case} 45000)
+endforeach()
 
 include("${CMINUS_ROOT}/src/runtime/cabi/cabi.cmake")
 cminus_add_rt_library("${CMINUS_ROOT}")
@@ -494,6 +508,7 @@ target_link_libraries(runtime_cabi_atomic_stress PRIVATE cminus_rt cminus_runtim
 target_compile_options(runtime_cabi_atomic_stress PRIVATE -O0 -fno-omit-frame-pointer)
 add_test(NAME runtime_cabi_atomic_stress COMMAND runtime_cabi_atomic_stress)
 set_tests_properties(runtime_cabi_atomic_stress PROPERTIES LABELS runtime TIMEOUT 120)
+cminus_add_watchdog_env(runtime_cabi_atomic_stress 105000)
 
 add_executable(runtime_io_bench runtime_io_bench.cpp)
 target_link_libraries(runtime_io_bench PRIVATE cminus_rt cminus_runtime)
@@ -507,6 +522,12 @@ if(UNIX OR WIN32)
         --workdir ${CMAKE_BINARY_DIR}/fault-runtime/fault-test)
     set_tests_properties(fault_injection PROPERTIES
         TIMEOUT 180 LABELS "runtime;fault")
+    add_test(NAME diagnostics_watchdog COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/diagnostics/run.py
+        --compiler $<TARGET_FILE:c-->
+        --workdir ${CMAKE_BINARY_DIR}/fault-runtime/diagnostics)
+    set_tests_properties(diagnostics_watchdog PROPERTIES
+        TIMEOUT 60 LABELS "runtime;diagnostics")
     find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
     add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}
         ${CMINUS_ROOT}/test/ffi/run.py --compiler $<TARGET_FILE:c-->
@@ -595,6 +616,17 @@ function(cminus_add_e2e_test e2e_file)
                 set_tests_properties(${_test} PROPERTIES TIMEOUT 1800)
             endif()
         endif()
+        # 在 CTest 强杀之前给运行时 watchdog 留出时间输出快照并落 core/dump。
+        # 普通 e2e 90s→60s，async 300s→270s，atomic 1800s→1770s。
+        get_test_property(${_test} TIMEOUT _timeout)
+        if(NOT _timeout)
+            set(_timeout 90)
+        endif()
+        math(EXPR _watchdog_ms "(${_timeout} - 30) * 1000")
+        if(_watchdog_ms LESS 10000)
+            set(_watchdog_ms 10000)
+        endif()
+        cminus_add_watchdog_env(${_test} ${_watchdog_ms})
     endforeach()
 endfunction()
 

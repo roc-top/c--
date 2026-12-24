@@ -218,6 +218,92 @@ Heap* g_heap = nullptr;
 Scheduler* g_sched = nullptr;
 std::mutex g_runtimeGcMutex;
 
+// 可选的生产诊断 watchdog：环境变量 CMINUS_WATCHDOG_MS>0 时在独立线程计时。
+// 超时后输出调度器无阻塞快照，并按 CMINUS_WATCHDOG_MODE=abort|exit 结束进程。
+// 默认 abort，让 CI 的 core/LocalDumps 收集到全部线程；exit 模式用于测试。
+std::atomic<bool> g_watchdogStop{false};
+std::atomic<Scheduler*> g_watchdogScheduler{nullptr};
+std::mutex g_watchdogMutex;
+std::condition_variable g_watchdogCv;
+std::thread g_watchdogThread;
+
+void startRuntimeWatchdog(Scheduler* scheduler) {
+    const char* setting = std::getenv("CMINUS_WATCHDOG_MS");
+    if (!setting || !*setting) return;
+    char* end = nullptr;
+    const long long milliseconds = std::strtoll(setting, &end, 10);
+    if (!end || *end || milliseconds <= 0) {
+        std::fprintf(stderr, "warning: invalid CMINUS_WATCHDOG_MS=%s\n", setting);
+        return;
+    }
+    bool exitMode = false;
+    int exitCode = 124;
+    if (const char* mode = std::getenv("CMINUS_WATCHDOG_MODE")) {
+        if (std::strcmp(mode, "exit") == 0) {
+            exitMode = true;
+            if (const char* code = std::getenv("CMINUS_WATCHDOG_EXIT_CODE")) {
+                char* codeEnd = nullptr;
+                const long parsed = std::strtol(code, &codeEnd, 10);
+                if (codeEnd && !*codeEnd && parsed > 0 && parsed <= 255)
+                    exitCode = static_cast<int>(parsed);
+            }
+        } else if (*mode && std::strcmp(mode, "abort") != 0) {
+            std::fprintf(stderr,
+                         "warning: unknown CMINUS_WATCHDOG_MODE=%s, using abort\n", mode);
+        }
+    }
+    std::string file;
+    if (const char* path = std::getenv("CMINUS_WATCHDOG_FILE")) file = path;
+    std::lock_guard<std::mutex> lock(g_watchdogMutex);
+    if (g_watchdogThread.joinable()) return;
+    g_watchdogStop.store(false, std::memory_order_release);
+    g_watchdogScheduler.store(scheduler, std::memory_order_release);
+    g_watchdogThread = std::thread([milliseconds, exitMode, exitCode, file] {
+        std::unique_lock<std::mutex> lock(g_watchdogMutex);
+        const bool stopped = g_watchdogCv.wait_for(
+            lock, std::chrono::milliseconds(milliseconds),
+            [] { return g_watchdogStop.load(std::memory_order_acquire); });
+        if (stopped) return;
+        if (g_watchdogStop.load(std::memory_order_acquire)) return;
+        lock.unlock();
+        std::string report;
+        report.reserve(2048);
+        report += "=== CMINUS WATCHDOG TIMEOUT after ";
+        report += std::to_string(milliseconds);
+        report += " ms ===\n";
+        Scheduler* sched = g_watchdogScheduler.load(std::memory_order_acquire);
+        if (sched) {
+            report += sched->diagnosticSnapshot();
+        } else {
+            report += "scheduler=unavailable\n";
+        }
+        std::fputs(report.c_str(), stderr);
+        std::fflush(stderr);
+        if (!file.empty()) {
+            FILE* out = std::fopen(file.c_str(), "w");
+            if (out) {
+                std::fputs(report.c_str(), out);
+                std::fclose(out);
+            } else {
+                std::fprintf(stderr, "warning: cannot write CMINUS_WATCHDOG_FILE=%s\n",
+                             file.c_str());
+            }
+        }
+        if (exitMode) std::_Exit(exitCode);
+        std::abort();
+    });
+}
+
+void stopRuntimeWatchdog() {
+    {
+        std::lock_guard<std::mutex> lock(g_watchdogMutex);
+        g_watchdogStop.store(true, std::memory_order_release);
+    }
+    g_watchdogCv.notify_all();
+    if (g_watchdogThread.joinable()) g_watchdogThread.join();
+    g_watchdogScheduler.store(nullptr, std::memory_order_release);
+}
+
 // C ABI 的 out 参数约定是语言栈/原生临时槽（编译器总是传 alloca 缓冲）。
 // 若调试模式发现 out 指向堆对象内部，说明有人把“堆字段写”误当成 out 参数
 // 传进了只做直接赋值的输出函数，绕过写屏障；立即中止，避免静默漏根。
@@ -1897,6 +1983,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             g_sched = &scheduler;
             scheduler.attach(heap);
         }
+        startRuntimeWatchdog(&scheduler);
 #if !defined(_WIN32)
         // 临时诊断钩子：USR1=MEMTRACE，USR2=强制 GC
         std::signal(SIGUSR1, onMemTraceSignal);
@@ -1969,6 +2056,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             detachRootPool(heap);
             g_heap = nullptr;
         }
+        stopRuntimeWatchdog();
         g_clsRuntimeError = nullptr;
         g_clsCancelledError = nullptr;
         g_clsTimeoutError = nullptr;

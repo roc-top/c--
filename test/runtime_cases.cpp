@@ -2,6 +2,7 @@
 #include "../src/runtime/TaskGroup.h"
 #include "../src/runtime/Atomic.h"
 #include "runtime_edges.h"
+#include "test_watchdog.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +28,7 @@ static void countFinalizer(void*, void* ctx) {
     static_cast<std::atomic<int>*>(ctx)->fetch_add(1, std::memory_order_relaxed);
 }
 int main(int argc, char** argv) {
+ installTestWatchdog();
  try {
  CHECK(argc == 2); std::string name = argv[1];
  if (name == "gc_burst_allocate") {

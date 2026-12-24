@@ -15,6 +15,7 @@
 #include "Heap.h"
 #include "HostStack.h"
 #include "StackSwitch.h"
+#include <string>
 
 namespace runtime {
 #if CM_ASYNC_PREEMPT
@@ -4361,6 +4362,89 @@ public:
         s.yields = yields_.load(std::memory_order_relaxed);
         s.slicePreempts = slicePreempts_.load(std::memory_order_relaxed);
         return s;
+    }
+    // 挂起/超时诊断用的无阻塞快照。只读原子量与 try_lock 保护的结构，
+    // 不等待调度器互斥锁：调用线程可能是 watchdog，而目标线程恰好卡在锁上。
+    std::string diagnosticSnapshot() const {
+        std::string out;
+        out.reserve(1024);
+        auto add = [&](const char* key, long long value) {
+            out += key;
+            out += '=';
+            out += std::to_string(value);
+            out += '\n';
+        };
+        auto addPtr = [&](const char* key, const void* value) {
+            add(key, static_cast<long long>(reinterpret_cast<uintptr_t>(value)));
+        };
+        add("world_state", static_cast<long long>(worldState_.load(std::memory_order_acquire)));
+        add("stopping", stopping_.load(std::memory_order_acquire) ? 1 : 0);
+        add("native_return_pending", nativeReturnPending_.load(std::memory_order_acquire) ? 1 : 0);
+        add("sleepers", sleepers_.load(std::memory_order_acquire));
+        add("searchers", searchers_.load(std::memory_order_acquire));
+        add("idle_processors", idlePCount_.load(std::memory_order_acquire));
+        add("global_size", static_cast<long long>(globalSize_.load(std::memory_order_acquire)));
+        add("busy", busy_.load(std::memory_order_acquire));
+        add("gc_worker_active", gcWorkerActive_.load(std::memory_order_acquire) ? 1 : 0);
+        add("local_submits", localSubmits_.load(std::memory_order_relaxed));
+        add("global_submits", globalSubmits_.load(std::memory_order_relaxed));
+        add("steals", steals_.load(std::memory_order_relaxed));
+        add("native_handoffs", nativeHandoffs_.load(std::memory_order_relaxed));
+        add("yields", yields_.load(std::memory_order_relaxed));
+        add("slice_preempts", slicePreempts_.load(std::memory_order_relaxed));
+        addPtr("heap", heapPtr());
+        {
+            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                out += "scheduler_mutex=busy\n";
+            } else {
+                add("processors", static_cast<long long>(processors_.size()));
+                add("global_queue", static_cast<long long>(global_.size()));
+                add("native_waiters", static_cast<long long>(nativeWaiters_.size()));
+                for (size_t i = 0; i < processors_.size(); ++i) {
+                    auto& p = processors_[i];
+                    out += "processor[";
+                    out += std::to_string(i);
+                    out += "]: runq=";
+                    out += std::to_string(p.runq.size());
+                    out += " inbox=";
+                    out += (p.inbox.load(std::memory_order_acquire) ? '1' : '0');
+                    out += " bound=";
+                    out += std::to_string(static_cast<long long>(
+                        reinterpret_cast<uintptr_t>(p.bound.load(std::memory_order_acquire))));
+                    out += '\n';
+                }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lock(sleepListMu_, std::try_to_lock);
+            if (!lock.owns_lock()) {
+                out += "machine_list_mutex=busy\n";
+            } else {
+                add("machines", static_cast<long long>(machines_.size()));
+                for (size_t i = 0; i < machines_.size(); ++i) {
+                    auto& m = machines_[i];
+                    out += "machine[";
+                    out += std::to_string(i);
+                    out += "]: running_task=";
+                    out += std::to_string(static_cast<long long>(
+                        reinterpret_cast<uintptr_t>(m.runningTask.load(std::memory_order_acquire))));
+                    out += " p=";
+                    out += std::to_string(static_cast<long long>(
+                        reinterpret_cast<uintptr_t>(m.publishedP.load(std::memory_order_acquire))));
+                    out += " in_language=";
+                    out += (m.inLanguage.load(std::memory_order_acquire) ? '1' : '0');
+                    out += " sleeping=";
+                    out += (m.sleeping.load(std::memory_order_acquire) ? '1' : '0');
+                    out += " pinned=";
+                    out += std::to_string(m.pinnedCount.load(std::memory_order_acquire));
+                    out += " signal_ready=";
+                    out += (m.signalReady.load(std::memory_order_acquire) ? '1' : '0');
+                    out += '\n';
+                }
+            }
+        }
+        return out;
     }
     // 执行中的任务总数：各机器本地计数之和（停止路径专用，不在热路径调用）。
     size_t totalBusy() const {
