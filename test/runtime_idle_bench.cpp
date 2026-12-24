@@ -64,7 +64,9 @@ double measureIdle(bool withHeap, int windowMs) {
 int main() {
     installTestWatchdog();
     try {
-        const int windowMs = 1000;
+        // 3s gives Windows process CPU accounting enough ticks to distinguish
+        // idle background polling from zero while staying cheap in CI.
+        const int windowMs = 3000;
         const double noHeap = measureIdle(false, windowMs);
         const double withHeap = measureIdle(true, windowMs);
         std::printf("bench idle_no_heap_ns=%.0f idle_with_heap_ns=%.0f idle_window_ms=%d waiters=%d\n",

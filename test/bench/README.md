@@ -69,7 +69,7 @@ python3 test/bench/run_production_bench.py \
 
 - `results.gc`：`run_gc_bench.py` 的原始记录（每次回收的 STW max、GC CPU、存活/目标字节、remembered 统计等）。`start_max_ns`/`finish_max_ns` 是每个配置在采样运行内观察到的最大停世界暂停。
 - `results.scheduler`：`runtime_bench --json` 的任务提交、唤醒、语言栈入口、原生 P 交接和 atomic 路径微基准。
-- `results.idle`：256 个事件等待者下，无堆和有堆（后台 GC worker 存活）两种调度器的 1 秒窗口进程 CPU 时间。
+- `results.idle`：256 个事件等待者下，无堆和有堆（后台 GC worker 存活）两种调度器的 3 秒窗口进程 CPU 时间。
 - `results.task_throughput`：4 worker 下 20 万次 `await` 的墙钟、峰值 RSS 和吞吐。
 - `results.async_preempt`：单 worker 下 50 次无回边安全点自旋任务的异步抢占，`ms_per_preemption` 直接反映 POSIX 信号或 Windows SuspendThread 路径的延迟。
 - `results.fanout`：`run_fanout_bench.py` 的 depth 8/8 worker 记录；Linux 带 maps/RSS，其他平台 `memory_measured` 为 false。
