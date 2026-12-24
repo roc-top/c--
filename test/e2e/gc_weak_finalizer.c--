@@ -12,7 +12,9 @@ string keepText = "";
 class Box {
     public int value;
     public void finalize() {
+        println("DBG Box.finalize enter");
         finalized = finalized + 1;
+        println("DBG Box.finalize done " ~ finalized);
     }
 }
 
@@ -151,14 +153,20 @@ int main() {
 
     keep = null;
     gcCollect();
+    println("DBG before loop finalized " ~ finalized);
     for (int i = 0; i < 300; i++) {
         if (finalized >= 1 && weakIsNull(handle, 1) == 1) {
+            println("DBG loop break at " ~ i);
             break;
         }
         gcCollect();
         sleep(5);
+        if (i % 50 == 0) {
+            println("DBG iter " ~ i ~ " finalized " ~ finalized ~ " weak " ~ weakIsNull(handle, 1));
+        }
     }
 
+    println("DBG after loop finalized " ~ finalized ~ " weak " ~ weakIsNull(handle, 1));
     println("finalized " ~ finalized);
     if (finalized != 1) {
         return 3;
