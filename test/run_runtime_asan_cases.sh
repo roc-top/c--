@@ -29,8 +29,8 @@ cases=(
     gc_p_buffer gc_per_g_parking gc_size_edges gc_wide_chain gc_zero
     group_boundaries group_failure heap_detach invalid_await language_parallel
     language_slice_fairness main_exclusive native_return_under_load
-    sched_cancel_crowd sched_cpp_soak sched_event_waiters sched_inbox_backlog
-    sched_language_exceptions sched_migration sched_soak sched_wait_edges
+    sched_cancel_crowd sched_cpp_soak sched_deterministic sched_event_waiters
+    sched_inbox_backlog sched_language_exceptions sched_migration sched_soak sched_wait_edges
     sched_zero shutdown stack_guard_syscall stack_map_edges stack_off_language
     stack_overflow stack_parked_root stack_safepoint_collect stackful_nested
     stackful_capacity_queue status_flow timer

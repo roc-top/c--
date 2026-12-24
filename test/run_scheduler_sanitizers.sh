@@ -16,7 +16,7 @@ cmake -S test -B "$build" -DCMAKE_BUILD_TYPE=Debug \
 cmake --build "$build" --target runtime_test runtime_cases runtime_cabi_atomic_stress -j 8 >/dev/null
 
 export TSAN_OPTIONS=halt_on_error=1
-for case in sched_inbox_backlog stack_map_edges; do
+for case in sched_inbox_backlog stack_map_edges sched_deterministic; do
     "./$build/runtime_cases" "$case"
 done
 # 默认只跑 8 轮以规避 Apple Clang TSan 长跑时工具自身的崩溃；Linux CI 另有

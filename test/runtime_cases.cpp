@@ -349,7 +349,7 @@ int main(int argc, char** argv) {
    Scheduler s(2);std::atomic<int> complete{0};std::vector<Scheduler::Handle> tasks;
    for(int i=0;i<96;++i) tasks.push_back(s.submitStackful([&]{Scheduler::sleep(std::chrono::milliseconds(20));++complete;}));
    for(auto& task:tasks)s.join(task);CHECK(complete==96);
- } else if(name == "sched_cpp_soak") {
+  } else if(name == "sched_cpp_soak") {
    // C++ 任务不切换自定义语言栈，因此可作为 TSan 下 Scheduler 队列、定时器、
    // Await 恢复、取消清理和跨 worker 迁移的稳定压力源。
    constexpr int kTasks = 512, kCancelled = 32;
@@ -391,9 +391,40 @@ int main(int argc, char** argv) {
      for (auto& task : cancellations) CHECK(s.join(task).status == Scheduler::ResumeStatus::Cancelled);
      CHECK(completed.load() == kTasks);
      CHECK(childDone.load() == kTasks / 16);
-     CHECK(cancelledCleanup.load() == kCancelled);
-   }
- } else if(name == "gc_size_edges") runtime_edges::edgeGcSize();
+      CHECK(cancelledCleanup.load() == kCancelled);
+    }
+  } else if(name == "sched_deterministic") {
+    // 单 worker、无定时器/窃取：Ready 只回本地队尾，因此 Resumption 顺序必须
+    // 完全可复现。这个用例锁住“就绪任务 FIFO、不让 C++ 任务饿死”的行为。
+    Scheduler s(1);
+    std::atomic<bool> entered{false}, release{false};
+    auto gate = s.submit([&] {
+      entered.store(true);
+      while (!release.load()) std::this_thread::yield();
+      return done();
+    });
+    while (!entered.load()) std::this_thread::yield();
+    constexpr int kTasks = 4;
+    constexpr int kRounds = 4;
+    std::vector<int> order;
+    order.reserve(kTasks * kRounds);
+    std::vector<Scheduler::Handle> tasks;
+    for (int i = 0; i < kTasks; ++i) {
+      tasks.push_back(s.submit([&, i, round = 0]() mutable -> Scheduler::Action {
+        order.push_back(i);
+        if (++round < kRounds) return {Scheduler::Action::Ready};
+        return done();
+      }));
+    }
+    release.store(true);
+    for (auto& task : tasks) CHECK(s.join(task).status == Scheduler::ResumeStatus::Completed);
+    CHECK(s.join(gate).status == Scheduler::ResumeStatus::Completed);
+    std::vector<int> expected;
+    expected.reserve(kTasks * kRounds);
+    for (int r = 0; r < kRounds; ++r)
+      for (int i = 0; i < kTasks; ++i) expected.push_back(i);
+    CHECK(order == expected);
+  } else if(name == "gc_size_edges") runtime_edges::edgeGcSize();
  else if(name == "gc_interior_edge") runtime_edges::edgeGcInterior();
  else if(name == "gc_mark_store") runtime_edges::edgeGcMarkStore();
  else if(name == "gc_barrier_buffer") runtime_edges::edgeGcBarrierBuffer();

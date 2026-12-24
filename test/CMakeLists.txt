@@ -464,7 +464,7 @@ foreach(_bin runtime_test runtime_cases runtime_bench)
 endforeach()
 add_test(NAME runtime_core COMMAND runtime_test)
 set_tests_properties(runtime_core PROPERTIES LABELS runtime TIMEOUT 120)
-foreach(_case gc_graph gc_barrier gc_burst_allocate sched_inbox_backlog stack_map_edges sched_soak sched_cpp_soak gc_minor_generation gc_minor_stress gc_finalizer_weak_stress)
+foreach(_case gc_graph gc_barrier gc_burst_allocate sched_inbox_backlog stack_map_edges sched_soak sched_cpp_soak sched_deterministic gc_minor_generation gc_minor_stress gc_finalizer_weak_stress)
     add_test(NAME runtime_${_case} COMMAND runtime_cases ${_case})
     set_tests_properties(runtime_${_case} PROPERTIES LABELS runtime TIMEOUT 60)
 endforeach()
@@ -477,6 +477,12 @@ set_tests_properties(runtime_gc_minor_generation runtime_gc_minor_stress
 include("${CMINUS_ROOT}/src/runtime/cabi/cabi.cmake")
 cminus_add_rt_library("${CMINUS_ROOT}")
 add_dependencies(c-- cminus_rt)
+# 故障注入只编译进测试版运行时；正式 libcminus_rt.a 中不包含这些钩子。
+# 产物放在独立目录，测试把编译器复制到那里后即可用这个运行时链接。
+cminus_add_rt_library("${CMINUS_ROOT}" cminus_rt_fault)
+target_compile_definitions(cminus_rt_fault PRIVATE CMINUS_RUNTIME_TESTING)
+set_target_properties(cminus_rt_fault PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fault-runtime")
 # Driver 在编译器同目录查找 libcminus_rt.a
 add_custom_command(TARGET cminus_rt POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:cminus_rt> ${CMAKE_BINARY_DIR}/libcminus_rt.a
@@ -494,6 +500,13 @@ target_link_libraries(runtime_io_bench PRIVATE cminus_rt cminus_runtime)
 
 if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME fault_injection COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/fault/run.py
+        --compiler $<TARGET_FILE:c-->
+        --fault-library $<TARGET_FILE:cminus_rt_fault>
+        --workdir ${CMAKE_BINARY_DIR}/fault-runtime/fault-test)
+    set_tests_properties(fault_injection PROPERTIES
+        TIMEOUT 180 LABELS "runtime;fault")
     find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
     add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}
         ${CMINUS_ROOT}/test/ffi/run.py --compiler $<TARGET_FILE:c-->
@@ -516,7 +529,7 @@ if(UNIX OR WIN32)
     endif()
 endif()
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS c-- runtime_test runtime_cases)
+    DEPENDS c-- cminus_rt_fault runtime_test runtime_cases)
 
 # ---- e2e ----
 function(cminus_add_e2e_test e2e_file)

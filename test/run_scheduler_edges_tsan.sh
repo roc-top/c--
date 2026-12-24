@@ -77,7 +77,8 @@ cases+=(
     cross_scheduler foreign_handle gc_barrier gc_buffer gc_burst_allocate
     gc_finalizer_weak_stress gc_graph gc_minor_generation gc_minor_stress
     gc_zero group_failure heap_detach invalid_await language_parallel
-    language_slice_fairness native_return_under_load sched_cpp_soak shutdown
+    language_slice_fairness native_return_under_load sched_cpp_soak
+    sched_deterministic shutdown
     timer
 )
 
