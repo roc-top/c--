@@ -304,7 +304,13 @@ if(CMINUS_RUN_BUILD)
     if(NOT EXISTS "${CMINUS_WORKDIR}/.cminus/packages/mathx")
         message(FATAL_ERROR "缺少依赖包快照 .cminus/packages/mathx")
     endif()
-    execute_process(COMMAND "${CMINUS_WORKDIR}/build/bin/app"
+    set(_app_exe "${CMINUS_WORKDIR}/build/bin/app")
+    set(_tool_exe "${CMINUS_WORKDIR}/build/bin/tool")
+    if(WIN32)
+        string(APPEND _app_exe ".exe")
+        string(APPEND _tool_exe ".exe")
+    endif()
+    execute_process(COMMAND "${_app_exe}"
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
     if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
@@ -323,8 +329,21 @@ if(CMINUS_RUN_BUILD)
     execute_process(COMMAND "${CMINUS_COMPILER}" build tool
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-    if(NOT _rv EQUAL 0 OR EXISTS "${CMINUS_WORKDIR}/build/bin/tool")
+    if(NOT _rv EQUAL 0 OR EXISTS "${_tool_exe}")
         message(FATAL_ERROR "check 目标行为不正确 exit=${_rv}\n${_out}${_err}")
+    endif()
+    # 多目标构建：每个目标在独立进程中执行，父进程持锁并通过环境变量避免子进程重入锁。
+    execute_process(COMMAND "${CMINUS_COMPILER}" build app tool
+        WORKING_DIRECTORY "${CMINUS_WORKDIR}"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rv EQUAL 0)
+        message(FATAL_ERROR "多目标 c-- build 失败 exit=${_rv}\n${_out}${_err}")
+    endif()
+    execute_process(COMMAND "${_app_exe}"
+        WORKING_DIRECTORY "${CMINUS_WORKDIR}"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
+        message(FATAL_ERROR "多目标构建产物输出不一致 exit=${_rv}\n${_out}${_err}")
     endif()
     return()
 endif()
@@ -346,7 +365,11 @@ if(CMINUS_RUN_DIRECT)
             message(FATAL_ERROR "直接编译不应生成 ${_forbidden}")
         endif()
     endforeach()
-    execute_process(COMMAND "${CMINUS_WORKDIR}/direct_app"
+    set(_direct_exe "${CMINUS_WORKDIR}/direct_app")
+    if(WIN32)
+        string(APPEND _direct_exe ".exe")
+    endif()
+    execute_process(COMMAND "${_direct_exe}"
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
     if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
@@ -548,19 +571,22 @@ if(UNIX OR WIN32)
     set_tests_properties(ffi_native PROPERTIES TIMEOUT 180 LABELS "ffi;e2e" DEPENDS c--)
 
     find_program(CMINUS_OPENSSL openssl)
-    if(UNIX AND CMINUS_OPENSSL)
+    if(CMINUS_OPENSSL)
         add_test(NAME package_hub_signature COMMAND ${Python3_EXECUTABLE}
             ${CMINUS_ROOT}/test/package_hub_signature.py --compiler $<TARGET_FILE:c-->
             --openssl ${CMINUS_OPENSSL})
         set_tests_properties(package_hub_signature PROPERTIES
             TIMEOUT 120 LABELS "build;package" DEPENDS c--)
     endif()
-    if(UNIX)
-        add_test(NAME json_depth_limit COMMAND ${Python3_EXECUTABLE}
-            ${CMINUS_ROOT}/test/json_depth_test.py --compiler $<TARGET_FILE:c-->)
-        set_tests_properties(json_depth_limit PROPERTIES
-            TIMEOUT 60 LABELS "build;frontend" DEPENDS c--)
-    endif()
+    add_test(NAME release_archive COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/release_archive.py
+        --script ${CMINUS_ROOT}/scripts/make-release.py)
+    set_tests_properties(release_archive PROPERTIES
+        TIMEOUT 120 LABELS "build;release")
+    add_test(NAME json_depth_limit COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/json_depth_test.py --compiler $<TARGET_FILE:c-->)
+    set_tests_properties(json_depth_limit PROPERTIES
+        TIMEOUT 60 LABELS "build;frontend" DEPENDS c--)
 endif()
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
     DEPENDS c-- cminus_rt_fault runtime_test runtime_cases ${CMINUS_EXTRA_CHECK_DEPS})
@@ -790,8 +816,8 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
     endif()
 endif()
 
-# ---- 项目 build（非 Windows）----
-if(NOT WIN32 AND EXISTS "${CMINUS_ROOT}/test/project_build")
+# ---- 项目 build ----
+if(EXISTS "${CMINUS_ROOT}/test/project_build")
     add_test(NAME build_project COMMAND ${CMAKE_COMMAND}
         -DCMINUS_RUN_BUILD=1
         -DCMINUS_COMPILER=$<TARGET_FILE:c-->

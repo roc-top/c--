@@ -4,6 +4,8 @@
 
 include(ExternalProject)
 
+option(CMINUS_MOBILE_RT "为本机编译器准备 Android/iOS 运行时静态库（需要 NDK/Xcode）" ON)
+
 function(cminus_add_mobile_rt name)
     cmake_parse_arguments(RT "" "DEST" "CMAKE_ARGS" ${ARGN})
     set(build_dir "${CMAKE_BINARY_DIR}/rt-build/${name}")
@@ -23,6 +25,11 @@ function(cminus_add_mobile_rt name)
     )
     add_dependencies(${CMAKE_PROJECT_NAME} ${name})
 endfunction()
+
+if(NOT CMINUS_MOBILE_RT)
+    message(STATUS "CMINUS_MOBILE_RT=OFF：跳过 Android/iOS 运行时")
+    return()
+endif()
 
 set(CMINUS_NDK "")
 if(DEFINED ENV{ANDROID_NDK_HOME} AND IS_DIRECTORY "$ENV{ANDROID_NDK_HOME}")

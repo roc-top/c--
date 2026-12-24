@@ -1,0 +1,120 @@
+name: Windows full regression
+
+# Windows has no usable runtime sanitizer path yet (ASan is incompatible with
+# the custom language stacks, and MSYS2/Clang has no TSan); keep the complete
+# normal-build test suite as the Windows quality gate.
+on:
+  pull_request:
+  push:
+    branches: [app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-full:
+    name: Windows x64 full regression (MSYS2 CLANG64)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+            curl
+            openssl
+            tar
+      - name: Windows crash dumps
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:GITHUB_WORKSPACE 'ci-results/dumps'
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          $key = 'HKCU:\Software\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value $folder -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+      - name: Configure
+        run: cmake -S test -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build compiler and tests
+        run: cmake --build build-windows --parallel 2
+      - name: Full Windows regression
+        run: ctest --test-dir build-windows --output-on-failure -j 2 --timeout 240
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-full-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: |
+            build-windows/Testing/Temporary/LastTest.log
+            ci-results/dumps
+
+  windows-package:
+    name: Windows install, CPack and release archive
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: MSYS2 CLANG64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-python
+      - name: Configure
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMINUS_MOBILE_RT=OFF
+      - name: Build compiler and runtime
+        run: cmake --build build-release --parallel 2
+      - name: Install
+        run: cmake --install build-release --prefix dist/cminus-windows-x64
+      - name: Smoke-test installed compiler
+        run: ./dist/cminus-windows-x64/c--.exe --help
+      - name: CPack archive
+        run: cpack --config build-release/CPackConfig.cmake -B dist/cpack
+      - name: Deterministic release archives and checksums
+        run: |
+          python3 scripts/make-release.py \
+            --input dist/cminus-windows-x64 \
+            --name cminus-windows-x64 \
+            --version "${GITHUB_REF_NAME}" \
+            --platform windows \
+            --output dist/release
+          cat dist/release/SHA256SUMS
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: |
+            dist/release/
+            dist/cpack/

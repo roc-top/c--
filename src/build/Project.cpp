@@ -26,6 +26,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
+#include <filesystem>
 #endif
 
 namespace build {
@@ -37,17 +45,6 @@ const TargetSpec* ProjectConfig::find(const std::string& name) const {
     return nullptr;
 }
 
-#ifdef _WIN32
-
-int runBuild(const std::vector<std::string>&, const std::string&, const backend::Options&, const CompileFn&) {
-    std::cerr << "build 子命令尚未在 Windows 上实现\n";
-    return 1;
-}
-
-void prepareDirectCompile(const std::string&, std::map<std::string, std::string>&, std::string&) {}
-
-#else
-
 namespace {
 
 // ---------- 基础工具 ----------
@@ -58,6 +55,120 @@ namespace {
 std::string note(const std::string& reason, const std::string& action) {
     return "\n  原因: " + reason + "\n  处理: " + action;
 }
+
+#ifdef _WIN32
+
+// Windows 内部统一用 "/" 表示路径分隔符，避免各处混用两种分隔符。
+std::string slashPath(std::string path) {
+    for (char& c : path) {
+        if (c == '\\') c = '/';
+    }
+    return path;
+}
+
+// 某些 Windows 文件系统 API 会返回 \\?\C:\... 形式的扩展路径；内部保存时去掉前缀。
+std::string stripExtendedPrefix(std::string path) {
+    if (path.rfind("\\\\?\\UNC\\", 0) == 0) return "//" + path.substr(8);
+    if (path.rfind("\\\\?\\", 0) == 0) return path.substr(4);
+    return path;
+}
+
+// CreateProcess 的命令行转义规则：反斜杠只在引号前特殊处理。
+std::string quoteWindowsArgument(const std::string& argument) {
+    if (argument.empty()) return "\"\"";
+    if (argument.find_first_of(" \t\n\v\"") == std::string::npos) return argument;
+    std::string quoted = "\"";
+    size_t backslashes = 0;
+    for (char c : argument) {
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == '"') {
+            quoted.append(backslashes * 2 + 1, '\\');
+            quoted.push_back('"');
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, '\\');
+        backslashes = 0;
+        quoted.push_back(c);
+    }
+    quoted.append(backslashes * 2, '\\');
+    quoted.push_back('"');
+    return quoted;
+}
+
+bool isDirectory(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::is_directory(std::filesystem::path(path), ec);
+}
+
+bool isRegularFile(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(path), ec);
+}
+
+std::string currentDirectory() {
+    std::error_code ec;
+    const std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (ec) fail("无法获取当前目录");
+    return slashPath(cwd.string());
+}
+
+std::string joinPath(const std::string& base, const std::string& rel) {
+    if (!rel.empty() && (rel[0] == '/' || rel[0] == '\\')) return slashPath(rel);
+    if (rel.size() >= 2 && rel[1] == ':') return slashPath(rel);   // 盘符绝对路径
+    if (base.empty()) return rel;
+    if (rel.empty()) return base;
+    if (base.back() == '/' || base.back() == '\\') return base + rel;
+    return base + "/" + rel;
+}
+
+// 词法规范化：去掉 "." 与多余的 "/"，消解 ".."。不访问文件系统。
+std::string normalizePath(const std::string& path) {
+    std::string normalized = slashPath(path);
+    const std::filesystem::path result =
+        std::filesystem::path(normalized).lexically_normal();
+    normalized = slashPath(result.string());
+    while (normalized.size() > 1 && normalized.back() == '/' &&
+           !(normalized.size() == 3 && normalized[1] == ':')) {
+        normalized.pop_back();
+    }
+    if (normalized.empty()) normalized = ".";
+    return normalized;
+}
+
+std::string absolutePath(const std::string& base, const std::string& rel) {
+    return normalizePath(joinPath(base, rel));
+}
+
+std::string canonicalPath(const std::string& path) {
+    std::error_code ec;
+    const std::filesystem::path resolved =
+        std::filesystem::canonical(std::filesystem::path(path), ec);
+    if (!ec) return slashPath(stripExtendedPrefix(resolved.string()));
+    return normalizePath(path);
+}
+
+std::string parentPath(const std::string& path) {
+    std::string p = slashPath(path);
+    while (p.size() > 1 && p.back() == '/' && !(p.size() == 3 && p[1] == ':')) p.pop_back();
+    if (p.size() > 2 && p[0] == '/' && p[1] == '/') {
+        // UNC 根 \\server\share 的父目录是它自己。
+        const size_t serverEnd = p.find('/', 2);
+        if (serverEnd == std::string::npos) return p;
+        const size_t shareEnd = p.find('/', serverEnd + 1);
+        if (shareEnd == std::string::npos) return p;
+    }
+    const size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    if (slash == 2 && p[1] == ':') return p.substr(0, 3);   // C:/
+    return p.substr(0, slash);
+}
+
+#else
 
 bool isDirectory(const std::string& path) {
     struct stat st;
@@ -126,8 +237,13 @@ std::string parentPath(const std::string& path) {
     return path.substr(0, slash);
 }
 
+#endif
+
 bool isInside(const std::string& root, const std::string& path) {
-    return path.size() > root.size() && path.compare(0, root.size(), root) == 0 && path[root.size()] == '/';
+    if (path.size() <= root.size() || path.compare(0, root.size(), root) != 0) return false;
+    // 根目录本身以 "/" 结尾（POSIX 的 "/"、Windows 的 "C:/"）时，前缀即代表包含。
+    if (!root.empty() && root.back() == '/') return true;
+    return path[root.size()] == '/';
 }
 
 bool readFile(const std::string& path, std::string& out) {
@@ -139,10 +255,26 @@ bool readFile(const std::string& path, std::string& out) {
     return true;
 }
 
+unsigned long processId() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+bool replacePath(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    return MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
 void writeFileAtomic(const std::string& path, const std::string& text) {
     // 固定的 .tmp 名字在并发构建下会互相截断：用 pid + 序号保证每次写入独占临时文件。
     static unsigned long sequence = 0;
-    const std::string temp = path + ".tmp." + std::to_string(getpid()) + "." +
+    const std::string temp = path + ".tmp." + std::to_string(processId()) + "." +
                              std::to_string(sequence++);
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
@@ -153,7 +285,7 @@ void writeFileAtomic(const std::string& path, const std::string& text) {
             fail("无法写入 " + path);
         }
     }
-    if (std::rename(temp.c_str(), path.c_str()) != 0) {
+    if (!replacePath(temp, path)) {
         std::remove(temp.c_str());
         fail("无法写入 " + path);
     }
@@ -161,12 +293,29 @@ void writeFileAtomic(const std::string& path, const std::string& text) {
 
 void makeDirs(const std::string& path) {
     if (path.empty() || isDirectory(path)) return;
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path), ec);
+    if (ec && !isDirectory(path)) fail("无法创建目录: " + path);
+#else
     makeDirs(parentPath(path));
     if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) fail("无法创建目录: " + path);
+#endif
 }
 
 std::vector<std::string> listDirectory(const std::string& path) {
     std::vector<std::string> names;
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::directory_iterator it(std::filesystem::path(path), ec);
+    if (ec) fail("无法读取目录: " + path);
+    const std::filesystem::directory_iterator end;
+    while (it != end) {
+        names.push_back(slashPath(it->path().filename().string()));
+        it.increment(ec);
+        if (ec) fail("无法读取目录: " + path);
+    }
+#else
     DIR* dir = opendir(path.c_str());
     if (!dir) fail("无法读取目录: " + path);
     while (struct dirent* entry = readdir(dir)) {
@@ -175,18 +324,52 @@ std::vector<std::string> listDirectory(const std::string& path) {
         names.push_back(name);
     }
     closedir(dir);
+#endif
     std::sort(names.begin(), names.end());
     return names;
 }
 
-void removeTree(const std::string& path) {
+enum class FileKind { Missing, File, Directory, Symlink, Other };
+
+FileKind fileKindNoFollow(const std::string& path) {
+#ifdef _WIN32
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(std::filesystem::path(path), ec);
+    if (ec || st.type() == std::filesystem::file_type::not_found) return FileKind::Missing;
+    if (st.type() == std::filesystem::file_type::symlink) return FileKind::Symlink;
+    if (st.type() == std::filesystem::file_type::directory) return FileKind::Directory;
+    if (st.type() == std::filesystem::file_type::regular) return FileKind::File;
+    return FileKind::Other;
+#else
     struct stat st;
-    if (lstat(path.c_str(), &st) != 0) return;
-    if (S_ISDIR(st.st_mode)) {
-        for (const std::string& name : listDirectory(path)) removeTree(path + "/" + name);
+    if (lstat(path.c_str(), &st) != 0) return FileKind::Missing;
+    if (S_ISLNK(st.st_mode)) return FileKind::Symlink;
+    if (S_ISDIR(st.st_mode)) return FileKind::Directory;
+    if (S_ISREG(st.st_mode)) return FileKind::File;
+    return FileKind::Other;
+#endif
+}
+
+void removeTree(const std::string& path) {
+    const FileKind kind = fileKindNoFollow(path);
+    if (kind == FileKind::Missing) return;
+    if (kind == FileKind::Directory) {
+        for (const std::string& name : listDirectory(path)) removeTree(joinPath(path, name));
+#ifdef _WIN32
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(path), ec);
+        if (ec) fail("无法删除目录: " + path);
+#else
         if (rmdir(path.c_str()) != 0) fail("无法删除目录: " + path);
-    } else if (unlink(path.c_str()) != 0) {
-        fail("无法删除文件: " + path);
+#endif
+    } else {
+#ifdef _WIN32
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(path), ec);
+        if (ec) fail("无法删除文件: " + path);
+#else
+        if (unlink(path.c_str()) != 0) fail("无法删除文件: " + path);
+#endif
     }
 }
 
@@ -197,6 +380,23 @@ public:
     explicit BuildLock(const std::string& root) {
         makeDirs(root + "/.cminus");
         path_ = root + "/.cminus/build.lock";
+#ifdef _WIN32
+        handle_ = CreateFileA(path_.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE)
+            fail("无法打开项目构建锁: " + path_ +
+                 note("目录不可写或文件不可创建", "检查项目目录权限，或删除损坏的 .cminus/build.lock"));
+        OVERLAPPED overlapped;
+        ZeroMemory(&overlapped, sizeof overlapped);
+        if (!LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+            const DWORD error = GetLastError();
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+            fail("无法获取项目构建锁: " + path_ + "（Windows 错误 " + std::to_string(error) + "）" +
+                 note("另一个 c-- build 正在使用同一项目", "等待其结束后重试"));
+        }
+#else
         fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
         if (fd_ < 0)
             fail("无法打开项目构建锁: " + path_ +
@@ -211,20 +411,34 @@ public:
             fail("无法获取项目构建锁: " + path_ +
                  note("另一个 c-- build 正在使用同一项目", "等待其结束后重试"));
         }
+#endif
     }
 
     BuildLock(const BuildLock&) = delete;
     BuildLock& operator=(const BuildLock&) = delete;
 
     ~BuildLock() {
+#ifdef _WIN32
+        if (handle_ == INVALID_HANDLE_VALUE) return;
+        OVERLAPPED overlapped;
+        ZeroMemory(&overlapped, sizeof overlapped);
+        UnlockFileEx(handle_, 0, MAXDWORD, MAXDWORD, &overlapped);
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+#else
         if (fd_ < 0) return;
         ::flock(fd_, LOCK_UN);
         ::close(fd_);
+#endif
     }
 
 private:
     std::string path_;
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
     int fd_ = -1;
+#endif
 };
 
 // 多目标构建会为每个目标拉起子进程；子进程不能重复加锁，否则自己把自己挡在外面。
@@ -233,9 +447,88 @@ bool isBuildChild() {
     return value && *value && std::strcmp(value, "0") != 0;
 }
 
+void setEnvVar(const std::string& name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name.c_str(), value.c_str());
+    // 同时更新 Win32 环境块：CreateProcess 继承的是后者。
+    SetEnvironmentVariableA(name.c_str(), value.c_str());
+#else
+    ::setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+void unsetEnvVar(const std::string& name) {
+#ifdef _WIN32
+    _putenv_s(name.c_str(), "");
+    SetEnvironmentVariableA(name.c_str(), nullptr);
+#else
+    ::unsetenv(name.c_str());
+#endif
+}
+
 // 运行固定命令（不经过 shell），返回退出码。quiet 时丢弃 stdout/stderr，
 // 用于签名校验这类只需退出码、不应污染构建输出的辅助命令。
 int runProcess(const std::vector<std::string>& argv, bool quiet = false) {
+#ifdef _WIN32
+    if (argv.empty()) return 127;
+    std::string commandLine;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) commandLine += ' ';
+        std::string argument = argv[i];
+        if (i == 0) {
+            // CreateProcess 要求模块路径使用反斜杠；其余参数保持调用方给出的原文。
+            for (char& c : argument) {
+                if (c == '/') c = '\\';
+            }
+        }
+        commandLine += quoteWindowsArgument(argument);
+    }
+    std::vector<char> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back('\0');
+
+    STARTUPINFOA startup;
+    ZeroMemory(&startup, sizeof startup);
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    HANDLE nullHandle = INVALID_HANDLE_VALUE;
+    if (quiet) {
+        SECURITY_ATTRIBUTES inherited;
+        inherited.nLength = sizeof inherited;
+        inherited.lpSecurityDescriptor = nullptr;
+        inherited.bInheritHandle = TRUE;
+        nullHandle = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &inherited, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (nullHandle == INVALID_HANDLE_VALUE) {
+            std::cerr << "无法启动 " << argv[0] << "\n";
+            return 127;
+        }
+        startup.hStdOutput = nullHandle;
+        startup.hStdError = nullHandle;
+    } else {
+        std::cout.flush();
+        std::cerr.flush();
+    }
+
+    PROCESS_INFORMATION process;
+    ZeroMemory(&process, sizeof process);
+    const BOOL started = CreateProcessA(nullptr, mutableCommand.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, nullptr, &startup, &process);
+    if (nullHandle != INVALID_HANDLE_VALUE) CloseHandle(nullHandle);
+    if (!started) {
+        std::cerr << "无法启动 " << argv[0] << "\n";
+        return 127;
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD exitCode = 128;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(exitCode);
+#else
     std::vector<char*> args;
     for (const std::string& a : argv) args.push_back(const_cast<char*>(a.c_str()));
     args.push_back(nullptr);
@@ -258,6 +551,7 @@ int runProcess(const std::vector<std::string>& argv, bool quiet = false) {
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+#endif
 }
 
 // ---------- 源码树与摘要 ----------
@@ -279,16 +573,16 @@ void collectSources(const std::string& dir, const std::string& rel, bool strict,
         if (name[0] == '.') continue;
         std::string abs = dir + "/" + name;
         std::string relPath = rel.empty() ? name : rel + "/" + name;
-        struct stat st;
-        if (lstat(abs.c_str(), &st) != 0) fail("无法读取: " + abs);
-        if (S_ISLNK(st.st_mode)) {
+        const FileKind kind = fileKindNoFollow(abs);
+        if (kind == FileKind::Missing) fail("无法读取: " + abs);
+        if (kind == FileKind::Symlink) {
             if (strict) fail("包中不允许符号链接: " + relPath);
             continue;
         }
-        if (S_ISDIR(st.st_mode)) {
+        if (kind == FileKind::Directory) {
             if (name == "build") continue;
             collectSources(abs, relPath, strict, out);
-        } else if (S_ISREG(st.st_mode) && isSourceName(name)) {
+        } else if (kind == FileKind::File && isSourceName(name)) {
             out.push_back(SourceFile{relPath, abs});
         }
     }
@@ -322,7 +616,7 @@ std::string hashDirectory(const std::string& dir, bool strict) {
 void ensureSnapshot(const std::string& source, const std::string& snapshot, const std::string& sha) {
     if (isDirectory(snapshot) && hashDirectory(snapshot, true) == sha) return;
     static unsigned long sequence = 0;
-    const std::string suffix = std::to_string(getpid()) + "." + std::to_string(sequence++);
+    const std::string suffix = std::to_string(processId()) + "." + std::to_string(sequence++);
     const std::string staging = snapshot + ".staging." + suffix;
     removeTree(staging);
     makeDirs(staging);
@@ -346,10 +640,10 @@ void ensureSnapshot(const std::string& source, const std::string& snapshot, cons
 
     if (isDirectory(snapshot)) {
         const std::string stale = snapshot + ".stale." + suffix;
-        if (std::rename(snapshot.c_str(), stale.c_str()) == 0) removeTree(stale);
+        if (replacePath(snapshot, stale)) removeTree(stale);
         else removeTree(snapshot);
     }
-    if (std::rename(staging.c_str(), snapshot.c_str()) != 0) {
+    if (!replacePath(staging, snapshot)) {
         // 另一进程可能刚好发布了同样的快照：摘要一致就复用它的结果。
         const bool usable = isDirectory(snapshot) && hashDirectory(snapshot, true) == sha;
         removeTree(staging);
@@ -402,12 +696,21 @@ bool validPackageName(const std::string& s) {
 // 入口路径必须是相对路径，且不能指向项目根之外。
 void checkEntryPath(const std::string& entry, const std::string& target) {
     if (entry.empty()) fail("目标 " + target + " 缺少 entry" + note("每个目标都必须指定入口源文件", "在该目标中加入 \"entry\": \"app.c--\" 这样的字段"));
-    if (entry[0] == '/') fail("目标 " + target + " 的 entry 必须是相对路径: " + entry + note("绝对路径无法随项目移动", "改为相对项目根的路径"));
+    std::string checked = entry;
+#ifdef _WIN32
+    for (char& c : checked) {
+        if (c == '\\') c = '/';
+    }
+    if (!checked.empty() && (checked[0] == '/' || (checked.size() >= 2 && checked[1] == ':')))
+        fail("目标 " + target + " 的 entry 必须是相对路径: " + entry + note("绝对路径无法随项目移动", "改为相对项目根的路径"));
+#else
+    if (checked[0] == '/') fail("目标 " + target + " 的 entry 必须是相对路径: " + entry + note("绝对路径无法随项目移动", "改为相对项目根的路径"));
+#endif
     size_t start = 0;
-    while (start <= entry.size()) {
-        size_t end = entry.find('/', start);
-        if (end == std::string::npos) end = entry.size();
-        std::string part = entry.substr(start, end - start);
+    while (start <= checked.size()) {
+        size_t end = checked.find('/', start);
+        if (end == std::string::npos) end = checked.size();
+        std::string part = checked.substr(start, end - start);
         if (part == "..") fail("目标 " + target + " 的 entry 指向项目根之外: " + entry + note("入口必须位于项目根之内，源码快照和依赖才能完整", "把入口移到项目根下，并使用相对路径"));
         start = end + 1;
     }
@@ -453,7 +756,12 @@ std::string hubRoot() {
         if (*env) return absolutePath(currentDirectory(), env);
     }
     const char* home = std::getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home) home = std::getenv("USERPROFILE");
+    if (!home || !*home) fail("无法确定 Hub 位置：请设置 CMINUS_HUB_ROOT 或 USERPROFILE" + note("环境中既没有 CMINUS_HUB_ROOT，也没有 USERPROFILE", "设置 CMINUS_HUB_ROOT 指向本地 Hub 目录"));
+#else
     if (!home || !*home) fail("无法确定 Hub 位置：请设置 CMINUS_HUB_ROOT 或 HOME" + note("环境中既没有 CMINUS_HUB_ROOT，也没有 HOME", "设置 CMINUS_HUB_ROOT 指向本地 Hub 目录"));
+#endif
     return std::string(home) + "/.cminus/hub";
 }
 
@@ -656,7 +964,7 @@ bool fetchFromRemote(const std::string& hub, const std::string& name, const std:
     std::cerr << "正在从 " << base << " 拉取 " << name << "@" << version << "\n";
 
     static unsigned long sequence = 0;
-    const std::string suffix = std::to_string(getpid()) + "." + std::to_string(sequence++);
+    const std::string suffix = std::to_string(processId()) + "." + std::to_string(sequence++);
     const std::string manifestPath = pkgDir + "/." + version + ".manifest." + suffix;
     const std::string signaturePath = pkgDir + "/." + version + ".manifest.sig." + suffix;
     const std::string archivePath = pkgDir + "/." + version + ".archive." + suffix;
@@ -704,7 +1012,7 @@ bool fetchFromRemote(const std::string& hub, const std::string& name, const std:
             if (rc != 0) { detail = "解压归档失败（tar 退出码 " + std::to_string(rc) + "）"; break; }
 
             if (isDirectory(target)) { ok = true; break; }   // 另一进程已抢先安装
-            if (std::rename(staging.c_str(), target.c_str()) != 0) {
+            if (!replacePath(staging, target)) {
                 if (isDirectory(target)) { ok = true; break; }
                 detail = "无法发布安装目录：" + target;
                 break;
@@ -1154,21 +1462,35 @@ void saveBuildRecords(const std::string& root, const std::map<std::string, Build
 // 按修改时间保留最近 keep 个目标文件，其余删除。keep=0 表示不回收。
 void pruneCache(const std::string& dir, size_t keep) {
     if (keep == 0) return;
+    std::vector<std::pair<long long, std::string>> entries;
+#ifdef _WIN32
+    if (!isDirectory(dir)) return;
+    for (const std::string& name : listDirectory(dir)) {
+        if (name.size() <= 2 || name.compare(name.size() - 2, 2, ".o") != 0) continue;
+        std::string path = dir + "/" + name;
+        if (fileKindNoFollow(path) != FileKind::File) continue;
+        std::error_code ec;
+        const auto stamp = std::filesystem::last_write_time(std::filesystem::path(path), ec);
+        if (ec) continue;
+        entries.emplace_back(static_cast<long long>(stamp.time_since_epoch().count()), std::move(path));
+    }
+#else
     DIR* handle = opendir(dir.c_str());
     if (!handle) return;
-    std::vector<std::pair<time_t, std::string>> entries;
     while (struct dirent* entry = readdir(handle)) {
         std::string name = entry->d_name;
         if (name.size() <= 2 || name.compare(name.size() - 2, 2, ".o") != 0) continue;
         std::string path = dir + "/" + name;
         struct stat st;
         if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-            entries.emplace_back(st.st_mtime, std::move(path));
+            entries.emplace_back(static_cast<long long>(st.st_mtime), std::move(path));
     }
     closedir(handle);
+#endif
     if (entries.size() <= keep) return;
     std::sort(entries.begin(), entries.end(),
-              [](const std::pair<time_t, std::string>& a, const std::pair<time_t, std::string>& b) {
+              [](const std::pair<long long, std::string>& a,
+                 const std::pair<long long, std::string>& b) {
                   if (a.first != b.first) return a.first > b.first;
                   return a.second > b.second;
               });
@@ -1191,6 +1513,47 @@ size_t cacheKeepLimit() {
 // 编译器内容的摘要。argv0 不含路径分隔符时按 PATH 查找。找不到则返回空，此时不使用缓存。
 std::string compilerHash(const std::string& argv0) {
     std::string path = argv0;
+#ifdef _WIN32
+    const bool hasSeparator = path.find('/') != std::string::npos || path.find('\\') != std::string::npos ||
+                              (path.size() >= 2 && path[1] == ':');
+    if (!hasSeparator) {
+        const char* pathEnv = std::getenv("PATH");
+        if (!pathEnv) return "";
+        std::vector<std::string> suffixes;
+        suffixes.push_back("");   // argv0 已带扩展名时直接匹配。
+        const char* pathExt = std::getenv("PATHEXT");
+        std::string extensions = pathExt && *pathExt ? pathExt : ".EXE;.COM;.BAT;.CMD";
+        size_t extStart = 0;
+        while (extStart <= extensions.size()) {
+            const size_t extEnd = extensions.find(';', extStart);
+            const size_t stop = extEnd == std::string::npos ? extensions.size() : extEnd;
+            if (stop > extStart) suffixes.push_back(extensions.substr(extStart, stop - extStart));
+            if (extEnd == std::string::npos) break;
+            extStart = extEnd + 1;
+        }
+        const std::string dirs = pathEnv;
+        size_t start = 0;
+        bool found = false;
+        while (start <= dirs.size() && !found) {
+            const size_t end = dirs.find(';', start);
+            const size_t stop = end == std::string::npos ? dirs.size() : end;
+            std::string dir = dirs.substr(start, stop - start);
+            if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"')
+                dir = dir.substr(1, dir.size() - 2);
+            for (const std::string& suffix : suffixes) {
+                std::string candidate = (dir.empty() ? "." : dir) + "/" + argv0 + suffix;
+                if (isRegularFile(candidate)) {
+                    path = candidate;
+                    found = true;
+                    break;
+                }
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        if (!found) return "";
+    }
+#else
     if (path.find('/') == std::string::npos) {
         const char* pathEnv = std::getenv("PATH");
         if (!pathEnv) return "";
@@ -1210,6 +1573,7 @@ std::string compilerHash(const std::string& argv0) {
         }
         if (!found) return "";
     }
+#endif
     std::string bytes;
     if (!readFile(path, bytes)) return "";
     return sha256Hex(bytes);
@@ -1447,8 +1811,10 @@ bool findProjectRoot(const std::string& startDir, std::string& root) {
             root = dir;
             return true;
         }
-        if (dir == "/" || dir.empty()) return false;
-        dir = parentPath(dir);
+        if (dir.empty()) return false;
+        const std::string parent = parentPath(dir);
+        if (parent == dir) return false;   // 已到达 "/" 或 "C:/" 等文件系统根。
+        dir = parent;
     }
 }
 
@@ -1521,7 +1887,7 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
         if (selected.size() > 1) {
             // 多目标：每个目标在独立进程中构建，互不共享编译器状态。
             // 保持串行：并行子进程会各自重写 build.json，后写者覆盖先写者。
-            ::setenv("CMINUS_BUILD_CHILD", "1", 1);
+            setEnvVar("CMINUS_BUILD_CHILD", "1");
             int failure = 0;
             for (const TargetSpec* t : selected) {
                 std::vector<std::string> childArgs{argv0, "build", t->name};
@@ -1532,7 +1898,7 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
                     break;
                 }
             }
-            ::unsetenv("CMINUS_BUILD_CHILD");
+            unsetEnvVar("CMINUS_BUILD_CHILD");
             return failure;
         }
 
@@ -1546,7 +1912,17 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
 
 void prepareDirectCompile(const std::string& entryFile, std::map<std::string, std::string>& packageRoots,
                           std::string& projectRoot) {
-    std::string entryAbs = absolutePath(currentDirectory(), entryFile);
+#ifdef _WIN32
+    // 项目根来自 canonicalPath；先规范化当前目录，避免盘符大小写或 8.3 短名
+    // 造成入口路径与目标 entry 的字面比较失败。
+    const std::string cwd = canonicalPath(currentDirectory());
+#else
+    const std::string cwd = currentDirectory();
+#endif
+    std::string entryAbs = absolutePath(cwd, entryFile);
+#ifdef _WIN32
+    entryAbs = canonicalPath(entryAbs);
+#endif
     std::string dir = parentPath(entryAbs);
     std::string root;
     if (!findProjectRoot(dir, root)) {
@@ -1556,14 +1932,16 @@ void prepareDirectCompile(const std::string& entryFile, std::map<std::string, st
     ProjectConfig project = loadProjectConfig(root);
     projectRoot = root;
     for (const TargetSpec& t : project.targets) {
-        if (absolutePath(root, t.entry) != entryAbs) continue;
+        std::string targetEntry = absolutePath(root, t.entry);
+#ifdef _WIN32
+        targetEntry = canonicalPath(targetEntry);
+#endif
+        if (targetEntry != entryAbs) continue;
         std::vector<const TargetSpec*> one{&t};
         Closure closure = resolveClosures(project, one, false)[t.name];   // 直接编译：不写锁、不写快照
         for (const auto& entry : closure) packageRoots[entry.first] = entry.second.snapshotDir;
         break;
     }
 }
-
-#endif // 结束条件编译：_WIN32。
 
 } // 结束 build 命名空间。

@@ -2,7 +2,7 @@
 
 [文档中心](../README.md) · [发行与平台说明](../../README.md) · [import 语法](../language/02-functions-modules.md) · [包与 Hub 实现](../impl/package.md) · [项目配置设计](../impl/project-build.md)
 
-`c-- build`、`config.json` 与项目依赖目前只在 macOS/Linux 上实现。Windows 编译器的 `build` 子命令会直接报“build 子命令尚未在 Windows 上实现”，直接编译也不会加载目标依赖；请在其他平台构建项目，或改用直接编译加 `--link`。
+`c-- build`、`config.json` 与项目依赖在 macOS、Linux 和 Windows 上均可用。Windows 上内部路径统一使用 `/`，配置中的 `\` 也可识别；目标默认输出为 `build/bin/<目标名>.exe`。Windows 直接从入口文件编译时也会按目标加载依赖包。远端 Hub 拉取与清单签名校验需要 `PATH` 中有 `curl`、`tar` 和 `openssl`。
 
 ## 项目根与导入
 

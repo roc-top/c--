@@ -200,3 +200,60 @@ install(CODE "
 install(TARGETS ${CMAKE_PROJECT_NAME} RUNTIME DESTINATION .)
 install(TARGETS cminus_rt ARCHIVE DESTINATION .)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/std/" DESTINATION std)
+
+# ---------------------------------------------------------------------------
+# 发行打包（CPack）。
+#   cmake --install build --prefix dist/cminus-...
+#   cpack --config build/CPackConfig.cmake
+# 压缩包的版本与文件名：CMINUS_VERSION 可显式指定，否则取 git describe。
+# 需要逐字节可复现的归档与校验清单时，使用 scripts/make-release.py。
+# ---------------------------------------------------------------------------
+if(NOT CMINUS_VERSION)
+    if(DEFINED ENV{CMINUS_VERSION} AND NOT "$ENV{CMINUS_VERSION}" STREQUAL "")
+        set(CMINUS_VERSION "$ENV{CMINUS_VERSION}")
+    else()
+        execute_process(
+            COMMAND git describe --tags --always --dirty
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE CMINUS_GIT_VERSION
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE CMINUS_GIT_VERSION_RC)
+        if(CMINUS_GIT_VERSION_RC EQUAL 0 AND CMINUS_GIT_VERSION)
+            set(CMINUS_VERSION "${CMINUS_GIT_VERSION}")
+        else()
+            set(CMINUS_VERSION "0.0.0")
+        endif()
+    endif()
+    string(REGEX REPLACE "^v" "" CMINUS_VERSION "${CMINUS_VERSION}")
+    set(CMINUS_VERSION "${CMINUS_VERSION}" CACHE STRING "发行包版本号" FORCE)
+endif()
+
+if(APPLE)
+    set(CMINUS_OS_NAME macos)
+elseif(WIN32)
+    set(CMINUS_OS_NAME windows)
+else()
+    set(CMINUS_OS_NAME linux)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(CMINUS_CPU_NAME x64)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(CMINUS_CPU_NAME arm64)
+else()
+    set(CMINUS_CPU_NAME "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+set(CPACK_PACKAGE_NAME "cminus")
+set(CPACK_PACKAGE_VENDOR "c--")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "c-- compiler, runtime and standard library")
+set(CPACK_PACKAGE_VERSION "${CMINUS_VERSION}")
+set(CPACK_PACKAGE_FILE_NAME "cminus-${CMINUS_VERSION}-${CMINUS_OS_NAME}-${CMINUS_CPU_NAME}")
+set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+if(WIN32)
+    set(CMINUS_CPACK_GENERATOR "ZIP" CACHE STRING "CPack 发行包格式（默认 Windows 为 ZIP，其余为 TGZ）")
+else()
+    set(CMINUS_CPACK_GENERATOR "TGZ" CACHE STRING "CPack 发行包格式（默认 Windows 为 ZIP，其余为 TGZ）")
+endif()
+set(CPACK_GENERATOR "${CMINUS_CPACK_GENERATOR}")
+include(CPack)

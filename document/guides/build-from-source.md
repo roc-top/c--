@@ -175,7 +175,7 @@ cmake --build build-windows -j 4
 ctest --test-dir build-windows --output-on-failure
 ```
 
-此测试是验证步骤，不应将“构建成功”直接视为测试已通过。Windows 上 `c-- build` 子命令尚未实现，项目构建相关测试只在 macOS/Linux 上运行；Windows 使用直接编译和 `--link`。
+此测试是验证步骤，不应将“构建成功”直接视为测试已通过。Windows 上 `c-- build`、项目构建和直接编译的测试与 macOS/Linux 使用同一套注册；项目构建测试还需要 `PATH` 中有 `curl`、`tar` 和 `openssl`，MSYS2 中可安装 `curl`、`tar`、`openssl`。Windows 回归由 [.github/workflows/windows.yml](../../.github/workflows/windows.yml) 执行。
 
 制作发行目录：
 
@@ -191,6 +191,51 @@ Compress-Archive -Path .\dist\cminus-windows -DestinationPath .\dist\cminus-wind
 ```
 
 必须分发整个 `dist/cminus-windows`，保留 `std/` 与 `libcminus_rt.a`；仅复制 `c--.exe` 会丢失标准库和运行时。链接器使用系统自带的工具，发行包不附带链接器。发行后的普通源码编译无需安装 Python 或 GCC。
+
+## 发行归档、校验与签名
+
+`cmake --install build-<平台> --prefix dist/cminus-<平台>` 生成安装目录。常规压缩包可用 CPack 生成：
+
+```sh
+cpack --config build-macos/CPackConfig.cmake -B dist
+cpack --config build-windows/CPackConfig.cmake -B dist
+```
+
+CPack 归档使用打包时的文件时间戳，适合本地验证。需要逐字节可复现的发行物时，使用仓库脚本。它固定条目顺序、所有者、权限与时间（`SOURCE_DATE_EPOCH`，未设置时为 0），并写出标准 SHA-256 校验清单：
+
+```sh
+python3 scripts/make-release.py \
+  --input dist/cminus-windows \
+  --name cminus-windows-x64 \
+  --version 0.1.0 \
+  --platform windows \
+  --output dist/release
+```
+
+默认同时生成 `cminus-windows-x64.tar.gz` 与 `cminus-windows-x64.zip`，可用 `--formats zip` 或 `--formats tar.gz` 只生成一种；`--compression-level` 控制 deflate 级别。输出目录中的 `SHA256SUMS` 列出各归档的摘要，格式为 `<sha256>  <文件名>`。脚本拒绝符号链接，避免归档在解压后产生不同的目标路径。
+
+桌面发行包不需要 Android/iOS 运行时；配置时加 `-DCMINUS_MOBILE_RT=OFF` 可跳过移动运行时的交叉构建，避免依赖 NDK/Xcode。
+
+签名通过外部钩子接入选定工具，仓库不保存私钥或签名身份：
+
+```sh
+CMINUS_RELEASE_SIGN_HOOK=/path/to/sign.sh \
+python3 scripts/make-release.py --input dist/cminus-macos --name cminus-macos-arm64 \
+  --version 0.1.0 --platform macos --output dist/release --sign-manifest
+```
+
+钩子可以是可执行文件或 `.py` 脚本，接收归档（可加 `--sign-manifest`，再接收校验清单）作为命令行参数，并可从 `CMINUS_RELEASE_NAME`、`CMINUS_RELEASE_VERSION`、`CMINUS_RELEASE_PLATFORM` 读取本次发行信息。钩子把 `<归档>.sig`、`<清单>.asc` 等旁文件写在归档旁边；归档旁文件会自动加入 `SHA256SUMS`。例如使用环境变量指定 GPG 身份的钩子：
+
+```sh
+#!/bin/sh
+set -eu
+for artifact in "$@"; do
+  gpg --batch --yes --detach-sign --armor \
+    --local-user "${CMINUS_SIGN_KEY:?}" --output "${artifact}.asc" "${artifact}"
+done
+```
+
+推送 `v*` 标签时，[.github/workflows/release.yml](../../.github/workflows/release.yml) 在 Linux、macOS 和 Windows 上生成这类桌面发行归档与 `SHA256SUMS` 并作为 CI 产物上传；[.github/workflows/windows.yml](../../.github/workflows/windows.yml) 还覆盖 Windows 全量回归、安装/CPack 与 Windows 发行归档。
 
 ## 编译一个程序验证结果
 
@@ -241,7 +286,7 @@ cmake --build build-windows-cross -j 4
 
 macOS 上现有 Linux 资源准备脚本不能直接生成可用的 Linux 交叉链接资源；需要 Linux 目标时，可在相应架构的 Linux 主机、虚拟机或容器内构建。
 
-Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。
+Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。当前 Android 目标只产出可执行文件，不生成 APK；iOS 的 `--type=app` 产出无窗口 `.app` 并做 ad-hoc 签名，但尚未实现发行证书、描述文件与公证。发行归档脚本可以把已生成的 `.app` 当作输入目录打包，但不补全这些平台工具链。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过；当前移动运行时交叉编译在部分 NDK/Xcode 上仍会因 `Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换而失败，因此移动目标的运行时产物尚未纳入发行归档，需先修复并做真机/模拟器验收。
 
 ## 常见配置与构建错误
 
