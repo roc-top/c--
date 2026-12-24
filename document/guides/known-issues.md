@@ -45,3 +45,15 @@ Windows 11 x64 / MSYS2 CLANG64 上：
 ## 6. 完整 runtime_test 不能稳定跑在 TSan 下
 
 Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 57 个 `runtime_cases`（排除 `edgeMigration` 和语言栈 `sched_soak`），3 轮通过并接入 CI；修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。Windows 没有可用 TSan 工具链，由 `test/run_windows_tsan_probe.sh` 显式记录。
+
+## 7. Android APK 与 iOS 发行签名尚未实现
+
+`Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换已修复，Android arm64/x86_64、iOS arm64 和两个 iOS 模拟器运行时都能通过本机 NDK/Xcode 构建；但移动应用封装仍缺：
+
+- Android 只产出可执行文件，没有 Android 清单、`aapt2`/`zipalign`/`apksigner` 链路，也不支持带界面的应用入口。
+- iOS 的 `--type=app` 只有 ad-hoc 签名，没有发行证书、描述文件与公证流程；真机和模拟器上的运行时验收也尚未完成。
+- 桌面发行归档默认使用 `-DCMINUS_MOBILE_RT=OFF`，只包含桌面运行时；移动运行时库不会自动进入桌面发行包。
+
+## 8. Windows COFF 尚未生成 `.pdata`/`.xdata`
+
+生成代码的 `.eh_frame` 已在 ELF 与 Mach-O 上生成并由 CI 验证；Windows COFF 使用 `.pdata`/`.xdata`，不是 `.eh_frame`。当前 COFF 目标文件不生成 Windows 展开表，因此 Windows 原生调试器/采样链路的逐帧栈回溯仍受限制；`.eh_frame` 本身在 Windows 上不适用。

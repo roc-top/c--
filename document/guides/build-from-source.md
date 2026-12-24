@@ -304,7 +304,7 @@ cmake --build build-windows-cross -j 4
 
 macOS 上现有 Linux 资源准备脚本不能直接生成可用的 Linux 交叉链接资源；需要 Linux 目标时，可在相应架构的 Linux 主机、虚拟机或容器内构建。
 
-Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。当前 Android 目标只产出可执行文件，不生成 APK；iOS 的 `--type=app` 产出无窗口 `.app` 并做 ad-hoc 签名，但尚未实现发行证书、描述文件与公证。发行归档脚本可以把已生成的 `.app` 当作输入目录打包，但不补全这些平台工具链。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过；当前移动运行时交叉编译在部分 NDK/Xcode 上仍会因 `Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换而失败，因此移动目标的运行时产物尚未纳入发行归档，需先修复并做真机/模拟器验收。
+Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。当前 Android 目标只产出可执行文件，不生成 APK；iOS 的 `--type=app` 产出无窗口 `.app` 并做 ad-hoc 签名，但尚未实现发行证书、描述文件与公证。发行归档脚本可以把已生成的 `.app` 当作输入目录打包，但不补全这些平台工具链。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过。`Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换已修复：Android arm64/x86_64、iOS arm64 与两个 iOS 模拟器运行时都能在本机 NDK/Xcode 上构建；但真机/模拟器验收、APK 封装以及发行证书/描述文件/公证仍未完成，桌面发行归档默认也不包含这些运行时。
 
 ## 常见配置与构建错误
 

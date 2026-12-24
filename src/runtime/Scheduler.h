@@ -16,16 +16,40 @@
 #include "HostStack.h"
 #include "StackSwitch.h"
 #include <string>
+#include <type_traits>
 
 namespace runtime {
 #if CM_ASYNC_PREEMPT
+#if !defined(_WIN32)
+template <class T>
+inline uintptr_t threadHandleToUint(T value, std::true_type) {
+    return static_cast<uintptr_t>(value);
+}
+template <class T>
+inline uintptr_t threadHandleToUint(T value, std::false_type) {
+    return reinterpret_cast<uintptr_t>(value);
+}
+template <class T>
+inline T threadHandleFromUint(uintptr_t value, std::true_type) {
+    return static_cast<T>(value);
+}
+template <class T>
+inline T threadHandleFromUint(uintptr_t value, std::false_type) {
+    return reinterpret_cast<T>(value);
+}
+#endif
 inline uintptr_t asyncThreadHandle() {
 #if defined(_WIN32)
     return static_cast<uintptr_t>(GetCurrentThreadId());
 #else
-    return reinterpret_cast<uintptr_t>(pthread_self());
+    return threadHandleToUint(pthread_self(), std::is_integral<pthread_t>{});
 #endif
 }
+#if !defined(_WIN32)
+inline pthread_t asyncThreadHandleFromUint(uintptr_t value) {
+    return threadHandleFromUint<pthread_t>(value, std::is_integral<pthread_t>{});
+}
+#endif
 #endif
 class Scheduler;
 template<class T>
@@ -5396,7 +5420,7 @@ inline void Scheduler::pollAsyncPreemption() {
 #if defined(_WIN32)
         interruptWindowsThread(target.machine, target.task, target.thread);
 #else
-        pthread_kill(reinterpret_cast<pthread_t>(target.thread), SIGURG);
+        pthread_kill(asyncThreadHandleFromUint(target.thread), SIGURG);
 #endif
     }
     if (marking && !gcWorkerActive_.load(std::memory_order_acquire)) {
