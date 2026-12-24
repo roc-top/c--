@@ -223,12 +223,15 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 | `CMINUS_MAIN_EXCLUSIVE` | 生成的命令行程序 | 设为 `1` 时，语言 `main` 独占调用 `cm_rt_run` 的那条线程：只在这条线程上恢复，这条线程也不运行其他任务。`0` 或未设置时 `main` 与其他任务一样可以迁移。无效值会打印警告并保持不独占。`--type=app` 的入口自己设为 `1`，运行 app 的人不用设置。 |
 | `CMINUS_GC_GROWTH` | 生成的程序 | GC 目标堆的增长百分比，0 到 100000，默认 100。无效值会打印警告并使用默认值。 |
 | `CMINUS_GC_BUDGET` | 生成的程序 | GC 字节预算，非负十进制整数，`0` 表示不限制。超过预算只记入 GC 统计（`overBudget`），不会终止程序；设置后分配缓存的快路径关闭。无效值会打印警告且不启用预算。 |
+| `CMINUS_WATCHDOG_MS` | 生成的程序/运行时测试 | 正整数毫秒数时启用独立看门狗线程；超时后向标准错误和可选文件输出无阻塞调度器快照，默认 abort（让 CI 收集 core/LocalDump），并在退出前给出定位现场。无效值打印警告且不启用。 |
+| `CMINUS_WATCHDOG_MODE` | 看门狗 | `abort`（默认）或 `exit`；`exit` 用于测试/受控退出，配合 `CMINUS_WATCHDOG_EXIT_CODE`（默认 124）使用。 |
+| `CMINUS_WATCHDOG_FILE` | 看门狗 | 额外把超时快照写入该路径；写入失败仍保留标准错误输出。 |
 | `CM_NO_DEBUG_INFO` | 编译器 | 设为任意非空值时关闭调试元数据，等价于 `--no-debug-info`；显式 `-g` 优先生效。 |
 | `CM_IR_TIME` | 编译器 | 设置后向标准错误输出前端/降级/打印各阶段耗时与进程峰值内存，用于定位性能问题。 |
 | `CM_IR_STATS` | 编译器 | 设置后输出模块统计（函数、基本块、指令、全局变量数量）。 |
 | `CM_CODEGEN_CHECK` | 编译器 | 旧后端对照路径：设为非空时走一遍后端 Pass 管线。`CM_CODEGEN_OBJ`、`CM_CODEGEN_STOP_AT_FRAME` 可进一步控制产物与阶段。仅用于诊断，不是稳定接口。 |
 
-`CMINUS_WORKERS`、`CMINUS_MAIN_EXCLUSIVE`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET` 由生成的程序在启动时读取，不影响编译器本身；这四项都会校验取值，配置写错时向标准错误打印一行警告后使用默认值，而不是静默忽略。`CMINUS_HUB_ROOT`、`CMINUS_HUB_URL`、`CMINUS_HUB_PUBKEY_FILE`、`CMINUS_HUB_INSECURE_HTTP` 与 `CMINUS_CACHE_DIR`、`CMINUS_CACHE_KEEP` 只在依赖解析与 `c-- build` 的缓存中使用。`CMINUS_WINDOWS_CXX`、`CMINUS_LINK_TIMEOUT_MS`、`CM_NO_DEBUG_INFO`、`CM_IR_TIME`、`CM_IR_STATS`、`CM_CODEGEN_CHECK` 只影响编译器进程，其中后两者只写诊断输出、不改变产物。CMake 构建变量（如 `CMINUS_STD_DIR`、`CMINUS_WARNINGS`、`CMINUS_SANITIZE`）属于构建过程，不是运行时环境变量，不在此列。
+`CMINUS_WORKERS`、`CMINUS_MAIN_EXCLUSIVE`、`CMINUS_GC_GROWTH`、`CMINUS_GC_BUDGET`、`CMINUS_WATCHDOG_MS`、`CMINUS_WATCHDOG_MODE`、`CMINUS_WATCHDOG_EXIT_CODE`、`CMINUS_WATCHDOG_FILE` 由生成的程序在启动时读取，不影响编译器本身；这些项都会校验取值，配置写错时向标准错误打印一行警告后使用默认值或关闭对应能力，而不是静默忽略。`CMINUS_HUB_ROOT`、`CMINUS_HUB_URL`、`CMINUS_HUB_PUBKEY_FILE`、`CMINUS_HUB_INSECURE_HTTP` 与 `CMINUS_CACHE_DIR`、`CMINUS_CACHE_KEEP` 只在依赖解析与 `c-- build` 的缓存中使用。`CMINUS_WINDOWS_CXX`、`CMINUS_LINK_TIMEOUT_MS`、`CM_NO_DEBUG_INFO`、`CM_IR_TIME`、`CM_IR_STATS`、`CM_CODEGEN_CHECK` 只影响编译器进程，其中后两者只写诊断输出、不改变产物。CMake 构建变量（如 `CMINUS_STD_DIR`、`CMINUS_WARNINGS`、`CMINUS_SANITIZE`）属于构建过程，不是运行时环境变量，不在此列。
 
 ## 其他选项与参数写法
 

@@ -62,6 +62,11 @@ GC 生产化观测见 `test/bench/README.md`；`python3 test/bench/run_gc_bench.
 - `runtime_cabi_atomic_stress`：C ABI 普通 append 快路径与 `atomic(arr)` 的交错压力，校验最终长度和值域；
 - `runtime_sched_soak`：4 worker 下反复提交、挂起、恢复和 join 短任务的压力用例；`CMINUS_SOAK_ROUNDS=N` 可扩大手工浸泡轮数；
 - `sched_cpp_soak`（CTest `runtime_sched_cpp_soak`）：纯 C++ 任务版本，覆盖定时唤醒、Await、取消清理和 worker 迁移，可通过 `CMINUS_CPP_SOAK_ROUNDS=N` 扩大；TSan 脚本默认 8 轮，Linux CI 另跑 1000 轮；
+- `runtime_sched_deterministic`：单 worker 下固定 Ready 队尾顺序，锁定 C++ 任务就绪队列的确定性 FIFO 行为；
+- `runtime_sigurg_default`/`runtime_sigurg_ignored`/`runtime_sigurg_custom`：分别验证 SIGURG 为 DFL/IGN 时安装运行时异步抢占处理器、自定义宿主处理器被保留并拒绝覆盖；
+- `fault_injection`：用单独的 `CMINUS_RUNTIME_TESTING` 运行时逐个注入 spawn/spawn_alloc/entry/await/wait/native/native_alloc/main 故障，并验证 `CMINUS_TEST_FAULT_NTH` 与异常可恢复性；
+- `diagnostics_watchdog`：验证 `CMINUS_WATCHDOG_MS` 超时输出调度器快照、写诊断文件并按测试模式退出；
+- 生成的 e2e 与 `runtime_core`/`runtime_cases`/`runtime_cabi_atomic_stress` 在 CTest 中按超时自动设置 `CMINUS_WATCHDOG_MS`，运行时 watchdog 会在 CTest 强杀前 abort 并留下 core/LocalDump；
 - `package_hub_signature`：远端 Hub 的 HTTPS 边界、清单签名、篡改清单/归档和缺少公钥路径；
 - `json_depth_limit`：深嵌套 `config.json` 必须以诊断失败，不得栈溢出。
 
@@ -69,7 +74,7 @@ Sanitizer 门禁：
 
 - `test/run_gc_sanitizers.sh`：Heap/GC 核的 ASan 与 TSan 用例；
 - `test/run_scheduler_sanitizers.sh`：Scheduler 的 C++ 任务/队列/stack map、1000 轮纯 C++ soak 与 C ABI atomic 任务的 TSan 用例；
-- `test/run_runtime_asan_cases.sh`：Linux/Windows 运行时 C++ 核心 ASan，58 个 `runtime_cases` 用例；
-- Linux CI 在上述脚本后运行 `test/run_scheduler_edges_tsan.sh`：每个 Scheduler/GC/stack 用例在独立进程中用 TSan 执行，避免同一进程累计运行触发 TSan 自身崩溃。Linux 矩阵覆盖 56 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 矩阵覆盖 52 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`（Apple TSan 下仍不稳定）。这些边界仍由常规构建、ASan/UBSan 和长 soak 覆盖。完整 `runtime_test` 在 TSan 下只作诊断。
+- `test/run_runtime_asan_cases.sh`：Linux/Windows 运行时 C++ 核心 ASan，59 个 `runtime_cases` 用例（含 `sched_deterministic`）；
+- Linux CI 在上述脚本后运行 `test/run_scheduler_edges_tsan.sh`：每个 Scheduler/GC/stack 用例在独立进程中用 TSan 执行，避免同一进程累计运行触发 TSan 自身崩溃。Linux 矩阵覆盖 57 个 `runtime_cases`，排除 `edgeMigration` 和语言栈 `sched_soak`；macOS 矩阵覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_cancel_crowd`、`sched_soak`、`stackful_nested` 和 `stackful_capacity_queue`（Apple TSan 下仍不稳定）。这些边界仍由常规构建、ASan/UBSan 和长 soak 覆盖。完整 `runtime_test` 在 TSan 下只作诊断。
 
 CI 配置在 `.github/workflows/sanitizers.yml`，运行 Linux（Ubuntu 24.04 / GCC 13）、macOS x86_64 与 Windows 2022 / MSYS2 CLANG64 的编译器 ASan/UBSan 以及运行时 sanitizer 门禁；Linux/macOS 运行逐边界 TSan 矩阵，Windows 运行运行时 C++ 核心 ASan。Debian 13 / GCC 14 原生 VM 的普通 `runtime_test` 通过，但完整 TSan 仍不稳定（见第二阶段记录）。Apple Clang 16 的 TSan 对自定义语言栈/异常展开和多 Scheduler 同进程组合仍会触发工具内部栈回溯崩溃，所以 macOS 保留平台排除并为工具内部信号增加有限重试。更长的常规浸泡（语言栈 1000 轮 + 纯 C++ 1000 轮）用 `test/run_long_soak.sh`；Linux CI 单独跑 1000 轮纯 C++ TSan soak，macOS TSan 默认只跑 8 轮以避开 Apple Clang 的长跑内部不稳定。`CMINUS_EDGE_ONLY=<edge>` 可用于单独重跑边界。
