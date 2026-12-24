@@ -1,0 +1,36 @@
+name: Probe SIGURG disposition
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-x64, os: macos-15-intel }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: linux-x64, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Probe inherited SIGURG disposition
+        run: |
+          cat > /tmp/probe.c <<'C'
+          #include <signal.h>
+          #include <stdio.h>
+          #include <string.h>
+          int main() {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof(sa));
+              if (sigaction(SIGURG, 0, &sa) != 0) { perror("sigaction"); return 1; }
+              sigset_t mask;
+              sigprocmask(SIG_SETMASK, 0, &mask);
+              printf("sigurg handler=%p flags=0x%x blocked=%d\n",
+                     (void*)sa.sa_handler, (unsigned)sa.sa_flags,
+                     sigismember(&mask, SIGURG));
+              return 0;
+          }
+          C
+          cc /tmp/probe.c -o /tmp/probe
+          /tmp/probe
