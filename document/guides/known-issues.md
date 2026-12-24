@@ -63,4 +63,4 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 
 ## 9. macOS AArch64 lldb 在 FFI 系统栈断点处停止回溯
 
-生成代码的 `.eh_frame` 在 macOS AArch64 上通过对象校验和 `_Unwind_Backtrace` 实测；但在 C FFI 回调里用 lldb 断下时，lldb 的栈回溯停在 `cm_ffi_thunk`/`callGeneratedFfiThunkRaw` 一带，看不到语言栈上的生成帧。该断点位于 `callOnSystem` 的系统栈，lldb 没有沿用 libgcc 的 x29 CFA 桥接。x86-64 macOS 的 lldb 断点实测仍通过；AArch64 的 `eh_frame_unwind` 保留 `_Unwind_Backtrace` 实测并跳过 lldb 断点回退验证。
+生成代码的 `.eh_frame` 在 macOS AArch64 上通过对象校验和 `_Unwind_Backtrace` 实测；但在 C FFI 回调里用 lldb 断下时，lldb 的栈回溯停在 `cm_ffi_thunk`/`callGeneratedFfiThunkRaw` 一带，看不到语言栈上的生成帧。该断点位于 `callOnSystem` 的系统栈，lldb 没有沿用 libgcc 的 x29 CFA 桥接。进一步在生成函数 `cm$eh_recursive_walk` 入口以 `n == 0` 条件断点停下时，lldb 仍只显示 6 个递归帧（`_Unwind_Backtrace` 显示 7 个），说明 AArch64 macOS 上 lldb 自身未能完整解开生成帧链；x86-64 macOS 的对应断点实测显示完整 7 帧。AArch64 的 `eh_frame_unwind` 因此保留 `_Unwind_Backtrace` 实测并跳过 lldb 断点回退验证。
