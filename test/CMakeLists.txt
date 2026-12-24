@@ -554,6 +554,13 @@ function(cminus_add_e2e_test e2e_file)
             # ARM64 CI 运行器上 async GC 用例的调度/回收开销明显高于本地；
             # 90 秒会把正常但较慢的运行误判为超时。
             set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+            if(_name STREQUAL "async_gc_deep" AND NOT _variant STREQUAL "single")
+                # 该用例会同时启动多个生成任务、GC 标记和监控线程；与其它
+                # 重型 async 用例并行运行时，CI 的小规格 ARM64 机器会出现
+                # 远超本机开销的 GC/调度竞争。串行运行它不减少用例内部的
+                # 并发度，只避免 CTest 进程之间的过度订阅。
+                set_tests_properties(${_test} PROPERTIES RUN_SERIAL TRUE)
+            endif()
         endif()
         if(_variant STREQUAL "single")
             set_tests_properties(${_test} PROPERTIES
