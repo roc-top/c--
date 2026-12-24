@@ -615,6 +615,23 @@ bool verifyMachineCFG(const MachineFunction& function, std::string& error) {
 // dst 若在块出口仍活跃，就在终结指令前补回一条拷贝，保证后继看到的寄存器不变。
 class PropagatePhysicalCopies : public MachineFunctionPass {
 public:
+    explicit PropagatePhysicalCopies(bool arm) {
+        // 调用会破坏调用方保存寄存器。必须把它们当成隐式定义参与活跃性
+        // 和「源寄存器是否被重定义」的判定，否则会把返回寄存器拷贝拖到
+        // 调用之后（例如把 x1 的拷贝移到 cm_exc_pending_fast 之后）。
+        if (arm) {
+            for (unsigned r = 0; r <= 18; ++r) callClobbers_.push_back(aarch64::X + r);
+            callClobbers_.push_back(aarch64::X + 30);
+            for (unsigned r = 0; r < 8; ++r) callClobbers_.push_back(aarch64::V + r);
+            for (unsigned r = 16; r < 32; ++r) callClobbers_.push_back(aarch64::V + r);
+        } else {
+            callClobbers_.assign(MachineRegisterInfo::kCallClobberedRegisters,
+                                 MachineRegisterInfo::kCallClobberedRegisters + 9);
+            callClobbers_.insert(callClobbers_.end(),
+                                 MachineRegisterInfo::kFloatCallClobberedRegisters,
+                                 MachineRegisterInfo::kFloatCallClobberedRegisters + 16);
+        }
+    }
     const char* name() const override { return "propagate-physical-copies"; }
     bool run(MachineFunction& function, std::string& error) override {
         using Op = MachineInstr::Opcode;
@@ -630,11 +647,16 @@ public:
                     fn(op.memoryBase());
             }
         };
+        auto eachDef = [&](const MachineInstr& inst, auto&& fn) {
+            eachPhys(inst, true, fn);
+            if (inst.opcode() == Op::Call || inst.opcode() == Op::RawMC)
+                for (unsigned reg : callClobbers_) fn(reg);
+        };
 
         unsigned maxPhys = 0;
         for (size_t bi = 0; bi < n; ++bi) {
             for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
-                eachPhys(inst, true, [&](unsigned reg) {
+                eachDef(inst, [&](unsigned reg) {
                     const unsigned slot = reg - MachineOperand::kFirstPhysicalRegister;
                     if (slot > maxPhys) maxPhys = slot;
                 });
@@ -661,7 +683,7 @@ public:
                     liveIn[bi][slot] = 1;
                     liveInList[bi].push_back(reg);
                 });
-                eachPhys(inst, true, [&](unsigned reg) {
+                eachDef(inst, [&](unsigned reg) {
                     const unsigned slot = physSlot(reg);
                     if (slot >= physCount) return;
                     seenDef[slot] = 1;
@@ -728,14 +750,14 @@ public:
                     const unsigned slot = physSlot(reg);
                     if (slot < physCount) useSites[slot].push_back(ii);
                 });
-                eachPhys(instrs[ii], true, [&](unsigned reg) {
+                eachDef(instrs[ii], [&](unsigned reg) {
                     const unsigned slot = physSlot(reg);
                     if (slot < physCount) defSites[slot].push_back(ii);
                 });
             }
             for (size_t ii = instrs.size(); ii-- > 0;) {
                 for (unsigned slot : liveList) liveAfter[ii][slot] = 1;
-                eachPhys(instrs[ii], true, [&](unsigned reg) {
+                eachDef(instrs[ii], [&](unsigned reg) {
                     const unsigned slot = physSlot(reg);
                     if (slot < physCount) live[slot] = 0;
                 });
@@ -852,7 +874,7 @@ public:
                 }
 
                 std::vector<unsigned> originalDefs;
-                eachPhys(original, true, [&](unsigned reg) { originalDefs.push_back(reg); });
+                eachDef(original, [&](unsigned reg) { originalDefs.push_back(reg); });
                 // home 若被一条无关指令重定义，先把仍活跃的别名 dst 写回 dst，
                 // 再作废别名。否则后继仍按 dst 取数时会读到被覆盖前的旧值。
                 std::vector<unsigned> clobberedHomes;
@@ -939,6 +961,9 @@ public:
         }
         return true;
     }
+
+private:
+    std::vector<unsigned> callClobbers_;
 };
 
 // 帧布局之后，把「lea dst, [base+disp]；随后只拿 dst 做访存」收成
@@ -1212,7 +1237,7 @@ bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
     X86FrameLowering frameLowering;
     BlockLayout blockLayout;
     FoldLeaAddresses foldLea;
-    PropagatePhysicalCopies propagateCopies;
+    PropagatePhysicalCopies propagateCopies(arm_);
     CheckMachineOperands checkAllocation(false);
     CheckMachineOperands checkFrame(true);
     aarch64::CallLowering armCalls(darwin_);

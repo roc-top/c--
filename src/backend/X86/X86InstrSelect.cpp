@@ -1201,6 +1201,17 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                         const auto* end = block.instrs().data() + block.instrs().size();
                         const MachineInstr* branch = nullptr;
                         bool resultClobbered = false;
+                        auto touchesCompareReg = [&](const MachineInstr& candidate) {
+                            for (const auto& operand : candidate.operands()) {
+                                if (!operand.isPhysicalReg()) continue;
+                                for (const auto& cmpOp : inst.operands()) {
+                                    if (cmpOp.isPhysicalReg() &&
+                                        cmpOp.reg() == operand.reg())
+                                        return true;
+                                }
+                            }
+                            return false;
+                        };
                         for (; cursor != end; ++cursor) {
                             const auto op = cursor->opcode();
                             const bool flagSafe = op == MachineInstr::Opcode::Copy ||
@@ -1208,8 +1219,11 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                                                   op == MachineInstr::Opcode::Store ||
                                                   op == MachineInstr::Opcode::LEA;
                             if (flagSafe) {
-                                if (!cursor->operands().empty() && cursor->operands()[0].isDef() &&
-                                    cursor->operands()[0].reg() == result.reg()) {
+                                // Moving the compare past this instruction is
+                                // only valid if it neither reads nor writes a
+                                // compare operand; otherwise the fused branch
+                                // would use a stale source or clobbered result.
+                                if (touchesCompareReg(*cursor)) {
                                     resultClobbered = true;
                                     break;
                                 }

@@ -571,6 +571,16 @@ class Selector final : private MCCodeEmitter {
                 }
                 if (i.opcode() == Op::ICmp && i.branchOnlyCompare() && i.operands().size() >= 3 &&
                     i.operands()[0].isPhysicalReg()) {
+                    auto touchesCompareReg = [&](const MachineInstr& instr) {
+                        for (const auto& op : instr.operands()) {
+                            if (!op.isPhysicalReg()) continue;
+                            for (const auto& cmpOp : i.operands()) {
+                                if (cmpOp.isPhysicalReg() && cmpOp.reg() == op.reg())
+                                    return true;
+                            }
+                        }
+                        return false;
+                    };
                     size_t branchAt = k + 1;
                     bool resultClobbered = false;
                     while (branchAt < instrs.size()) {
@@ -578,9 +588,11 @@ class Selector final : private MCCodeEmitter {
                         const bool flagSafe = op == Op::Copy || op == Op::Load ||
                                               op == Op::Store || op == Op::LEA;
                         if (!flagSafe) break;
-                        if (!instrs[branchAt].operands().empty() &&
-                            instrs[branchAt].operands()[0].isDef() &&
-                            instrs[branchAt].operands()[0].reg() == i.operands()[0].reg()) {
+                        // Delaying the compare past these instructions is only
+                        // safe if they do not read or write any register used by
+                        // the compare. Otherwise the fused branch observes a
+                        // different source value (or a clobbered result).
+                        if (touchesCompareReg(instrs[branchAt])) {
                             resultClobbered = true;
                             break;
                         }

@@ -628,9 +628,13 @@ bool installAsyncPreemptSignal() {
         g_asyncSignalInstalled.store(true, std::memory_order_release);
         return true;
     }
-    // 嵌入宿主可能已经拥有 SIGURG；不能直接覆盖。
+    // 嵌入宿主可能已经安装了 SIGURG 处理器；不能覆盖其它处理器。
+    // 但 SIG_IGN 经常由父进程（例如 CI runner/Node）继承给子进程；
+    // ignored disposition 在 exec 后保留，直接继承会让运行时误判为冲突。
+    // 子进程自行安装处理器不会影响父进程，因此允许覆盖 SIG_IGN。
     if (previous.sa_flags & SA_SIGINFO) return false;
-    if (previous.sa_handler != SIG_DFL) return false;
+    if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN)
+        return false;
     struct sigaction action {};
     action.sa_sigaction = asyncPreemptSignal;
     sigemptyset(&action.sa_mask);

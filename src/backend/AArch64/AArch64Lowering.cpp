@@ -193,7 +193,9 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
                     continue;
                 }
                 if (vector) {
-                    if (vectorScratch >= V + 18) {
+                    // v16-v31 are caller-saved and not used by generated code;
+                    // use eight of them so multi-operand vector ops can all spill.
+                    if (vectorScratch >= V + 24) {
                         error = "AArch64 向量溢出中转寄存器不足";
                         return false;
                     }
