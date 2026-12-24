@@ -366,7 +366,8 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     if ((sp & 7) != 0) return;
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
-    CmAsyncContext& out = task->asyncContext;
+    if (!task->asyncContext) return;
+    CmAsyncContext& out = *task->asyncContext;
     copyGprs(out, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15);
     out.rsp = sp;
     out.rip = pc;
@@ -406,7 +407,8 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     if ((sp & 15) != 0) return;
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
-    CmAsyncContext& out = task->asyncContext;
+    if (!task->asyncContext) return;
+    CmAsyncContext& out = *task->asyncContext;
     out.uc = *uc;
     out.mc = *uc->uc_mcontext;
     out.uc.uc_mcontext = &out.mc;
@@ -439,7 +441,8 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     if ((sp & 15) != 0) return;
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
-    CmAsyncContext& out = task->asyncContext;
+    if (!task->asyncContext) return;
+    CmAsyncContext& out = *task->asyncContext;
     // 先保存完整原始上下文，再修改当前信号返回的上下文。
     out.uc = *uc;
     // 落地区是 C++ 函数：x0 传任务上下文；原 x0/x30 等全部在 out.uc 中。
@@ -504,7 +507,8 @@ void Scheduler::interruptWindowsThread(Machine* machine, Task* task, uintptr_t t
     if ((sp & 7) != 0) return;
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
-    CmAsyncContext& out = target->asyncContext;
+    if (!target->asyncContext) return;
+    CmAsyncContext& out = *target->asyncContext;
     out.gpr[CM_ASYNC_GPR_RAX] = ctx.Rax;
     out.gpr[CM_ASYNC_GPR_RBX] = ctx.Rbx;
     out.gpr[CM_ASYNC_GPR_RCX] = ctx.Rcx;
@@ -589,7 +593,8 @@ void Scheduler::interruptWindowsThread(Machine* machine, Task* task, uintptr_t t
     if ((sp & 15) != 0) return;
     if (sp - stack->guard < CM_ASYNC_SIGNAL_RESERVE) return;
 
-    CmAsyncContext& out = target->asyncContext;
+    if (!target->asyncContext) return;
+    CmAsyncContext& out = *target->asyncContext;
     for (unsigned i = 0; i < 31; ++i) out.x[i] = ctx.X[i];
     out.sp = sp;
     out.pc = pc;

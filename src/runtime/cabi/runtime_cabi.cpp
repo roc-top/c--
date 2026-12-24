@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -624,13 +625,13 @@ struct DeferFrame {
 struct GroupCtx {
     TaskCtx* owner = nullptr;
     bool shielded = false;
-    bool stopped = false;
+    std::atomic<bool> stopped{false};
     bool timedOut = false;
     bool closed = false;
     bool committed = false;
     void* canceller = nullptr;
     std::unique_ptr<Heap::Root> cancellerRoot;
-    bool hasDeadline = false;
+    std::atomic<bool> hasDeadline{false};
     std::chrono::steady_clock::time_point deadline{};
     Scheduler::Handle timerHandle;
     std::vector<std::shared_ptr<TaskCtx>> children;
@@ -666,7 +667,11 @@ struct TaskCtx {
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
-std::mutex g_groupMutex;
+// Group/task graphs are independent per parent; cancellation and error paths
+// need exclusive traversal, while normal spawn/wait paths scale with shared
+// access. Keep the lock writer-preferring and use shared_lock on the hot path.
+using GroupMutex = std::shared_timed_mutex;
+GroupMutex g_groupMutex;
 std::unordered_map<void*, std::weak_ptr<GroupCtx>> g_cancellers;
 
 inline TaskCtx* currentTask() {
@@ -886,7 +891,7 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
                 if (callerCancelling) {
                     std::vector<Scheduler::Handle> toCancel;
                     {
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
+                        std::lock_guard<GroupMutex> lock(g_groupMutex);
                         cancelTaskTreeLocked(child, toCancel);
                     }
                     applyCancels(toCancel);
@@ -918,25 +923,48 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
         std::shared_ptr<TaskCtx> nextChild;
         bool shieldedWait = group->shielded;
         onSystem([&] {
-            std::vector<Scheduler::Handle> toCancel;
-            {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
-                checkGroupDeadlineLocked(group, toCancel);
-                if (!group->shielded) {
-                    PendingState& st = pending();
-                    if (st.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
-                        cancelGroupLocked(group, toCancel);
-                    }
-                }
-                if (group->stopped) shieldedWait = true;
-                for (const auto& c : group->children) {
-                    if (c && !taskFinished(c)) {
-                        nextChild = c;
-                        break;
+            const auto needsExclusive = [&] {
+                return group->hasDeadline.load(std::memory_order_acquire) ||
+                       group->stopped.load(std::memory_order_acquire) ||
+                       (!group->shielded &&
+                        (pending().primary.exception != nullptr ||
+                         Scheduler::currentTaskCancelledNow()));
+            };
+            bool exclusive = needsExclusive();
+            if (!exclusive) {
+                std::shared_lock<GroupMutex> lock(g_groupMutex);
+                if (needsExclusive()) {
+                    exclusive = true;
+                } else {
+                    for (const auto& c : group->children) {
+                        if (c && !taskFinished(c)) {
+                            nextChild = c;
+                            break;
+                        }
                     }
                 }
             }
-            applyCancels(toCancel);
+            if (exclusive) {
+                std::vector<Scheduler::Handle> toCancel;
+                {
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
+                    checkGroupDeadlineLocked(group, toCancel);
+                    if (!group->shielded) {
+                        PendingState& st = pending();
+                        if (st.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
+                            cancelGroupLocked(group, toCancel);
+                        }
+                    }
+                    if (group->stopped) shieldedWait = true;
+                    for (const auto& c : group->children) {
+                        if (c && !taskFinished(c)) {
+                            nextChild = c;
+                            break;
+                        }
+                    }
+                }
+                applyCancels(toCancel);
+            }
         });
         if (!nextChild) break;
         Scheduler::Action action{Scheduler::Action::Await};
@@ -967,7 +995,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         onSystem([&] {
             std::vector<Scheduler::Handle> toCancel;
             {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
                     cancelGroupLocked(group, toCancel);
                 }
@@ -998,7 +1026,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         std::vector<Scheduler::Handle> toCancel;
         PendingState collected;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             for (const auto& c : group->children) {
                 if (!c || c->observed) continue;
                 c->observed = true;
@@ -1039,7 +1067,7 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
                 cancelGroupLocked(group, toCancel);
             for (const auto& c : group->children) {
@@ -1067,7 +1095,7 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
         std::vector<Scheduler::Handle> toCancel;
         PendingState collected;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             for (const auto& c : group->children) {
                 if (!c || c->observed) continue;
                 c->observed = true;
@@ -1108,7 +1136,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     // 清掉 TaskCtx::handle 以避免「TaskCtx -> Scheduler::Task -> 闭包 -> TaskCtx」环。
     std::shared_ptr<TaskCtx> keep = detached ? child : std::shared_ptr<TaskCtx>();
     {
-        std::lock_guard<std::mutex> lock(g_groupMutex);
+        std::shared_lock<GroupMutex> lock(g_groupMutex);
         if (group) {
             group->children.push_back(child);
             if (group->stopped) preCancelled = true;
@@ -1160,7 +1188,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     // The group mutex is needed for error propagation and group
                     // cancellation, not for the common successful path.
                     if (failed || cancelled) {
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
+                        std::lock_guard<GroupMutex> lock(g_groupMutex);
                         if (failed) {
                             self->unhandled.moveFrom(self->pendingState);
                             if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
@@ -1190,7 +1218,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     std::vector<Scheduler::Handle> toCancel;
                     if (nativeError) {
                         reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
+                        std::lock_guard<GroupMutex> lock(g_groupMutex);
                         self->unhandled.mergeIncoming(self->pendingState);
                         self->pendingState.clearAll();
                         self->unhandled.primary.created = self->createdAt;
@@ -2984,7 +3012,7 @@ void cm_defer_leave(void) {
         if (frame->shieldGroup) {
             std::vector<Scheduler::Handle> toCancel;
             {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 for (const auto& c : frame->shieldGroup->children) {
                     if (!c || c->observed) continue;
                     c->observed = true;
@@ -3041,7 +3069,7 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
         if (parent) {
             // 若当前处于 defer 清理保护区，go 出的子任务归入该 defer 的保护组；否则归入本任务的隐式组。
             if (!parent->deferStack.empty()) {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 targetGroup = deferShieldGroupLocked(parent);
             } else {
                 targetGroup = parent->implicitGroup;
@@ -3049,7 +3077,7 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
                     // Leaf tasks never need an implicit group. Create it only
                     // when the task actually starts children; the owner task is
                     // the only writer, so the optimistic read above is safe.
-                    std::lock_guard<std::mutex> lock(g_groupMutex);
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
                     if (!parent->implicitGroup) {
                         auto created = std::make_shared<GroupCtx>();
                         created->owner = parent;
@@ -3113,7 +3141,7 @@ void cm_task_cancel(void* task) {
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             cancelTaskTreeLocked(child, toCancel);
         }
         applyCancels(toCancel);
@@ -3146,7 +3174,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
         if (owner && !owner->deferStack.empty()) group->shielded = true;
 
         if (cancObj) {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             int64_t& st = cancellerState(cancObj);
             if (st & (kCancelBound | kCancelClosed)) {
                 raiseRuntimeError("canceller already bound", loc);
@@ -3182,7 +3210,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
                     }
                     std::vector<Scheduler::Handle> toCancel;
                     {
-                        std::lock_guard<std::mutex> gLock(g_groupMutex);
+                        std::lock_guard<GroupMutex> gLock(g_groupMutex);
                         if (auto g = weakGroup.lock()) {
                             if (!g->closed && !g->stopped) {
                                 g->stopped = true;
@@ -3208,7 +3236,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
         }
 
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
             if (owner) {
                 owner->activeGroups.push_back(group);
                 if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
@@ -3226,9 +3254,18 @@ int cm_group_check(void* groupHandle) {
     int stopped = 0;
     onSystem([&] {
         auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+        if (group->closed) {
+            stopped = 0;
+            return;
+        }
+        if (!group->hasDeadline.load(std::memory_order_acquire) &&
+            !(!group->shielded && Scheduler::currentTaskCancelledNow())) {
+            stopped = group->stopped.load(std::memory_order_acquire) ? 1 : 0;
+            return;
+        }
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
                 cancelGroupLocked(group, toCancel);
             }
@@ -3243,14 +3280,18 @@ void cm_group_go(void* groupHandle, CmTaskFn fn, void* arg, const CmSrcLoc* crea
     if (!groupHandle) return;
     onSystem([&] {
         auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
-        std::vector<Scheduler::Handle> toCancel;
-        bool skip = false;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
-            skip = checkGroupDeadlineLocked(group, toCancel);
+        if (group->hasDeadline.load(std::memory_order_acquire)) {
+            std::vector<Scheduler::Handle> toCancel;
+            bool skip = false;
+            {
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
+                skip = checkGroupDeadlineLocked(group, toCancel);
+            }
+            applyCancels(toCancel);
+            if (skip) return;
+        } else if (group->stopped.load(std::memory_order_acquire)) {
+            return;
         }
-        applyCancels(toCancel);
-        if (skip) return;
         spawnTaskInternal(fn, arg, group, false, createdAt);
     });
 }
@@ -3262,13 +3303,19 @@ void cm_group_wait(void* groupHandle) {
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto finish = [&] {
             checkGroupDeadlineLocked(group, toCancel);
             groupFailure.moveFrom(group->failure);
             if (groupFailure.hasRealError()) {
                 closeGroupLocked(group, toCancel);
             }
+        };
+        if (group->hasDeadline.load(std::memory_order_acquire) || group->canceller) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            finish();
+        } else {
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
+            finish();
         }
         applyCancels(toCancel);
         if (groupFailure.hasRealError()) {
@@ -3287,8 +3334,7 @@ void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
         bool timedOut = false;
         bool outerCancelled = (!group->shielded && Scheduler::currentTaskCancelledNow());
         PendingState groupFailure;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto finish = [&] {
             checkGroupDeadlineLocked(group, toCancel);
             groupFailure.moveFrom(group->failure);
             stopped = group->stopped;
@@ -3297,6 +3343,13 @@ void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
                 group->committed = true;
             }
             closeGroupLocked(group, toCancel);
+        };
+        if (group->hasDeadline.load(std::memory_order_acquire) || group->canceller) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            finish();
+        } else {
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
+            finish();
         }
         applyCancels(toCancel);
 
@@ -3319,7 +3372,7 @@ void cm_group_abort(void* groupHandle) {
         group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             alreadyClosed = group->closed;
             if (!alreadyClosed) cancelGroupLocked(group, toCancel);
         }
@@ -3333,7 +3386,7 @@ void cm_group_abort(void* groupHandle) {
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (!group->closed) {
                 groupFailure.moveFrom(group->failure);
                 closeGroupLocked(group, toCancel);
@@ -3354,7 +3407,7 @@ void cm_canceller_cancel(void* canceller, const CmSrcLoc* loc) {
         }
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             int64_t& st = cancellerState(canceller);
             if (st & kCancelClosed) return; // 所绑定的 await 已结束：无操作
             st |= kCancelRequested;

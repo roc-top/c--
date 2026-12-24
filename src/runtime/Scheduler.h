@@ -702,7 +702,10 @@ public:
         // asyncStopped 只在任务已停住、GC 可整栈扫描时置位。
         std::atomic<uint32_t> asyncRequests{0};
         std::atomic<bool> asyncStopped{false};
-        CmAsyncContext asyncContext;
+        // Async register snapshot is only needed while the task is running or
+        // parked at an async safepoint. Keeping it in a per-machine recycled
+        // context removes 416 bytes from every live Task control block.
+        CmAsyncContext* asyncContext = nullptr;
         void refreshEntryLimit() {
             if (cancelled.load(std::memory_order_acquire) || !stack) {
                 __atomic_store_n(&fastContext.entryLimit, ~uintptr_t(0),
@@ -802,7 +805,10 @@ public:
         size_t inlineFrameTop = 0;
         StackFrame inlineFrames[kInlineFrameCap];
         StackFrame* frameFree = nullptr;
-        ~Task() { freeFramePool(); }
+        ~Task() {
+            freeFramePool();
+            delete asyncContext;
+        }
         void freeFramePool() {
             StackFrame* pooled = frameFree;
             frameFree = nullptr;
@@ -1176,6 +1182,13 @@ private:
         std::atomic<bool> signalReady{false};
         std::atomic<uintptr_t> interruptThread{};
         std::atomic<int64_t> sliceDeadlineNs{0};
+        static constexpr size_t kCachedAsyncContexts = 4;
+        CmAsyncContext* cachedAsyncContexts[kCachedAsyncContexts]{};
+        size_t cachedAsyncContextCount = 0;
+        ~Machine() {
+            for (size_t i = 0; i < cachedAsyncContextCount; ++i)
+                delete cachedAsyncContexts[i];
+        }
         // 本机器上正在执行的任务数。只在停止时被外部读取，平时只有本线程写：
         // 独占缓存行，避免所有核在同一个全局计数器上互相弹缓存行。
         alignas(64) std::atomic<int> busyLocal{0};
@@ -3565,8 +3578,28 @@ private:
         releaseStack(self, block);
     }
     // 从 g0 切到语言栈。resume 为真时回到挂起的语言帧，否则从栈顶进入生成代码。
+#if CM_ASYNC_PREEMPT
+    CmAsyncContext* acquireAsyncContext(Machine* self) {
+        if (self) {
+            if (self->cachedAsyncContextCount)
+                return self->cachedAsyncContexts[--self->cachedAsyncContextCount];
+        }
+        return new CmAsyncContext{};
+    }
+    void releaseAsyncContext(Machine* self, CmAsyncContext* context) {
+        if (!context) return;
+        if (self && self->cachedAsyncContextCount < Machine::kCachedAsyncContexts) {
+            self->cachedAsyncContexts[self->cachedAsyncContextCount++] = context;
+            return;
+        }
+        delete context;
+    }
+#endif
     void driveLanguage(Machine* self, Task* task, bool resume, Action& action, std::exception_ptr& error, bool& yielded) {
         if (!task->stack) task->stack = takeStack(self, task->langBytes);
+#if CM_ASYNC_PREEMPT
+        if (!task->asyncContext) task->asyncContext = acquireAsyncContext(self);
+#endif
         bindStack(self, task);
         // 时间片惰性武装：只有确认存在竞争时才读时钟（见 yieldIfSliceExpired）。
 #if defined(__x86_64__) || defined(__aarch64__)
@@ -3612,6 +3645,15 @@ private:
         action = task->resume();
         error = nullptr;
         yielded = false;
+#endif
+#if CM_ASYNC_PREEMPT
+        // Async-stopped tasks need the snapshot until they resume (GC scans the
+        // saved registers). Otherwise the task is back on g0 and the context can
+        // be recycled immediately.
+        if (task->asyncContext && !task->asyncStopped.load(std::memory_order_acquire)) {
+            releaseAsyncContext(self, task->asyncContext);
+            task->asyncContext = nullptr;
+        }
 #endif
     }
     void leaveWorldExecution() {
@@ -5034,12 +5076,12 @@ static_assert(sizeof(CmAsyncContext) == 416, "async context layout changed");
 // false，让调用方回退到整栈保守扫描。
 template <class Visit>
 inline bool Scheduler::visitPreciseAsyncStack(const Task* task, Visit&& visit) {
-    if (!task || !task->stack || !cm_gc_precise_frame_count) return false;
+    if (!task || !task->stack || !task->asyncContext || !cm_gc_precise_frame_count) return false;
     const StackBlock* stack = task->stack;
     const uintptr_t lo = stack->lo;
     const uintptr_t hi = stack->hi;
-    uintptr_t fp = static_cast<uintptr_t>(task->asyncContext.gpr[CM_ASYNC_GPR_RBP]);
-    uintptr_t pc = task->asyncContext.rip;
+    uintptr_t fp = static_cast<uintptr_t>(task->asyncContext->gpr[CM_ASYNC_GPR_RBP]);
+    uintptr_t pc = task->asyncContext->rip;
     if (!fp || fp < lo || fp + 16 > hi ||
         (fp % sizeof(uintptr_t)) != 0)
         return false;
@@ -5075,9 +5117,11 @@ template <class Visit>
 inline void Scheduler::visitAsyncRoots(const Task* task, Visit&& visit) {
     if (!task || !task->stack) return;
     const StackBlock* stack = task->stack;
+    const CmAsyncContext* context = task->asyncContext;
+    if (!context) return;
 #if defined(__aarch64__) && defined(__APPLE__)
-    const auto& ss = task->asyncContext.mc.__ss;
-    const auto& ns = task->asyncContext.mc.__ns;
+    const auto& ss = context->mc.__ss;
+    const auto& ns = context->mc.__ns;
     const uintptr_t sp = static_cast<uintptr_t>(ss.__sp);
     if (!sp || sp < stack->lo || sp > stack->hi) return;
     uintptr_t start = sp & ~uintptr_t(sizeof(uintptr_t) - 1);
@@ -5101,7 +5145,7 @@ inline void Scheduler::visitAsyncRoots(const Task* task, Visit&& visit) {
         if (words[1]) visit(words[1]);
     }
 #elif defined(__aarch64__) && defined(__linux__)
-    const auto& mc = task->asyncContext.uc.uc_mcontext;
+    const auto& mc = context->uc.uc_mcontext;
     const uintptr_t sp = static_cast<uintptr_t>(mc.sp);
     if (!sp || sp < stack->lo || sp > stack->hi) return;
     uintptr_t start = sp & ~uintptr_t(sizeof(uintptr_t) - 1);
@@ -5125,7 +5169,7 @@ inline void Scheduler::visitAsyncRoots(const Task* task, Visit&& visit) {
         if (value) visit(value);
     }
 #elif defined(__aarch64__) && defined(_WIN32)
-    const uintptr_t sp = static_cast<uintptr_t>(task->asyncContext.sp);
+    const uintptr_t sp = static_cast<uintptr_t>(context->sp);
     if (!sp || sp < stack->lo || sp > stack->hi) return;
     uintptr_t start = sp & ~uintptr_t(sizeof(uintptr_t) - 1);
     if (start < stack->lo) start = stack->lo;
@@ -5136,21 +5180,21 @@ inline void Scheduler::visitAsyncRoots(const Task* task, Visit&& visit) {
         if (value) visit(value);
     }
     for (unsigned i = 0; i < 31; ++i) {
-        const uintptr_t value = static_cast<uintptr_t>(task->asyncContext.x[i]);
+        const uintptr_t value = static_cast<uintptr_t>(context->x[i]);
         if (value) visit(value);
     }
-    for (size_t off = 0; off + sizeof(uintptr_t) <= sizeof(task->asyncContext.v);
+    for (size_t off = 0; off + sizeof(uintptr_t) <= sizeof(context->v);
          off += sizeof(uintptr_t)) {
         uintptr_t value = 0;
-        std::memcpy(&value, task->asyncContext.v + off, sizeof(value));
+        std::memcpy(&value, context->v + off, sizeof(value));
         if (value) visit(value);
     }
 #else
-    const uintptr_t sp = task->asyncContext.rsp;
+    const uintptr_t sp = context->rsp;
     if (!sp || sp < stack->lo || sp > stack->hi) return;
     uint32_t registerMask = 0;
     const bool hasPrecisePoint =
-        gcRootRegisterMask(task->asyncContext.rip, registerMask);
+        gcRootRegisterMask(context->rip, registerMask);
     bool preciseStack = false;
     if (hasPrecisePoint && cm_gc_precise_frame_count)
         preciseStack = visitPreciseAsyncStack(task, visit);
@@ -5177,12 +5221,12 @@ inline void Scheduler::visitAsyncRoots(const Task* task, Visit&& visit) {
     }
     for (unsigned i = 0; i < CM_ASYNC_GPR_COUNT; ++i) {
         if (hasPrecisePoint && (registerMask & (uint32_t{1} << i)) == 0) continue;
-        const uintptr_t value = static_cast<uintptr_t>(task->asyncContext.gpr[i]);
+        const uintptr_t value = static_cast<uintptr_t>(context->gpr[i]);
         if (value) visit(value);
     }
     for (unsigned i = 0; i < 32; ++i) {
         uintptr_t value = 0;
-        std::memcpy(&value, task->asyncContext.xmm + i * sizeof(uint64_t), sizeof(value));
+        std::memcpy(&value, context->xmm + i * sizeof(uint64_t), sizeof(value));
         if (value) visit(value);
     }
 #endif
@@ -5249,8 +5293,8 @@ inline __attribute__((noinline)) void Scheduler::asyncPreemptHook() {
 #if defined(__x86_64__)
 inline void Scheduler::prepareAsyncRestore() {
     auto* task = static_cast<Task*>(stackThread().task);
-    if (!task) return;
-    CmAsyncContext& context = task->asyncContext;
+    if (!task || !task->asyncContext) return;
+    CmAsyncContext& context = *task->asyncContext;
     if (context.rsp < 512) return;
     auto* block = reinterpret_cast<unsigned char*>(context.rsp - 512);
     // 恢复块布局与 CmAsyncContext 前 416 字节一致；末 8 字节是 ret 目标。
