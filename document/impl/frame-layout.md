@@ -248,7 +248,7 @@ x86-64 上，生成代码的常驻上下文寄存器是 R15。它指向 `Languag
 | 引用返回 | 由 location 表覆盖返回寄存器 | 借用规则 2：返回后立即落槽 | 每个返回值多一次 store；正确但有固定开销 |
 | 栈帧尺寸 | 支持动态 `alloca`、VLA（StackMap 记录 `StackSize`） | 编译期固定 | 明确不支持变长帧；若将来要 VLA 必须换逐点表 |
 | 栈槽复用 | 支持 stack coloring（生命周期不重叠即共址） | 禁止 | 帧偏大；这是静态位图的硬约束，已写入约定 |
-| 展开信息 | Darwin 默认发 `__eh_frame`/`.cfi` | 不发 | **真实不足**：lldb `bt`、Instruments/sample 采样、C++ 互操作都拿不到 C-- 帧；`longjmp`/宿主异常穿过 C-- 帧会跳过 `defer` 且无诊断 |
+| 展开信息 | Darwin 默认发 `__eh_frame`/`.cfi` | 生成 DWARF CFI：Mach-O `__TEXT,__eh_frame`、ELF `.eh_frame`，x86-64 与 arm64（见 [eh-frame.md](eh-frame.md)） | 已补齐 lldb `bt`/采样所需的帧信息；GC 根定位仍只走帧位图，语言异常仍不依赖宿主 unwind |
 | 异常实现 | `invoke` + landingpad + `.gcc_except_table`（零开销表） | 待处理槽 + 每调用点 `cm_exc_pending()` 检查 | 与 Go 的 panic 模型同源，不是 clang 模型；代价是每调用一次检查、无法与原生异常互操作、有 `defer` 时禁止尾调用 |
 | 尾调用 | 通用（受 ABI 约束） | 有 `defer`/未 `frame_pop` 时禁止 | 由上面的异常模型决定，非独立缺陷 |
 | 栈溢出 | guard page + 信号 | 软件保护区 + 栈检查 + 整块搬栈 | 这里更复杂但可搬栈；需要保证 RBP 链与帧链一致（已约束） |
@@ -258,7 +258,7 @@ x86-64 上，生成代码的常驻上下文寄存器是 R15。它指向 `Languag
 **结论**：方案本身没有逻辑错误——静态位图 + 借用规则能给出精确 GC 所需的充分条件。真正的不足集中在三处：
 
 1. **没有逐点 StackMap**，于是必须用「调用前落槽 + 不许引用驻留 callee-saved」来补偿。这是性能上限的主要来源，且直接由静态位图决定。
-2. **没有 `.eh_frame`**，自研 unwind 与外部工具链断开；这是发布前应补的（至少 `.cfi`），成本低、收益明确。
+2. **曾有 `.eh_frame` 缺口**，自研 unwind 与外部工具链断开；现已补齐（Mach-O/ELF、x86-64/arm64），GC 仍不把 CFI 当根信息。
 3. **异常走 pending 槽而非表驱动**，与 clang 有本质区别。它换来了「栈可搬迁 + 协程可迁移」下的确定性，代价是每调用点检查与尾调用限制。这条不建议改，但必须在语言文档里讲明白。
 
 ## 运行时需要配合的改动

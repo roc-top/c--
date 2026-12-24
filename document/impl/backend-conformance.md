@@ -122,7 +122,6 @@
 | `BranchRelaxation` | 短跳转 | 代码尺寸 |
 | `StackSlotColoring` | 溢出槽复用 | 帧尺寸 |
 | `ShrinkWrapping` | 只在必要时保存/建立帧 | 叶函数也多一条 `push rbp` |
-| `.cfi` 发射 | 调试与采样 | lldb/`sample` 拿不到 C-- 帧 |
 
 ## 优先级
 
@@ -134,7 +133,7 @@
 | P1 | Copy 合并 | **已完成**（同色偏好，非区间合并） |
 | P2 | 按值宽溢出访存 | **已完成**（`movss`/`movsd`） |
 | P2 | 溢出输入数不再硬限 2 | **已完成**（动态挑选空闲物理寄存器） |
-| P3 | `.cfi` 发射 | **已完成**（`__TEXT,__eh_frame` CIE/FDE，见 [eh-frame.md](eh-frame.md)） |
+| P3 | `.cfi` 发射 | **已完成**（Mach-O `__TEXT,__eh_frame`；ELF `.eh_frame`/`.rela.eh_frame`；x86-64 与 arm64，见 [eh-frame.md](eh-frame.md)） |
 | P3 | 分支放松、块布局、窥孔 | **已完成**（rel8 放松；fallthrough 优先块布局；恒等 mov / fallthrough jmp 删除） |
 
 ## 明确不抄的部分

@@ -179,8 +179,32 @@ void appendSLEB(std::vector<uint8_t>& out, int64_t value) {
     }
 }
 
-// DWARF CFI for the fixed rbp frame (document/impl/eh-frame.md).
-void appendCIE(std::vector<uint8_t>& out) {
+// DWARF CFI for the fixed frame-pointer frame (document/impl/eh-frame.md).
+constexpr uint8_t kDwarfRegRbp = 6;
+constexpr uint8_t kDwarfRegRip = 16;
+constexpr uint8_t kDwarfRegX29 = 29;
+constexpr uint8_t kDwarfRegX30 = 30;
+constexpr uint8_t kDwarfRegV0 = 64;
+
+bool isArm64(MCArchitecture architecture) {
+    return architecture == MCArchitecture::AArch64;
+}
+
+// DW_CFA_offset only encodes registers 0..63 in its opcode. AArch64 vector
+// registers are DWARF 64..95, so they need DW_CFA_offset_extended.
+void appendCfiOffset(std::vector<uint8_t>& out, uint8_t reg, uint64_t factor) {
+    if (reg < 64) {
+        out.push_back(static_cast<uint8_t>(0x80 | reg));
+        appendULEB(out, factor);
+    } else {
+        out.push_back(0x05); // DW_CFA_offset_extended
+        appendULEB(out, reg);
+        appendULEB(out, factor);
+    }
+}
+
+void appendCIE(std::vector<uint8_t>& out, MCArchitecture architecture) {
+    const bool arm = isArm64(architecture);
     const size_t lengthAt = out.size();
     appendU32(out, 0);                 // length placeholder
     appendU32(out, 0);                 // CIE_id
@@ -188,12 +212,15 @@ void appendCIE(std::vector<uint8_t>& out) {
     out.push_back('z');
     out.push_back('R');
     out.push_back(0);                  // augmentation
-    appendULEB(out, 1);                // code_align
+    appendULEB(out, arm ? 4 : 1);      // code_align
     appendSLEB(out, -8);               // data_align
-    appendULEB(out, 16);               // return_reg = rip
+    const uint8_t returnReg = arm ? kDwarfRegX30 : kDwarfRegRip;
+    appendULEB(out, returnReg);        // return address column
     appendULEB(out, 1);                // augmentation_length
     out.push_back(0x1B);               // FDE encoding: pcrel | sdata4
-    // initial instructions empty — CFA/offsets live in each FDE
+    // 返回地址固定在 CFA-8（call 压栈 / stp x29,x30,[sp,#-16]! 的低 8 字节）。
+    // CFA 与 callee-saved 集合因函数而异，放在每个 FDE 里。
+    appendCfiOffset(out, returnReg, 1);
     while ((out.size() - lengthAt - 4) % 8 != 0) out.push_back(0);
     writeI32(out, static_cast<uint32_t>(lengthAt),
              static_cast<int32_t>(out.size() - lengthAt - 4));
@@ -201,7 +228,9 @@ void appendCIE(std::vector<uint8_t>& out) {
 
 void appendFDE(std::vector<uint8_t>& out, uint32_t cieOffset,
                const std::vector<uint8_t>& savedRegs,
+               MCArchitecture architecture,
                uint32_t& pcBeginFieldOffset) {
+    const bool arm = isArm64(architecture);
     const size_t lengthAt = out.size();
     appendU32(out, 0);                 // length placeholder
     // CIE pointer: negative offset from this field to CIE start.
@@ -212,17 +241,28 @@ void appendFDE(std::vector<uint8_t>& out, uint32_t cieOffset,
     appendU32(out, 0);                 // pc_range placeholder, filled by caller
     appendULEB(out, 0);                // augmentation_length
 
-    // DW_CFA_def_cfa rbp(6), 16
+    // DW_CFA_def_cfa <frame pointer>, 16.
+    const uint8_t frameReg = arm ? kDwarfRegX29 : kDwarfRegRbp;
     out.push_back(0x0C);
-    out.push_back(0x06);
+    appendULEB(out, frameReg);
     out.push_back(0x10);
-    // DW_CFA_offset rbp(6), 2  => CFA-16
-    out.push_back(0x80 | 6);
-    out.push_back(0x02);
-    // Saved callee regs at CFA-24, CFA-32, ... => factors 3, 4, ...
-    for (size_t i = 0; i < savedRegs.size(); ++i) {
-        out.push_back(static_cast<uint8_t>(0x80 | savedRegs[i]));
-        appendULEB(out, static_cast<uint64_t>(3 + i));
+    // 保存的帧指针在 CFA-16（factor 2）。
+    appendCfiOffset(out, frameReg, 2);
+
+    // 其余 callee-saved 槽紧接着帧指针，从 CFA-24 开始。
+    // AArch64 的编码把向量寄存器写成 32+reg；它们占 16 字节并映射到
+    // DWARF 64+reg，其他槽占 8 字节。偏移按实际槽大小累加，顺序必须与
+    // 序言保存/尾声恢复的 ehFrameSavedRegs 顺序一致。
+    uint64_t savedBytes = 0;
+    for (uint8_t saved : savedRegs) {
+        uint8_t reg = saved;
+        unsigned slotSize = 8;
+        if (arm && saved >= 32) {
+            reg = static_cast<uint8_t>(kDwarfRegV0 + (saved - 32));
+            slotSize = 16;
+        }
+        savedBytes += slotSize;
+        appendCfiOffset(out, reg, (16 + savedBytes) / 8);
     }
     while ((out.size() - lengthAt - 4) % 8 != 0) out.push_back(0);
     writeI32(out, static_cast<uint32_t>(lengthAt),
@@ -399,6 +439,12 @@ bool MCObjectBuilder::build(
             noteGc(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
             notePrecise(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
             noteAsync(fn, base, static_cast<uint32_t>(fn.words.size() * 4));
+            EncodedFn ef;
+            ef.name = fn.name;
+            ef.startOffset = base;
+            ef.length = static_cast<uint32_t>(fn.words.size() * 4);
+            ef.ehFrameSavedRegs = fn.ehFrameSavedRegs;
+            encoded.push_back(std::move(ef));
             continue;
         }
         peepholeFunction(fn);
@@ -587,15 +633,18 @@ bool MCObjectBuilder::build(
     }
 
     // __eh_frame：所有函数编码完成后统一生成（FDE 需要函数长度）。
-    // Darwin ld 不接受该段上的 SIGNED 重定位；与 clang 一样在目标文件里
-    // 按最终段布局直接写入 pcrel 值（nreloc=0）。段序固定为 text 后紧跟 eh_frame。
-    if (!encoded.empty()) {
+    // Mach-O：Darwin ld 不接受该段上的 SIGNED 重定位，按最终段布局直接写入
+    // pcrel 值（nreloc=0），段序固定为 text 后紧跟 eh_frame。
+    // ELF：保留 pc_begin 为 0，交给 .rela.eh_frame 的 PC32/PREL32 重定位，
+    // 这样链接器可以移动 .text/.eh_frame。
+    // COFF：没有可被 Windows 展开器消费的 .eh_frame，暂不生成。
+    if (!encoded.empty() && format_ != MCObjectFormat::COFF) {
         MCSection eh;
         eh.name = "__eh_frame";
         eh.segname = "__TEXT";
         eh.alignLog2 = 3;
         const uint32_t cieOffset = 0;
-        appendCIE(eh.bytes);
+        appendCIE(eh.bytes, architecture_);
         struct PendingPc {
             uint32_t fieldOffset = 0;
             uint32_t funcOffset = 0;
@@ -604,18 +653,37 @@ bool MCObjectBuilder::build(
         std::vector<PendingPc> pending;
         for (const EncodedFn& ef : encoded) {
             uint32_t pcBeginAt = 0;
-            appendFDE(eh.bytes, cieOffset, ef.ehFrameSavedRegs, pcBeginAt);
+            appendFDE(eh.bytes, cieOffset, ef.ehFrameSavedRegs, architecture_,
+                      pcBeginAt);
             writeI32(eh.bytes, pcBeginAt + 4, static_cast<int32_t>(ef.length));
-            pending.push_back({pcBeginAt, ef.startOffset, ef.length});
+            if (format_ == MCObjectFormat::MachO) {
+                pending.push_back({pcBeginAt, ef.startOffset, ef.length});
+                continue;
+            }
+            MCRelocation reloc;
+            reloc.offset = pcBeginAt;
+            reloc.symbol = ef.name;
+            reloc.pcRelative = true;
+            reloc.addend = 0;
+            reloc.length = 2;
+            reloc.type = 1;   // SIGNED pcrel sdata4 == ELF PC32/PREL32
+            eh.relocations.push_back(std::move(reloc));
         }
-        const uint32_t textAddr = 0; // MachOWriter 从 0 排布；__text 为第一段
-        const uint32_t textSize = static_cast<uint32_t>(sections_.front().bytes.size());
-        const uint32_t ehAlign = 1u << eh.alignLog2;
-        const uint32_t ehAddr = (textSize + ehAlign - 1u) & ~(ehAlign - 1u);
-        for (const PendingPc& pc : pending) {
-            const int32_t rel = static_cast<int32_t>(textAddr + pc.funcOffset) -
-                                static_cast<int32_t>(ehAddr + pc.fieldOffset);
-            writeI32(eh.bytes, pc.fieldOffset, rel);
+        if (format_ == MCObjectFormat::MachO) {
+            const uint32_t textAddr = 0; // MachOWriter 从 0 排布；__text 为第一段
+            const uint32_t textSize = static_cast<uint32_t>(sections_.front().bytes.size());
+            const uint32_t ehAlign = 1u << eh.alignLog2;
+            const uint32_t ehAddr = (textSize + ehAlign - 1u) & ~(ehAlign - 1u);
+            for (const PendingPc& pc : pending) {
+                const int32_t rel = static_cast<int32_t>(textAddr + pc.funcOffset) -
+                                    static_cast<int32_t>(ehAddr + pc.fieldOffset);
+                writeI32(eh.bytes, pc.fieldOffset, rel);
+            }
+        } else {
+            const uint32_t ehSectionIndex =
+                static_cast<uint32_t>(sections_.size()) + 1;
+            for (MCRelocation& reloc : eh.relocations)
+                reloc.section = ehSectionIndex;
         }
         sections_.push_back(std::move(eh));
     }

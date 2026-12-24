@@ -4,7 +4,7 @@
 
 ## 为什么需要
 
-当前生成代码不发任何展开信息。直接后果：
+本功能落地前生成代码不发任何展开信息；缺失展开信息的直接后果是：
 
 - lldb 的 `bt` 只能看到最内层 C-- 帧，再往里断链。
 - `sample` / Instruments 采不出 C-- 调用栈，等于无法做生产环境性能分析。
@@ -74,7 +74,9 @@ augmentation_length       ULEB128
   FDE encoding = 0x1B     u8        ; DW_EH_PE_pcrel | sdata4
 ```
 
-初始指令为空：CFA 与寄存器位置全部放在 FDE 里，因为每个函数的 callee-saved 集合不同。
+初始指令只放返回地址规则（x86-64 的 `return_reg=16`，指令
+`DW_CFA_offset rip(16), 1`，即 `CFA-8`）。CFA 与其余 callee-saved 寄存器位置
+放在 FDE 里，因为每个函数的 callee-saved 集合不同。
 
 ### FDE（每个函数一条）
 
@@ -87,11 +89,26 @@ augmentation_length = 0   ULEB128
 instructions              ...
 ```
 
-`pc_begin` 处的 4 字节需要 `SIGNED`（pcrel）重定位到函数符号。`pc_range` 是函数体长度，**必须等函数编码完成**才知道，所以 FDE 只能在所有函数编码之后回填：
+`pc_begin` 处的 4 字节在 ELF 里需要 `SIGNED`（pcrel）重定位到函数符号；
+Mach-O 目标文件按最终段布局直接写入 pcrel 值（此时 `nreloc=0`）。`pc_range`
+是函数体长度，**必须等函数编码完成**才知道，所以 FDE 只能在所有函数编码之后
+回填：
 
 1. 编码函数时记录 `(符号名, __text 段内偏移, 长度)`；
 2. 所有函数编码完成后统一生成 `__eh_frame` 段；
-3. 为该段建立重定位：`pc_begin` → 函数符号（`SIGNED`，pcrel）。
+3. ELF 为该段建立重定位：`pc_begin` → 函数符号（`SIGNED`，pcrel）；Mach-O
+   保持 `nreloc=0` 的直接 pcrel，由 `ld` 原样接受。
+
+### 目标格式
+
+`MCObjectBuilder` 接收目标格式与架构（由 `Driver` 按 `--platform`/`--arch`
+传入），不再假定 Mach-O x86-64：
+
+| 格式 | 展开段 | `pc_begin` |
+| --- | --- | --- |
+| Mach-O（macOS/iOS） | `__TEXT,__eh_frame` | 直接 pcrel，无重定位 |
+| ELF（Linux/Android） | `.eh_frame` + `.rela.eh_frame` | `R_X86_64_PC32` / `R_AARCH64_PREL32`，addend 0 |
+| COFF（Windows） | 不生成 | Windows 使用 `.pdata`/`.xdata`，不是本设计目标 |
 
 ### 指令序列
 
@@ -119,7 +136,20 @@ DWARF 寄存器编号（x86-64）：`rax=0 rdx=1 rcx=2 rbx=3 rsi=4 rdi=5 rbp=6 r
 | CFA | `x29 + 16` |
 | 返回地址 | `CFA - 8`，DWARF reg `30`（`x30`） |
 | 保存的 `x29` | `CFA - 16`，reg `29` |
-| 保存的 `x19..x28` | `CFA - 16 - 8k`，reg `19..28` |
+| 保存的 `x19..x28` | 8 字节槽，按 `ehFrameSavedRegs` 顺序紧接 `x29`，reg `19..28` |
+| 保存的 `v8..v15` | 16 字节槽，接在 GPR 槽之后，DWARF reg `64 + v`（72..79） |
+
+CIE 的 `code_align = 4`、`return_reg = 30`，初始指令为
+`DW_CFA_offset x30(30), 1`。FDE 使用 `DW_CFA_def_cfa x29(29), 16` 与
+`DW_CFA_offset x29, 2`。
+
+`ehFrameSavedRegs` 在 AArch64 上编码为：小于 32 的值是 GPR 编号，大于等于 32
+的值表示 `32 + 向量寄存器号`（例如 40 表示 `v8`）。保存/恢复与 CFI 共用这套
+编码；生成 FDE 时 GPR 映射为原 DWARF 编号并占 8 字节，向量映射为
+`64 + (saved - 32)` 并占 16 字节。向量寄存器的 DWARF 编号大于 63，必须用
+`DW_CFA_offset_extended`，不能塞进只编码 0..63 的 `DW_CFA_offset` 操作码。
+所有 callee-saved 槽按 `ehFrameSavedRegs` 的顺序紧接 `x29` 向下排列，CFA
+因子按实际槽大小累加；`test/eh_frame_test.cpp` 锁定这一映射。
 
 ## 与 GC 的边界（不可违反）
 
@@ -134,14 +164,33 @@ DWARF 寄存器编号（x86-64）：`rax=0 rdx=1 rcx=2 rbx=3 rsi=4 rdi=5 rbp=6 r
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | 1 | `MCObjectBuilder` 记录函数长度，生成 `__eh_frame` 骨架（CIE + FDE；Darwin 上 pcrel 直接写死、nreloc=0） | **已完成**：`otool`/`llvm-dwarfdump --eh-frame` 解析成功 |
-| 2 | 按实际 callee-saved 集合生成指令序列 | **已完成**（与帧布局一致）；`lldb bt` 全链路验收可再加 |
-| 3 | arm64 | 同一组用例在 arm64 目标通过 |
-| 4 | 帧形状不变量测试 | 改序言/尾声而不更新 CFI 时，回归必须失败 |
+| 2 | 按实际 callee-saved 集合生成指令序列，并在 CIE 加返回地址规则 | **已完成**：macOS `lldb bt` 实测递归调用链（见下） |
+| 3 | arm64 | **已完成**：CIE `return_reg=30`/`code_align=4`，x29/x30、x19..x28、v8..v15 规则与槽大小由单测锁定 |
+| 4 | 帧形状不变量测试 | **已完成**：`test/eh_frame_test.cpp` 锁 CIE/FDE 字节；`test/eh_frame/run.py` 锁真实目标文件与展开 |
+| 5 | ELF `.eh_frame` | **已完成**：独立 `.eh_frame` 段与 `.rela.eh_frame` 的 PC-relative 重定位 |
 
 阶段 1 的验收必须包含「故意写错一个 `DW_CFA_offset` 后 `lldb bt` 显示错误帧」——证明测试确实在看展开结果，而不是只看段存在。
+
+## 测试
+
+- `eh_frame_metadata`（`test/eh_frame_test.cpp`）：不需要外部工具，直接驱动
+  `MCObjectBuilder`，逐字节/逐条 CFI 指令验证 x86-64 与 AArch64、Mach-O 与
+  ELF 的 CIE/FDE、callee-saved 槽因子、AArch64 向量寄存器映射与重定位语义。
+- `eh_frame_unwind`（`test/eh_frame/run.py`）：
+  - 交叉生成 macOS/Linux × x86-64/AArch64 四个真实 C-- 目标文件，用自带解析器
+    检查 `__eh_frame`/`.eh_frame`、`.rela.eh_frame`、FDE 覆盖每个函数及 CFI 规则；
+  - 另外编译一个真实向量化函数，要求 AArch64 FDE 出现 v8..v15 的 16 字节槽
+    规则（`DW_CFA_offset_extended`），覆盖 `32+reg` 编码到 DWARF 72..79 的映射；
+  - 在宿主上用 `_Unwind_Backtrace` 实测 7 层递归调用链的帧数（Linux/macOS）；
+  - macOS 上用 `lldb` 在递归最深处断下，要求 `bt` 出现完整的 7 个 C-- 帧。
+  - 没有 C 编译器、`_Unwind_Backtrace` 不可用或 lldb 权限被拒时明确打印 `SKIP`；
+    静态目标文件检查始终运行。
 
 ## 已知不做
 
 - **compact unwind**：`RBP_FRAME` 与本文帧布局不匹配，改帧布局的代价大于收益。
 - **`.debug_*` 调试信息**：诊断走自定义 `CmSrcLoc` 与调用链，不依赖 DWARF 变量信息。
-- **异步展开（`_Unwind_Backtrace`）**：语言异常走待处理槽（[frame-layout.md](frame-layout.md)），不与宿主 unwind ABI 互操作。展开信息只服务于调试器与采样器。
+- **用 `_Unwind_Backtrace` 驱动语言异常展开**：语言异常走待处理槽
+  （[frame-layout.md](frame-layout.md)），不与宿主 unwind ABI 互操作。展开元数据
+  本身可由 DWARF 展开器（包括 `_Unwind_Backtrace`）遍历，测试用它验证真实帧链；
+  但它不参与语言异常处理。

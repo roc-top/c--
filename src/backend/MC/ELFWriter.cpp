@@ -37,9 +37,11 @@ void putU64(std::vector<uint8_t>& out, uint64_t v) {
     for (int i = 0; i < 8; ++i) putU8(out, static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
 }
 
-enum class ElfSecKind { Text, ROData, Data };
+enum class ElfSecKind { Text, ROData, Data, EhFrame };
 
 ElfSecKind classify(const MCSection& s) {
+    // MC 层沿用 Mach-O 风格段名，ELF 写出时映射到标准段名。
+    if (s.name == "__eh_frame") return ElfSecKind::EhFrame;
     if (s.name == "__text" || s.segname == "__TEXT") {
         if (s.name == "__const" || s.name.find("const") != std::string::npos)
             return ElfSecKind::ROData;
@@ -81,10 +83,10 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
     out.clear();
     error.clear();
 
-    // 合并成三个内容节：.text / .rodata / .data
-    std::vector<uint8_t> text, rodata, data;
-    uint32_t textAlign = 16, roAlign = 16, dataAlign = 16;
-    std::vector<MCRelocation> textRelocs, dataRelocs;
+    // 合并成 .text / .rodata / .data，并保留独立的 .eh_frame 及其重定位。
+    std::vector<uint8_t> text, rodata, data, ehFrame;
+    uint32_t textAlign = 16, roAlign = 16, dataAlign = 16, ehAlign = 8;
+    std::vector<MCRelocation> textRelocs, dataRelocs, ehRelocs;
     // MC section index (1-based in MCSymbol.section) → (kind, offset within merged)
     std::map<uint32_t, std::pair<ElfSecKind, uint32_t>> secMap;
 
@@ -102,6 +104,8 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
                 dest = &rodata; destAlign = &roAlign; break;
             case ElfSecKind::Data:
                 dest = &data; destAlign = &dataAlign; destRel = &dataRelocs; break;
+            case ElfSecKind::EhFrame:
+                dest = &ehFrame; destAlign = &ehAlign; destRel = &ehRelocs; break;
         }
         *destAlign = std::max(*destAlign, align);
         while (dest->size() % align) dest->push_back(0);
@@ -120,11 +124,18 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
         }
     }
 
-    enum { Null = 0, Text = 1, ROData = 2, Data = 3, SymTab = 4, StrTab = 5,
-           RelaText = 6, RelaData = 7, Note = 8, ShStrTab = 9, Count = 10 };
+    enum { Null = 0, Text = 1, ROData = 2, Data = 3, EhFrame = 4, SymTab = 5,
+           StrTab = 6, RelaText = 7, RelaData = 8, RelaEhFrame = 9, Note = 10,
+           ShStrTab = 11, Count = 12 };
 
     auto elfSecOf = [](ElfSecKind k) -> uint16_t {
-        return k == ElfSecKind::Text ? Text : (k == ElfSecKind::ROData ? ROData : Data);
+        switch (k) {
+            case ElfSecKind::Text: return Text;
+            case ElfSecKind::ROData: return ROData;
+            case ElfSecKind::Data: return Data;
+            case ElfSecKind::EhFrame: return EhFrame;
+        }
+        return Text;
     };
 
     // 符号：已定义在前，未定义在后；下标含空符号。
@@ -143,6 +154,7 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
     };
     for (const MCRelocation& r : textRelocs) noteUndef(r.symbol);
     for (const MCRelocation& r : dataRelocs) noteUndef(r.symbol);
+    for (const MCRelocation& r : ehRelocs) noteUndef(r.symbol);
     for (const MCSymbol& s : symbols)
         if (!s.defined) noteUndef(s.name);
 
@@ -185,6 +197,7 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
                 // ABS64, CALL26, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC
                 switch (r.type) {
                     case 0: type = 257; break;
+                    case 1: type = 261; break; // PREL32（.eh_frame 的 pcrel sdata4）
                     case 2: type = 283; break;
                     case 3: type = 275; break;
                     case 4: type = 277; break;
@@ -206,22 +219,27 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
     if (!error.empty()) return false;
     std::vector<uint8_t> relaData = emitRela(dataRelocs);
     if (!error.empty()) return false;
+    std::vector<uint8_t> relaEhFrame = emitRela(ehRelocs);
+    if (!error.empty()) return false;
 
     StringTable shstr;
     SectionHeader hdr[Count] = {};
     hdr[Text].name = shstr.add(".text");
     hdr[ROData].name = shstr.add(".rodata");
     hdr[Data].name = shstr.add(".data");
+    hdr[EhFrame].name = shstr.add(".eh_frame");
     hdr[SymTab].name = shstr.add(".symtab");
     hdr[StrTab].name = shstr.add(".strtab");
     hdr[RelaText].name = shstr.add(".rela.text");
     hdr[RelaData].name = shstr.add(".rela.data");
+    hdr[RelaEhFrame].name = shstr.add(".rela.eh_frame");
     hdr[Note].name = shstr.add(".note.GNU-stack");
     hdr[ShStrTab].name = shstr.add(".shstrtab");
 
     hdr[Text].type = SHT_PROGBITS; hdr[Text].flags = SHF_ALLOC | SHF_EXECINSTR; hdr[Text].align = textAlign;
     hdr[ROData].type = SHT_PROGBITS; hdr[ROData].flags = SHF_ALLOC; hdr[ROData].align = roAlign;
     hdr[Data].type = SHT_PROGBITS; hdr[Data].flags = SHF_ALLOC | SHF_WRITE; hdr[Data].align = dataAlign;
+    hdr[EhFrame].type = SHT_PROGBITS; hdr[EhFrame].flags = SHF_ALLOC; hdr[EhFrame].align = ehAlign;
     hdr[SymTab].type = SHT_SYMTAB; hdr[SymTab].link = StrTab; hdr[SymTab].info = 1;
     hdr[SymTab].align = 8; hdr[SymTab].entsize = 24;
     hdr[StrTab].type = SHT_STRTAB;
@@ -229,6 +247,9 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
     hdr[RelaText].link = SymTab; hdr[RelaText].info = Text; hdr[RelaText].align = 8; hdr[RelaText].entsize = 24;
     hdr[RelaData].type = SHT_RELA; hdr[RelaData].flags = SHF_INFO_LINK;
     hdr[RelaData].link = SymTab; hdr[RelaData].info = Data; hdr[RelaData].align = 8; hdr[RelaData].entsize = 24;
+    hdr[RelaEhFrame].type = SHT_RELA; hdr[RelaEhFrame].flags = SHF_INFO_LINK;
+    hdr[RelaEhFrame].link = SymTab; hdr[RelaEhFrame].info = EhFrame;
+    hdr[RelaEhFrame].align = 8; hdr[RelaEhFrame].entsize = 24;
     hdr[Note].type = SHT_PROGBITS;
     hdr[ShStrTab].type = SHT_STRTAB;
 
@@ -239,10 +260,12 @@ bool ELFWriter::write(const std::vector<MCSection>& sections,
     content[Text] = &text;
     content[ROData] = &rodata;
     content[Data] = &data;
+    content[EhFrame] = &ehFrame;
     content[SymTab] = &symtab;
     content[StrTab] = &strBytes;
     content[RelaText] = &relaText;
     content[RelaData] = &relaData;
+    content[RelaEhFrame] = &relaEhFrame;
     content[Note] = &empty;
     content[ShStrTab] = &shBytes;
 

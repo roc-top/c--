@@ -536,6 +536,14 @@ cminus_add_watchdog_env(runtime_cabi_atomic_stress 105000)
 add_executable(runtime_io_bench runtime_io_bench.cpp)
 target_link_libraries(runtime_io_bench PRIVATE cminus_rt cminus_runtime)
 
+# .eh_frame 元数据单测：不依赖 otool/lldb，直接校验 CIE/FDE 规则与槽位。
+add_executable(eh_frame_test eh_frame_test.cpp
+    "${CMINUS_ROOT}/src/backend/MC/MCObject.cpp"
+    "${CMINUS_ROOT}/src/backend/X86/X86MCCodeEmitter.cpp")
+target_include_directories(eh_frame_test PRIVATE "${CMINUS_ROOT}/src")
+add_test(NAME eh_frame_metadata COMMAND eh_frame_test)
+set_tests_properties(eh_frame_metadata PROPERTIES TIMEOUT 60 LABELS "backend;eh_frame")
+
 set(CMINUS_EXTRA_CHECK_DEPS "")
 if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
@@ -587,6 +595,10 @@ if(UNIX OR WIN32)
         ${CMINUS_ROOT}/test/json_depth_test.py --compiler $<TARGET_FILE:c-->)
     set_tests_properties(json_depth_limit PROPERTIES
         TIMEOUT 60 LABELS "build;frontend" DEPENDS c--)
+    add_test(NAME eh_frame_unwind COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/eh_frame/run.py --compiler $<TARGET_FILE:c-->)
+    set_tests_properties(eh_frame_unwind PROPERTIES
+        TIMEOUT 180 LABELS "backend;eh_frame;e2e" DEPENDS c--)
 endif()
 add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
     DEPENDS c-- cminus_rt_fault runtime_test runtime_cases ${CMINUS_EXTRA_CHECK_DEPS})

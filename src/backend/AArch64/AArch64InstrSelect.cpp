@@ -557,6 +557,10 @@ class Selector final : private MCCodeEmitter {
     Selector(const MachineFunction& f, MCFunction& out) : MCCodeEmitter(out), fn(f) {}
     void run() {
         mc.name = fn.name();
+        // 帧布局记录的 callee-saved 集合（GPR 19..、向量 32+reg）必须交给
+        // 对象层生成 FDE；否则 CFI 只描述 x29/x30，展开会读不到调用者的
+        // x19..x28/v8..v15。
+        mc.ehFrameSavedRegs = fn.ehFrameSavedRegs();
         prologue();
         bool published = false;
         for (const auto& b : fn.blocks()) {

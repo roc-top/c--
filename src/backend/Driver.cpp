@@ -485,7 +485,14 @@ int compile(const Options& options) {
                     // 全局变量进数据段：初始化器在这里序列化成字节，
                     // 其中的符号地址变成目标文件重定位。
                     MCGlobal global;
-                    MCObjectBuilder objectBuilder;
+                    const MCObjectFormat objectFormat =
+                        (family == NativeFamily::Linux || family == NativeFamily::Android)
+                            ? MCObjectFormat::ELF
+                            : (family == NativeFamily::Windows ? MCObjectFormat::COFF
+                                                                : MCObjectFormat::MachO);
+                    MCObjectBuilder objectBuilder(
+                        objectFormat,
+                        arm ? MCArchitecture::AArch64 : MCArchitecture::X86_64);
                     if (!objectBuilder.build(functions.size(),
                         [&](size_t index, MCFunction& mc, std::string& selectError) {
                             MachineFunction fn(functions[index]->name());

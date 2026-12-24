@@ -1,0 +1,24 @@
+// 展开元数据回归：非内联递归形成真实多帧调用链。
+// eh_unwind_count 返回当前 _Unwind_Backtrace 的帧数；eh_unwind_break 的
+// 调用阻止尾调用优化，避免基准深度随优化器策略变化。
+extern int eh_unwind_count();
+extern void eh_unwind_break();
+
+int eh_recursive_walk(int n) {
+    if (n <= 0) {
+        int count = eh_unwind_count();
+        eh_unwind_break();
+        return count;
+    }
+    int value = eh_recursive_walk(n - 1);
+    eh_unwind_break();
+    return value;
+}
+
+int main() {
+    int base = eh_unwind_count();
+    int deep = eh_recursive_walk(6);
+    // 递归 6 层产生 6+1=7 个 C-- 帧；base 与 deep 的运行时/FFI 帧相同。
+    if (deep - base != 7) { return 1; }
+    return 0;
+}

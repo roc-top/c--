@@ -152,6 +152,9 @@ bool RegisterAllocation::run(MachineFunction& fn, std::string& error) {
     colorRanges(false, color, count);
     colorRanges(true, vectorColor, vectorCount);
 
+    // 保存顺序：先 GPR 19..（值 <32），再向量 v8..（值 32+reg）。
+    // 序言/尾声与 MCObject 的 CFI 生成共用这一编码和顺序；向量槽为
+    // 16 字节，GPR 槽为 8 字节（见 MCFunction::ehFrameSavedRegs）。
     std::vector<uint8_t> saves;
     std::vector<unsigned> spills, vectorSpills;
     for (unsigned c = 0; c < count; ++c) {

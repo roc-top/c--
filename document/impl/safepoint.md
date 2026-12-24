@@ -177,10 +177,11 @@ void cm_gc_point_park(const CmStatepointDesc* desc);
 
 ## `.cfi`（调试与展开，独立于 GC）
 
-GC 根定位不依赖 `.cfi`，但发布版需要它：
+GC 根定位不依赖 `.cfi`，但发布版需要它。当前实现由对象构建器为每个函数发射
+CIE/FDE（Mach-O 与 ELF，x86-64 与 arm64），详见 [eh-frame.md](eh-frame.md)：
 
 - Darwin 上 clang 默认发 `__eh_frame`，即使不开异常。缺失的直接后果是 lldb `bt`、`sample`/Instruments 采样拿不到 C-- 帧；宿主 `longjmp` 或 C++ 异常穿过 C-- 帧时会跳过 `defer` 且没有诊断。
-- 最少需要：每个函数 `.cfi_startproc` / `.cfi_def_cfa rbp, 16`（`rbp` 指向返回地址之上）/ `.cfi_offset rbp, -16`，以及每个 `sub rsp` 对应的占位（`rbp` 固定时可以省），函数末尾 `.cfi_endproc`。arm64 用 `x29`/`x30`。
+- 最少需要：每个函数 `.cfi_startproc` / `.cfi_def_cfa rbp, 16`（`rbp` 指向返回地址之上）/ `.cfi_offset rbp, -16`，以及每个 `sub rsp` 对应的占位（`rbp` 固定时可以省），函数末尾 `.cfi_endproc`。arm64 用 `x29`/`x30`，并补上返回地址规则与 callee-saved 寄存器槽。
 - 明确约束：**GC 不以 CFI 为根信息**。CFI 只回答「上一帧的 CFA 是什么」，不回答「哪些槽是活跃引用」；两者混用会让槽复用与寄存器根重新变得不安全。
 
 ## 与 LLVM StackMap 的差异
@@ -206,7 +207,7 @@ GC 根定位不依赖 `.cfi`，但发布版需要它：
 | 2 | 收窄描述符到真正的活跃集合；函数入口只记录形参槽 | 每点 `count` 显著下降；调用密集基准的 store/load 减少 |
 | 3 | 允许引用跨调用驻留 `rbx`/`r12-r15`/`xmm6-15` | 新增用例：引用只在 callee-saved 中跨调用存活，必须不被回收 |
 | 4 | 启用槽复用；回边 GC 点规则生效 | 帧尺寸下降；纯计算分配循环的 RSS 有上界 |
-| 5 | 发射 `.cfi` / `__eh_frame` | lldb `bt` 可见完整 C-- 调用链；`sample` 能采样 |
+| 5 | 发射 `.cfi` / `__eh_frame` | **已完成**：x86-64/arm64 的 Mach-O/ELF CFI 已接入；`llvm-dwarfdump`/`readelf` 解析与实测 lldb `bt` 由 `test/eh_frame*` 回归覆盖 |
 
 阶段 4 的判据必须用实测：同样负载下 RSS 收敛到有界值，且 `stderr` 能看到 `enterSweep` / `finishSweep`。
 
