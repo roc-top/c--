@@ -1,6 +1,6 @@
 # 异步抢占与异步 GC 交帧
 
-状态：**x86-64 POSIX（macOS/Linux，包括 iOS 模拟器）、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 已实现并默认启用**。其中 x86-64 POSIX、Windows x86-64 与 AArch64 Linux 已在本机/QEMU 验证；AArch64 macOS 与 Windows ARM64 已通过原生编译和限定异步运行。macOS 完整异步套件和 Windows ARM64 的 `async_gc_deep` 仍受 GitHub ARM64 运行器容量与多 worker 偶发超时影响，详见验证与性能。AArch64 POSIX 保存完整 `ucontext_t`，Windows ARM64 保存 `CONTEXT`；所有 AArch64 落地区都在原 SP 下方构造恢复块，用 x8 作为跳转临时寄存器恢复全部 GPR（x8 除外）、SP、NZCV 和 FPSIMD。macOS AArch64 还保留 x28 作为 `LanguageFastContext` 指针，供信号处理器避开 Darwin TLV；Linux AArch64 用 initial-exec TLS，Windows ARM64 用监控线程传入的任务信息。Windows x86-64 用 SuspendThread/上下文注入。POSIX 用 SIGURG 信号，Windows 用 SuspendThread/GetThreadContext/SetThreadContext 改写目标线程上下文后进入同一落地区。当前实现用异步信号强制任务在生成代码中交帧，再配合增量标记完成 GC；它不是一次性的全进程停世界，也没有完整逐 PC 栈槽活跃图。逐 PC 寄存器根掩码已发射并用于安全点判定，逐帧静态精确帧图和逐 PC 溢出槽根表已经接入；含 var/string/按值聚合的函数按根点存活 vreg 记录 GPR，活着的宽 vreg 落在 GPR 的点才退回全 GPR，其余函数按 AS1 指针 vreg 裁剪并固定扫描被调用者保存 GPR，XMM 仍保守。独立 GC worker 已接入自动标记开始和终结的短 STW；开始边界用门闩暂停标记工作，停下任务扫描根后再放行。
+状态：**x86-64 POSIX（macOS/Linux，包括 iOS 模拟器）、Windows x86-64、AArch64 Linux、AArch64 macOS 和 Windows ARM64 已实现并默认启用**。六个目标的原生 CTest 异步套件（各 9 个用例）已全部通过；完整 six-end 仍受 macOS 宿主持有 SIGURG（stress 段）和 Linux ARM64 既有 `runtime-test` 段错误影响，详见验证与性能。AArch64 POSIX 保存完整 `ucontext_t`，Windows ARM64 保存 `CONTEXT`；所有 AArch64 落地区都在原 SP 下方构造恢复块，用 x8 作为跳转临时寄存器恢复全部 GPR（x8 除外）、SP、NZCV 和 FPSIMD。macOS AArch64 还保留 x28 作为 `LanguageFastContext` 指针，供信号处理器避开 Darwin TLV；Linux AArch64 用 initial-exec TLS，Windows ARM64 用监控线程传入的任务信息。Windows x86-64 用 SuspendThread/上下文注入。POSIX 用 SIGURG 信号，Windows 用 SuspendThread/GetThreadContext/SetThreadContext 改写目标线程上下文后进入同一落地区。当前实现用异步信号强制任务在生成代码中交帧，再配合增量标记完成 GC；它不是一次性的全进程停世界，也没有完整逐 PC 栈槽活跃图。逐 PC 寄存器根掩码已发射并用于安全点判定，逐帧静态精确帧图和逐 PC 溢出槽根表已经接入；含 var/string/按值聚合的函数按根点存活 vreg 记录 GPR，活着的宽 vreg 落在 GPR 的点才退回全 GPR，其余函数按 AS1 指针 vreg 裁剪并固定扫描被调用者保存 GPR，XMM 仍保守。独立 GC worker 已接入自动标记开始和终结的短 STW；开始边界用门闩暂停标记工作，停下任务扫描根后再放行。
 
 ## 结论
 
@@ -127,15 +127,14 @@ return
 - 完整套件 `ctest --test-dir build-test --output-on-failure -j 4`：**462/462 通过**，包含 `async_preempt_loop`、`async_gc_loop` 各默认/单 M 两档、`async_gc_deep` 的默认/单 M/双 M 三档，以及宽图并行标记的 `gc_parallel_mark` 两档。`async_gc_deep` 在深层调用链的自旋任务祖先帧里同时保留 `var`、`string` 和类对象根，验证精确帧栈扫描沿 RBP 链跨帧取根。
 - 与同源、关闭异步的旧构建（`CM_ASYNC_PREEMPT=0`，保留旧入口/分配/循环检查）在 `CMINUS_WORKERS=1` 下交替 A/B：最终 fib36 用户 CPU 中位数从 0.3123 s 降到 0.1929 s（约 -38.2%），objects500k 从 0.1011 s 降到 0.0416 s（约 -58.9%）。绝对时间随机器状态波动，详细分步结果见性能记录。输出保持 `48` 与 `sum 2250000`。
 - x86-64 异步目标的函数入口快检查已内联到生成代码，慢路径才调用运行时；大帧的 `cm_stack_check`、`cm_alloc` 和堆字段 `cm_store_ref` 仍在。测试与性能记录见 [perf-2026-12-22-intrusion.md](../perf-2026-12-22-intrusion.md)。
-- AArch64 Linux 交叉编译后由 `qemu-aarch64` 运行：`async_preempt_loop`、`async_gc_loop`、`async_gc_deep`、`atomic_var`（单 worker）和 `tasks` 通过；多 worker GC 用例在任务固定到当前 M 后稳定。Windows x86-64 全量 CTest 通过，包含同一组异步用例。AArch64 macOS 与 Windows ARM64 已通过编译器/运行时编译检查，原生运行由 GitHub Actions ARM64 six-end 验证。
-- GitHub Actions `Six-end extreme smoke`/`ARM64 extreme smoke` 的 `test_filter=async_` 原生运行：Linux ARM64 和 Linux x64 的 8 个异步用例全部通过；Windows ARM64 曾经 8/8 通过，复跑时 `async_gc_deep` 默认档偶发 300 秒超时（单 M 档通过）。AArch64 macOS 在 x28 上下文寄存器修复后 `async_gc_loop` 通过；`async_gc_deep` 两档单独运行时 2/2 通过，与整组 async 用例并行时默认档有超时。Linux ARM64 作业随后在独立 `runtime-test` 段错误（禁用 AArch64 异步的对照同样复现）；Windows x64 的 `async_gc_deep` 超时在本次改动前已存在，macOS x64 的 stress 段因 CI 宿主持有 SIGURG 失败。完整 six-end 还有既有的 AArch64 `await_group`/运行测试问题。
+- AArch64 Linux 交叉编译后由 `qemu-aarch64` 运行：`async_preempt_loop`、`async_gc_loop`、`async_gc_deep`、`atomic_var`（单 worker）、`tasks`、`await_group` 和 `gc_weak_finalizer` 通过。Windows x86-64 全量 CTest 通过，包含同一组异步用例。
+- GitHub Actions `Six-end extreme smoke` 的 `test_filter=async_` 最终运行：六个目标 CTest 均 9/9 通过（含新增双 worker `async_gc_deep_2proc`）。Windows x64、Windows ARM64、Linux x64 作业整体通过；Linux ARM64 作业随后在独立 `runtime-test` 段错误（AArch64 C++ 语言栈的既有基线，禁用异步的对照同样复现）；macOS x64 和 ARM64 的 stress 段因 CI 宿主持有 SIGURG 失败。`async_gc_deep` 的多 worker 挂起定位为无 P 的 M 持有 pinned 任务时在停泊路径自旋；调度器改为为该 M 借用 P，并让 P 等待在停止时可中断。
 
 ## 已知限制
 
 - 没有完整逐 PC 栈槽活跃图；`cm$gc$preciseframes` 仍是静态槽类型图，会扫描已被释放或暂时死亡的指针槽。所有函数的 RA 溢出槽都已改为按 `cm$gc$stackroots` 的根点扫描（调用者用严格早于 return PC 的最后一个根点）；含 var/string/按值聚合的函数会记录所有存活溢出 vreg（含普通标量和宽槽），运行时保守扫描这些槽。这些函数已按逐点存活区间记录寄存器根；活着的宽 vreg 落在 GPR 的点仍退化全 GPR，生成器显式根槽仍是静态帧类型位图。XMM 仍全量保守扫描，并跳过 C++ 帧的栈槽。没有根表的旧目标文件仍回退全部 GPR 和整栈。
 - 自动标记开始和终结都已由独立 GC worker 用有界 `stopTheWorld` 接入；开始边界会门闩住标记工作，终结边界在根扫描后 `finishMark`。超时会回退到协作 `rootsReadyForSweep`。原生 C++/长 FFI 调用可能让停世界等待超时。
-- `async_gc_deep` 的多 worker 档在 Windows/macOS 上仍偶发超时，Linux 未复现；Windows x64 在本次改动前已有同样的 CI 超时记录。需要后续定位平台相关的多 worker 任务/GC 唤醒问题。
-- 没有异步取消冷落地；取消仍在函数入口、等待和显式安全点/循环 poll 观察。完整 six-end 仍受既有的 AArch64 `await_group`/运行测试问题影响；`--safepoints=off` 时取消又回到入口/等待点观察。
+- 没有异步取消冷落地；取消仍在函数入口、等待和显式安全点/循环 poll 观察。Linux ARM64 的既有 `runtime-test` 段错误与 macOS 宿主 SIGURG 占用不属于异步套件；`--safepoints=off` 时取消又回到入口/等待点观察。
 - Windows ARM64 没有 SIGURG，使用外部线程挂起/上下文注入；AArch64 落地区使用 x8 恢复块，且 AArch64 在进入生成代码时固定在当前 M 上恢复；纯 C++ 的语言回调仍可迁移。若目标在异常处理或内核态会跳过本次注入并重试。POSIX 上 SIGURG 被宿主持有时，异步目标只报错，没有运行时自动降级到轮询构建。
 - 任务入口快路径不再调用 `cm_function_enter`：栈/取消检查内联，只有慢路径（扩栈、取消或大帧 `cm_stack_check` 之后）才落到函数尾 stub 中的运行时调用。
 - 类引用根写按标记色跳过置脏的尝试曾因编译器优化 Pass 未同步处理而回退；当前生成器不再在异步目标发射根脏调用，不再依赖该优化。
