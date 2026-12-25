@@ -24,9 +24,16 @@ def run(name, *cmd, timeout=600, expected=0, env_updates=None):
     env = os.environ.copy()
     if env_updates:
         env.update(env_updates)
-    with log.open('wb') as out:
-        result = subprocess.run(list(map(str, cmd)), cwd=root, stdout=out,
-                                stderr=subprocess.STDOUT, timeout=timeout, env=env)
+    try:
+        with log.open('wb') as out:
+            result = subprocess.run(list(map(str, cmd)), cwd=root, stdout=out,
+                                    stderr=subprocess.STDOUT, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        text = log.read_text(encoding='utf-8', errors='replace')
+        if text:
+            print(text[-24000:])
+        print('::endgroup::', flush=True)
+        raise
     text = log.read_text(encoding='utf-8', errors='replace')
     print(text[-24000:] if result.returncode != expected else text[-600:])
     print('::endgroup::', flush=True)
