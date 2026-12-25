@@ -73,7 +73,6 @@ jobs:
         if: matrix.platform == 'macos'
         run: command -v ninja || brew install ninja
       - name: Set up Java for Android packaging
-        if: matrix.platform != 'windows'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -119,7 +118,6 @@ jobs:
               test/ci/mobile_smoke.c-- -o "dist/mobile-smoke-ios.app"
           fi
       - name: Smoke-test Android APK packaging
-        if: matrix.platform != 'windows'
         run: |
           PREFIX="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
           BIN="$PREFIX/c--"
@@ -144,7 +142,6 @@ jobs:
                   raise SystemExit(f"missing APK entry: {expected}")
           PY
       - name: Upload Android APK smoke
-        if: matrix.platform != 'windows'
         uses: actions/upload-artifact@v4
         with:
           name: android-smoke-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
