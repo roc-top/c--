@@ -1318,6 +1318,8 @@ private:
     std::condition_variable worldDrainedCv_;
     std::thread sysmon_;
     std::thread gcWorker_;
+    std::mutex gcWorkerWakeMutex_;
+    std::condition_variable gcWorkerWake_;
     std::atomic<bool> gcWorkerActive_{false};
     std::atomic<bool> sealed_{false};
     std::atomic<bool> release_{false};
@@ -3379,12 +3381,16 @@ private:
             }
             Heap* heap = heapPtr();
             const bool sweeping = heap && heap->sweeping();
+            const bool stackScan = heap && heap->stackScanRequested();
+            const bool finalizers = heap && heap->pendingFinalizers() > 0;
+            const bool gcNeed = heap && (sweeping || stackScan ||
+                heap->markStartCheckpointPending() || heap->shouldFinishMark() || finalizers);
             bool need = taskSleepers || sleepers_.load(std::memory_order_acquire) > 0;
             if (!need) {
-                if (heap) need = heap->stackScanRequested();
+                need = stackScan;
             }
             if (!need) {
-                if (heap) need = heap->pendingFinalizers() > 0;
+                need = finalizers;
             }
             if (!need && sweeping) need = true;
             if (!need) need = anyMachineNeedsNotification();
@@ -3398,6 +3404,8 @@ private:
                     }
                 }
             }
+            if (gcNeed && gcWorkerActive_.load(std::memory_order_acquire))
+                gcWorkerWake_.notify_one();
             if (!need) continue;
 #if CM_ASYNC_PREEMPT
             pollAsyncPreemption();
@@ -3420,9 +3428,23 @@ private:
     // 独立 GC 驱动线程：推进标记/清扫，并在自动标记终结时通过短 STW 强制
     // 尚未交帧的语言任务停在根点，扫描完根后再收尾。显式 gcCollect 仍可直接
     // 走协作路径；停世界超时则回退到 rootsReadyForSweep 的协作收尾。
+    bool gcWorkerHasWork(Heap* heap) {
+        if (!heap) return false;
+        return heap->stackScanRequested() || heap->sweeping() ||
+               heap->markStartCheckpointPending() || heap->shouldFinishMark() ||
+               heap->pendingFinalizers() > 0;
+    }
+
     void gcWorkerLoop() {
 #if CM_ASYNC_PREEMPT
         while (!stopping_.load(std::memory_order_acquire)) {
+            if (!gcWorkerHasWork(heapPtr())) {
+                std::unique_lock<std::mutex> wait(gcWorkerWakeMutex_);
+                gcWorkerWake_.wait_for(wait, std::chrono::milliseconds(50), [&] {
+                    return stopping_.load(std::memory_order_acquire);
+                });
+                continue;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             if (stopping_.load(std::memory_order_acquire)) break;
             try {
@@ -4632,6 +4654,10 @@ public:
         std::lock_guard<std::mutex> stopLock(stopMutex_);
         std::vector<Handle> alive;
         stopping_.store(true, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> wake(gcWorkerWakeMutex_);
+            gcWorkerWake_.notify_all();
+        }
         {
             std::lock_guard<std::mutex> lock(worldMutex_);
             worldState_.fetch_and(~kWorldStopped, std::memory_order_acq_rel);
