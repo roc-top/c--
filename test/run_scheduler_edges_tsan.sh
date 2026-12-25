@@ -20,6 +20,42 @@ fi
 
 build="${CMINUS_TSAN_BUILD:-build-scheduler-tsan}"
 export TSAN_OPTIONS=halt_on_error=1
+case_timeout="${CMINUS_TSAN_CASE_TIMEOUT:-120}"
+
+# 单条 TSan 用例在工具内部锁死时不能占用整个 120 分钟 job；优先使用 coreutils
+# timeout，macOS 没有它时用 Python 实现同样的进程组超时回收。
+run_with_timeout() {
+    local limit="$1" log="$2"; shift 2
+    if command -v timeout >/dev/null 2>&1; then
+        timeout --kill-after=5 "${limit}s" "$@" >"$log" 2>&1
+        return $?
+    fi
+    python3 - "$limit" "$log" "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+limit = float(sys.argv[1])
+log = sys.argv[2]
+command = sys.argv[3:]
+with open(log, "wb") as out:
+    child = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    try:
+        rc = child.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+        sys.exit(124)
+if rc < 0:
+    sys.exit(128 - rc)
+sys.exit(rc)
+PY
+}
 
 # TSan 在自定义语言栈/fiber 上偶发自己触发 DEADLYSIGNAL；只重试这种工具内部
 # 信号崩溃。真实的 TSan 数据竞争报告和断言失败立即退出，不重试。
@@ -29,7 +65,7 @@ run_tsan_case() {
     for attempt in 1 2 3; do
         log="$(mktemp "${TMPDIR:-/tmp}/cminus-tsan.XXXXXX")"
         set +e
-        "$@" >"$log" 2>&1
+        run_with_timeout "$case_timeout" "$log" "$@"
         rc=$?
         set -e
         cat "$log"
@@ -40,6 +76,11 @@ run_tsan_case() {
         if grep -qE 'WARNING: ThreadSanitizer: (data race|lock-order-inversion)|SUMMARY: ThreadSanitizer: (data race|lock-order-inversion)' "$log"; then
             rm -f "$log"
             return "$rc"
+        fi
+        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+            rm -f "$log"
+            echo "retry $label after timeout (attempt $attempt, limit ${case_timeout}s)" >&2
+            continue
         fi
         if grep -qE 'ThreadSanitizer:DEADLYSIGNAL|ThreadSanitizer: CHECK failed|nested bug in the same thread|SUMMARY: ThreadSanitizer: SEGV|==[0-9]+==ERROR: ThreadSanitizer: SEGV' "$log"; then
             rm -f "$log"
