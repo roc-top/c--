@@ -64,3 +64,7 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 ## 9. macOS AArch64 lldb 在 FFI 系统栈断点处停止回溯
 
 生成代码的 `.eh_frame` 在 macOS AArch64 上通过对象校验和 `_Unwind_Backtrace` 实测；但在 C FFI 回调里用 lldb 断下时，lldb 的栈回溯停在 `cm_ffi_thunk`/`callGeneratedFfiThunkRaw` 一带，看不到语言栈上的生成帧。该断点位于 `callOnSystem` 的系统栈，lldb 没有沿用 libgcc 的 x29 CFA 桥接。进一步在生成函数 `cm$eh_recursive_walk` 入口以 `n == 0` 条件断点停下时，lldb 仍只显示 6 个递归帧（`_Unwind_Backtrace` 显示 7 个），说明 AArch64 macOS 上 lldb 自身未能完整解开生成帧链；x86-64 macOS 的对应断点实测显示完整 7 帧。AArch64 的 `eh_frame_unwind` 因此保留 `_Unwind_Backtrace` 实测并跳过 lldb 断点回退验证。
+
+## 10. macOS x64 六端 smoke 偶发 runtime-test 失败
+
+在 `macos-15-intel` runner 上重复运行 100 轮 `runtime-test` 的 six-end 任务中，观测到两次单轮失败：一次是 `edgeStackSafepointCollect` 的 `heap.objects() == 0` 断言失败，另一次是某一轮超过 120 秒没有退出并最终超时。本机使用相同构建命令连续运行 400 轮未复现，CI 重跑也通过，因此暂不能确认是运行时竞态、测试监听、还是 runner 资源/时序问题。失败发生在测试进程内部，不在编译或发行步骤中；当前仍以六端任务重跑作为 CI 缓解，并保留该观察项继续定位。
