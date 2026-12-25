@@ -7,6 +7,7 @@ C-- 是一门原生编译语言，提供类与模块、动态数组、GC、协�
 - [从源码构建编译器](document/guides/build-from-source.md)：macOS、Linux、Windows 的依赖、构建、测试与发行包制作。
 - [命令行用法](document/guides/command-line.md)：源码编译、项目目标、跨平台与预留选项。
 - [Android APK 打包](document/guides/android-apk.md)：用安装好的编译器生成 Android 控制台 APK。
+- [iOS IPA 打包](document/guides/ios-ipa.md)：为无窗口 iOS `.app` 打包、改包信息与发行签名。
 - [文档中心](document/README.md)：语言专题指南、示例与运行时说明。
 
 当前仓库提供源码构建流程。不同平台请按构建指南准备工具链，构建成功后使用对应目录下的编译器。

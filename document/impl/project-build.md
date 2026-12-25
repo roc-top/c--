@@ -184,4 +184,4 @@ c-- build [目标名...] [--all] [--config=路径]
 - 锁文件按目标分组，允许不同目标使用同一包的不同版本。
 - 桌面与 Web 产物及其打包配置。
 - Android APK：`c-- build` 项目目标还没有 APK 产物；目前通过 `scripts/package-android.py` 单独打包控制台应用。
-- iOS 发行签名：当前 `.app` 只做 ad-hoc 签名；发行证书、描述文件与公证流程需要另行接入。
+- iOS 发行签名：`c-- build` 项目目标不生成 `.app`/IPA；当前可通过 `c-- --type=app` 加 `scripts/package-ios.py` 使用调用者提供的签名身份与 provisioning profile 打包 IPA，仓库不包含证书或描述文件。

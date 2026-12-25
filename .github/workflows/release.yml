@@ -150,6 +150,34 @@ jobs:
           name: android-smoke-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
           path: dist/android-smoke.apk
+      - name: Package iOS IPA smoke
+        if: matrix.platform == 'macos'
+        run: |
+          python3 scripts/package-ios.py \
+            --app dist/mobile-smoke-ios.app \
+            --output dist/ios-smoke.ipa \
+            --bundle-id org.cminus.iosmoke \
+            --version 1.0 \
+            --build 1 \
+            --display-name "C-- iOS Smoke"
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("dist/ios-smoke.ipa") as archive:
+              names = set(archive.namelist())
+          for expected in (
+              "Payload/mobile-smoke-ios.app/Info.plist",
+              "Payload/mobile-smoke-ios.app/mobile-smoke-ios",
+          ):
+              if expected not in names:
+                  raise SystemExit(f"missing IPA entry: {expected}")
+          PY
+      - name: Upload iOS IPA smoke
+        if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-smoke-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: dist/ios-smoke.ipa
       - name: Smoke-test installed compiler
         run: |
           BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"
