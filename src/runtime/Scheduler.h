@@ -2219,6 +2219,8 @@ private:
                 for (auto& registration : *waiterOverflow) wakeOne(registration);
             for (auto& waiter : ready) wakeLocal(self, waiter.get());
         }
+    }
+    void retireTask(Task* task) {
         Task* published = task;
         published->retiredNext = retired_.load(std::memory_order_relaxed);
         while (!retired_.compare_exchange_weak(published->retiredNext, published,
@@ -3878,9 +3880,15 @@ private:
 #endif
         unsigned queued = Task::Queued;
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
-        // finishTask 发布 retired 后，其他线程可移除 live_ 中的最后一个引用。
-        // 必须让任务存活到扫描锁释放之后。
-        Handle executionLifetime = task->selfHandle();
+        // 任务在 frame-scan 互斥释放之后才发布 retired；在此之前 live_
+        // 的强引用保证 Task 仍然存活，无需每次 execute 再 lock 一次自弱句柄。
+        struct RetireGuard {
+            Scheduler* scheduler;
+            Task* task;
+            ~RetireGuard() {
+                if (task) scheduler->retireTask(task);
+            }
+        } retireGuard{this, nullptr};
         // 进入执行：深度 +1。仅当扫描者独占时短暂自旋。
         for (;;) {
             int cur = task->frameScanState.load(std::memory_order_acquire);
@@ -3989,8 +3997,10 @@ private:
         if (!error && !task->cancelledNow() && action.kind == Action::Await &&
             (!action.dependency || action.dependency->owner != this || action.dependency.get() == task))
             error = std::make_exception_ptr(std::invalid_argument("invalid await dependency"));
-        if (!yielded && (error || task->cancelled.load(std::memory_order_acquire) || action.kind == Action::Done))
+        if (!yielded && (error || task->cancelled.load(std::memory_order_acquire) || action.kind == Action::Done)) {
             finishTask(self, task, error);
+            retireGuard.task = task;
+        }
         else if (action.kind == Action::Await) suspendAwait(self, task, action.dependency);
         else if (action.kind == Action::Sleep) suspendSleep(task, action.delay);
         else if (action.kind == Action::Poll) suspendPoll(self, task, action);
