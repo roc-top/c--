@@ -636,6 +636,28 @@ bool simplifyExtra(Module& module, Function& fn) {
                 changed = true;
                 continue;
             }
+            // trunc(sext/zext(x)) 的低 N 位就是 x 的低 N 位。var 的 i64
+            // 载荷经过装箱/拆箱后常留下这种链；若 N 不超过 x 的宽度，可以
+            // 直接缩短到 x（N 更小时仍保留 trunc 的目标类型）。
+            if (inst->opcode() == Opcode::Trunc && inst->numOperands() == 1) {
+                auto* ext = dynamic_cast<Instruction*>(inst->operand(0));
+                if (ext && (ext->opcode() == Opcode::SExt || ext->opcode() == Opcode::ZExt) &&
+                    ext->numOperands() == 1) {
+                    Value* src = ext->operand(0);
+                    if (src && src->type() && inst->type() && src->type()->isInt() &&
+                        inst->type()->isInt() &&
+                        inst->type()->bits() <= src->type()->bits()) {
+                        if (inst->type()->bits() == src->type()->bits()) {
+                            inst->replaceAllUsesWith(src);
+                            dead.push_back(inst);
+                        } else {
+                            inst->setOperand(0, src);
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             if (inst->opcode() == Opcode::Select && inst->numOperands() >= 3) {
                 auto* c = asConstInt(inst->operand(0));
                 if (c) {

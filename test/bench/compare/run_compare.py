@@ -111,6 +111,7 @@ NATIVE = [
     Bench("loop_sum", {"c--": "loop_sum.c--", "c++": "loop_sum.cpp"}),
     Bench("array_sum", {"c--": "array_sum.c--", "c++": "array_sum.cpp"}),
     Bench("fib", {"c--": "fib.c--", "c++": "fib.cpp"}),
+    Bench("call_overhead", {"c--": "call_overhead.c--", "c++": "call_overhead.cpp"}),
     Bench("object_fields", {"c--": "object_fields.c--", "c++": "object_fields.cpp"}),
     Bench("object_this", {"c--": "object_this.c--", "c++": "object_this.cpp"}),
     Bench("object_var", {"c--": "object_var.c--", "c++": "object_var.cpp"}),
