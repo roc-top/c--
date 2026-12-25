@@ -15,6 +15,7 @@
 - 最新 CI stack-map 实测（代码 `9992428`）：depth 8/8 worker **153.7 MB**（maps 86），depth 9/1,4 worker **467–483 MB**（maps 67–73），depth 10/8 worker **1680.9 MB**（maps 135）。门禁据此进一步收紧为 **256 / 600 / 2100 MB**，映射上限仍为 1000。
 - C ABI 任务之前让三个 `std::function` 回调各自捕获 `weak` 与 `keep` 两个 `shared_ptr`（普通任务 `keep` 为空，闭包仍超过小对象缓冲并触发堆分配）。现在任务体、清理和完成回调拆成静态函数，普通任务只捕获 `weak_ptr`、分离任务只捕获强引用；参数根槽重置并入完成回调，通用 cleanup 回调改为按需保存。Linux Release 中 `depth 9` 1 worker 峰值 RSS 约 **495 -> 475 MB**，8 worker 约 **465–489 MB**；清理/取消/异常定向回归通过。
 - `Action` 的 `registerWake` 只在 `Park` 动作需要，改为按需 `unique_ptr` 后，`Task::parkedAction` 也缩小；`Action` 变成只移动类型。Linux Release `depth 9` 1 worker 峰值 RSS 进一步约 **475 -> 470 MB**；8 worker 约 **475–487 MB**。
+- `depth 10` / 8 worker `MEMTRACE` 采样（`stackRes` 为预留地址空间）：堆 GC span 约 62 MB、任务池约 569 MB、语言栈预留约 52 GiB，进程 RSS 仍约 1.95 GB；语言栈常驻页已成为剩余大头。进一步降低需要减少同时挂起的栈数量或降低每任务栈用量，继续缩小单个 `Task` 已不是主要手段。
 - 内存仍随并发挂起任务数增长，百万任务仍是 GB 级；早期 `fanout_d10` 16 worker 的 4.5–5.7 GB 记录没有在同一环境重测。
 - 空闲栈块保留最小窗口页以复用，进程空闲时不会立即把页归还系统；这是避免每任务 `madvise` 的取舍。
 - 计划：用固定挂起任务数的微基准拆分语言栈、Task 控制块、GC 存活对象和分配器保留量，再决定是否进一步缩栈或复用任务块。
