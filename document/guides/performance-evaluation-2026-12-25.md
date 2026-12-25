@@ -242,6 +242,10 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 
 1. **单 await 不唤醒空闲 worker**：`await f(...)` 生成的单个任务在提交后父任务会立即挂起并让出 P，因此不再为它调用 `wakeAnySleeper`。父任务让出的 P 会直接运行本地队列里的子任务；fanout/显式任务组仍保留正常唤醒。
 2. **sysmon 事件驱动空闲等待**：当没有任务正在 `execute()` 时，sysmon 用条件变量等待（10 ms 上限），任务开始执行时由执行计数从 0→1 立即唤醒，之后恢复 1 ms 监控节奏；无执行者时跳过无意义的机器锁扫描。调度器停止时也唤醒 sysmon 退出。
+3. **组子任务内联存储**：`GroupCtx` 的前 4 个子任务引用直接内联，超过 4 个才退回向量。fanout 的典型组不再为 `children.reserve(4)` 每次额外分配 64 字节。
+4. **减少句柄复制**：`cm_await` 直接引用句柄槽；`cm_group_wait`/`cm_group_abort` 不再先拷贝一份 `shared_ptr<GroupCtx>`。
+5. **Task 回调去弱引用原子**：普通 C ABI 任务的 resume/completion 回调直接携带 `TaskCtx*`，`parentGroup` 也改为由父组保活的原生指针；父 group/await 在调度器 Task 完成回调之后才释放子 TaskCtx，因此不会出现悬垂。分离任务仍由回调捕获强引用；消除了每任务每次 resume 的 weak_ptr 计数。
+6. **sleep 定时器快路径**：维护 `sleepTimerCount_` 原子计数，函数入口在无竞争且无 sleep 定时器时不读时钟、不拿 `timerMutex_` 收割。`takeDueSleepers` 等实际路径仍保留原锁和重验。
 
 ### 7.3 本机 Linux x64 最终对照（5 次中位数）
 
@@ -249,26 +253,26 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 90.15 | 81.86 | 1.10× | 通用循环 |
-| loop_sum | 62.00 | 63.98 | 0.97× | 当前管线已持平/略快 |
-| array_sum | 11.17 | 47.63 | 0.23× | C-- 数组求和显著更快 |
-| fib | 37.14 | 245.12 | 0.15× | C-- 递归累加器优化生效 |
-| object_fields | 27.29 | 23.16 | 1.18× | 类型化对象字段 |
-| object_this | 21.99 | 22.49 | 0.98× | 方法内字段访问 |
-| object_var | 17.91 | 10.93 | 1.64× | 动态 var 字段 |
-| var_local | 17.21 | 10.26 | 1.68× | 局部 var |
+| loop_mix | 89.77 | 81.72 | 1.10× | 通用循环 |
+| loop_sum | 48.90 | 62.10 | 0.79× | 当前管线已更快 |
+| array_sum | 11.12 | 45.62 | 0.24× | C-- 数组求和显著更快 |
+| fib | 34.67 | 224.01 | 0.15× | C-- 递归累加器优化生效 |
+| object_fields | 21.64 | 22.27 | 0.97× | 类型化对象字段 |
+| object_this | 21.42 | 22.63 | 0.95× | 方法内字段访问 |
+| object_var | 16.00 | 9.84 | 1.63× | 动态 var 字段 |
+| var_local | 18.03 | 9.05 | 1.99× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 329.93 ms wall / 337.70 ms CPU | 114.77 ms wall / 121.92 ms CPU | 2.87× wall |
-| fanout_depth8（4 worker） | 252.12 ms wall / 798.49 ms CPU | 32.29 ms wall / 105.50 ms CPU | 7.81× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 31.84 ms | 21.72 ms | 1.47× CPU |
+| task_throughput（4 worker，20 万 await） | 287.98 ms wall / 294.65 ms CPU | 112.03 ms wall / 121.40 ms CPU | 2.57× wall |
+| fanout_depth8（4 worker） | 212.40 ms wall / 662.10 ms CPU | 29.14 ms wall / 96.14 ms CPU | 7.29× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.60 ms | 23.08 ms | 1.46× CPU |
 
 结果解释：
 
-- 通用计算/循环已与 C++ 持平，`object_fields` 在 1.2 倍内；`object_var` 从最初约 **1.1 s** 降到 **17.9 ms**（约 60 倍），`var_local` 从约 **43 ms** 降到 **17.2 ms**。
-- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.33 s**；剩余差距主要在每任务的 `TaskCtx`/`shared_ptr`/语言栈/任务完成链，属于运行时控制块和调度路径成本，不是单次 `await` 唤醒延迟。
-- fanout 仍明显慢于 Go（7.8 倍）。Go 的 WaitGroup 是栈上对象、goroutine 控制块由运行时池化；C-- 每个组节点有 group 控制块、4 个任务控制块、语言栈和 GC 根登记。继续缩小需要改任务/组控制块和调度热路径，不能用本轮的局部快路径解决。
+- 通用计算/循环已与 C++ 持平，`object_fields` 已低于 1.0×；`object_var` 从最初约 **1.1 s** 降到 **16.0 ms**，`var_local` 从约 **43 ms** 降到 **18.0 ms**（同场波动下约 16–18 ms）。
+- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.288 s**；本轮 runtime 交错 A/B（首轮 x64 记录对当前提交）约为 **316→288 ms**、fanout **226→205 ms**，约 9% 提升，最终全量 harness 的 task 为 288 ms、fanout 为 212 ms。剩余差距主要在每任务的 `TaskCtx`/语言栈/任务完成链和组控制块，而不是单次 `await` 唤醒延迟。
+- fanout 仍明显慢于 Go（7.3 倍）。Go 的 WaitGroup 是栈上对象、goroutine 控制块由运行时池化；C-- 每个组节点有 group 控制块、4 个任务控制块、语言栈和 GC 根登记。继续缩小需要改任务/组控制块和调度热路径，不能用本轮的局部快路径解决。
 - `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
 
 ### 7.4 验证
