@@ -61,8 +61,17 @@ def objects():
             path = logs / (name + '.o')
             run(name, compiler, '--type=obj', '--platform=' + osname, '--arch=' + arch,
                 'test/e2e/stack_relocation.c--', '-o', path)
-            if not path.read_bytes()[offset:].startswith(signature):
+            data = path.read_bytes()
+            if not data[offset:].startswith(signature):
                 raise RuntimeError(f'wrong machine type in {name}')
+            if osname == 'windows' and arch == 'x86_64':
+                sections = int.from_bytes(data[2:4], 'little')
+                names = []
+                for i in range(sections):
+                    start = 20 + 40 * i
+                    names.append(data[start:start + 8].rstrip(b'\0').decode('ascii', 'replace'))
+                if '.pdata' not in names or '.xdata' not in names:
+                    raise RuntimeError(f'missing COFF unwind sections in {name}: {names}')
 
 
 def main():

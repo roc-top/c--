@@ -338,6 +338,66 @@ void testCoffSkipsEhFrame() {
     CHECK(findSection(builder, "__eh_frame") == nullptr);
 }
 
+void testCoffUnwind() {
+    MCFunction fn;
+    fn.name = "cm$coff";
+    fn.frameSize = 32;
+    fn.ehFrameSavedRegs = {3}; // RBX
+    fn.prologueInstructions = 4;
+    auto push = [](backend::MCOpcode op, std::vector<backend::MCOperand> operands) {
+        backend::MCInst inst;
+        inst.opcode = op;
+        inst.operands = std::move(operands);
+        return inst;
+    };
+    fn.instrs.push_back(push(backend::MCOpcode::PUSH64r,
+                             {backend::MCOperand::reg(backend::X86Reg::RBP)}));
+    fn.instrs.push_back(push(backend::MCOpcode::MOV64rr,
+                             {backend::MCOperand::reg(backend::X86Reg::RBP),
+                              backend::MCOperand::reg(backend::X86Reg::RSP)}));
+    fn.instrs.push_back(push(backend::MCOpcode::SUB64ri,
+                             {backend::MCOperand::reg(backend::X86Reg::RSP),
+                              backend::MCOperand::imm(32)}));
+    fn.instrs.push_back(push(backend::MCOpcode::MOV64mr,
+                             {backend::MCOperand::memory(backend::X86Reg::RBP, -8),
+                              backend::MCOperand::reg(backend::X86Reg::RBX)}));
+    fn.instrs.push_back(push(backend::MCOpcode::RET, {}));
+
+    MCObjectBuilder builder(MCObjectFormat::COFF, MCArchitecture::X86_64);
+    std::string error;
+    CHECK(builder.build({fn}, {}, error));
+    const MCSection* xdata = findSection(builder, ".xdata");
+    const MCSection* pdata = findSection(builder, ".pdata");
+    CHECK(xdata != nullptr);
+    CHECK(pdata != nullptr);
+    if (!xdata || !pdata) return;
+
+    // push rbp; mov rbp,rsp; sub rsp,32; mov [rbp-8],rbx; ret
+    // prolog end 12, alloc at 8, RBX save offset 0x18 (RSP-relative).
+    const std::vector<uint8_t> expectedXdata{
+        0x01, 0x0c, 0x04, 0x00,
+        0x0c, 0x34, 0x03, 0x00,
+        0x08, 0x32,
+        0x01, 0x50,
+    };
+    CHECK(xdata->bytes == expectedXdata);
+    CHECK(pdata->bytes.size() == 12);
+    CHECK(pdata->relocations.size() == 3);
+    if (pdata->relocations.size() == 3) {
+        CHECK(pdata->relocations[0].symbol == "cm$coff");
+        CHECK(pdata->relocations[0].type == 3);
+        CHECK(pdata->relocations[1].symbol == "cm$coff");
+        CHECK(pdata->relocations[1].type == 3);
+        CHECK(pdata->relocations[2].symbol == ".xdata");
+        CHECK(pdata->relocations[2].type == 3);
+    }
+    bool foundXdataSymbol = false;
+    for (const backend::MCSymbol& symbol : builder.symbols())
+        if (symbol.name == ".xdata" && symbol.defined && !symbol.global)
+            foundXdataSymbol = true;
+    CHECK(foundXdataSymbol);
+}
+
 } // namespace
 
 int main() {
@@ -346,6 +406,7 @@ int main() {
     testArmMachO();
     testArmElf();
     testCoffSkipsEhFrame();
+    testCoffUnwind();
     if (failures) {
         std::fprintf(stderr, "%d 项断言失败\n", failures);
         return 1;

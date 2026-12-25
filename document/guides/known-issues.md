@@ -57,9 +57,9 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 - iOS 的 `--type=app` 生成无窗口 `.app`，`scripts/package-ios.py` 可以改写包信息、用调用者提供的签名身份与 provisioning profile 重签名，或做 ad-hoc 签名，并生成 `.ipa`。iPhone 16 / iOS 18.3 / x86_64 模拟器已验证安装、启动和输出，发行 CI 也在 macOS arm64 runner 上通过 `simctl` 模拟器冒烟；仓库不包含发行证书、描述文件或 App Store Connect 凭据，还没有真机验收、图标/资源目录或 App Store 上传流程。
 - 发行归档启用 `-DCMINUS_MOBILE_RT=ON`，会把已构建的 Android arm64/x86_64 运行时放入 Linux/Windows/macOS 包，并在 macOS 包中放入 iOS arm64 与两个模拟器运行时；发行任务还会做 Android/iOS 交叉链接冒烟，三个 runner 都构建 Android APK 冒烟，macOS runner 还构建 iOS IPA 冒烟。
 
-## 8. Windows COFF 尚未生成 `.pdata`/`.xdata`
+## 8. Windows COFF 展开表（x64 已生成，ARM64 仍未生成）
 
-生成代码的 `.eh_frame` 已在 ELF 与 Mach-O 上生成并由 CI 验证；Windows COFF 使用 `.pdata`/`.xdata`，不是 `.eh_frame`。当前 COFF 目标文件不生成 Windows 展开表，因此 Windows 原生调试器/采样链路的逐帧栈回溯仍受限制；`.eh_frame` 本身在 Windows 上不适用。
+生成代码的 `.eh_frame` 已在 ELF 与 Mach-O 上生成并由 CI 验证；Windows COFF 使用 `.pdata`/`.xdata`，不是 `.eh_frame`。x64 COFF 现在为每个生成函数写入 RUNTIME_FUNCTION 与 UNWIND_INFO：`push rbp`、固定栈分配、`mov` 保存的 callee-saved 寄存器，以及可被 Windows 识别的 `lea rsp,[rbp]; pop rbp; ret` 尾声。目标文件已用 `llvm-readobj --unwind` 检查，并通过 `lld-link` 生成带函数表的 PE；x64 侧的原生调试器/采样逐帧回溯不再缺少展开元数据。大帧序言里 `cm_stack_check` 的临时参数 push/pop 和 STACK_PROBE 循环内部仍没有逐指令展开码（进入函数体后的最终栈帧和尾声是正确的）。Windows ARM64 COFF 仍未生成 ARM64 展开表。
 
 ## 9. macOS AArch64 lldb 在 FFI 系统栈断点处停止回溯
 

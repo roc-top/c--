@@ -234,6 +234,7 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
     out = MCFunction();
     out.name = function.name();
     out.ehFrameSavedRegs = function.ehFrameSavedRegs();
+    out.prologueInstructions = function.prologueInstructions();
     out.frameGcBitsName = function.frameGcBitsName();
     out.frameGcBits = function.frameGcBits();
     out.frameGcValuesName = function.frameGcValuesName();
@@ -1403,7 +1404,7 @@ bool X86InstrSelect::select(const MachineFunction& function, MCFunction& out,
                     // 返回值位置由调用降级固定（标量 rax/xmm0；小聚合 rax+rdx）。
                     // 顺序很重要：
                     //   1. 把返回值搬进该寄存器；
-                    //   2. 恢复被调用者保存寄存器 + leave（帧布局给出的尾声）；
+                    //   2. 恢复被调用者保存寄存器 + lea rsp,[rbp] + pop rbp（帧布局给出的尾声）；
                     //   3. ret。
                     // 如果先恢复再搬返回值，rbx 之类的寄存器已经被恢复成
                     // 调用者的值，返回的就是垃圾。

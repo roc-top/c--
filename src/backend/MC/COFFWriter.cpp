@@ -11,6 +11,7 @@ namespace {
 
 constexpr uint16_t IMAGE_FILE_MACHINE_AMD64 = 0x8664;
 constexpr uint16_t IMAGE_REL_AMD64_ADDR64 = 1;
+constexpr uint16_t IMAGE_REL_AMD64_ADDR32NB = 3;
 constexpr uint16_t IMAGE_REL_AMD64_REL32 = 4;
 
 void putU8(std::vector<uint8_t>& out, uint8_t v) { out.push_back(v); }
@@ -26,10 +27,12 @@ void putName8(std::vector<uint8_t>& out, const char* s) {
     for (size_t i = 0; i < 8; ++i) putU8(out, i < n ? static_cast<uint8_t>(s[i]) : 0);
 }
 
-enum class CoffSecKind { Text, ROData, Data };
+enum class CoffSecKind { Text, ROData, Data, XData, PData };
 
 CoffSecKind classify(const MCSection& s) {
     if (s.name == "__text") return CoffSecKind::Text;
+    if (s.name == ".xdata" || s.name == "__xdata") return CoffSecKind::XData;
+    if (s.name == ".pdata" || s.name == "__pdata") return CoffSecKind::PData;
     if (s.name == "__const" || (s.segname == "__TEXT" && s.name != "__text"))
         return CoffSecKind::ROData;
     return CoffSecKind::Data;
@@ -43,8 +46,8 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
     out.clear();
     error.clear();
 
-    std::vector<uint8_t> text, rdata, data;
-    std::vector<MCRelocation> textRelocs, dataRelocs, rdataRelocs;
+    std::vector<uint8_t> text, rdata, data, xdata, pdata;
+    std::vector<MCRelocation> textRelocs, dataRelocs, rdataRelocs, xdataRelocs, pdataRelocs;
     std::map<uint32_t, std::pair<CoffSecKind, uint32_t>> secMap;
 
     for (size_t si = 0; si < sections.size(); ++si) {
@@ -55,6 +58,8 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
         std::vector<MCRelocation>* destRel = &dataRelocs;
         if (kind == CoffSecKind::Text) { dest = &text; destRel = &textRelocs; }
         else if (kind == CoffSecKind::ROData) { dest = &rdata; destRel = &rdataRelocs; }
+        else if (kind == CoffSecKind::XData) { dest = &xdata; destRel = &xdataRelocs; }
+        else if (kind == CoffSecKind::PData) { dest = &pdata; destRel = &pdataRelocs; }
         while (dest->size() % align) dest->push_back(0);
         const uint32_t base = static_cast<uint32_t>(dest->size());
         secMap[static_cast<uint32_t>(si + 1)] = {kind, base};
@@ -66,10 +71,12 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
         }
     }
 
-    const std::vector<uint8_t>* secBytes[3] = {&text, &rdata, &data};
-    const std::vector<MCRelocation>* secRelocs[3] = {&textRelocs, &rdataRelocs, &dataRelocs};
-    const char* secNames[3] = {".text", ".rdata", ".data"};
-    const uint32_t secFlags[3] = {0x60500020u, 0x40500040u, 0xC0500040u};
+    const std::vector<uint8_t>* secBytes[5] = {&text, &rdata, &data, &xdata, &pdata};
+    const std::vector<MCRelocation>* secRelocs[5] = {
+        &textRelocs, &rdataRelocs, &dataRelocs, &xdataRelocs, &pdataRelocs};
+    const char* secNames[5] = {".text", ".rdata", ".data", ".xdata", ".pdata"};
+    const uint32_t secFlags[5] = {
+        0x60500020u, 0x40500040u, 0xC0500040u, 0x40300040u, 0x40300040u};
 
     std::vector<const MCSymbol*> defined;
     std::map<std::string, uint32_t> index;
@@ -84,18 +91,32 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
         index[name] = static_cast<uint32_t>(defined.size() + undefined.size());
         undefined.push_back(name);
     };
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 5; ++i)
         for (const MCRelocation& r : *secRelocs[i]) noteUndef(r.symbol);
     for (const MCSymbol& s : symbols)
         if (!s.defined) noteUndef(s.name);
 
-    uint32_t cursor = 20 + 3 * 40;
-    uint32_t rawOff[3], relOff[3];
-    for (int i = 0; i < 3; ++i) {
-        rawOff[i] = secBytes[i]->empty() ? 0 : cursor;
-        cursor += static_cast<uint32_t>(secBytes[i]->size());
-        relOff[i] = secRelocs[i]->empty() ? 0 : cursor;
-        cursor += static_cast<uint32_t>(secRelocs[i]->size()) * 10;
+    // 没有展开表的 ARM64/空对象保持原来的 3 段布局，避免给链接器送入
+    // 空的 .xdata/.pdata（部分 PE 链接器在空 unwind 段上会崩溃）。
+    int sectionOrder[5];
+    int sectionCount = 0;
+    sectionOrder[sectionCount++] = 0; // .text
+    sectionOrder[sectionCount++] = 1; // .rdata
+    sectionOrder[sectionCount++] = 2; // .data
+    if (!xdata.empty()) sectionOrder[sectionCount++] = 3;
+    if (!pdata.empty()) sectionOrder[sectionCount++] = 4;
+    int sectionNumber[5] = {};
+    for (int i = 0; i < sectionCount; ++i)
+        sectionNumber[sectionOrder[i]] = i + 1;
+
+    uint32_t cursor = 20 + sectionCount * 40;
+    uint32_t rawOff[5] = {}, relOff[5] = {};
+    for (int i = 0; i < sectionCount; ++i) {
+        const int kind = sectionOrder[i];
+        rawOff[kind] = secBytes[kind]->empty() ? 0 : cursor;
+        cursor += static_cast<uint32_t>(secBytes[kind]->size());
+        relOff[kind] = secRelocs[kind]->empty() ? 0 : cursor;
+        cursor += static_cast<uint32_t>(secRelocs[kind]->size()) * 10;
     }
     const uint32_t symOff = cursor;
     const uint32_t nsyms = static_cast<uint32_t>(defined.size() + undefined.size());
@@ -119,9 +140,10 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
         const CoffSecKind kind = it == secMap.end() ? CoffSecKind::Text : it->second.first;
         const uint32_t off = it == secMap.end() ? s->offset : it->second.second + s->offset;
         putU32(symBytes, off);
-        putU16(symBytes, static_cast<uint16_t>(static_cast<int>(kind) + 1));
+        const int section = sectionNumber[static_cast<int>(kind)];
+        putU16(symBytes, static_cast<uint16_t>(section));
         putU16(symBytes, kind == CoffSecKind::Text ? 0x20 : 0);
-        putU8(symBytes, 2); // IMAGE_SYM_CLASS_EXTERNAL
+        putU8(symBytes, s->global ? 2 : 3); // EXTERNAL / STATIC
         putU8(symBytes, 0);
     };
     for (const MCSymbol* s : defined) emitDefined(s);
@@ -135,27 +157,29 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
     }
 
     putU16(out, arm_ ? 0xaa64 : IMAGE_FILE_MACHINE_AMD64);
-    putU16(out, 3);
+    putU16(out, static_cast<uint16_t>(sectionCount));
     putU32(out, 0);
     putU32(out, symOff);
     putU32(out, nsyms);
     putU16(out, 0);
     putU16(out, 0);
-    for (int i = 0; i < 3; ++i) {
-        putName8(out, secNames[i]);
+    for (int i = 0; i < sectionCount; ++i) {
+        const int kind = sectionOrder[i];
+        putName8(out, secNames[kind]);
         putU32(out, 0);
         putU32(out, 0);
-        putU32(out, static_cast<uint32_t>(secBytes[i]->size()));
-        putU32(out, rawOff[i]);
-        putU32(out, relOff[i]);
+        putU32(out, static_cast<uint32_t>(secBytes[kind]->size()));
+        putU32(out, rawOff[kind]);
+        putU32(out, relOff[kind]);
         putU32(out, 0);
-        putU16(out, static_cast<uint16_t>(secRelocs[i]->size()));
+        putU16(out, static_cast<uint16_t>(secRelocs[kind]->size()));
         putU16(out, 0);
-        putU32(out, secFlags[i]);
+        putU32(out, secFlags[kind]);
     }
-    for (int i = 0; i < 3; ++i) {
-        out.insert(out.end(), secBytes[i]->begin(), secBytes[i]->end());
-        for (const MCRelocation& r : *secRelocs[i]) {
+    for (int i = 0; i < sectionCount; ++i) {
+        const int kind = sectionOrder[i];
+        out.insert(out.end(), secBytes[kind]->begin(), secBytes[kind]->end());
+        for (const MCRelocation& r : *secRelocs[kind]) {
             auto it = index.find(r.symbol);
             if (it == index.end()) {
                 error = "COFF: 重定位引用未知符号 " + r.symbol;
@@ -163,8 +187,6 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
             }
             putU32(out, r.offset);
             putU32(out, it->second);
-            const uint16_t type = (r.pcRelative || r.type == 1 || r.type == 2 || r.length == 2)
-                ? IMAGE_REL_AMD64_REL32 : IMAGE_REL_AMD64_ADDR64;
             if (arm_) {
                 // ADDR64, BRANCH26, PAGEBASE_REL21, PAGEOFFSET_12A
                 switch (r.type) {
@@ -174,7 +196,13 @@ bool COFFWriter::write(const std::vector<MCSection>& sections,
                     case 4: putU16(out, 6); break;
                     default: error = "COFF: 不支持的 ARM64 重定位"; return false;
                 }
-            } else putU16(out, type);
+            } else {
+                const uint16_t type = r.type == 3
+                    ? IMAGE_REL_AMD64_ADDR32NB
+                    : ((r.pcRelative || r.type == 1 || r.type == 2 || r.length == 2)
+                        ? IMAGE_REL_AMD64_REL32 : IMAGE_REL_AMD64_ADDR64);
+                putU16(out, type);
+            }
         }
     }
     out.insert(out.end(), symBytes.begin(), symBytes.end());

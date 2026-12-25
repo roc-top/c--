@@ -120,13 +120,17 @@ public:
         return outgoingArgBase_ + static_cast<int32_t>(win64Shadow_ + 8 * index);
     }
 
-    // 尾声：恢复被调用者保存寄存器 + leave。
+    // 尾声：恢复被调用者保存寄存器 + lea rsp, [rbp] + pop rbp。
     //
     // 不由帧布局直接插进指令流，而是交给指令选择在 Ret 处发射。
     // 原因：返回值必须先搬进 rax 再恢复被调用者保存寄存器，否则返回 1 的
     // 函数会因为 rbx 被恢复成调用者的值而返回垃圾。
     void setEpilogue(const std::vector<MCInst>& ep) { epilogue_ = ep; }
     const std::vector<MCInst>& epilogue() const { return epilogue_; }
+
+    // 帧布局插入的最前面的序言指令数；供对象层生成 x64 展开信息。
+    void setPrologueInstructions(uint32_t count) { prologueInstructions_ = count; }
+    uint32_t prologueInstructions() const { return prologueInstructions_; }
 
     // 帧布局实际保存的被调用者保存寄存器（DWARF 编号，按 rbp-8、-16… 顺序）。
     // 供 __eh_frame FDE 生成；不得当作 GC 根信息。
@@ -217,6 +221,7 @@ private:
     bool hasGcAggregateValues_ = false;
     std::vector<GcRootPoint> gcRootPoints_;
     std::vector<MCInst> epilogue_;
+    uint32_t prologueInstructions_ = 0;
     std::vector<uint8_t> ehFrameSavedRegs_;
     std::string frameGcBitsName_;
     std::vector<uint8_t> frameGcBits_;

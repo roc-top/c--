@@ -4,7 +4,7 @@
 //   1. 序言是 push rbp; mov rbp,rsp; [sub rsp,N]; 保存被调用者保存寄存器；
 //   2. N 必须是 16 的倍数（call 压返回地址后 rsp%16==8，push rbp 后为 0，
 //      再 sub 的字节数必须是 16 的倍数才能保持对齐）；
-//   3. 尾声逆序恢复，最后 leave; ret；
+//   3. 尾声逆序恢复，最后 lea rsp,[rbp]; pop rbp; ret；
 //   4. 所有 FrameIndex 都被改写成 [rbp+offset]，不留悬空引用。
 #include "backend/CodeGen/CodeGenPassPipeline.h"
 #include "backend/CodeGen/MachineFunction.h"
@@ -104,7 +104,7 @@ void testTrivialFrame() {
     if (functions.empty()) return;
 
     const backend::MachineFunction& fn = functions[0];
-    // 序言 2 条 + ret 1 条 + 尾声 1 条（leave）
+    // 序言 2 条 + ret 1 条 + 尾声 2 条（lea rsp,[rbp] + pop rbp）
     CHECK(fn.frameSize() == 0);
 
     // 入口块前两条必须是 MCInst 形态的 push rbp / mov rbp,rsp。

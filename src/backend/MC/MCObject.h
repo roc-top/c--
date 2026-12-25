@@ -80,6 +80,8 @@ struct MCFunction {
     // AArch64 的编码是「<32 为 GPR 编号，>=32 为 32+向量寄存器号」，
     // 例如 40 表示 v8；寄存器保存/恢复与 CFI 生成共用这套编码。
     std::vector<uint8_t> ehFrameSavedRegs;
+    // 帧布局插入的序言指令数（仅 x86-64 对象层生成 COFF 展开信息时需要）。
+    uint32_t prologueInstructions = 0;
     // 帧 GC 位图：只读全局，由帧布局生成，对象构建器写入 __TEXT,__const。
     std::string frameGcBitsName;
     std::vector<uint8_t> frameGcBits;
@@ -96,7 +98,7 @@ struct MCFunction {
 
 // 原生目标的对象格式与机器架构。对象构建器据此选择展开元数据的 ABI：
 // Mach-O 直接写 pcrel 值（Darwin ld 不接受该段上的 SIGNED 重定位），
-// ELF 写 .eh_frame + .rela.eh_frame；COFF 暂不生成 DWARF 展开信息。
+// ELF 写 .eh_frame + .rela.eh_frame；COFF x64 写 .pdata/.xdata（ARM64 尚未生成）。
 enum class MCObjectFormat { MachO, ELF, COFF };
 enum class MCArchitecture { X86_64, AArch64 };
 

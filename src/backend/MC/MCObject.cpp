@@ -37,6 +37,7 @@ bool isLocalBranchOpcode(MCOpcode op) {
 void peepholeFunction(MCFunction& fn) {
     std::vector<MCInst> kept;
     kept.reserve(fn.instrs.size());
+    const size_t oldPrologue = fn.prologueInstructions;
     std::map<size_t, std::string> newLabelAt;
     std::map<std::string, size_t> newLabels;
 
@@ -103,6 +104,10 @@ void peepholeFunction(MCFunction& fn) {
     fn.instrs = std::move(kept);
     fn.labelAtInstr = std::move(newLabelAt);
     fn.labels = std::move(newLabels);
+    size_t newPrologue = 0;
+    for (size_t i = 0; i < oldPrologue && i < oldToNew.size(); ++i)
+        if (oldToNew[i] != removed) ++newPrologue;
+    fn.prologueInstructions = static_cast<uint32_t>(newPrologue);
     // 被窥孔删掉的指令起点不再存在，其根点也一并丢弃；其余位置随下标平移。
     std::vector<MCFunction::GcPoint> gcPoints;
     gcPoints.reserve(fn.gcPoints.size());
@@ -269,6 +274,146 @@ void appendFDE(std::vector<uint8_t>& out, uint32_t cieOffset,
              static_cast<int32_t>(out.size() - lengthAt - 4));
 }
 
+// x64 COFF 展开信息只描述最终栈帧：push rbp、固定分配、以及分配后的
+// callee-saved 恢复槽。Windows 的 UNWIND_CODE 用相对函数起点的字节偏移
+// （操作指令的结束位置）排序；这里从已编码的指令边界和帧布局推导，避免
+// 猜测序言字节长度。
+struct CoffUnwindOp {
+    uint32_t codeOffset = 0;
+    uint8_t opcode = 0;
+    uint8_t info = 0;
+    std::vector<uint16_t> extra;
+};
+
+std::vector<uint8_t> buildCoffUnwind(const MCFunction& fn,
+                                     const std::vector<uint32_t>& instrOffsets,
+                                     uint32_t startOffset,
+                                     uint32_t functionLength,
+                                     bool& valid) {
+    valid = false;
+    if (fn.instrs.size() != instrOffsets.size() || fn.prologueInstructions == 0)
+        return {};
+    const size_t prologue =
+        std::min<size_t>(fn.prologueInstructions, fn.instrs.size());
+    auto endRel = [&](size_t index) -> uint32_t {
+        if (index + 1 < instrOffsets.size()) return instrOffsets[index + 1] - startOffset;
+        return functionLength;
+    };
+    const MCInst& first = fn.instrs.front();
+    if (first.opcode != MCOpcode::PUSH64r || first.operands.size() != 1 ||
+        !first.operands[0].isReg() || first.operands[0].regValue != X86Reg::RBP)
+        return {};
+
+    std::vector<CoffUnwindOp> operations;
+    CoffUnwindOp push;
+    push.codeOffset = endRel(0);
+    push.opcode = 0; // UWOP_PUSH_NONVOL
+    push.info = 5;   // RBP
+    operations.push_back(push);
+
+    // 取最后一次真正的 RSP 分配指令（probe 或多页分配后的剩余 sub）。probe
+    // 循环内部和 cm_stack_check 的临时参数 push/pop 不在展开码里描述。
+    bool hasAllocation = false;
+    uint32_t allocationOffset = 0;
+    for (size_t i = 0; i < prologue; ++i) {
+        const MCInst& inst = fn.instrs[i];
+        const bool subRsp = inst.opcode == MCOpcode::SUB64ri &&
+            inst.operands.size() == 2 && inst.operands[0].isReg() &&
+            inst.operands[0].regValue == X86Reg::RSP;
+        if (inst.opcode == MCOpcode::STACK_PROBE || subRsp) {
+            hasAllocation = true;
+            allocationOffset = endRel(i);
+        }
+    }
+    if (fn.frameSize && !hasAllocation) return {};
+
+    for (size_t s = 0; s < fn.ehFrameSavedRegs.size(); ++s) {
+        const int32_t displacement = -static_cast<int32_t>((s + 1) * 8);
+        bool found = false;
+        for (size_t i = 0; i < prologue && !found; ++i) {
+            const MCInst& inst = fn.instrs[i];
+            if (inst.opcode != MCOpcode::MOV64mr || inst.operands.size() != 2)
+                continue;
+            const MCOperand& dst = inst.operands[0];
+            const MCOperand& src = inst.operands[1];
+            if (!dst.isMem() || dst.mem.base != X86Reg::RBP ||
+                dst.mem.displacement != displacement || !src.isReg())
+                continue;
+            const X86Reg reg = x86As64(src.regValue);
+            if (x86IsXMMRegister(reg)) continue;
+            if (fn.frameSize < (s + 1) * 8) return {};
+            const uint32_t saveOffset = fn.frameSize - static_cast<uint32_t>((s + 1) * 8);
+            if (saveOffset % 8 != 0) return {};
+            CoffUnwindOp save;
+            save.codeOffset = endRel(i);
+            save.info = static_cast<uint8_t>(x86RegisterEncoding(reg));
+            if (saveOffset < 512u * 1024u) {
+                save.opcode = 4; // UWOP_SAVE_NONVOL
+                save.extra.push_back(static_cast<uint16_t>(saveOffset / 8));
+            } else {
+                save.opcode = 5; // UWOP_SAVE_NONVOL_FAR
+                save.extra.push_back(static_cast<uint16_t>(saveOffset & 0xFFFFu));
+                save.extra.push_back(static_cast<uint16_t>((saveOffset >> 16) & 0xFFFFu));
+            }
+            operations.push_back(save);
+            found = true;
+        }
+        if (!found) return {};
+    }
+
+    if (fn.frameSize) {
+        CoffUnwindOp alloc;
+        alloc.codeOffset = allocationOffset;
+        if (fn.frameSize <= 128) {
+            alloc.opcode = 2; // UWOP_ALLOC_SMALL
+            alloc.info = static_cast<uint8_t>(fn.frameSize / 8 - 1);
+        } else if (fn.frameSize <= 512u * 1024u - 8u) {
+            alloc.opcode = 1; // UWOP_ALLOC_LARGE
+            alloc.info = 0;
+            alloc.extra.push_back(static_cast<uint16_t>(fn.frameSize / 8));
+        } else {
+            alloc.opcode = 1;
+            alloc.info = 1;
+            alloc.extra.push_back(static_cast<uint16_t>(fn.frameSize & 0xFFFFu));
+            alloc.extra.push_back(static_cast<uint16_t>((fn.frameSize >> 16) & 0xFFFFu));
+        }
+        operations.push_back(alloc);
+    }
+
+    uint32_t prologSize = 0;
+    size_t slotCount = 0;
+    for (const CoffUnwindOp& op : operations) {
+        if (op.codeOffset > 255) return {};
+        prologSize = std::max(prologSize, op.codeOffset);
+        slotCount += 1 + op.extra.size();
+    }
+    if (slotCount > 255) return {};
+    std::stable_sort(operations.begin(), operations.end(),
+                     [](const CoffUnwindOp& left, const CoffUnwindOp& right) {
+                         return left.codeOffset > right.codeOffset;
+                     });
+
+    std::vector<uint8_t> data;
+    data.push_back(1); // version 1, no flags
+    data.push_back(static_cast<uint8_t>(prologSize));
+    data.push_back(static_cast<uint8_t>(slotCount));
+    data.push_back(0); // FrameRegister = 0, FrameOffset = 0
+    for (const CoffUnwindOp& op : operations) {
+        data.push_back(static_cast<uint8_t>(op.codeOffset));
+        data.push_back(static_cast<uint8_t>((op.opcode & 0xF) | ((op.info & 0xF) << 4)));
+        for (uint16_t slot : op.extra) {
+            data.push_back(static_cast<uint8_t>(slot & 0xFF));
+            data.push_back(static_cast<uint8_t>((slot >> 8) & 0xFF));
+        }
+    }
+    if (slotCount % 2 != 0) {
+        data.push_back(0);
+        data.push_back(0);
+    }
+    valid = true;
+    return data;
+}
+
 } // namespace
 
 bool MCObjectBuilder::build(const std::vector<MCFunction>& functions,
@@ -315,6 +460,9 @@ bool MCObjectBuilder::build(
         uint32_t startOffset = 0;
         uint32_t length = 0;
         std::vector<uint8_t> ehFrameSavedRegs;
+        std::vector<uint8_t> coffUnwind;
+        bool hasCoffUnwind = false;
+        uint32_t coffXdataOffset = 0;
         std::map<std::string, uint32_t> labelOffsets;
         // 待回填的站内分支：字节偏移 + 目标标签 + 修正类型
         std::vector<std::pair<uint32_t, MCFixup>> intraBranch;
@@ -496,6 +644,13 @@ bool MCObjectBuilder::build(
             textSection.bytes.insert(textSection.bytes.end(), out.bytes.begin(), out.bytes.end());
         }
         ef.length = static_cast<uint32_t>(textSection.bytes.size()) - ef.startOffset;
+        if (format_ == MCObjectFormat::COFF &&
+            architecture_ == MCArchitecture::X86_64) {
+            bool valid = false;
+            ef.coffUnwind = buildCoffUnwind(fn, instrOffsets, ef.startOffset,
+                                            ef.length, valid);
+            ef.hasCoffUnwind = valid;
+        }
         noteGc(fn, ef.startOffset, ef.length);
         notePrecise(fn, ef.startOffset, ef.length);
         noteAsync(fn, ef.startOffset, ef.length);
@@ -686,6 +841,63 @@ bool MCObjectBuilder::build(
                 reloc.section = ehSectionIndex;
         }
         sections_.push_back(std::move(eh));
+    }
+
+    // x64 COFF：.xdata 保存 UNWIND_INFO，.pdata 保存 RUNTIME_FUNCTION。
+    // .pdata 的三个 32 位字段都是 image-relative（ADDR32NB）：
+    //   BeginAddress       -> 函数符号 + 0（字段内容 0）
+    //   EndAddress         -> 函数符号 + length（字段内容 length）
+    //   UnwindInfoAddress  -> 本对象 .xdata 符号 + 条目偏移（字段内容偏移）
+    if (format_ == MCObjectFormat::COFF &&
+        architecture_ == MCArchitecture::X86_64) {
+        bool anyUnwind = false;
+        for (const EncodedFn& ef : encoded)
+            if (ef.hasCoffUnwind) anyUnwind = true;
+        if (anyUnwind) {
+            MCSection xdata;
+            xdata.name = ".xdata";
+            xdata.segname = "__TEXT";
+            xdata.alignLog2 = 2;
+            for (EncodedFn& ef : encoded) {
+                if (!ef.hasCoffUnwind) continue;
+                while (xdata.bytes.size() % 4 != 0) xdata.bytes.push_back(0);
+                ef.coffXdataOffset = static_cast<uint32_t>(xdata.bytes.size());
+                xdata.bytes.insert(xdata.bytes.end(),
+                                   ef.coffUnwind.begin(), ef.coffUnwind.end());
+            }
+            const uint32_t xdataIndex = static_cast<uint32_t>(sections_.size()) + 1;
+            symbols_.push_back(MCSymbol{
+                ".xdata", xdataIndex, 0, true, false});
+            sections_.push_back(std::move(xdata));
+
+            MCSection pdata;
+            pdata.name = ".pdata";
+            pdata.segname = "__TEXT";
+            pdata.alignLog2 = 2;
+            const uint32_t pdataIndex = static_cast<uint32_t>(sections_.size()) + 1;
+            for (const EncodedFn& ef : encoded) {
+                if (!ef.hasCoffUnwind) continue;
+                const uint32_t at = static_cast<uint32_t>(pdata.bytes.size());
+                appendU32(pdata.bytes, 0);
+                appendU32(pdata.bytes, ef.length);
+                appendU32(pdata.bytes, ef.coffXdataOffset);
+                auto addReloc = [&](uint32_t offset, const std::string& symbol) {
+                    MCRelocation reloc;
+                    reloc.section = pdataIndex;
+                    reloc.offset = offset;
+                    reloc.symbol = symbol;
+                    reloc.pcRelative = false;
+                    reloc.addend = 0;
+                    reloc.length = 2;
+                    reloc.type = 3; // IMAGE_REL_AMD64_ADDR32NB
+                    pdata.relocations.push_back(std::move(reloc));
+                };
+                addReloc(at, ef.name);
+                addReloc(at + 4, ef.name);
+                addReloc(at + 8, ".xdata");
+            }
+            sections_.push_back(std::move(pdata));
+        }
     }
 
     MCSection readOnly, writable;

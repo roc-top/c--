@@ -510,7 +510,9 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
 
     // ---- 4. 尾声 ----
     //
-    // 先 cm_frame_pop（保留 rax/xmm0 返回值），再恢复被调用者保存寄存器，然后 leave。
+    // 恢复被调用者保存寄存器，再用 Win64 可识别的 lea rsp, [rbp] + pop rbp
+    // 收尾（leave 不在 Windows x64 合法尾声指令表里，会让异常/采样在尾声
+    // 看到错误的栈帧）。
     {
         for (size_t i = layout_.calleeSaved.size(); i-- > 0;) {
             MCInst restore;
@@ -520,9 +522,17 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
             layout_.epilogue.push_back(restore);
         }
 
-        MCInst leave;
-        leave.opcode = MCOpcode::LEAVE;
-        layout_.epilogue.push_back(leave);
+        MCInst restoreRsp;
+        restoreRsp.opcode = MCOpcode::LEA64rm;
+        restoreRsp.operands = {
+            MCOperand::reg(X86Reg::RSP),
+            MCOperand::memory(X86Reg::RBP, 0),
+        };
+        layout_.epilogue.push_back(restoreRsp);
+        MCInst popRbp;
+        popRbp.opcode = MCOpcode::POP64r;
+        popRbp.operands = {MCOperand::reg(X86Reg::RBP)};
+        layout_.epilogue.push_back(popRbp);
     }
 
     // ---- 5. 改写 FrameIndex 与栈传入参 ----
@@ -582,6 +592,7 @@ bool X86FrameLowering::run(MachineFunction& function, std::string& error) {
         std::vector<MachineInstr> prologueInstrs;
         for (const MCInst& mc : layout_.prologue) prologueInstrs.push_back(wrap(mc));
         entry.insert(entry.begin(), prologueInstrs.begin(), prologueInstrs.end());
+        function.setPrologueInstructions(static_cast<uint32_t>(layout_.prologue.size()));
 
         // 尾声不插进指令流：交给指令选择在 Ret 处发射，这样返回值
         // 可以先搬进 rax，再恢复被调用者保存寄存器。

@@ -33,7 +33,8 @@ mov  [rbp-16], r12
 <body>
 mov  r12, [rbp-16]  ; 逆序恢复
 mov  rbx, [rbp-8]
-leave               ; mov rsp, rbp; pop rbp
+lea rsp, [rbp]      ; mov rsp, rbp
+pop rbp
 ret
 ```
 
@@ -108,7 +109,14 @@ Mach-O 目标文件按最终段布局直接写入 pcrel 值（此时 `nreloc=0`�
 | --- | --- | --- |
 | Mach-O（macOS/iOS） | `__TEXT,__eh_frame` | 直接 pcrel，无重定位 |
 | ELF（Linux/Android） | `.eh_frame` + `.rela.eh_frame` | `R_X86_64_PC32` / `R_AARCH64_PREL32`，addend 0 |
-| COFF（Windows） | 不生成 | Windows 使用 `.pdata`/`.xdata`，不是本设计目标 |
+| COFF x64（Windows） | `.pdata` + `.xdata` | Windows 使用 `RUNTIME_FUNCTION`/`UNWIND_INFO`，不是 `.eh_frame` |
+
+COFF x64 不走 DWARF `.eh_frame`，而是为每个生成函数生成 Windows 展开表：
+`.pdata` 中的 `RUNTIME_FUNCTION` 指向 `.xdata` 中的 `UNWIND_INFO`；展开码
+描述 `push rbp`、固定栈分配以及 `mov` 保存的 callee-saved 寄存器。尾声统一为
+Windows 可识别的 `lea rsp, [rbp]; pop rbp; ret`。大帧序言里 `cm_stack_check`
+的临时参数 push/pop 与 STACK_PROBE 循环内部不提供逐指令展开码，进入函数体后
+的最终帧和尾声保持正确。Windows ARM64 COFF 仍未实现。
 
 ### 指令序列
 
