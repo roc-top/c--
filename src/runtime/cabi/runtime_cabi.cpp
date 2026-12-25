@@ -1326,7 +1326,8 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     [weak](std::exception_ptr nativeError, bool cancelled) {
                         if (auto self = weak.lock())
                             completeSpawnedTask(self, std::move(nativeError), cancelled);
-                    });
+                    },
+                    false, false, singleAwait);
             }
         }
     } catch (...) { submitError = std::current_exception(); }
@@ -3964,6 +3965,17 @@ void cm_var_load(CmVar* out, const CmVar* slot) {
 void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload) {
     CmVar value{tag,payload};
     cm_shared_write(slot,&value,sizeof(CmVar),3,nullptr);
+}
+// 整程序没有 atomic/extern 时，var 槽不可能参与 atomic 目标协调；仍保留 GC
+// 写屏障和 16 字节槽的 SlotAccess 一致性，只跳过 shared_write 的分片锁和
+// atomic 域检查。
+void cm_var_store_noatomic(CmVar* slot, uint64_t tag, uint64_t payload) {
+    runtime::value::Value next{tag,payload};
+    if (runtime::value::SlotAccess::exchangeIfNoReferences(
+            reinterpret_cast<runtime::value::Value*>(slot), next))
+        return;
+    CmVar value{tag,payload};
+    onSystem([&] { rawWriteSlot(slot,&value,sizeof(CmVar),3); });
 }
 // 长度词的符号位表示「整段都是 ASCII」。空串保持 0。调用方传来的长度是去掉标记后的字节数。
 static int64_t tagStringLen(const uint8_t* data, int64_t n) {

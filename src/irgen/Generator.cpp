@@ -381,6 +381,9 @@ private:
     // 每次读变量都会生成一条新的 load，按指针身份去重不起作用。
     // 写入该槽（storeValue）立即失效；进入新的用户基本块也失效。
     std::unordered_map<lir::Value*, bool> nullCheckedSlots_;
+    // 本地对象引用初始化自 new 且本函数内从未改绑时，它的非空性不随基本块变化。
+    // nullCheck 按语句块清理 nullCheckedSlots_，这里保留跨循环/分支的静态事实。
+    std::unordered_map<VarDeclarator*, bool> localNonNullCache_;
     bool startFromNullCheck_ = false;
 
     // 每个函数：形参 alloca 与局部变量 alloca；跨函数按声明指针查找。
@@ -398,6 +401,13 @@ private:
         Type elem;
     };
     std::unordered_map<VarDeclarator*, StackArray> stackArrays_;
+    // 局部 class 实例不逃逸时，把实例字段直接放进帧里（标量替换）。
+    // 键是该局部变量的 VarDeclarator；字段槽仍是 alloca，引用/var 字段自动进根位图。
+    struct StackObject {
+        ObjectDeclaration* cls = nullptr;
+        std::unordered_map<VarDeclarator*, lir::Value*> fields;
+    };
+    std::unordered_map<VarDeclarator*, StackObject> stackObjects_;
     // 本函数没有改绑的定长标量数组：缓存 data，按下标直接寻址。
     struct CachedFixedArray {
         lir::Value* dataSlot = nullptr;    // 元素缓冲指针槽，GC 根
@@ -1507,6 +1517,9 @@ private:
     lir::Function* varStoreFn() {
         return rtDecl("cm_var_store", voidTy(), {ptr0(), i64Ty(), i64Ty()});
     }
+    lir::Function* varStoreNoAtomicFn() {
+        return rtDecl("cm_var_store_noatomic", voidTy(), {ptr0(), i64Ty(), i64Ty()});
+    }
     lir::Function* varUnboxStringFn() {
         return rtDecl("cm_var_unbox_string", voidTy(), {ptr0(), i64Ty(), i64Ty(), ptr0()});
     }
@@ -1968,7 +1981,8 @@ private:
             storeValue(value, slot);
             return;
         }
-        callRuntime(varStoreFn(), {asPtr0(slot), varTag(value), varPayload(value)});
+        callRuntime(hasAtomicInProgram_ ? varStoreFn() : varStoreNoAtomicFn(),
+                    {asPtr0(slot), varTag(value), varPayload(value)});
     }
 
     // string 值占两个字：第一个 word 是堆引用，必须走指针写屏障；第二个
@@ -3815,8 +3829,10 @@ private:
             case NodeKind::AwaitGroupStatement: {
                 auto* s = static_cast<const AwaitGroupStatement*>(n);
                 if (arrayVarRebound(target, s->canceller)) return true;
-                for (const AwaitEntry& entry : s->entries)
+                for (const AwaitEntry& entry : s->entries) {
+                    if (entry.target && entry.target->decl == target) return true;
                     if (arrayVarRebound(target, entry.call)) return true;
+                }
                 return false;
             }
             case NodeKind::AtomicStatement: {
@@ -3828,6 +3844,222 @@ private:
             default:
                 return false;
         }
+    }
+
+    // 局部对象只在字段读写中作为基址时，实例可以标量替换到帧里。
+    // 进入调用实参/构造实参/任务实参时 inCall=true：字段本身可能通过 var
+    // 形参的地址被带出当前帧，因此这种用法一律拒绝。
+    bool stackObjectUsesOnlyFields(VarDeclarator* target, const Node* n, bool inCall) const {
+        if (!n || !target) return true;
+        switch (n->tag) {
+            case NodeKind::VariableExpr: {
+                auto* v = static_cast<const VariableExpr*>(n);
+                return v->decl != target;
+            }
+            case NodeKind::MemberAccessExpr: {
+                auto* m = static_cast<const MemberAccessExpr*>(n);
+                auto* v = as<VariableExpr>(m->object);
+                if (v && v->binding() == VariableExpr::Binding::Local && v->decl == target) {
+                    if (inCall) return false;
+                    return m->kind() == MemberAccessExpr::Kind::Field && m->field != nullptr;
+                }
+                return stackObjectUsesOnlyFields(target, m->object, inCall);
+            }
+            case NodeKind::CallExpr: {
+                auto* c = static_cast<const CallExpr*>(n);
+                if (!stackObjectUsesOnlyFields(target, c->callee, true)) return false;
+                for (ExprNode* a : c->arguments())
+                    if (!stackObjectUsesOnlyFields(target, a, true)) return false;
+                return true;
+            }
+            case NodeKind::NewExpr: {
+                auto* x = static_cast<const NewExpr*>(n);
+                for (ExprNode* a : x->arguments())
+                    if (!stackObjectUsesOnlyFields(target, a, true)) return false;
+                return true;
+            }
+            case NodeKind::AwaitGroupStatement: {
+                auto* s = static_cast<const AwaitGroupStatement*>(n);
+                if (!stackObjectUsesOnlyFields(target, s->canceller, true)) return false;
+                for (const AwaitEntry& entry : s->entries) {
+                    if (entry.target && entry.target->decl == target) return false;
+                    if (!stackObjectUsesOnlyFields(target, entry.call, false)) return false;
+                }
+                return true;
+            }
+            case NodeKind::AtomicStatement: {
+                auto* s = static_cast<const AtomicStatement*>(n);
+                for (ExprNode* t : s->targets)
+                    if (!stackObjectUsesOnlyFields(target, t, true)) return false;
+                return stackObjectUsesOnlyFields(target, s->body, inCall);
+            }
+            case NodeKind::BinaryExpr: {
+                auto* b = static_cast<const BinaryExpr*>(n);
+                return stackObjectUsesOnlyFields(target, b->left, inCall) &&
+                       stackObjectUsesOnlyFields(target, b->right, inCall);
+            }
+            case NodeKind::UnaryExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const UnaryExpr*>(n)->operand, inCall);
+            case NodeKind::PostfixExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const PostfixExpr*>(n)->left, inCall);
+            case NodeKind::ArrayAccessExpr: {
+                auto* a = static_cast<const ArrayAccessExpr*>(n);
+                return stackObjectUsesOnlyFields(target, a->array, inCall) &&
+                       stackObjectUsesOnlyFields(target, a->index, inCall);
+            }
+            case NodeKind::ArrayAppendExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const ArrayAppendExpr*>(n)->array, inCall);
+            case NodeKind::ArraySliceExpr: {
+                auto* a = static_cast<const ArraySliceExpr*>(n);
+                return stackObjectUsesOnlyFields(target, a->array, inCall) &&
+                       stackObjectUsesOnlyFields(target, a->lo, inCall) &&
+                       stackObjectUsesOnlyFields(target, a->hi, inCall);
+            }
+            case NodeKind::TernaryExpr: {
+                auto* t = static_cast<const TernaryExpr*>(n);
+                return stackObjectUsesOnlyFields(target, t->condition, inCall) &&
+                       stackObjectUsesOnlyFields(target, t->thenExpr, inCall) &&
+                       stackObjectUsesOnlyFields(target, t->elseExpr, inCall);
+            }
+            case NodeKind::ArrayLiteralExpr: {
+                auto* a = static_cast<const ArrayLiteralExpr*>(n);
+                for (ExprNode* e : a->elements())
+                    if (!stackObjectUsesOnlyFields(target, e, inCall)) return false;
+                return true;
+            }
+            case NodeKind::ObjectLiteralExpr: {
+                auto* o = static_cast<const ObjectLiteralExpr*>(n);
+                for (uint32_t i = 0; i < o->n; ++i)
+                    if (!stackObjectUsesOnlyFields(target, o->fields()[i].value, inCall))
+                        return false;
+                return true;
+            }
+            case NodeKind::TypeCastExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const TypeCastExpr*>(n)->expr, inCall);
+            case NodeKind::TypeTestExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const TypeTestExpr*>(n)->value, inCall);
+            case NodeKind::VarDeclarator: {
+                auto* d = static_cast<const VarDeclarator*>(n);
+                for (ExprNode* dim : d->dims())
+                    if (!stackObjectUsesOnlyFields(target, dim, inCall)) return false;
+                return stackObjectUsesOnlyFields(target, d->initExpr, inCall);
+            }
+            case NodeKind::BlockStatement: {
+                for (Node* s : static_cast<const BlockStatement*>(n)->body)
+                    if (!stackObjectUsesOnlyFields(target, s, inCall)) return false;
+                return true;
+            }
+            case NodeKind::ReturnStatement:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const ReturnStatement*>(n)->value, inCall);
+            case NodeKind::FunctionDeclaration: {
+                if (n != curDecl_) return false;
+                for (Node* s : static_cast<const FunctionDeclaration*>(n)->body)
+                    if (!stackObjectUsesOnlyFields(target, s, inCall)) return false;
+                return true;
+            }
+            case NodeKind::IfStatement: {
+                auto* s = static_cast<const IfStatement*>(n);
+                return stackObjectUsesOnlyFields(target, s->condition, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->thenBranch, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->elseBranch, inCall);
+            }
+            case NodeKind::SwitchStatement: {
+                auto* s = static_cast<const SwitchStatement*>(n);
+                if (!stackObjectUsesOnlyFields(target, s->value, inCall)) return false;
+                for (const SwitchCase& c : s->cases)
+                    if (!stackObjectUsesOnlyFields(target, c.body, inCall)) return false;
+                return true;
+            }
+            case NodeKind::WhileStatement: {
+                auto* s = static_cast<const WhileStatement*>(n);
+                return stackObjectUsesOnlyFields(target, s->condition, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->body, inCall);
+            }
+            case NodeKind::DoWhileStatement: {
+                auto* s = static_cast<const DoWhileStatement*>(n);
+                return stackObjectUsesOnlyFields(target, s->body, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->condition, inCall);
+            }
+            case NodeKind::ForStatement: {
+                auto* s = static_cast<const ForStatement*>(n);
+                for (ExprNode* e : s->inits())
+                    if (!stackObjectUsesOnlyFields(target, e, inCall)) return false;
+                if (!stackObjectUsesOnlyFields(target, s->condition, inCall)) return false;
+                if (!stackObjectUsesOnlyFields(target, s->body, inCall)) return false;
+                for (ExprNode* e : s->updates())
+                    if (!stackObjectUsesOnlyFields(target, e, inCall)) return false;
+                return true;
+            }
+            case NodeKind::RangeForStatement: {
+                auto* s = static_cast<const RangeForStatement*>(n);
+                return stackObjectUsesOnlyFields(target, s->rangeExpr, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->rangeHi, inCall) &&
+                       stackObjectUsesOnlyFields(target, s->body, inCall);
+            }
+            case NodeKind::ThrowStatement:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const ThrowStatement*>(n)->value, inCall);
+            case NodeKind::DeferStatement:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const DeferStatement*>(n)->body, inCall);
+            case NodeKind::TryStatement: {
+                auto* s = static_cast<const TryStatement*>(n);
+                if (!stackObjectUsesOnlyFields(target, s->body, inCall)) return false;
+                for (const CatchClause& c : s->catches)
+                    if (!stackObjectUsesOnlyFields(target, c.body, inCall)) return false;
+                return true;
+            }
+            case NodeKind::GoStatement:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const GoStatement*>(n)->call, false);
+            case NodeKind::AwaitExpr:
+                return stackObjectUsesOnlyFields(target,
+                    static_cast<const AwaitExpr*>(n)->call, false);
+            case NodeKind::LiteralExpr:
+            case NodeKind::ImportExpr:
+            case NodeKind::EmptyStatement:
+            case NodeKind::JumpStatement:
+                return true;
+            default:
+                // ObjectDeclaration 等不可能出现在局部对象活跃的函数体里；未知节点
+                // 一律保守拒绝，避免未来语法悄悄把对象地址带出帧。
+                return false;
+        }
+    }
+
+    bool canStackAllocateObject(VarDeclarator* d) {
+        if (!d || !curDecl_ || hasAtomicInProgram_) return false;
+        if (d->storage != VarDeclarator::Storage::Local || !d->dims().empty()) return false;
+        auto* x = as<NewExpr>(d->initExpr);
+        if (!x || !x->cls || x->ctor || !x->arguments().empty()) return false;
+        ObjectDeclaration* cls = x->cls;
+        const ClassLayout& L = layoutOf(cls);
+        if (L.base) return false;
+        if (classNeedsInit(cls)) return false;
+        if (finalizeMethodOf(cls)) return false;
+        if (arrayVarRebound(d, curDecl_)) return false;
+        return stackObjectUsesOnlyFields(d, curDecl_, false);
+    }
+
+    bool tryStackAllocateObject(VarDeclarator* d) {
+        if (!canStackAllocateObject(d)) return false;
+        auto* x = as<NewExpr>(d->initExpr);
+        const ClassLayout& L = layoutOf(x->cls);
+        StackObject so;
+        so.cls = x->cls;
+        for (VarDeclarator* f : L.fields) {
+            lir::Value* slot = entryAlloca(lirType(f->semType()));
+            storeValue(zeroVal(f->semType()), slot);
+            so.fields.emplace(f, slot);
+        }
+        stackObjects_.emplace(d, std::move(so));
+        return true;
     }
 
     bool canCacheFixedHeapArray(VarDeclarator* d) const {
@@ -4081,6 +4313,33 @@ private:
     // 数组或对象为空引用时报运行时错误；返回后进入 ok 块。
     // key 非空时按变量槽去重：同一路径上同一个变量只查一次。变量被赋值
     // （storeValue）或进入新的用户基本块（start）后重新需要检查。
+    bool localAlwaysNonNull(VarDeclarator* d) {
+        if (!d || !curDecl_ || d->storage != VarDeclarator::Storage::Local) return false;
+        auto cached = localNonNullCache_.find(d);
+        if (cached != localNonNullCache_.end()) return cached->second;
+        bool known = false;
+        if (d->dims().empty() && d->initExpr && as<NewExpr>(d->initExpr))
+            known = !arrayVarRebound(d, curDecl_);
+        localNonNullCache_.emplace(d, known);
+        return known;
+    }
+
+    // new 成功返回时引用必定非空；未改绑的 new 本地变量跨块也保持这个事实。
+    bool knownNonNullExpr(ExprNode* e) {
+        if (!e) return false;
+        if (as<NewExpr>(e)) return true;
+        auto* v = as<VariableExpr>(e);
+        if (!v) return false;
+        if (v->binding() == VariableExpr::Binding::This) return true;
+        if (v->binding() != VariableExpr::Binding::Local) return false;
+        return localAlwaysNonNull(v->decl);
+    }
+
+    void nullCheckExpr(lir::Value* ref, ExprNode* expr) {
+        if (knownNonNullExpr(expr)) return;
+        nullCheck(ref, slotKeyOf(expr));
+    }
+
     void nullCheck(lir::Value* ref, lir::Value* key = nullptr) {
         if (key && nullCheckedSlots_.count(key)) return;
         lir::Value* ok = icmp(lir::IPred::NE, ref, nullPtr(ptr1()));
@@ -4360,7 +4619,7 @@ private:
     void writeLV(const LV& lv, lir::Value* v) {
         if (lv.kind == LV::Memory) {
             if (lv.indirectVar) {
-                callRuntime(varStoreFn(), {
+                callRuntime(hasAtomicInProgram_ ? varStoreFn() : varStoreNoAtomicFn(), {
                     addSpaceCast(lv.addr, ptr0()), varTag(v), varPayload(v)});
                 return;
             }
@@ -4627,6 +4886,17 @@ private:
     //   其它 .f    -> 由调用方给出对象
     lir::Value* memberAddr(MemberAccessExpr* m) {
         if (!m->field || !m->owner) throw errorAt(m->memberName(), "无法解析的字段");
+        // 非逃逸局部对象：字段就是帧里的独立槽，不需要对象基址和空检查。
+        auto* v = as<VariableExpr>(m->object);
+        if (v && v->binding() == VariableExpr::Binding::Local) {
+            auto found = stackObjects_.find(v->decl);
+            if (found != stackObjects_.end()) {
+                auto field = found->second.fields.find(m->field);
+                if (field == found->second.fields.end())
+                    throw errorAt(m, "内部错误: 栈对象字段布局缺失");
+                return field->second;
+            }
+        }
         // this 一定非空：构造函数拿的是 new 刚分配的对象，方法调用方已检查过接收者。
         // 再查一次会让每个字段访问都多一条分支，而它永远成立。
         if (auto* v = as<VariableExpr>(m->object)) {
@@ -4634,7 +4904,7 @@ private:
                 return fieldPtr(currentThis(m), m->owner, m->field);
         }
         lir::Value* obj = lowerExpr(m->object);
-        nullCheck(obj, slotKeyOf(m->object));
+        nullCheckExpr(obj, m->object);
         return fieldPtr(obj, m->owner, m->field);
     }
 
@@ -4708,7 +4978,7 @@ private:
         } else {
             recv = lowerExpr(member->object);
         }
-        nullCheck(recv, slotKeyOf(member->object));
+        nullCheckExpr(recv, member->object);
         recv = pinIfHeapRef(recv, member->object->semType());
 
         std::vector<lir::Value*> argVals;
@@ -6193,7 +6463,7 @@ private:
             auto* member = as<MemberAccessExpr>(c->callee);
             if (!member) throw errorAt(c, "无法解析协程接收者");
             lir::Value* recv = lowerExpr(member->object);
-            if (isRef(member->object->semType())) nullCheck(recv, slotKeyOf(member->object));
+            if (isRef(member->object->semType())) nullCheckExpr(recv, member->object);
             if (needsThis(d)) {
                 fields.push_back({Type::object(d->owner->name().spell().str()), recv, false});
                 for (uint32_t i = 0; i < c->argc; ++i) {
@@ -6578,6 +6848,8 @@ private:
             stackArrays_[d] = sa;
             return;
         }
+
+        if (t.isClass() && tryStackAllocateObject(d)) return;
 
         // 每个局部变量一个槽：这是 clang 的常规做法，语义最稳、不依赖任何分析。
         // 值的提升（alloca → SSA 值）由 LLVM 的 mem2reg 完成，不在这里揣测。

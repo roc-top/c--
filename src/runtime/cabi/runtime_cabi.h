@@ -129,6 +129,7 @@ void* CM_LANG_ABI cm_frame_push_values(uintptr_t base, uint32_t nbits, const uin
 void CM_LANG_ABI cm_var_root_register(CmVar* slot);
 void CM_LANG_ABI cm_var_load(CmVar* out, const CmVar* slot);
 void CM_LANG_ABI cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload);
+void CM_LANG_ABI cm_var_store_noatomic(CmVar* slot, uint64_t tag, uint64_t payload);
 void CM_LANG_ABI cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length);
 void CM_LANG_ABI cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc);
 // 动态对象（var 的 Object 载荷）：创建、读写、删除、键快照。

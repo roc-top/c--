@@ -20,6 +20,7 @@ namespace {
 using cminus::ir::Argument;
 using cminus::ir::BasicBlock;
 using cminus::ir::Constant;
+using cminus::ir::ConstantAggregate;
 using cminus::ir::ConstantAggregateZero;
 using cminus::ir::ConstantFP;
 using cminus::ir::ConstantInt;
@@ -1387,6 +1388,197 @@ bool memcpyOptFunction(Function& fn) {
             eraseInst(bb, inst);
             changed = true;
         }
+    }
+    return changed;
+}
+
+// 非逃逸 alloca 的块内 store→load 转发。只跟踪地址从未被 cast/GEP/调用
+// 带出的 alloca，因此在同一基本块里，两次直接 Store 之间的 Load 一定读到最后
+// 一次 Store 的值；调用和非直接 Store 会清空映射。保留 Store 本身，先让后续
+// SCCP/ADCE 能拿到 SSA 值，再考虑更激进的死槽删除。
+bool storeLoadForwardFunction(Function& fn) {
+    std::unordered_set<Instruction*> forwardable;
+    for (BasicBlock* bb : fn.blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (inst->opcode() != Opcode::Alloca) continue;
+            bool ok = true;
+            for (Use* use = inst->useBegin(); use && ok; use = use->next()) {
+                auto* user = dynamic_cast<Instruction*>(use->user());
+                if (!user) {
+                    ok = false;
+                    break;
+                }
+                if (user->opcode() == Opcode::Load) {
+                    if (user->numOperands() < 1 || user->operand(0) != inst) ok = false;
+                } else if (user->opcode() == Opcode::Store) {
+                    if (user->numOperands() < 2 || user->operand(1) != inst ||
+                        user->operand(0) == inst)
+                        ok = false;
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) forwardable.insert(inst);
+        }
+    }
+    if (forwardable.empty()) return false;
+
+    bool changed = false;
+    for (BasicBlock* bb : fn.blocks()) {
+        std::unordered_map<Value*, Value*> lastStore;
+        std::vector<Instruction*> order;
+        for (Instruction* inst : bb->instructions()) order.push_back(inst);
+        for (Instruction* inst : order) {
+            if (!inst->parent()) continue;
+            if (inst->opcode() == Opcode::Call) {
+                lastStore.clear();
+                continue;
+            }
+            if (inst->opcode() == Opcode::Store && inst->numOperands() >= 2) {
+                Value* ptr = stripCasts(inst->operand(1));
+                auto* alloca = dynamic_cast<Instruction*>(ptr);
+                if (alloca && forwardable.count(alloca) && inst->operand(0) != ptr)
+                    lastStore[ptr] = inst->operand(0);
+                else
+                    lastStore.clear();
+                continue;
+            }
+            if (inst->opcode() != Opcode::Load || inst->numOperands() < 1) continue;
+            Value* ptr = stripCasts(inst->operand(0));
+            auto found = lastStore.find(ptr);
+            if (found == lastStore.end()) continue;
+            if (!sameType(inst->type(), found->second->type())) continue;
+            inst->replaceAllUsesWith(found->second);
+            eraseInst(bb, inst);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// 把 extractvalue(insertvalue(...), k) 折到插入的值；索引不同则越过这层
+// insertvalue，最终把 extract 的源改成更早的 base。var/string 的聚合值在
+// irgen 里就是 insertvalue 链，这一步让 SCCP 能看到常量 tag。
+bool aggregatePeepholeFunction(Function& fn) {
+    bool changed = false;
+    for (BasicBlock* bb : fn.blocks()) {
+        std::vector<Instruction*> order;
+        for (Instruction* inst : bb->instructions()) order.push_back(inst);
+        for (Instruction* inst : order) {
+            if (!inst->parent() || inst->opcode() != Opcode::ExtractValue ||
+                inst->numOperands() < 1)
+                continue;
+            Value* src = inst->operand(0);
+            const unsigned index = static_cast<unsigned>(inst->imm());
+            while (auto* insert = asInst(src)) {
+                if (insert->opcode() != Opcode::InsertValue || insert->numOperands() < 2)
+                    break;
+                const unsigned inserted = static_cast<unsigned>(insert->imm());
+                if (inserted == index) {
+                    if (sameType(inst->type(), insert->operand(1)->type())) {
+                        inst->replaceAllUsesWith(insert->operand(1));
+                        eraseInst(bb, inst);
+                        inst = nullptr;
+                        changed = true;
+                    }
+                    break;
+                }
+                src = insert->operand(0);
+            }
+            if (inst && src != inst->operand(0)) {
+                inst->setOperand(0, src);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+bool typeHasManagedReference(const Type* type) {
+    if (!type) return false;
+    if (type->isPtr()) return type->addrSpace() == 1;
+    if (type->isVar()) return true;
+    if (type->isStruct()) {
+        for (Type* field : type->fields())
+            if (typeHasManagedReference(field)) return true;
+        return false;
+    }
+    if (type->isArray()) return typeHasManagedReference(type->element());
+    if (type->isVector()) return typeHasManagedReference(type->element());
+    return false;
+}
+
+// var 的 meta 是聚合的第 0 个字。只接受编译期常量 tag；非 reference
+// representation（包括 null、标量和短字符串）不会让 GC 把 payload 当引用。
+bool constantVarTag(Value* value, uint64_t& tag) {
+    if (dynamic_cast<ConstantAggregateZero*>(value)) {
+        tag = 0;
+        return true;
+    }
+    if (auto* aggregate = dynamic_cast<ConstantAggregate*>(value)) {
+        if (aggregate->elements().empty()) return false;
+        auto* first = dynamic_cast<ConstantInt*>(aggregate->elements()[0]);
+        if (!first) return false;
+        tag = first->value();
+        return true;
+    }
+    auto* inst = asInst(value);
+    if (!inst || inst->opcode() != Opcode::InsertValue || inst->numOperands() < 2)
+        return false;
+    if (inst->imm() == 0) {
+        auto* constant = asConstInt(inst->operand(1));
+        if (!constant) return false;
+        tag = constant->value();
+        return true;
+    }
+    return constantVarTag(inst->operand(0), tag);
+}
+
+// 转发之后，只剩 Store 的 alloca 可以整体删除。引用槽不删：即使当前没有
+// Load，保守保留它的 GC 根生命周期更稳。var 槽只有在每个 Store 的 tag
+// 都是编译期非引用表示时才删，标量槽可直接删。
+bool deadAllocaFunction(Function& fn) {
+    bool changed = false;
+    std::vector<Instruction*> allocas;
+    for (BasicBlock* bb : fn.blocks())
+        for (Instruction* inst : bb->instructions())
+            if (inst->opcode() == Opcode::Alloca) allocas.push_back(inst);
+
+    for (Instruction* alloca : allocas) {
+        if (!alloca->parent()) continue;
+        bool onlyStores = true;
+        std::vector<Instruction*> stores;
+        for (Use* use = alloca->useBegin(); use && onlyStores; use = use->next()) {
+            auto* user = dynamic_cast<Instruction*>(use->user());
+            if (!user || user->opcode() != Opcode::Store || user->numOperands() < 2 ||
+                user->operand(1) != alloca || user->operand(0) == alloca) {
+                onlyStores = false;
+                break;
+            }
+            stores.push_back(user);
+        }
+        if (!onlyStores) continue;
+
+        Type* type = alloca->sourceElementType();
+        if (type && type->isVar()) {
+            bool safe = true;
+            for (Instruction* store : stores) {
+                uint64_t tag = 0;
+                if (!constantVarTag(store->operand(0), tag) ||
+                    ((tag >> 8) & 0xf) == 2) {
+                    safe = false;
+                    break;
+                }
+            }
+            if (!safe) continue;
+        } else if (typeHasManagedReference(type)) {
+            continue;
+        }
+
+        for (Instruction* store : stores)
+            if (store->parent()) eraseInst(store->parent(), store);
+        eraseInst(alloca->parent(), alloca);
+        changed = true;
     }
     return changed;
 }
@@ -2907,11 +3099,15 @@ void runO2Middle(cminus::ir::Module& module) {
     forEachDefined(module, [&](Function& fn) { return reassociateFunction(module, fn); });
     forEachDefined(module, [&](Function& fn) { return constraintFunction(module, fn); });
     forEachDefined(module, [&](Function& fn) { return gvnFunction(fn); });
+    forEachDefined(module, [&](Function& fn) { return storeLoadForwardFunction(fn); });
+    forEachDefined(module, [&](Function& fn) { return aggregatePeepholeFunction(fn); });
+    forEachDefined(module, [&](Function& fn) { return deadAllocaFunction(fn); });
     forEachDefined(module, [&](Function& fn) { return sccpFunction(module, fn); });
     simplifyCFGModule(module);
     forEachDefined(module, [&](Function& fn) { return adceFunction(fn); });
     forEachDefined(module, [&](Function& fn) { return dseFunction(fn); });
     forEachDefined(module, [&](Function& fn) { return memcpyOptFunction(fn); });
+    forEachDefined(module, [&](Function& fn) { return deadAllocaFunction(fn); });
     forEachDefined(module, [&](Function& fn) { return divRemFunction(module, fn); });
     simplifyCFGModule(module);
 }

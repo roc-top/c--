@@ -1324,6 +1324,13 @@ private:
     std::atomic<bool> sealed_{false};
     std::atomic<bool> release_{false};
     std::atomic<int> busy_{0};
+    // 有任务正在 execute() 中。sysmon 空闲时用条件变量等待，任务开始时立即唤醒；
+    // 没有执行者时无需每秒 1000 次扫描 runningTask 和加锁 bump epoch。
+    std::atomic<int> executing_{0};
+    std::atomic<bool> sysmonWaiting_{false};
+    std::mutex sysmonWaitMutex_;
+    std::condition_variable sysmonWaitCv_;
+    uint64_t sysmonWakeSeq_ = 0;
     Machine* exclusive_ = nullptr;
     std::mutex stopMutex_;
     std::atomic<size_t> submitCursor_{0};
@@ -3366,9 +3373,34 @@ private:
     // 此时工人仍在跑自旋任务，sleepers_（空闲机器计数）仍是 0。
     // 必须看见 timers_ / 套接字到期，并在到期后把任务放回队列，再抬 pollEpoch，
     // 让 --safepoints=poll 和写过根槽的循环进入 cm_safepoint 去收割并让出。
+    void beginExecuting() {
+        if (executing_.fetch_add(1, std::memory_order_seq_cst) == 0 &&
+            sysmonWaiting_.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lock(sysmonWaitMutex_);
+            ++sysmonWakeSeq_;
+            sysmonWaitCv_.notify_one();
+        }
+    }
+    void endExecuting() {
+        executing_.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
     void sysmonLoop() {
         while (!stopping_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (executing_.load(std::memory_order_seq_cst) == 0) {
+                std::unique_lock<std::mutex> wait(sysmonWaitMutex_);
+                const uint64_t seq = sysmonWakeSeq_;
+                sysmonWaiting_.store(true, std::memory_order_seq_cst);
+                if (executing_.load(std::memory_order_seq_cst) == 0) {
+                    sysmonWaitCv_.wait_for(wait, std::chrono::milliseconds(10), [&] {
+                        return stopping_.load(std::memory_order_acquire) ||
+                               sysmonWakeSeq_ != seq;
+                    });
+                }
+                sysmonWaiting_.store(false, std::memory_order_seq_cst);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             if (stopping_.load(std::memory_order_acquire)) break;
             const bool taskSleepers = sleepTimersPending();
             if (taskSleepers) {
@@ -3821,10 +3853,12 @@ private:
 
         struct Running {
             explicit Running(Scheduler* s, Machine* m) : scheduler(s), machine(m) {
+                scheduler->beginExecuting();
                 if (machine) machine->busyLocal.fetch_add(1, std::memory_order_relaxed);
                 else scheduler->busy_.fetch_add(1, std::memory_order_acq_rel);
             }
             ~Running() {
+                scheduler->endExecuting();
                 if (machine) {
                     // 归零且正在停止时才付全局代价（每机器一次，不是每任务一次）。
                     if (machine->busyLocal.fetch_sub(1, std::memory_order_release) == 1 &&
@@ -4413,7 +4447,8 @@ public:
     }
     Handle submit(Continuation resume, std::function<void()> cleanup = {},
                   std::function<void(std::exception_ptr, bool)> completed = {},
-                  bool capacityPending = false, bool exclusiveTask = false) {
+                  bool capacityPending = false, bool exclusiveTask = false,
+                  bool suppressIdleWake = false) {
         auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
         task->capacityPending.store(capacityPending);
         task->resume = std::move(resume);
@@ -4450,7 +4485,10 @@ public:
                 publishWork();
                 // 本 P 正在跑不能主动让出的代码时，新任务只在本地队列里。
                 // 已经睡下的 M 仍握着自己的 P，不会出现在 idlePs_，publishWork 叫不醒它们。
-                if (sleepers_.load(std::memory_order_acquire) > 0) wakeAnySleeper();
+                // await f(...) 的父任务马上会挂起并把 P 让给这个本地任务，
+                // 不需要再为它唤醒一个持有 P 的停泊线程。
+                if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
+                    wakeAnySleeper();
                 return task;
             }
         }
@@ -4654,6 +4692,11 @@ public:
         std::lock_guard<std::mutex> stopLock(stopMutex_);
         std::vector<Handle> alive;
         stopping_.store(true, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> wait(sysmonWaitMutex_);
+            ++sysmonWakeSeq_;
+        }
+        sysmonWaitCv_.notify_all();
         {
             std::lock_guard<std::mutex> wake(gcWorkerWakeMutex_);
             gcWorkerWake_.notify_all();
