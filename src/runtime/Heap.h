@@ -22,6 +22,7 @@ inline bool& gcCpuActiveTls() {
 #include <memory>
 class Heap {
 public:
+    class Root;
     using Visitor = std::function<void(void*)>;
     using Scanner = std::function<void(void*, const Visitor&)>;
     // 终结器回调在目标不可达、即将清扫时排队；目标会额外存活一轮，直到回调
@@ -275,7 +276,7 @@ private:
         ~Hold() { heap.mutex_.unlock(); }
     };
     PageMap pages_;
-    std::map<void**, size_t> roots_;
+    std::vector<Root*> roots_;
     std::map<value::Value*, bool> valueRoots_;
     StackScanner* stackScanners_ = nullptr;
     std::vector<Hdr*> work_;
@@ -617,7 +618,7 @@ private:
         } reset;
         verifySeen_.clear();
         verifyWork_.clear();
-        for (auto& root : roots_) shade(*root.first);
+        for (Root* root : roots_) shade(*root->slot_);
         for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         for (auto& pinned : pinnedRoots_) shade(pinned.first);
         for (auto& job : finalizerJobs_) shade(job.target);
@@ -1141,7 +1142,7 @@ private:
         }
         drainRememberedLocked(minor_);
         flushLocked();
-        for (auto& root : roots_) shade(*root.first);
+        for (Root* root : roots_) shade(*root->slot_);
         for (auto& root : valueRoots_) shade(value::SlotAccess::load(root.first).reference());
         for (auto& pinned : pinnedRoots_) shade(pinned.first);
         for (auto& job : finalizerJobs_) shade(job.target);
@@ -1418,18 +1419,38 @@ public:
     Heap(const Heap&) = delete;
     Heap& operator=(const Heap&) = delete;
     class Root {
-        Heap& heap_; void** slot_;
+        Heap* heap_ = nullptr;
+        void** slot_ = nullptr;
+        size_t index_ = 0;
+        friend class Heap;
     public:
-        Root(Heap& h, void*& slot) : heap_(h), slot_(&slot) {
-            if (languageStackAddress(slot_) || languageStackAddress(this))
+        Root() = default;
+        Root(Heap& h, void*& slot) { attach(h, slot); }
+        ~Root() { detach(); }
+        void attach(Heap& h, void*& slot) {
+            detach();
+            if (languageStackAddress(&slot) || languageStackAddress(this))
                 throw std::logic_error("Heap::Root requires stable native storage; use StackMap on language stacks");
+            slot_ = &slot;
             Hold hold(h);
-            ++h.roots_[slot_]; if (h.phase_ == Phase::Mark) h.shade(slot);
+            index_ = h.roots_.size();
+            h.roots_.push_back(this);
+            heap_ = &h;
+            if (h.phase_ == Phase::Mark) h.shade(slot_);
         }
-        ~Root() {
-            Hold hold(heap_);
-            if (heap_.phase_ == Phase::Mark) heap_.shade(*slot_);
-            if (--heap_.roots_.at(slot_) == 0) heap_.roots_.erase(slot_);
+        void detach() {
+            if (!heap_) return;
+            Heap& h = *heap_;
+            Hold hold(h);
+            if (h.phase_ == Phase::Mark) h.shade(*slot_);
+            size_t last = h.roots_.size() - 1;
+            if (index_ != last) {
+                h.roots_[index_] = h.roots_[last];
+                h.roots_[index_]->index_ = index_;
+            }
+            h.roots_.pop_back();
+            heap_ = nullptr;
+            slot_ = nullptr;
         }
         Root(const Root&) = delete;
         Root& operator=(const Root&) = delete;
