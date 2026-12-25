@@ -12,6 +12,7 @@
 - 接着把 `SingleError` 的 origin/trace/root 放进按需 `ErrorDetail`，并把 secondary 错误向量也改为按需；异常指针仍内联作为调度器根槽。Linux Release 同机 A/B：1 worker 峰值 RSS 约 **537 -> 521 MB**，median 时间约 **1.83 -> 1.79 s**；8 worker 时间约 **1.24 -> 1.20 s**（RSS 噪声较大）。错误传播、defer、group e2e 回归通过。
 - 生成代码已不再在函数入口调用 `cm_frame_push`；本轮移除了任务控制块里内嵌的那一格 112 字节 `StackFrame`，仍显式发布帧的外部调用者改用按需 `frameFree` 池。同一 Linux Release 容器中 `depth 9` 1 worker 峰值 RSS 约 **521 -> 495 MB**；8 worker 约 **486–524 MB**。frame/GC/栈迁移定向回归通过。
 - 等待者向量也改为按需分配后，Linux CI 的内存门禁按新基线收紧：depth 8/8 worker `max-rss-mb <= 512`（实测约 143–153 MB），depth 9/1,4 worker `<= 700`（实测约 495–536 MB），depth 10/8 worker `<= 2300`（实测约 1.95–1.96 GB，maps 146）。所有映射门禁仍为 `max-maps <= 1000`。
+- 最新 CI stack-map 实测（代码 `9992428`）：depth 8/8 worker **153.7 MB**（maps 86），depth 9/1,4 worker **467–483 MB**（maps 67–73），depth 10/8 worker **1680.9 MB**（maps 135）。门禁据此进一步收紧为 **256 / 600 / 2100 MB**，映射上限仍为 1000。
 - C ABI 任务之前让三个 `std::function` 回调各自捕获 `weak` 与 `keep` 两个 `shared_ptr`（普通任务 `keep` 为空，闭包仍超过小对象缓冲并触发堆分配）。现在任务体、清理和完成回调拆成静态函数，普通任务只捕获 `weak_ptr`、分离任务只捕获强引用；参数根槽重置并入完成回调，通用 cleanup 回调改为按需保存。Linux Release 中 `depth 9` 1 worker 峰值 RSS 约 **495 -> 475 MB**，8 worker 约 **465–489 MB**；清理/取消/异常定向回归通过。
 - `Action` 的 `registerWake` 只在 `Park` 动作需要，改为按需 `unique_ptr` 后，`Task::parkedAction` 也缩小；`Action` 变成只移动类型。Linux Release `depth 9` 1 worker 峰值 RSS 进一步约 **475 -> 470 MB**；8 worker 约 **475–487 MB**。
 - 内存仍随并发挂起任务数增长，百万任务仍是 GB 级；早期 `fanout_d10` 16 worker 的 4.5–5.7 GB 记录没有在同一环境重测。
