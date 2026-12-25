@@ -846,6 +846,10 @@ private:
         return rtDecl("cm_go_awaited", ptr0(), {ptr0(), ptr0(), ptr0()});
     }
     lir::Function* awaitFn() { return rtDecl("cm_await", i32Ty(), {ptr0()}); }
+    lir::Function* awaitCallScalarFn() {
+        return rtDecl("cm_await_call_scalar", i64Ty(),
+                      {ptr0(), ptr0(), i64Ty(), i64Ty(), i64Ty(), ptr0()});
+    }
     lir::Function* taskReleaseFn() { return rtDecl("cm_task_release", voidTy(), {ptr0()}); }
     lir::Function* groupBeginFn() {
         return rtDecl("cm_group_begin", ptr0(), {ptr0(), ptr0()});
@@ -853,6 +857,12 @@ private:
     lir::Function* groupCheckFn() { return rtDecl("cm_group_check", i32Ty(), {ptr0()}); }
     lir::Function* groupGoFn() {
         return rtDecl("cm_group_go", voidTy(), {ptr0(), ptr0(), ptr0(), ptr0()});
+    }
+    lir::Function* groupGoScalarFn() {
+        return rtDecl("cm_group_go_scalar", ptr0(), {ptr0(), ptr0(), ptr0(), i64Ty(), ptr0()});
+    }
+    lir::Function* groupResultScalarFn() {
+        return rtDecl("cm_group_result_scalar", i64Ty(), {ptr0(), i64Ty(), i64Ty()});
     }
     lir::Function* groupWaitFn() { return rtDecl("cm_group_wait", voidTy(), {ptr0()}); }
     lir::Function* groupCommitFn() {
@@ -6454,7 +6464,7 @@ private:
     };
 
     lir::Value* taskLaunchArg(CallExpr* c, TaskLaunchSpec& spec, bool receiver,
-                              lir::Value** outArgObj) {
+                              lir::Value** outArgObj, bool stackArgs = false) {
         FunctionDeclaration* d = c->function;
         if (!d) throw errorAt(c, "无法解析协程被调函数");
 
@@ -6514,8 +6524,12 @@ private:
             }
         }
 
-        lir::Value* argObj = callRuntime(
-            allocFn(), {ci(i64Ty(), layout_.allocSizeBytes(spec.argType)), layoutPtr(spec.argDesc)});
+        // 纯标量参数的 await/await 组：参数记录放父任务栈，runtime 会复制到
+        // ScalarTaskCtx 内联区；不分配 GC 对象，也不建立 argRoot。
+        lir::Value* argObj = stackArgs
+            ? entryAlloca(spec.argType)
+            : callRuntime(allocFn(), {ci(i64Ty(), layout_.allocSizeBytes(spec.argType)),
+                                      layoutPtr(spec.argDesc)});
         *outArgObj = argObj;
 
         for (size_t i = 0; i < fields.size(); ++i) {
@@ -6535,18 +6549,68 @@ private:
         return argObj;
     }
 
+    bool isScalarTaskType(const Type& t) const {
+        if (t.isVoid() || t.isVar() || t.isString() || t.isClass() || t.isArray() ||
+            t.isCptr() || t.isNull())
+            return false;
+        return t.isNumeric() || t.isBool() || t.isChar() || t.isWchar();
+    }
+
+    bool canFuseScalarAwait(const TaskLaunchSpec& spec, FunctionDeclaration* d) const {
+        if (!d || !spec.argType) return false;
+        if (!d->resultType().isVoid() && !isScalarTaskType(d->resultType())) return false;
+        for (const Type& field : spec.fields)
+            if (!isScalarTaskType(field)) return false;
+        const uint64_t bytes = layout_.allocSizeBytes(spec.argType);
+        // Keep in sync with kScalarTaskInlineBytes in runtime_cabi.cpp.
+        return bytes > 0 && bytes <= 64;
+    }
+
+    lir::Value* scalarAwaitResult(lir::Value* bits, const Type& t) {
+        lir::Type* lt = lirType(t);
+        if (t.isFloat()) {
+            if (lt == f32Ty())
+                return emit(lir::Opcode::BitCast, f32Ty(),
+                            {emit(lir::Opcode::Trunc, i32Ty(), {bits})});
+            return emit(lir::Opcode::BitCast, f64Ty(), {bits});
+        }
+        if (lt->isInt() && lt->bits() < 64)
+            return emit(lir::Opcode::Trunc, lt, {bits});
+        return bits;
+    }
+
     lir::Value* lowerTaskCall(CallExpr* c, bool awaited) {
         FunctionDeclaration* d = c->function;
         if (!d) throw errorAt(c, "协程调用无法解析被调函数");
         bool receiver = c->target == CallExpr::Target::Method || c->target == CallExpr::Target::Ufcs;
         TaskLaunchSpec& spec = ensureTaskSpec(d, receiver);
+        const bool fuseScalar = awaited && canFuseScalarAwait(spec, d);
         lir::Value* argObj = nullptr;
-        taskLaunchArg(c, spec, receiver, &argObj);
+        taskLaunchArg(c, spec, receiver, &argObj, fuseScalar);
 
         lir::Value* wrapperPtr = castTo(lir::Opcode::BitCast, spec.wrapper, ptr0());
         lir::Value* argPtr = addSpaceCast(argObj, ptr0());
         lir::Value* loc = srcLocFor(callLocOf(c));
         if (awaited) {
+            if (fuseScalar) {
+                const uint64_t argBytes = layout_.allocSizeBytes(spec.argType);
+                uint64_t resultOffset = 0;
+                uint64_t resultSize = 0;
+                if (!d->resultType().isVoid()) {
+                    resultOffset = layout_.fieldOffsetBytes(spec.argType, spec.outputIndex);
+                    resultSize = layout_.allocSizeBytes(lirType(d->resultType()));
+                }
+                lir::Value* bits = emit(lir::Opcode::Call, i64Ty(),
+                    {awaitCallScalarFn(), wrapperPtr, argPtr,
+                     ci(i64Ty(), argBytes), ci(i64Ty(), resultOffset),
+                     ci(i64Ty(), resultSize), loc});
+                lir::Value* result = nullptr;
+                if (!d->resultType().isVoid())
+                    result = scalarAwaitResult(bits, d->resultType());
+                refreshAllGrowableCaches();
+                emitExcCheck();
+                return result;
+            }
             lir::Value* handle = emit(lir::Opcode::Call, ptr0(),
                 {goAwaitedFn(), wrapperPtr, argPtr, loc});
             emit(lir::Opcode::Call, i32Ty(), {awaitFn(), handle});
@@ -7419,6 +7483,10 @@ private:
             int outputIndex = -1;
             Type retType;
             Type dstType;
+            bool scalarFused = false;
+            lir::Value* tokenSlot = nullptr;
+            uint64_t resultOffset = 0;
+            uint64_t resultSize = 0;
         };
         std::vector<ReceiverResult> receivers;
 
@@ -7437,8 +7505,6 @@ private:
             if (wantWrite) {
                 rec.lv = lowerLValue(entry.target);
                 rec.dstType = entry.target->semType();
-                rec.argSlot = entryAlloca(ptr1());
-                storeValue(nullPtr(ptr1()), rec.argSlot);
             }
             bool receiver = call->target == CallExpr::Target::Method ||
                             call->target == CallExpr::Target::Ufcs;
@@ -7446,7 +7512,21 @@ private:
             rec.argType = spec.argType;
             rec.outputIndex = spec.outputIndex;
             rec.retType = d->resultType();
-            if (wantWrite) receivers.push_back(rec);
+            const bool fuseThis = canFuseScalarAwait(spec, d) &&
+                                  (!wantWrite || !d->resultType().isVoid());
+            rec.scalarFused = fuseThis;
+            if (wantWrite) {
+                if (fuseThis) {
+                    rec.tokenSlot = entryAlloca(ptr0());
+                    storeValue(nullPtr(ptr0()), rec.tokenSlot);
+                    rec.resultOffset = layout_.fieldOffsetBytes(spec.argType, spec.outputIndex);
+                    rec.resultSize = layout_.allocSizeBytes(lirType(d->resultType()));
+                } else {
+                    rec.argSlot = entryAlloca(ptr1());
+                    storeValue(nullPtr(ptr1()), rec.argSlot);
+                }
+                receivers.push_back(rec);
+            }
 
             lir::BasicBlock* launch = addBlock("await_launch");
             lir::BasicBlock* skip = addBlock("await_skip");
@@ -7459,13 +7539,26 @@ private:
 
             start(launch);
             lir::Value* argObj = nullptr;
-            taskLaunchArg(call, spec, receiver, &argObj);
+            taskLaunchArg(call, spec, receiver, &argObj, fuseThis);
             lir::Value* wrapperPtr = castTo(lir::Opcode::BitCast, spec.wrapper, ptr0());
             lir::Value* argPtr = addSpaceCast(argObj, ptr0());
-            emit(lir::Opcode::Call, voidTy(),
-                {groupGoFn(), groupHandle, wrapperPtr, argPtr, srcLocFor(s->loc())});
-            emitExcCheck();
-            if (wantWrite) storeValue(argObj, receivers.back().argSlot);
+            if (fuseThis) {
+                if (!d->resultType().isVoid()) {
+                    lir::Value* out = gep(argObj, spec.argType,
+                        {ci(i32Ty(), 0), ci(i32Ty(), static_cast<uint32_t>(spec.outputIndex))});
+                    storeValue(zeroVal(d->resultType()), out);
+                }
+                lir::Value* token = emit(lir::Opcode::Call, ptr0(),
+                    {groupGoScalarFn(), groupHandle, wrapperPtr, argPtr,
+                     ci(i64Ty(), layout_.allocSizeBytes(spec.argType)), srcLocFor(s->loc())});
+                emitExcCheck();
+                if (wantWrite) storeValue(token, receivers.back().tokenSlot);
+            } else {
+                emit(lir::Opcode::Call, voidTy(),
+                    {groupGoFn(), groupHandle, wrapperPtr, argPtr, srcLocFor(s->loc())});
+                emitExcCheck();
+                if (wantWrite) storeValue(argObj, receivers.back().argSlot);
+            }
             jumpTo(next);
 
             start(skip);
@@ -7485,17 +7578,28 @@ private:
             lir::Value* temp = entryAlloca(lirType(rr.dstType));
             // 被组取消/失败跳过的条目没有参数对象：不能读它的结果槽。
             // 这些条目随后会在 group_commit 判定失败，写回阶段不会执行。
-            lir::Value* argObj = loadValue(ptr1(), rr.argSlot);
-            lir::Value* missing = icmp(lir::IPred::EQ, argObj, nullPtr(ptr1()));
+            lir::Value* marker = rr.scalarFused
+                ? loadValue(ptr0(), rr.tokenSlot)
+                : loadValue(ptr1(), rr.argSlot);
+            lir::Value* missing = icmp(lir::IPred::EQ, marker,
+                                       rr.scalarFused ? nullPtr(ptr0()) : nullPtr(ptr1()));
             lir::BasicBlock* readB = addBlock("await_res");
             lir::BasicBlock* skipB = addBlock("await_nores");
             lir::BasicBlock* joinB = addBlock("await_resjoin");
             condBrTo(missing, skipB, readB);
 
             start(readB);
-            lir::Value* out = gep(argObj, rr.argType,
-                {ci(i32Ty(), 0), ci(i32Ty(), static_cast<uint32_t>(rr.outputIndex))});
-            lir::Value* result = loadValue(lirType(rr.retType), out);
+            lir::Value* result = nullptr;
+            if (rr.scalarFused) {
+                lir::Value* bits = emit(lir::Opcode::Call, i64Ty(),
+                    {groupResultScalarFn(), marker, ci(i64Ty(), rr.resultOffset),
+                     ci(i64Ty(), rr.resultSize)});
+                result = scalarAwaitResult(bits, rr.retType);
+            } else {
+                lir::Value* out = gep(marker, rr.argType,
+                    {ci(i32Ty(), 0), ci(i32Ty(), static_cast<uint32_t>(rr.outputIndex))});
+                result = loadValue(lirType(rr.retType), out);
+            }
             lir::Value* converted = convert(result, rr.retType, rr.dstType);
             storeValue(converted, temp);
             emitExcCheck();

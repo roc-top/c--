@@ -794,6 +794,13 @@ struct TaskCtx {
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
+static constexpr size_t kScalarTaskInlineBytes = 64;
+// 标量单 await/await 组的参数记录：复制到任务控制块内联区后，子任务不需要
+// GC 参数对象或 argRoot；单 await 路径也省掉单独的任务句柄包装。
+struct ScalarTaskCtx : TaskCtx {
+    alignas(16) unsigned char inlineArg[kScalarTaskInlineBytes];
+};
+
 static TaskAux& taskAux(TaskCtx* task) {
     if (!task->aux) task->aux = std::make_unique<TaskAux>();
     return *task->aux;
@@ -1343,13 +1350,25 @@ static void completeSpawnedTask(TaskCtx* self,
     applyCancels(toCancel);
 }
 
-std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group, bool singleAwait,
-                                          const CmSrcLoc* createdAt, bool detached = false) {
-    auto child = std::make_shared<TaskCtx>();
+std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group,
+                                          bool singleAwait, const CmSrcLoc* createdAt, bool detached = false,
+                                          const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0) {
+    std::shared_ptr<TaskCtx> child;
+    std::shared_ptr<ScalarTaskCtx> scalarChild;
+    if (inlineArg) {
+        if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
+            throw std::invalid_argument("invalid scalar task argument");
+        scalarChild = std::make_shared<ScalarTaskCtx>();
+        child = scalarChild;
+        std::memcpy(scalarChild->inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
+        child->arg = scalarChild->inlineArg;
+    } else {
+        child = std::make_shared<TaskCtx>();
+        child->arg = arg;
+        child->argRoot.attach(*g_heap, child->arg);
+    }
     child->fn = fn;
-    child->arg = arg;
     child->createdAt = createdAt;
-    child->argRoot.attach(*g_heap, child->arg);
     if (group) child->parentGroup = group.get();
 
     bool preCancelled = false;
@@ -3329,6 +3348,50 @@ int cm_await(void* task) {
     return failed;
 }
 
+uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
+                              uint64_t resultOffset, uint64_t resultSize,
+                              const CmSrcLoc* loc) {
+    if (!g_sched || !g_heap) fatal("await outside a running program");
+    if (!argRecord || argBytes == 0 || argBytes > kScalarTaskInlineBytes ||
+        (resultSize && (resultSize > sizeof(uint64_t) || resultOffset > argBytes ||
+                        resultSize > argBytes - resultOffset)))
+        fatal("invalid scalar await argument layout");
+    if (resultSize)
+        std::memset(static_cast<unsigned char*>(argRecord) + resultOffset, 0,
+                    static_cast<size_t>(resultSize));
+
+    std::shared_ptr<TaskCtx> child;
+    onSystem([&] {
+        TaskCtx* parent = currentTask();
+        if (parent) parent->atEntry = false;
+        child = spawnTaskInternal(fn, nullptr, nullptr, true, loc, false,
+                                  argRecord, argBytes);
+    });
+    if (!child) return 0;
+
+    waitChildComplete(child, true);
+    uint64_t bits = 0;
+    onSystem([&] {
+        struct ReleaseChild {
+            std::shared_ptr<TaskCtx>& child;
+            ~ReleaseChild() { child.reset(); }
+        } release{child};
+        TaskCtx* parent = currentTask();
+        if (parent && parent->singleAwaited == child) parent->singleAwaited.reset();
+        child->observed = true;
+        if (resultSize)
+            std::memcpy(&bits, static_cast<unsigned char*>(child->arg) + resultOffset,
+                        static_cast<size_t>(resultSize));
+        if (child->unhandled.hasRealError()) {
+            pending().mergeIncoming(child->unhandled.ensure());
+        } else if (child->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
+                   pending().primary.exception != nullptr) {
+            if (!pending().primary.exception) pending().primary.set(g_cancelSentinel);
+        }
+    });
+    return bits;
+}
+
 void cm_task_cancel(void* task) {
     if (!task || !g_sched) return;
     std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
@@ -3488,6 +3551,43 @@ void cm_group_go(void* groupHandle, CmTaskFn fn, void* arg, const CmSrcLoc* crea
         }
         spawnTaskInternal(fn, arg, group, false, createdAt);
     });
+}
+
+void* cm_group_go_scalar(void* groupHandle, CmTaskFn fn, void* argRecord,
+                         uint64_t argBytes, const CmSrcLoc* createdAt) {
+    if (!groupHandle) return nullptr;
+    if (!argRecord || argBytes == 0 || argBytes > kScalarTaskInlineBytes)
+        fatal("invalid scalar group task argument");
+    void* token = nullptr;
+    onSystem([&] {
+        auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+        if (group->hasDeadline.load(std::memory_order_acquire)) {
+            std::vector<Scheduler::Handle> toCancel;
+            bool skip = false;
+            {
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
+                skip = checkGroupDeadlineLocked(group, toCancel);
+            }
+            applyCancels(toCancel);
+            if (skip) return;
+        } else if (group->stopped.load(std::memory_order_acquire)) {
+            return;
+        }
+        auto child = spawnTaskInternal(fn, nullptr, group, false, createdAt, false,
+                                       argRecord, argBytes);
+        token = child.get();
+    });
+    return token;
+}
+
+uint64_t cm_group_result_scalar(void* token, uint64_t resultOffset, uint64_t resultSize) {
+    if (!token || resultSize == 0) return 0;
+    if (resultSize > sizeof(uint64_t)) fatal("invalid scalar group result size");
+    TaskCtx* child = static_cast<TaskCtx*>(token);
+    uint64_t bits = 0;
+    std::memcpy(&bits, static_cast<unsigned char*>(child->arg) + resultOffset,
+                static_cast<size_t>(resultSize));
+    return bits;
 }
 
 void cm_group_wait(void* groupHandle) {

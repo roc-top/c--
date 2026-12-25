@@ -388,6 +388,9 @@ void* CM_LANG_ABI cm_go_awaited(CmTaskFn fn, void* arg, const CmSrcLoc* createdA
 // 在语言任务中挂起，直到 task 完成。返回 0 表示成功；返回 1 表示任务失败或取消，
 // 此时异常或取消状态已写入调用者的待处理槽，生成代码应当展开。
 int CM_LANG_ABI cm_await(void* task);
+uint64_t CM_LANG_ABI cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
+                                          uint64_t resultOffset, uint64_t resultSize,
+                                          const CmSrcLoc* loc);
 // 请求取消任务：它在下一个挂起点(sleep、IO 等待、await、安全点)展开。
 void CM_LANG_ABI cm_task_cancel(void* task);
 void CM_LANG_ABI cm_task_release(void* task);
@@ -400,6 +403,12 @@ void* CM_LANG_ABI cm_group_begin(void* canceller, const CmSrcLoc* loc);
 // 组是否已停止(兄弟失败、取消或超时)：返回 1 表示后续分支不再求值与派发。
 int CM_LANG_ABI cm_group_check(void* group);
 void CM_LANG_ABI cm_group_go(void* group, CmTaskFn fn, void* arg, const CmSrcLoc* createdAt = nullptr);
+// 纯标量参数的任务：参数记录在调用者栈上，派发时复制到任务控制块内联区。
+// 返回的子任务令牌只在 group_wait 成功后、group_commit 前读取结果时有效。
+void* CM_LANG_ABI cm_group_go_scalar(void* group, CmTaskFn fn, void* argRecord,
+                                     uint64_t argBytes, const CmSrcLoc* createdAt = nullptr);
+uint64_t CM_LANG_ABI cm_group_result_scalar(void* token, uint64_t resultOffset,
+                                           uint64_t resultSize);
 // 等待组内全部已启动任务结束；若存在子任务异常则写入待处理槽并关闭组。
 void CM_LANG_ABI cm_group_wait(void* group);
 // 写回接收变量前的提交点：若提交前已取消或超时，留下 CancelledError/TimeoutError 并关闭组。

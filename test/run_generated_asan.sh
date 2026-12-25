@@ -26,5 +26,5 @@ esac
 
 # 代表性生成程序：对象/数组/字符串/异常/任务、异步 GC 深度用例、栈增长和
 # 弱引用终结器路径；每个用例同时覆盖默认多 worker 与单 worker 变体。
-tests="${CMINUS_GENERATED_ASAN_TESTS:-^(e2e_(tasks|tasks_fail|array_ops|strings|exceptions|objects|async_gc_deep|var_stack_poll|gc_weak_finalizer))(_1proc|_2proc|_fail|_fail_1proc)?$}"
+tests="${CMINUS_GENERATED_ASAN_TESTS:-^(e2e_(tasks|tasks_fail|group_scalar_result|array_ops|strings|exceptions|objects|async_gc_deep|var_stack_poll|gc_weak_finalizer))(_1proc|_2proc|_fail|_fail_1proc)?$}"
 ctest --test-dir "$build" --output-on-failure -j 2 --timeout 300 -R "$tests"

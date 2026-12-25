@@ -1,0 +1,67 @@
+import @std.exception;
+import @std.task;
+
+int g = 0;
+
+int noArgs() { return 7; }
+int add(int a, int b) { return a + b; }
+double half(int x) { return x / 2.0; }
+float quarter(int x) { return (float)(x / 4.0); }
+bool isEven(int x) { return x % 2 == 0; }
+char nextChar(int x) { return (char)('A' + x); }
+void noop(int x) { g = g + x; }
+
+int failScalar(int x) {
+    if (x > 0) {
+        throw new RuntimeError("scalar-fail");
+    }
+    return x;
+}
+
+int main() {
+    int i = 0;
+    double d = 0.0;
+    float q = 0.0;
+    bool b = false;
+    char c = 'A';
+    var v = 0;
+    await {
+        i = go noArgs();
+        d = go half(5);
+        q = go quarter(3);
+        b = go isEven(4);
+        c = go nextChar(2);
+        v = go add(2, 3);
+        go noop(4);
+    }
+    println("scalar " ~ i ~ " " ~ d ~ " " ~ q ~ " " ~ (int)c ~ " " ~ v ~ " " ~ g);
+    if (b) {
+        println("bool true");
+    } else {
+        println("bool false");
+    }
+
+    bool singleBool = await isEven(6);
+    char singleChar = await nextChar(1);
+    double singleDouble = await half(3);
+    float singleFloat = await quarter(4);
+    int singleNoArgs = await noArgs();
+    if (singleBool) {
+        println("single " ~ singleDouble ~ " " ~ singleFloat ~ " " ~ (int)singleChar ~ " " ~ singleNoArgs);
+    }
+    await noop(1);
+    println("single-void " ~ g);
+
+    int keep = 11;
+    int keep2 = 22;
+    try {
+        await {
+            keep = go add(1, 1);
+            keep2 = go failScalar(1);
+        }
+        println("unreached");
+    } catch (RuntimeError e) {
+        println("fail " ~ keep ~ " " ~ keep2 ~ " " ~ e.message);
+    }
+    return 0;
+}
