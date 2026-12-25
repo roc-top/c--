@@ -482,46 +482,67 @@ void* makeLanguageError(const CmClassInfo* info, const char* message) {
 
 // ---- 异常记录与任务上下文 -------------------------------------------------
 
-struct SingleError {
-    void* exception = nullptr;
+struct ErrorDetail {
     const CmSrcLoc* origin = nullptr;
     const CmSrcLoc* created = nullptr;   // 协程创建来源(go 或 await 语句位置)
     std::vector<const CmSrcLoc*> trace;
     std::unique_ptr<Heap::Root> root;
+};
+
+struct SingleError {
+    void* exception = nullptr;
+    std::unique_ptr<ErrorDetail> detail;
 
     SingleError() = default;
     SingleError(const SingleError&) = delete;
     SingleError& operator=(const SingleError&) = delete;
 
+    ErrorDetail& ensureDetail() {
+        if (!detail) detail = std::make_unique<ErrorDetail>();
+        return *detail;
+    }
+    const CmSrcLoc* origin() const { return detail ? detail->origin : nullptr; }
+    const CmSrcLoc* created() const { return detail ? detail->created : nullptr; }
+    const std::vector<const CmSrcLoc*>& trace() const {
+        static const std::vector<const CmSrcLoc*> empty;
+        return detail ? detail->trace : empty;
+    }
+    std::vector<const CmSrcLoc*>& traceMutable() { return ensureDetail().trace; }
+    void setCreated(const CmSrcLoc* value) {
+        if (value) ensureDetail().created = value;
+        else if (detail) detail->created = nullptr;
+    }
+
     void ensureRoot() {
         if (exception && exception != g_cancelSentinel) {
-            if (!root && g_heap) root.reset(new Heap::Root(*g_heap, exception));
+            ErrorDetail& d = ensureDetail();
+            if (!d.root && g_heap) d.root.reset(new Heap::Root(*g_heap, exception));
         }
     }
     void set(void* exc, const CmSrcLoc* loc = nullptr, std::vector<const CmSrcLoc*> tr = {}) {
         exception = exc;
-        origin = loc;
-        trace = std::move(tr);
+        if (detail) {
+            detail->origin = loc;
+            detail->trace = std::move(tr);
+        } else if (loc || !tr.empty()) {
+            ErrorDetail& d = ensureDetail();
+            d.origin = loc;
+            d.trace = std::move(tr);
+        }
         ensureRoot();
     }
     void copyFrom(const SingleError& other) {
-        set(other.exception, other.origin, other.trace);
-        created = other.created;
+        set(other.exception, other.origin(), other.trace());
+        setCreated(other.created());
     }
     // 真正的移动：连同已有的 Root 一起搬走，不重新分配。
     // copyFrom 每次都 ensureRoot，会为一个短暂转移付一次 new；defer 与
     // catch 都在热路径上，不能这样。
     void moveFrom(SingleError& other) {
         exception = other.exception;
-        origin = other.origin;
-        created = other.created;
-        trace = std::move(other.trace);
-        root = std::move(other.root);
+        detail = std::move(other.detail);
         other.exception = nullptr;
-        other.origin = nullptr;
-        other.created = nullptr;
-        other.trace.clear();
-        other.root.reset();
+        other.detail.reset();
     }
     std::unique_ptr<SingleError> clone() const {
         std::unique_ptr<SingleError> out(new SingleError());
@@ -530,34 +551,39 @@ struct SingleError {
     }
     void clear() {
         exception = nullptr;
-        origin = nullptr;
-        created = nullptr;
-        trace.clear();
-        root.reset();
+        detail.reset();
     }
 };
 
 struct PendingState {
     SingleError primary;
-    std::vector<std::unique_ptr<SingleError>> secondary;
+    std::unique_ptr<std::vector<std::unique_ptr<SingleError>>> secondary;
 
     bool hasRealError() const {
         return primary.exception && primary.exception != g_cancelSentinel;
     }
+    bool empty() const {
+        return !primary.exception && (!secondary || secondary->empty());
+    }
+    void clearSecondary() { secondary.reset(); }
+    std::vector<std::unique_ptr<SingleError>>& ensureSecondary() {
+        if (!secondary) secondary = std::make_unique<std::vector<std::unique_ptr<SingleError>>>();
+        return *secondary;
+    }
     void clearAll() {
         primary.clear();
-        secondary.clear();
+        secondary.reset();
     }
     void moveFrom(PendingState& other) {
         primary.moveFrom(other.primary);
         secondary = std::move(other.secondary);
-        other.secondary.clear();
     }
     void addSecondaryFrom(const PendingState& other) {
-        if (other.hasRealError()) secondary.push_back(other.primary.clone());
-        for (const auto& s : other.secondary) {
-            if (s && s->exception && s->exception != g_cancelSentinel) secondary.push_back(s->clone());
-        }
+        if (other.hasRealError()) ensureSecondary().push_back(other.primary.clone());
+        if (other.secondary)
+            for (const auto& s : *other.secondary)
+                if (s && s->exception && s->exception != g_cancelSentinel)
+                    ensureSecondary().push_back(s->clone());
     }
     void mergeIncoming(const PendingState& incoming) {
         if (!incoming.primary.exception) return;
@@ -565,9 +591,10 @@ struct PendingState {
             // 当前无真实异常(为空或仅为取消哨兵)：传入的真实异常升格为主异常。
             if (incoming.hasRealError()) {
                 primary.copyFrom(incoming.primary);
-                for (const auto& s : incoming.secondary) {
-                    if (s && s->exception && s->exception != g_cancelSentinel) secondary.push_back(s->clone());
-                }
+                if (incoming.secondary)
+                    for (const auto& s : *incoming.secondary)
+                        if (s && s->exception && s->exception != g_cancelSentinel)
+                            ensureSecondary().push_back(s->clone());
             } else if (!primary.exception) {
                 primary.copyFrom(incoming.primary);
             }
@@ -577,8 +604,8 @@ struct PendingState {
     }
 };
 
-// Most tasks have no unhandled child error. Keep the whole 80-byte state off
-// the per-task allocation until an error actually crosses the group boundary.
+// Most tasks have no unhandled child error. Keep even the remaining compact
+// error state off the per-task allocation until an error crosses the group.
 class LazyPendingState {
 public:
     PendingState& ensure() {
@@ -590,7 +617,7 @@ public:
         if (state_) state_->clearAll();
     }
     void moveFrom(PendingState& other) {
-        if (!other.primary.exception && other.secondary.empty()) return;
+        if (other.empty()) return;
         ensure().moveFrom(other);
     }
     void mergeIncoming(const PendingState& other) {
@@ -748,7 +775,7 @@ void raiseCancelledOrTimeout(bool timedOut, const CmSrcLoc* loc) {
     const char* msg = timedOut ? "await timed out" : "task cancelled";
     void* exc = makeLanguageError(cls, msg);
     state.primary.set(exc, loc);
-    state.secondary.clear();
+    state.clearSecondary();
 }
 
 // Canceller 布局：word 0 = CmClassInfo*, word 1 = int64 _state, word 2 = uint64 _timeout。
@@ -811,16 +838,16 @@ void reportSingleError(const SingleError& err, const char* prefix = "uncaught ")
     }
     describeException(stderr, err.exception, prefix);
     std::fprintf(stderr, "\n    thrown at ");
-    printLocation(stderr, err.origin);
+    printLocation(stderr, err.origin());
     std::fprintf(stderr, "\n");
-    for (const CmSrcLoc* frame : err.trace) {
+    for (const CmSrcLoc* frame : err.trace()) {
         std::fprintf(stderr, "    at ");
         printLocation(stderr, frame);
         std::fprintf(stderr, "\n");
     }
-    if (err.created) {
+    if (err.created()) {
         std::fprintf(stderr, "    created at ");
-        printLocation(stderr, err.created);
+        printLocation(stderr, err.created());
         std::fprintf(stderr, "\n");
     }
 }
@@ -829,9 +856,9 @@ void reportPendingBundle(const PendingState& bundle) {
     if (!bundle.primary.exception) return;
     std::fflush(stdout);
     reportSingleError(bundle.primary, "uncaught ");
-    for (const auto& sec : bundle.secondary) {
-        if (sec && sec->exception) reportSingleError(*sec, "suppressed ");
-    }
+    if (bundle.secondary)
+        for (const auto& sec : *bundle.secondary)
+            if (sec && sec->exception) reportSingleError(*sec, "suppressed ");
     std::fflush(stderr);
 }
 
@@ -1229,8 +1256,8 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                         std::lock_guard<GroupMutex> lock(g_groupMutex);
                         if (failed) {
                             self->unhandled.moveFrom(self->pendingState);
-                            if (!self->unhandled.ensure().primary.created)
-                                self->unhandled.ensure().primary.created = self->createdAt;
+                            if (!self->unhandled.ensure().primary.created())
+                                self->unhandled.ensure().primary.setCreated(self->createdAt);
                             if (auto pg = self->parentGroup.lock()) {
                                 pg->failure.mergeIncoming(self->unhandled.ensure());
                                 cancelGroupLocked(pg, toCancel);
@@ -1260,7 +1287,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                         std::lock_guard<GroupMutex> lock(g_groupMutex);
                         self->unhandled.mergeIncoming(self->pendingState);
                         self->pendingState.clearAll();
-                        self->unhandled.ensure().primary.created = self->createdAt;
+                        self->unhandled.ensure().primary.setCreated(self->createdAt);
                         if (auto pg = self->parentGroup.lock()) {
                             pg->failure.mergeIncoming(self->unhandled.ensure());
                             cancelGroupLocked(pg, toCancel);
@@ -2913,7 +2940,7 @@ void cm_throw(void* exception, const CmSrcLoc* loc) {
         } else {
             state.primary.set(exception, loc);
         }
-        state.secondary.clear();
+        state.clearSecondary();
     });
 }
 
@@ -2960,11 +2987,11 @@ void cm_exc_restore(void* exception) {
 }
 
 void cm_exc_trace(const CmSrcLoc* loc) {
-    onSystem([&] { pending().primary.trace.push_back(loc); });
+    onSystem([&] { pending().primary.traceMutable().push_back(loc); });
 }
 
 void cm_exc_caught(void) {
-    onSystem([&] { pending().secondary.clear(); });
+    onSystem([&] { pending().clearSecondary(); });
 }
 
 // catch 接管：把待处理槽里的主异常连同它的 Root 一起移到任务的 held 槽，
@@ -6272,7 +6299,7 @@ int64_t failNet(bool timedOut, const char* what, const char* suffix = nullptr, i
         const CmClassInfo* cls = timedOut ? g_clsTimeoutError : g_clsRuntimeError;
         void* exc = makeLanguageError(cls, message.c_str());
         state.primary.set(exc, nullptr);
-        state.secondary.clear();
+        state.clearSecondary();
     });
     return -1;
 }
