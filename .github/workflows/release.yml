@@ -72,6 +72,12 @@ jobs:
       - name: macOS Ninja
         if: matrix.platform == 'macos'
         run: command -v ninja || brew install ninja
+      - name: Set up Java for Android packaging
+        if: matrix.platform != 'windows'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Resolve version and source date
         run: |
           VERSION="${RELEASE_VERSION#v}"
@@ -112,6 +118,38 @@ jobs:
             "$BIN" --type=app --platform=ios --arch=arm64 --no-debug-info \
               test/ci/mobile_smoke.c-- -o "dist/mobile-smoke-ios.app"
           fi
+      - name: Smoke-test Android APK packaging
+        if: matrix.platform != 'windows'
+        run: |
+          PREFIX="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+          BIN="$PREFIX/c--"
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          python3 scripts/package-android.py \
+            --compiler "$BIN" \
+            --source test/ci/mobile_smoke.c-- \
+            --output dist/android-smoke.apk \
+            --arch all \
+            --package org.cminus.mobilesmoke \
+            --label "C-- Mobile Smoke"
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("dist/android-smoke.apk") as archive:
+              names = set(archive.namelist())
+          for expected in (
+              "classes.dex",
+              "lib/arm64-v8a/libcminus_program.so",
+              "lib/x86_64/libcminus_program.so",
+          ):
+              if expected not in names:
+                  raise SystemExit(f"missing APK entry: {expected}")
+          PY
+      - name: Upload Android APK smoke
+        if: matrix.platform != 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-smoke-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          path: dist/android-smoke.apk
       - name: Smoke-test installed compiler
         run: |
           BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"

@@ -253,7 +253,7 @@ for artifact in "$@"; do
 done
 ```
 
-推送 `v*` 标签时，[.github/workflows/release.yml](../../.github/workflows/release.yml) 在 Linux、macOS 和 Windows 上生成这类桌面发行归档与 `SHA256SUMS` 并作为 CI 产物上传；[.github/workflows/windows.yml](../../.github/workflows/windows.yml) 还覆盖 Windows 全量回归、安装/CPack 与 Windows 发行归档。
+推送 `v*` 标签时，[.github/workflows/release.yml](../../.github/workflows/release.yml) 在 Linux、macOS 和 Windows 上生成这类桌面发行归档与 `SHA256SUMS` 并作为 CI 产物上传；Linux/macOS 任务还会用安装后的编译器构建 Android APK 冒烟；[.github/workflows/windows.yml](../../.github/workflows/windows.yml) 还覆盖 Windows 全量回归、安装/CPack 与 Windows 发行归档。
 
 ## 编译一个程序验证结果
 
@@ -304,7 +304,7 @@ cmake --build build-windows-cross -j 4
 
 macOS 上现有 Linux 资源准备脚本不能直接生成可用的 Linux 交叉链接资源；需要 Linux 目标时，可在相应架构的 Linux 主机、虚拟机或容器内构建。
 
-Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。当前 Android 目标只产出可执行文件，不生成 APK；iOS 的 `--type=app` 产出无窗口 `.app` 并做 ad-hoc 签名，但尚未实现发行证书、描述文件与公证。发行归档脚本可以把已生成的 `.app` 当作输入目录打包，但不补全这些平台工具链。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过。`Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换已修复：Android arm64/x86_64、iOS arm64 与两个 iOS 模拟器运行时都能在本机 NDK/Xcode 上构建；发行归档现在会把已构建的 Android/iOS 运行时静态库放入 `rt/`，并用 Android arm64/x86_64 与 iOS arm64 交叉链接冒烟确认可用。但真机/模拟器验收、APK 封装以及发行证书/描述文件/公证仍未完成。
+Android 可以用 `scripts/package-android.py` 打成带控制台界面的 APK，见 [Android APK 打包](android-apk.md)；它需要 Android SDK、JDK 和已经准备好的 Android 运行时。iOS 的 `--type=app` 产出无窗口 `.app` 并做 ad-hoc 签名，但尚未实现发行证书、描述文件与公证。发行归档脚本可以把已生成的 `.app` 当作输入目录打包，但不补全这些平台工具链。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过。`Scheduler.h` 的 `pthread_t`/`uintptr_t` 转换已修复：Android arm64/x86_64、iOS arm64 与两个 iOS 模拟器运行时都能在本机 NDK/Xcode 上构建；发行归档现在会把已构建的 Android/iOS 运行时静态库放入 `rt/`，并用 Android arm64/x86_64 与 iOS arm64 交叉链接冒烟确认可用。但 iOS 发行证书/描述文件/公证、Android 自定义 UI 与真机验收仍未完成。
 
 ## 常见配置与构建错误
 

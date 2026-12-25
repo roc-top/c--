@@ -183,5 +183,5 @@ c-- build [目标名...] [--all] [--config=路径]
 - 顶层 `cliDependencies`：直接编译使用的依赖，只接受精确版本号；缺失时从 Hub 取最新版本并写回配置。
 - 锁文件按目标分组，允许不同目标使用同一包的不同版本。
 - 桌面与 Web 产物及其打包配置。
-- Android APK：当前只产出可执行文件，缺少 Android 清单生成、`aapt2`/`zipalign`/`apksigner` 集成，以及带界面的应用入口。
+- Android APK：`c-- build` 项目目标还没有 APK 产物；目前通过 `scripts/package-android.py` 单独打包控制台应用。
 - iOS 发行签名：当前 `.app` 只做 ad-hoc 签名；发行证书、描述文件与公证流程需要另行接入。

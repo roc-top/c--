@@ -50,6 +50,7 @@
 | [并发与调度边界](guides/await.md) | `CMINUS_WORKERS`、安全点、阻塞调用边界 |
 | [文件操作](guides/files.md) | 字节读写、定位、EOF 和关闭 |
 | [网络接口](guides/network.md) | TCP/UDP、显式组包、协程等待 |
+| [Android APK 打包](guides/android-apk.md) | 用安装好的编译器生成可在 Android 运行的控制台 APK |
 | [源码调试](guides/debugging.md) | 调试信息、断点、变量和支持范围 |
 | [已知问题](guides/known-issues.md) | 尚未解决的问题与限制 |
 | [switch](guides/switch.md) · [var](guides/var.md) · [exceptions](guides/exceptions.md) · [atomic](guides/atomic.md) | 指向 `language/` / `impl/` 的短索引 |

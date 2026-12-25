@@ -415,6 +415,10 @@ int Linker::link(const Input& input) {
             clang,
             "--target=" + triple,
             "-fPIE", "-pie",
+            // Android 15 devices can use 16 KiB pages. Align the generated
+            // executable's load segments for that page size; 16 KiB-aligned
+            // PIE images remain valid on 4 KiB devices.
+            "-Wl,-z,max-page-size=16384",
             "-static-libstdc++",
             "-o", input.outputPath,
             input.objectPath,

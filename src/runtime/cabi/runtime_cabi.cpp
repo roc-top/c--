@@ -2014,6 +2014,10 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             }
         }
         runtime::platform::setStdioBinary();
+        if (const char* lineBuffered = std::getenv("CMINUS_STDIO_LINE_BUFFERED")) {
+            if (lineBuffered[0] == '1' && lineBuffered[1] == '\0')
+                std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        }
         Heap heap;
         {
             std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
