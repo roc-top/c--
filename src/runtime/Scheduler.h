@@ -753,7 +753,9 @@ public:
         Task* inboxNext = nullptr;
         Scheduler* owner = nullptr;
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
-        std::vector<Waiter> waiters;
+        // 只有被其他任务显式 await 的任务才需要等待者列表；隐式 group 等待
+        // 不经过这里。列表按需分配，避免每个 Task 都带一个空 vector。
+        std::unique_ptr<std::vector<Waiter>> waiters;
         uint64_t waitGeneration = 0; // 由调度器的 mutex_ 保护
         std::function<void()> cleanup;
         std::function<void(std::exception_ptr, bool)> completed;
@@ -2155,13 +2157,16 @@ private:
             std::vector<Handle> ready;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                for (auto& registration : task->waiters) if (auto waiter = registration.task.lock()) {
-                    if (waiter->waitGeneration != registration.generation) continue;
-                    unsigned waiting = Task::Waiting;
-                    if (waiter->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel))
-                        ready.push_back(waiter);
-                }
-                task->waiters.clear();
+                if (task->waiters)
+                    for (auto& registration : *task->waiters)
+                        if (auto waiter = registration.task.lock()) {
+                            if (waiter->waitGeneration != registration.generation) continue;
+                            unsigned waiting = Task::Waiting;
+                            if (waiter->state.compare_exchange_strong(waiting, Task::Queued,
+                                                                      std::memory_order_acq_rel))
+                                ready.push_back(waiter);
+                        }
+                task->waiters.reset();
             }
             for (auto& waiter : ready) wakeLocal(self, waiter.get());
         }
@@ -2189,7 +2194,9 @@ private:
             // 在重新读取完成状态之前先发布等待者。否则
             // 依赖项可能在未看到等待者的情况下完成，而本任务
             // 可能读到完成前的状态并永远休眠。
-            dependency->waiters.push_back({task->shared_from_this(), ++task->waitGeneration});
+            if (!dependency->waiters)
+                dependency->waiters = std::make_unique<std::vector<Task::Waiter>>();
+            dependency->waiters->push_back({task->shared_from_this(), ++task->waitGeneration});
             dependency->hasWaiters.store(true, std::memory_order_seq_cst);
             if (dependency->state.load(std::memory_order_seq_cst) == Task::Completed ||
                 dependency->done.load(std::memory_order_seq_cst)) wakeNow = true;
