@@ -788,14 +788,19 @@ inline void edgeStackSafepointCollect() {
     phase.store(4);
     scheduler.join(hog);
     heap.collect();
-    const size_t remaining = heap.objects();
-    if (remaining != 0) {
-        std::fprintf(stderr, "[edge] edgeStackSafepointCollect: %zu objects remain after join collect\n",
-                     remaining);
-        std::fflush(stderr);
+    size_t remaining = heap.objects();
+    // 协作式显式回收在帧尚未交齐时只推进到时间片上限；join 刚返回时可能
+    // 还有收尾工作。这里继续推进，但仍用有界次数防止真正的根泄漏被掩盖。
+    int extraCollects = 0;
+    while (remaining != 0 && extraCollects < 16) {
         heap.collect();
-        std::fprintf(stderr, "[edge] edgeStackSafepointCollect: %zu objects remain after an extra collect\n",
-                     heap.objects());
+        remaining = heap.objects();
+        ++extraCollects;
+    }
+    if (extraCollects != 0) {
+        std::fprintf(stderr,
+                     "[edge] edgeStackSafepointCollect: needed %d extra collect(s), remaining=%zu\n",
+                     extraCollects, remaining);
         std::fflush(stderr);
     }
     EDGE_CHECK(remaining == 0);

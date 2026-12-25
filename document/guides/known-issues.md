@@ -73,3 +73,5 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 根因是 `beginLocked` 在根尚未导入时先发布 `Phase::Mark`，随后临时释放堆锁等待 mutator 退出；此时 GC worker 看到空的标记工作栈就开始收尾，导致已注册的 native 根在着色前被清扫。修复为在 `finishMark`、mark 空栈判定以及分配路径的早停判断中都要求 `markBeginComplete_` 为真，禁止在根/栈导入完成前进入 Sweep。旧代码在单独循环 `edgeStackMap` 时约 1.3 万至 3 万轮复现一次；修复后同样循环 200,000 轮通过。
 
 `arm64_smoke.py` 仍关闭 100 轮 runtime-test 子进程的 core dump，避免再次写出多 GB core；其余 edge 测试保留根数量和阶段诊断。`edgeGcPBuffer` 测试本身依赖手动标记保持到屏障写入结束，后台 worker 可能合法地提前结束空标记；该测试现在用 `Heap::setManualMarkHold` 显式保持标记到屏障写入完成，不再依赖调度时序。
+
+另有一次 `edgeStackSafepointCollect` 在 join 后第一次显式 `heap.collect()` 留下 1 个对象，紧接着第二次 collect 清为 0。协作式显式回收的注释本来就允许在帧未交齐时只推进一个时间片，因此该测试改为在有界次数内继续推进显式回收（最多 16 次）并保留最终必须为 0 的断言，不再把正常的分片回收误报成根泄漏。
