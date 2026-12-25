@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def fail(message: str) -> "NoReturn":
@@ -19,14 +20,15 @@ def fail(message: str) -> "NoReturn":
     raise SystemExit(1)
 
 
-def run(command: list[str], what: str, *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run(command: list[str], what: str, *, timeout: int = 120,
+        check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         fail(f"{what} timed out after {timeout}s")
     except OSError as error:
         fail(f"{what}: {error}")
-    if result.returncode != 0:
+    if check and result.returncode != 0:
         detail = (result.stdout or "") + (result.stderr or "")
         print(detail, file=sys.stderr, end="" if detail.endswith("\n") else "\n")
         fail(f"{what} failed with exit code {result.returncode}")
@@ -115,12 +117,24 @@ def main() -> None:
             app, bundle = build_app(compiler, source, pathlib.Path(temporary))
             run([str(simctl), "simctl", "install", udid, str(app)],
                 "install simulator app", timeout=120)
-            result = run([
-                str(simctl), "simctl", "launch", "--console",
-                "--terminate-running-process", udid, bundle,
-            ], "launch simulator app", timeout=120)
-            if args.expect not in result.stdout:
-                print(result.stdout, file=sys.stderr)
+            last = None
+            for attempt in range(3):
+                console = "--console-pty" if attempt == 2 else "--console"
+                last = run([
+                    str(simctl), "simctl", "launch", console,
+                    "--terminate-running-process", udid, bundle,
+                ], "launch simulator app", timeout=120, check=False)
+                captured = (last.stdout or "") + (last.stderr or "")
+                if last.returncode == 0 and args.expect in captured:
+                    break
+                if attempt < 2:
+                    time.sleep(1)
+            else:
+                detail = (last.stdout or "") + (last.stderr or "")
+                if detail:
+                    print(detail, file=sys.stderr, end="" if detail.endswith("\n") else "\n")
+                if last.returncode != 0:
+                    fail(f"launch simulator app failed with exit code {last.returncode}")
                 fail(f"simulator output did not contain {args.expect!r}")
     finally:
         if booted:
