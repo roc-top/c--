@@ -178,6 +178,16 @@ jobs:
           name: ios-smoke-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
           path: dist/ios-smoke.ipa
+      - name: Smoke-test iOS simulator
+        if: matrix.platform == 'macos'
+        run: |
+          PREFIX="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}"
+          BIN="$PREFIX/c--"
+          if [ ! -f "$BIN" ]; then BIN="$BIN.exe"; fi
+          python3 test/ci/ios_simulator_smoke.py \
+            --compiler "$BIN" \
+            --source test/ci/mobile_smoke.c-- \
+            --expect "mobile smoke"
       - name: Smoke-test installed compiler
         run: |
           BIN="dist/cminus-${CMINUS_VERSION}-${{ matrix.name }}/c--"

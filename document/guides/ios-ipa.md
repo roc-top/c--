@@ -48,3 +48,16 @@ python3 scripts/package-ios.py \
 - 目前生成的是无窗口的 `.app`，没有 iOS UI、图标、资源目录或 Xcode 工程；测试目标仍是编译器生成的控制台式程序入口。
 - IPA 只做打包/重签名；没有 `xcodebuild archive`、App Store Connect API 上传或自动 provisioning。
 - 模拟器目标应使用 `--platform=ios-simulator` 并另外用 `simctl` 安装，IPA 主要面向真机/分发打包。
+
+## 模拟器冒烟
+
+可用 `test/ci/ios_simulator_smoke.py` 自动验证模拟器路径：
+
+```sh
+python3 test/ci/ios_simulator_smoke.py \
+  --compiler build/c-- \
+  --source test/ci/mobile_smoke.c-- \
+  --expect "mobile smoke"
+```
+
+脚本按宿主架构构建 `ios-simulator` `.app`，启动一个可用的 iPhone 模拟器，安装并通过 `simctl launch --console` 检查输出。发行工作流的 macOS 任务会运行同一检查。

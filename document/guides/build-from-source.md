@@ -253,7 +253,7 @@ for artifact in "$@"; do
 done
 ```
 
-推送 `v*` 标签时，[.github/workflows/release.yml](../../.github/workflows/release.yml) 在 Linux、macOS 和 Windows 上生成这类桌面发行归档与 `SHA256SUMS` 并作为 CI 产物上传；Linux/macOS 任务还会用安装后的编译器构建 Android APK 冒烟，macOS 任务生成 iOS IPA 冒烟；[.github/workflows/windows.yml](../../.github/workflows/windows.yml) 还覆盖 Windows 全量回归、安装/CPack 与 Windows 发行归档。
+推送 `v*` 标签时，[.github/workflows/release.yml](../../.github/workflows/release.yml) 在 Linux、macOS 和 Windows 上生成这类桌面发行归档与 `SHA256SUMS` 并作为 CI 产物上传；Linux/macOS 任务还会用安装后的编译器构建 Android APK 冒烟，macOS 任务生成 iOS IPA 冒烟并运行 iOS 模拟器冒烟；[.github/workflows/windows.yml](../../.github/workflows/windows.yml) 还覆盖 Windows 全量回归、安装/CPack 与 Windows 发行归档。
 
 ## 编译一个程序验证结果
 
