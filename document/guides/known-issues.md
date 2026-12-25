@@ -10,6 +10,7 @@
 - 同机同配置对照（`depth 9`、8 worker，各 3 次）：按需错误状态把最大 RSS 从约 **0.60–0.62 GB** 降到约 **0.55–0.59 GB**；这是控制块与 allocator 保留量的下降，语言栈仍是剩余大头。
 - 本轮再把 `TaskCtx` 的 `activeGroups`、`deferStack`、`deferFree` 三条向量移到首次使用才分配的 `TaskAux`，每个任务控制块再少 64 字节。Linux Release 容器中 `depth 9`（349,525 个任务）8 worker 峰值 RSS 测得约 **0.53–0.57 GB**（同环境此前约 **0.55–0.59 GB**）；任务/defer/group 定向回归通过。
 - 接着把 `SingleError` 的 origin/trace/root 放进按需 `ErrorDetail`，并把 secondary 错误向量也改为按需；异常指针仍内联作为调度器根槽。Linux Release 同机 A/B：1 worker 峰值 RSS 约 **537 -> 521 MB**，median 时间约 **1.83 -> 1.79 s**；8 worker 时间约 **1.24 -> 1.20 s**（RSS 噪声较大）。错误传播、defer、group e2e 回归通过。
+- 生成代码已不再在函数入口调用 `cm_frame_push`；本轮移除了任务控制块里内嵌的那一格 112 字节 `StackFrame`，仍显式发布帧的外部调用者改用按需 `frameFree` 池。同一 Linux Release 容器中 `depth 9` 1 worker 峰值 RSS 约 **521 -> 495 MB**；8 worker 约 **486–524 MB**。frame/GC/栈迁移定向回归通过。
 - 内存仍随并发挂起任务数增长，百万任务仍是 GB 级；早期 `fanout_d10` 16 worker 的 4.5–5.7 GB 记录没有在同一环境重测。
 - 空闲栈块保留最小窗口页以复用，进程空闲时不会立即把页归还系统；这是避免每任务 `madvise` 的取舍。
 - 计划：用固定挂起任务数的微基准拆分语言栈、Task 控制块、GC 存活对象和分配器保留量，再决定是否进一步缩栈或复用任务块。

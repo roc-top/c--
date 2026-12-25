@@ -822,12 +822,9 @@ public:
         void (*langCleanup)(void*) = nullptr;
         size_t langBytes = 0;
         bool langDone = false;
-        // 生成代码不再在函数入口发布 GC 帧（位图随返回地址查表），
-        // 因而每个任务只要保留一格内联表，兼容仍显式调用 cm_frame_push 的外部调用者。
-        // 再多的帧从 frameFree 取，归还时放回，不按次 malloc；链空了才一次做一批。
-        static constexpr size_t kInlineFrameCap = 1;
-        size_t inlineFrameTop = 0;
-        StackFrame inlineFrames[kInlineFrameCap];
+        // 生成代码不再在函数入口发布 GC 帧（位图随返回地址查表）。仍显式
+        // 调用 cm_frame_push 的外部调用者使用 frameFree 池，首次使用时批量
+        // 分配；因此任务控制块不再内嵌一块 StackFrame。
         StackFrame* frameFree = nullptr;
         ~Task() {
             freeFramePool();
@@ -2565,20 +2562,12 @@ private:
         size_t nbytes = (static_cast<size_t>(map.nbits) + 7) / 8;
         StackThread& thread = stackThread();
         auto* task = static_cast<Task*>(thread.task);
-        StackFrame* frame = nullptr;
-        if (task && map.nbits <= kInlineFrameBits && task->inlineFrameTop < Task::kInlineFrameCap) {
-            frame = &task->inlineFrames[task->inlineFrameTop++];
-            frame->fromInline = 1;
-            frame->bits = frame->inlineBits;
-            frame->values = frame->inlineValues;
-        } else {
-            void* mem = std::malloc(sizeof(StackFrame) + 2 * nbytes);
-            if (!mem) throw std::bad_alloc();
-            frame = static_cast<StackFrame*>(mem);
-            frame->fromInline = 0;
-            frame->bits = reinterpret_cast<uint8_t*>(frame + 1);
-            frame->values = frame->bits + nbytes;
-        }
+        void* mem = std::malloc(sizeof(StackFrame) + 2 * nbytes);
+        if (!mem) throw std::bad_alloc();
+        StackFrame* frame = static_cast<StackFrame*>(mem);
+        frame->fromInline = 0;
+        frame->bits = reinterpret_cast<uint8_t*>(frame + 1);
+        frame->values = frame->bits + nbytes;
         frame->base = map.base;
         frame->nbits = map.nbits;
         frame->parent = nullptr;
@@ -2616,13 +2605,7 @@ private:
         if (*link) *link = frame->parent;
         auto* task = static_cast<Task*>(thread.task);
         if (task) task->stackFrames.store(thread.frames, std::memory_order_release);
-        if (frame->fromInline == 1) {
-            if (task) {
-                if (!thread.frames) task->inlineFrameTop = 0;
-                else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
-                    --task->inlineFrameTop;
-            }
-        } else if (frame->fromInline == 2 && task) {
+        if (frame->fromInline == 2 && task) {
             frame->parent = task->frameFree;
             task->frameFree = frame;
         } else {
@@ -4744,13 +4727,6 @@ inline void Scheduler::refillFramePool(Task* task) {
     }
 }
 inline StackFrame* Scheduler::takeFrameSlot(Task* task) {
-    if (task->inlineFrameTop < Task::kInlineFrameCap) {
-        StackFrame* frame = &task->inlineFrames[task->inlineFrameTop++];
-        frame->fromInline = 1;
-        frame->bits = frame->inlineBits;
-        frame->values = frame->inlineValues;
-        return frame;
-    }
     if (!task->frameFree) {
         std::exception_ptr error = systemCall([&] { refillFramePool(task); });
         if (error) std::rethrow_exception(error);
@@ -4811,8 +4787,8 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
     if (!scheduler) return;
     auto* task = static_cast<Task*>(thread.task);
     // 摘表不补扫。还活着的指针在更外层的槽里，本代发布已经作废。
-    if (thread.onLanguage && task && thread.frames == frame &&
-        (frame->fromInline == 1 || frame->fromInline == 2)) {
+        if (thread.onLanguage && task && thread.frames == frame &&
+            frame->fromInline == 2) {
         Heap* marking = scheduler->heapPtr();
         if (marking && marking->stackScanRequested() &&
             __atomic_load_n(&frame->markEpoch, __ATOMIC_ACQUIRE) != marking->publishedEpoch()) {
@@ -4821,14 +4797,8 @@ inline void Scheduler::unpublishFrameFast(StackFrame* frame) {
         }
         thread.frames = frame->parent;
         task->stackFrames.store(thread.frames, std::memory_order_release);
-        if (frame->fromInline == 1) {
-            if (!thread.frames) task->inlineFrameTop = 0;
-            else if (task->inlineFrameTop > 0 && frame == &task->inlineFrames[task->inlineFrameTop - 1])
-                --task->inlineFrameTop;
-        } else {
-            frame->parent = task->frameFree;
-            task->frameFree = frame;
-        }
+        frame->parent = task->frameFree;
+        task->frameFree = frame;
         return;
     }
     unpublishFrameSlow(scheduler, frame);
