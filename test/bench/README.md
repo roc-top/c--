@@ -76,6 +76,8 @@ python3 test/bench/run_production_bench.py \
 - `results.fanout`：`run_fanout_bench.py` 的 depth 8 / `--fanout-workers` worker 记录（默认 4，和 4 vCPU runner 对齐）；`--focus-samples` 决定每个配置的运行次数，Linux 带 maps/RSS，其他平台 `memory_measured` 为 false。
 - `platform.cpu_count` 和 `platform.runner` 记录 CPU 数及 GitHub runner 镜像信息，便于确认跨平台数据使用同一 runner 类型和采样口径。
 
+固定 worker 数比较时还要看 `platform.cpu_count`：本轮实测 GitHub 标准 Linux/Windows/macOS x64 runner 为 4 个逻辑 CPU，macOS ARM64 runner 为 3 个；因此 4 worker 在 macOS ARM64 上会有一个 worker 的超订阅。若要严格按可用 vCPU 对齐，应统一改用 3 worker 或换用相同 vCPU 数的 runner。
+
 `.github/workflows/performance.yml` 在六个目标上手动触发同一采集并上传 JSON artifact（保留 90 天）。需要把历史数据接入定时任务时，可在默认分支给这个 workflow 添加 `schedule`；当前不自动占用 runner。`test/bench/compare_production_bench.py --baseline old.json --current new.json` 会按调度器、GC、空闲/吞吐/抢占等稳定字段输出变化；加 `--max-regression-percent N` 可对延迟、内存和吞吐指标设回归门限。扇出时间以 `fanout.median_seconds` 为门禁字段，`fanout.max_seconds` 保留作诊断；配置全部来自同一 workflow dispatch 时才做跨平台比较。
 
 峰值内存是运行期采样值（Linux `/proc`、macOS `ps`、Windows `GetProcessMemoryInfo`），不是 allocator 内部统计；Linux 扇出另有精确的 `/proc/<pid>/maps` 行数门禁（见下节）。

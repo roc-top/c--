@@ -4,12 +4,15 @@
 分支：`codex/prod-hardening-phase2-20261224`（评估基线 `2684bc0`）  
 运行时验证基线：`9992428`；其后提交只涉及 TSan 矩阵、CI 门禁和文档。
 
+后续更新（2026-12-25）：代码基线 `43db473`（包含 `dde45f7`），新增后端阶段计时、CPU 口径编译基准、统一产物采样和 GC worker 空闲等待修复；新增实测见第 6 节。第 1–5 节保留为前一轮基线。
+
 ## 结论摘要
 
 - 编译器时间主要花在对象生成，前端/IR 不是瓶颈：Linux 上 `boundary` 的 `--check` 约 6 ms、`--emit-ir` 约 28 ms，而 `--type=obj` 约 1.9 s。后续编译器性能工作应优先做 backend/MC 对象生成剖析。
 - 生成产物在 Linux 本机的任务吞吐为约 **151k tasks/s**（4 worker，20 万任务），`async_preempt` 约 **11.6 ms/次**；GC 测试中 GC CPU 占比约 **6–15%**，最大 finish STW 暂停在本地 5 次中位数下小于 **0.5 ms**。
 - 六端 CI artifact 显示平台差异明显：同一套 4 vCPU 标准 runner 上，任务吞吐约 80k–151k tasks/s，异步抢占约 10.6–18.1 ms/次；macOS x64 的 depth-8 fanout 8.1 s 明显偏慢，Windows 的空转 CPU/部分 RSS 指标不可用。
 - `depth 10` 的剩余 GB 级 RSS 主要来自挂起语言栈常驻页，不是 `Task` 控制块；这仍是下一阶段的内存主项。
+- 后续更新（第 6 节）进一步定位：x86-64 的 `boundary` 成本主要在 `RAGreedy` 寄存器分配，AArch64 主要在 `mid-end`；GC worker 的空闲轮询已修复，六端标准化采样和六端完整回归均已通过。旧报告中的“4 vCPU 标准 runner”假设应更新为：Linux/Windows/macOS x64 为 4 个逻辑 CPU，macOS ARM64 为 3 个。
 
 ## 1. 环境和版本
 
@@ -134,3 +137,92 @@ GC 的 wall/GC CPU 中位数受本机共享负载影响很大，未据此判定�
 - 产物：`python3 test/bench/run_production_bench.py --compiler build-eval/c-- --build build-eval --runs 5 --task-count 200000`。
 - 六端 CI：`performance.yml` 的 `performance-*` artifacts；本次来自 run 51769284363。
 - 补充 SHA 微基准源码和本地 JSON 为 `/tmp` 临时文件，未提交到仓库；正式 CI 可增加一个生成代码 CPU 基准后再固化为回归门禁。
+
+## 6. 2026-12-25 后续更新：阶段定位、标准化采样与 GC 空闲修复
+
+代码基线 `43db473`（基于 `dde45f7`）。本轮性能采集在临时分支 `f41b0b3` 上运行：该分支只把本分支的 `performance.yml` 复制为 `six-end.yml`，生产代码与 `43db473` 相同；`compile-*.json`/`production-*.json` 的 `git_sha` 因此是 `f41b0b3`。CI run：[51787549130](https://github.com/roc-top/c--/actions/runs/51787549130)。
+
+六个目标使用 GitHub 标准 runner；实际 `cpu_count`、`ImageOS`、`ImageVersion` 已写入每个生产 JSON 的 `platform` 字段：Linux x64/ARM64、Windows x64/ARM64 和 macOS x64 均为 4 个逻辑 CPU，macOS ARM64 为 3 个。本轮统一口径为：GC 3 次、focus 5 次、fanout depth 8 / 4 worker、任务吞吐 4 worker / 20 万、编译基准 20 次中位数。编译器基准和生产指标来自同一次采集；macOS ARM64 首次排队 job 被取消，重跑 attempt 2 通过，最终该 run 六端全部成功。
+
+### 6.1 编译器阶段计时
+
+新增默认关闭的 `--time-phases`：报告只写 stderr，不改变产物，输出 `mid-end`、`ir-translate`、`machine-passes`、`register-allocation`、`instruction-selection`、`mc-encoding` 和 `object-write`。`mid-end` 是默认优化管线；`register-allocation` 是 `machine-passes` 的子项，不能相加；AArch64 的字编码发生在指令选择内，`mc-encoding` 列只统计选择后的对象编码/布局。新增 `cli_time_phases` CTest 检查完整阶段输出，并确认不污染 stdout。
+
+下表为每个目标一次 `--no-debug-info` 阶段计的墙钟毫秒数（单次值，受 runner 调度影响，不用于跨平台绝对比较）：
+
+| target | mid-end | ir-translate | machine-passes | register-allocation | instruction-selection | mc-encoding | object-write |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Linux x64 | 115.5 | 12.0 | 553.1 | 531.8 | 8.5 | 16.0 | 2.0 |
+| Linux ARM64 | 107.4 | 9.3 | 29.3 | 17.8 | 1.0 | 0.4 | 0.4 |
+| macOS x64 | 287.3 | 22.7 | 1914.5 | 1860.6 | 27.7 | 42.6 | 41.1 |
+| macOS ARM64 | 117.1 | 10.4 | 32.9 | 20.5 | 1.0 | 0.1 | 0.4 |
+| Windows x64 | 236.5 | 17.3 | 765.1 | 731.9 | 18.1 | 28.7 | 2.2 |
+| Windows ARM64 | 175.1 | 12.3 | 43.5 | 25.7 | 1.0 | 0.1 | 0.7 |
+
+对应 20 次中位数编译时间（CPU / 墙钟，单位 ms；Windows 没有可用的子进程 CPU 计时，只报墙钟）：
+
+| target | boundary | syntax_cover | recursion | opt_codegen |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x64 | 730.0 / 765.4 | 209.1 / 214.1 | 5.0 / 7.4 | 5.2 / 7.4 |
+| Linux ARM64 | 165.5 / 214.0 | 65.8 / 113.7 | 3.0 / 3.2 | 3.4 / 7.3 |
+| macOS x64 | 2038.0 / 2158.0 | 537.2 / 634.1 | 13.4 / 30.1 | 14.4 / 25.7 |
+| macOS ARM64 | 196.0 / 204.4 | 78.8 / 79.9 | 6.0 / 7.0 | 6.5 / 7.6 |
+| Windows x64 | — / 1071.8 | — / 323.4 | — / 14.2 | — / 15.1 |
+| Windows ARM64 | — / 264.9 | — / 117.5 | — / 16.1 | — / 16.5 |
+
+观察：
+
+- x64 的 `boundary` 成本集中在寄存器分配：Linux x64 为 531.8 ms、macOS x64 为 1860.6 ms、Windows x64 为 731.9 ms，均占各自 `machine-passes` 的约 96–97%。ARM64 上 RA 只占 `machine-passes` 的约六成，最大项是 `mid-end`（Linux ARM64 107.4 ms、macOS ARM64 117.1 ms、Windows ARM64 175.1 ms）。
+- 前端/IR 与指令选择、MC 编码、对象写出都不是 `boundary` 的主要成本；macOS x64 的 MC 编码/写出约 43/41 ms，仍远小于 RA。下一步若优化编译器，应先剖析 x86 `RAGreedy`，而不是继续优化指令选择或 writer。
+- 之前共享容器上的“boundary 约 2 s”不能直接当作安静 runner 的结论：本轮 macOS x64 标准 runner 的 boundary CPU 仍约 2.04 s，Linux x64 约 0.73 s，Linux ARM64 约 0.17 s。编译基准已改为 20 次、CPU 时间为主要口径，Windows 回退墙钟。
+
+### 6.2 GC 后台空闲 CPU
+
+`gcWorkerLoop` 以前每 1 ms 醒来并检查堆；堆即使完全空闲，也会额外消耗 CPU。现在 GC worker 在无工作时等待条件变量（50 ms 安全超时），由 1 ms 的调度监控线程在发现标记、清扫、终结器或停世界检查点工作时唤醒，仍保留原有的 GC 响应路径。
+
+同一 Linux 容器、3 秒窗口、256 个 waiter、3 次中位数的 A/B：
+
+| runtime | idle_no_heap ms | idle_with_heap ms |
+| --- | ---: | ---: |
+| 修复前（`build-linux`） | 68.7 | 133.9 |
+| 修复后 | 68.6 | 78.3 |
+
+修复后的完整本地 production bench 中，无堆/有堆分别为 72.1 / 72.4 ms；在有堆时已接近无堆。CI 的 5 次中位数见 6.3 节。Windows 的进程 CPU 记账在 3 秒窗口内低于一个约 15.6 ms 的 tick 时读数为 0，因此 Windows 的 0 是分辨率问题，不等于与 POSIX 的绝对 CPU 相同。
+
+### 6.3 统一口径下的产物指标
+
+本轮统一采用 focus 5 次中位数、fanout depth 8 / 4 worker，并记录 runner 信息。异步抢占每次采样包含 50 次无安全点自旋；括号内为 5 次采样的 p90。
+
+| target | task throughput (tasks/s) | async median (p90) ms | idle 无堆/有堆 ms | fanout depth8 / 4 worker s |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x64 | 194,065 | 10.68 (10.71) | 18.5 / 23.9 | 0.203 |
+| Linux ARM64 | 131,002 | 10.60 (10.61) | 4.9 / 7.3 | 0.203 |
+| macOS x64 | 100,137 | 17.20 (19.09) | 32.7 / 38.4 | 2.581 |
+| macOS ARM64 | 200,492 | 13.39 (14.05) | 12.8 / 12.1 | 0.921 |
+| Windows x64 | 133,674 | 15.95 (18.14) | 0 / 0* | 1.766 |
+| Windows ARM64 | 72,807 | 16.13 (16.77) | 0 / 0* | 1.618 |
+
+\* Windows idle 低于进程 CPU 记账分辨率，见 6.2。Linux x64/ARM64 的 fanout 峰值 RSS 分别约 130–146 MB 和 130–166 MB；其他平台未采样。worker 数在 task/fanout 上固定为 4，但标准 macOS ARM64 runner 只有 3 个逻辑 CPU；这是本轮无法消除的 runner 硬件差异（没有 4 vCPU 的标准 macOS ARM64 runner），应在吞吐和 fanout 比较中计入，严格按可用 vCPU 对齐时可在下一轮改用 3 worker。
+
+异步抢占的稳定值接近 10 ms 时间片：`kSliceNs` 为 10 ms，监控线程只在任务竞争且时间片到期后投递异步让出。Linux 两种架构的中位数/p90 几乎重合（10.60–10.71 ms）；Windows 约 16 ms、macOS x64 约 17 ms，额外差异来自各自的 SuspendThread/信号和调度路径，而不是尾部抖动。旧 CI 中 Linux x64 的 15.62 ms 是单次观测，新的 5 次采样显示中位数 10.68 ms。
+
+macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 4 worker/5 次后中位数 2.58 s。本机同一时段交替 A/B（旧提交 `bc89fe9` 与当前 `43db473` 各 5 次）为 1.96 s 对 1.71 s，没有发现当前调度/GC 修复导致 macOS x64 回归；本机历史上 1.21–2.7 s 的范围说明共享宿主负载波动很大。它仍明显慢于 Linux/Windows，因此不能再把旧 8.5 s 归因于任务调度回归：macos-15-intel runner 的 CPU 与 macOS x64 调度开销仍是主要解释，后续需用专门的 macOS x64 runner 复测。旧 CI 的 macOS x64 idle_with_heap 低于无堆的倒挂也消失，新中位数为 32.7 / 38.4 ms。
+
+### 6.4 内存：语言栈页粒度与空闲页实验
+
+当前 Linux x64 CI 的 depth 10 / 8 worker fanout：约 11.00 s、峰值 RSS 约 1.60 GB、maps 138（本地 16 vCPU 容器一次测得约 7.88 s、1.73 GB，maps 149）。上一轮记录约 1.95 GB，差异来自本轮 scheduler/GC 修复及采样环境，不能单独归因于内存改动。
+
+进一步检查 fanout 任务帧：生成的 `cm$tree` 帧约 288 B；`cm_group_wait`、`waitGroupChildren`、`suspendLanguage`、`suspendQuiet`、`parkHere` 等运行时 await/挂起帧各约 0.1–0.4 KiB，合计约 1.3 KiB，已经小于一个 4 KiB 页。前次采样约 20.8 万个并发挂起栈，仅页粒度下限就约 0.83 GiB；继续压小帧到一页以内对 RSS 帮助有限。
+
+同日试验对 Linux arena 中超出 8 块缓存的空闲栈在 `release` 时 `madvise` 丢弃 16 KiB 常驻页：depth 10 / 8 worker 的峰值 RSS 仅从约 1.84 GB 降到约 1.76 GB，但运行时间从约 8.6 s 恶化到 107.9 s，已回退。结论是空闲栈保留页是复用性能取舍，不是主要优化方向；继续降低语言栈内存需要减少同时挂起的栈数量，或把挂起栈搬到可压缩/可回收的表示，而不是继续缩小单个 `Task`。
+
+### 6.5 验证与复现
+
+- Linux 完整 CTest：**470/470**；macOS 本机完整 CTest：**472/472**；新增 `cli_time_phases` 通过。
+- Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`）：通过。
+- 六端性能 CI：run [51787549130](https://github.com/roc-top/c--/actions/runs/51787549130) attempt 2 全部成功（macOS ARM64 首次排队 job 被取消后重跑成功）。
+- 六端完整回归：run [51789268500](https://github.com/roc-top/c--/actions/runs/51789268500) 全部成功（code `43db473`，`repeat=10`、`tasks=100000`、完整 CTest + runtime smoke/HTTP）。
+- 复现：
+  - 阶段计时：`build-eval/c-- --time-phases --type=obj test/e2e/boundary.c-- -o /tmp/boundary.o`
+  - 编译基准：`python3 test/bench_compile.py build-eval/c-- --runs 20`
+  - 产物：`python3 test/bench/run_production_bench.py --compiler build-eval/c-- --build build-eval --runs 3 --focus-samples 5 --fanout-workers 4 --task-count 200000`
