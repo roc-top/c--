@@ -246,6 +246,8 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 4. **减少句柄复制**：`cm_await` 直接引用句柄槽；`cm_group_wait`/`cm_group_abort` 不再先拷贝一份 `shared_ptr<GroupCtx>`。
 5. **Task 回调去弱引用原子**：普通 C ABI 任务的 resume/completion 回调直接携带 `TaskCtx*`，`parentGroup` 也改为由父组保活的原生指针；父 group/await 在调度器 Task 完成回调之后才释放子 TaskCtx，因此不会出现悬垂。分离任务仍由回调捕获强引用；消除了每任务每次 resume 的 weak_ptr 计数。
 6. **sleep 定时器快路径**：维护 `sleepTimerCount_` 原子计数，函数入口在无竞争且无 sleep 定时器时不读时钟、不拿 `timerMutex_` 收割。`takeDueSleepers` 等实际路径仍保留原锁和重验。
+7. **标量单 await 融合**：当被 await 函数的参数和结果都是纯标量（且参数记录不超过 64 字节）时，编译器把参数记录放在父任务栈上，由 `cm_await_call_scalar` 复制进 `ScalarTaskCtx` 的内联区；子任务结果直接按值返回。这样每个 await 不再分配 GC 参数对象、不登记 argRoot、不分配任务句柄包装，也不再调用 `cm_task_release`。
+8. **标量 await 组融合**：`cm_group_go_scalar` 以同样方式派发纯标量组任务并返回子任务令牌；`cm_group_wait` 成功后、`cm_group_commit` 前，`cm_group_result_scalar` 按令牌读取标量结果。fanout 等常见组任务的每个子任务因此跳过 GC 参数对象和 argRoot 登记；混合组仍对非标量条目走原路径。
 
 ### 7.3 本机 Linux x64 最终对照（5 次中位数）
 
@@ -253,33 +255,33 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 89.77 | 81.72 | 1.10× | 通用循环 |
-| loop_sum | 48.90 | 62.10 | 0.79× | 当前管线已更快 |
-| array_sum | 11.12 | 45.62 | 0.24× | C-- 数组求和显著更快 |
-| fib | 34.67 | 224.01 | 0.15× | C-- 递归累加器优化生效 |
-| object_fields | 21.64 | 22.27 | 0.97× | 类型化对象字段 |
-| object_this | 21.42 | 22.63 | 0.95× | 方法内字段访问 |
-| object_var | 16.00 | 9.84 | 1.63× | 动态 var 字段 |
-| var_local | 18.03 | 9.05 | 1.99× | 局部 var |
+| loop_mix | 87.77 | 83.62 | 1.05× | 通用循环 |
+| loop_sum | 48.99 | 61.51 | 0.80× | 当前管线已更快 |
+| array_sum | 10.95 | 46.62 | 0.23× | C-- 数组求和显著更快 |
+| fib | 34.19 | 225.53 | 0.15× | C-- 递归累加器优化生效 |
+| object_fields | 22.24 | 22.25 | 1.00× | 类型化对象字段 |
+| object_this | 22.19 | 21.48 | 1.03× | 方法内字段访问 |
+| object_var | 16.76 | 9.78 | 1.71× | 动态 var 字段 |
+| var_local | 16.10 | 9.57 | 1.68× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 287.98 ms wall / 294.65 ms CPU | 112.03 ms wall / 121.40 ms CPU | 2.57× wall |
-| fanout_depth8（4 worker） | 212.40 ms wall / 662.10 ms CPU | 29.14 ms wall / 96.14 ms CPU | 7.29× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.60 ms | 23.08 ms | 1.46× CPU |
+| task_throughput（4 worker，20 万 await） | 264.48 ms wall / 271.28 ms CPU | 111.90 ms wall / 120.14 ms CPU | 2.36× wall |
+| fanout_depth8（4 worker） | 206.25 ms wall / 639.20 ms CPU | 31.68 ms wall / 102.52 ms CPU | 6.51× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 31.70 ms | 22.15 ms | 1.43× CPU |
 
 结果解释：
 
-- 通用计算/循环已与 C++ 持平，`object_fields` 已低于 1.0×；`object_var` 从最初约 **1.1 s** 降到 **16.0 ms**，`var_local` 从约 **43 ms** 降到 **18.0 ms**（同场波动下约 16–18 ms）。
-- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.288 s**；本轮 runtime 交错 A/B（首轮 x64 记录对当前提交）约为 **316→288 ms**、fanout **226→205 ms**，约 9% 提升，最终全量 harness 的 task 为 288 ms、fanout 为 212 ms。剩余差距主要在每任务的 `TaskCtx`/语言栈/任务完成链和组控制块，而不是单次 `await` 唤醒延迟。
-- fanout 仍明显慢于 Go（7.3 倍）。Go 的 WaitGroup 是栈上对象、goroutine 控制块由运行时池化；C-- 每个组节点有 group 控制块、4 个任务控制块、语言栈和 GC 根登记。继续缩小需要改任务/组控制块和调度热路径，不能用本轮的局部快路径解决。
+- 通用计算/循环已与 C++ 持平，`object_fields` 在 1.0× 附近；`object_var` 从最初约 **1.1 s** 降到 **16.8 ms**，`var_local` 从约 **43 ms** 降到 **16.1 ms**。
+- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.264 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合的同一时段交错 A/B 为 task **280→256 ms**、fanout **209→199 ms**（约 8.5% / 4.7%）；最终全量 harness 的 task 为 264 ms、fanout 206 ms。剩余差距主要在每任务的 `Scheduler::Task`/语言栈/任务完成链和组控制块，而不是单次 `await` 唤醒延迟。
+- fanout 仍明显慢于 Go（6.5 倍）。Go 的 WaitGroup 是栈上对象、goroutine 控制块由运行时池化；C-- 每个组节点有 group 控制块、4 个任务控制块、语言栈和组/任务控制块分配。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
 - `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
 
 ### 7.4 验证
 
-- Linux 完整 CTest：**472/472**；macOS x64 本机完整 CTest：**474/474**（新增 `e2e_stack_object`/`_1proc`，覆盖局部对象字段默认值、string/var/对象引用和多代 GC 后读取）。
+- Linux 完整 CTest：**474/474**；macOS x64 本机完整 CTest：**476/476**（新增 `e2e_stack_object`/`_1proc` 与 `e2e_group_scalar_result`/`_1proc`，后者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`）：通过。
-- 生成代码 ASan 门禁（`test/run_generated_asan.sh`）：19/19 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
+- 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；C++ 没有加 `noinline`，以便允许真实优化。
