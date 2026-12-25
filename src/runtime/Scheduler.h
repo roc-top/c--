@@ -1333,6 +1333,9 @@ private:
     bool worldStopRequested() const {
         return (worldState_.load(std::memory_order_acquire) & kWorldStopped) != 0;
     }
+    bool executingTasks() const {
+        return (worldState_.load(std::memory_order_acquire) & kWorldActiveMask) != 0;
+    }
     std::mutex worldMutex_;
     std::condition_variable worldStopCv_;
     std::condition_variable worldDrainedCv_;
@@ -1344,9 +1347,9 @@ private:
     std::atomic<bool> sealed_{false};
     std::atomic<bool> release_{false};
     std::atomic<int> busy_{0};
-    // 有任务正在 execute() 中。sysmon 空闲时用条件变量等待，任务开始时立即唤醒；
-    // 没有执行者时无需每秒 1000 次扫描 runningTask 和加锁 bump epoch。
-    std::atomic<int> executing_{0};
+    // 有任务正在 execute() 中时 worldState_ 的低位非零。sysmon 空闲时用条件变量
+    // 等待，任务开始时立即唤醒；没有执行者时无需每秒 1000 次扫描 runningTask
+    // 和加锁 bump epoch。
     std::atomic<bool> sysmonWaiting_{false};
     std::mutex sysmonWaitMutex_;
     std::condition_variable sysmonWaitCv_;
@@ -3420,25 +3423,22 @@ private:
     // 此时工人仍在跑自旋任务，sleepers_（空闲机器计数）仍是 0。
     // 必须看见 timers_ / 套接字到期，并在到期后把任务放回队列，再抬 pollEpoch，
     // 让 --safepoints=poll 和写过根槽的循环进入 cm_safepoint 去收割并让出。
-    void beginExecuting() {
-        if (executing_.fetch_add(1, std::memory_order_seq_cst) == 0 &&
-            sysmonWaiting_.load(std::memory_order_seq_cst)) {
+    void notifySysmonOnExecutionStart(bool first) {
+        if (!first) return;
+        if (sysmonWaiting_.load(std::memory_order_seq_cst)) {
             std::lock_guard<std::mutex> lock(sysmonWaitMutex_);
             ++sysmonWakeSeq_;
             sysmonWaitCv_.notify_one();
         }
     }
-    void endExecuting() {
-        executing_.fetch_sub(1, std::memory_order_seq_cst);
-    }
 
     void sysmonLoop() {
         while (!stopping_.load(std::memory_order_acquire)) {
-            if (executing_.load(std::memory_order_seq_cst) == 0) {
+            if (!executingTasks()) {
                 std::unique_lock<std::mutex> wait(sysmonWaitMutex_);
                 const uint64_t seq = sysmonWakeSeq_;
                 sysmonWaiting_.store(true, std::memory_order_seq_cst);
-                if (executing_.load(std::memory_order_seq_cst) == 0) {
+                if (!executingTasks()) {
                     sysmonWaitCv_.wait_for(wait, std::chrono::milliseconds(10), [&] {
                         return stopping_.load(std::memory_order_acquire) ||
                                sysmonWakeSeq_ != seq;
@@ -3859,25 +3859,27 @@ private:
             wakeMachine(owner);
             return;
         }
-#if CM_ASYNC_PREEMPT
         struct WorldExecution {
             Scheduler* scheduler;
             ~WorldExecution() { scheduler->leaveWorldExecution(); }
         };
         uint32_t worldState = worldState_.load(std::memory_order_acquire);
         for (;;) {
+#if CM_ASYNC_PREEMPT
             if (worldState & kWorldStopped) {
                 requeueReady(self, task);
                 waitWhileWorldStopped(self);
                 return;
             }
+#endif
             if (worldState_.compare_exchange_weak(
                     worldState, worldState + 1, std::memory_order_acq_rel,
                     std::memory_order_acquire))
                 break;
         }
+        const bool firstExecution = (worldState & kWorldActiveMask) == 0;
         WorldExecution worldExecution{this};
-#endif
+        notifySysmonOnExecutionStart(firstExecution);
         unsigned queued = Task::Queued;
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
         // 任务在 frame-scan 互斥释放之后才发布 retired；在此之前 live_
@@ -3906,12 +3908,10 @@ private:
 
         struct Running {
             explicit Running(Scheduler* s, Machine* m) : scheduler(s), machine(m) {
-                scheduler->beginExecuting();
                 if (machine) machine->busyLocal.fetch_add(1, std::memory_order_relaxed);
                 else scheduler->busy_.fetch_add(1, std::memory_order_acq_rel);
             }
             ~Running() {
-                scheduler->endExecuting();
                 if (machine) {
                     // 归零且正在停止时才付全局代价（每机器一次，不是每任务一次）。
                     if (machine->busyLocal.fetch_sub(1, std::memory_order_release) == 1 &&
