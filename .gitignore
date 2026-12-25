@@ -11,6 +11,8 @@ cminus.lock
 /ui
 /artifacts
 
+__pycache__/
+*.pyc
 
 
 
