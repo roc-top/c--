@@ -36,6 +36,13 @@ ctest --test-dir build-test -L runtime --no-tests=error
 - 运行器以 `--type=cli` 编译（也可省略；未指定时默认即为 cli）。
 - 原生产物闸门当前为 **macOS x86-64**。
 
+## CI 批处理与并行
+
+- 六端 smoke 使用平台矩阵，Linux/macOS/Windows 与 x86-64/arm64 会并行启动；每个平台内部 CTest 使用 `-j 3`，而 `runtime-test` 的 100 轮重复按顺序执行，作为压力/竞态测试，不应并行化。
+- sanitizer workflow 的 compiler/generated/runtime/TSan 各个 job 彼此并行；Linux runtime job 内部仍需先完成 TSan 构建，再顺序跑矩阵和长 soak。
+- release workflow 的 Linux/macOS/Windows 打包 job 并行；macOS runner 容量和 TSan 构建是主要等待来源。
+- 修改代码时先在本机做定向构建/测试和脚本语法检查，把多个改动合在一起，再一次性并行触发 six-end、sanitizers、release 等验证，避免每个小改动都单独等待 macOS runner。
+
 ## 目录
 
 | 路径 | 说明 |
