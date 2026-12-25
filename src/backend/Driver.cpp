@@ -17,6 +17,7 @@
 #include "X86/X86TargetMachine.h"
 #include "Target/Linker.h"
 #include "Target/GlobalData.h"
+#include "PhaseTiming.h"
 
 #include <atomic>
 #include <cerrno>
@@ -41,6 +42,23 @@ extern char** environ;
 namespace backend {
 
 namespace {
+
+class PhaseTimingGuard {
+public:
+    explicit PhaseTimingGuard(bool enabled) : enabled_(enabled) {
+        PhaseTiming::reset();
+        PhaseTiming::setEnabled(enabled);
+    }
+    ~PhaseTimingGuard() {
+        if (enabled_) PhaseTiming::report(std::cerr);
+        PhaseTiming::setEnabled(false);
+    }
+    PhaseTimingGuard(const PhaseTimingGuard&) = delete;
+    PhaseTimingGuard& operator=(const PhaseTimingGuard&) = delete;
+
+private:
+    bool enabled_;
+};
 
 // Keep staging beside the destination so publication is a same-filesystem
 // rename. Each invocation owns its directory, including during error cleanup.
@@ -391,6 +409,7 @@ bool isReservedOption(const std::string&) {
 }
 
 int compile(const Options& options) {
+    PhaseTimingGuard timing(options.timePhases);
     if (options.emit == Emit::None) return 0;
 
     std::string output = options.output.empty()
@@ -452,8 +471,11 @@ int compile(const Options& options) {
                 irgen::generateModule([&](cminus::ir::Module& module) {
                     std::string error;
                     // 默认管线按 LLVM -O2 始终开启；--deep-optimize 再追加加重内联与位运算惯用法。
-                    runDefaultOptimize(module);
-                    if (options.deepOptimize) runDeepOptimize(module);
+                    {
+                        PhaseTiming::Scope optimize("mid-end");
+                        runDefaultOptimize(module);
+                        if (options.deepOptimize) runDeepOptimize(module);
+                    }
                     const bool arm = useArm64(options.target);
                     if (emitNative && !checkNativeABI(module, error))
                         throw irgen::Error("", 0, 0, error);
@@ -502,7 +524,12 @@ int compile(const Options& options) {
                             }
                             // IRTranslator 会重建 MachineFunction，目标级标志在管线之后再写入。
                             fn.setAsyncEntry(loops.asyncPreempt);
-                            if (arm ? aarch64::select(fn, mc, selectError) : selector.select(fn, mc, selectError)) return true;
+                            {
+                                PhaseTiming::Scope selection("instruction-selection");
+                                if (arm ? aarch64::select(fn, mc, selectError)
+                                        : selector.select(fn, mc, selectError))
+                                    return true;
+                            }
                             selectError = "指令选择失败（" + fn.name() + "）: " + selectError;
                             return false;
                         }, module.globals().size(),
@@ -513,29 +540,32 @@ int compile(const Options& options) {
                         }, error))
                         throw irgen::Error("", 0, 0, "目标文件布局失败: " + error);
 
-                    std::ofstream stream(objectPath, std::ios::binary | std::ios::trunc);
-                    if (!stream) throw irgen::Error("", 0, 0, "无法打开目标文件: " + objectPath);
-                    bool wrote = false;
-                    if (family == NativeFamily::Linux || family == NativeFamily::Android) {
-                        ELFWriter writer(arm);
-                        wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
-                                             stream, error);
-                    } else if (family == NativeFamily::Windows) {
-                        COFFWriter writer(arm);
-                        wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
-                                             stream, error);
-                    } else {
-                        MachOPlatform machoPlatform = MachOPlatform::MacOS;
-                        if (family == NativeFamily::IOS) machoPlatform = MachOPlatform::IOS;
-                        else if (family == NativeFamily::IOSSimulator)
-                            machoPlatform = MachOPlatform::IOSSimulator;
-                        MachOWriter writer(arm, machoPlatform);
-                        wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
-                                             stream, error);
+                    {
+                        PhaseTiming::Scope writing("object-write");
+                        std::ofstream stream(objectPath, std::ios::binary | std::ios::trunc);
+                        if (!stream) throw irgen::Error("", 0, 0, "无法打开目标文件: " + objectPath);
+                        bool wrote = false;
+                        if (family == NativeFamily::Linux || family == NativeFamily::Android) {
+                            ELFWriter writer(arm);
+                            wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
+                                                 stream, error);
+                        } else if (family == NativeFamily::Windows) {
+                            COFFWriter writer(arm);
+                            wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
+                                                 stream, error);
+                        } else {
+                            MachOPlatform machoPlatform = MachOPlatform::MacOS;
+                            if (family == NativeFamily::IOS) machoPlatform = MachOPlatform::IOS;
+                            else if (family == NativeFamily::IOSSimulator)
+                                machoPlatform = MachOPlatform::IOSSimulator;
+                            MachOWriter writer(arm, machoPlatform);
+                            wrote = writer.write(objectBuilder.sections(), objectBuilder.symbols(),
+                                                 stream, error);
+                        }
+                        if (!wrote) throw irgen::Error("", 0, 0, error);
+                        stream.close();
+                        if (!stream) throw irgen::Error("", 0, 0, "无法关闭目标文件: " + objectPath);
                     }
-                    if (!wrote) throw irgen::Error("", 0, 0, error);
-                    stream.close();
-                    if (!stream) throw irgen::Error("", 0, 0, "无法关闭目标文件: " + objectPath);
                 }, options.debugInfo, loops);
 
                 // 只跑 Pass 管线（--check 的旧环境变量路径）时不产生任何产物。

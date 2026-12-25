@@ -52,6 +52,7 @@ static void printUsage(std::ostream& out) {
         << "  --arch=架构            目标架构：x86_64、arm64；默认宿主架构\n"
         << "  --link=文件            添加目标文件或静态库，可重复指定\n"
         << "  --deep-optimize        深度优化（默认 -O2 管线之后加重内联 + DAG 惯用法→ror/rol 等）\n"
+        << "  --time-phases          打印后端阶段耗时（mid-end、IR 翻译、机器 Pass、寄存器分配、指令选择、MC 编码、对象写出）\n"
         << "  -w / -Wall             关闭 / 打开全部警告（默认全开）\n"
         << "  -W<类别> / -Wno-<类别>  打开 / 关闭某一类警告\n"
         << "  -Werror                警告按错误处理（计入失败退出码）\n"
@@ -176,6 +177,8 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
             options.links.push_back(arg.substr(sizeof("--link=") - 1));
         } else if (arg == "--deep-optimize") {
             options.deepOptimize = true;
+        } else if (arg == "--time-phases") {
+            options.timePhases = true;
         } else if (arg == "-g") {
             options.debugInfo = irgen::DebugInfo::On;
         } else if (arg == "--no-debug-info") {

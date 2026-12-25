@@ -1245,6 +1245,7 @@ struct OptionSet {
     bool pollSafepoints = true;
     bool loopBackedgePoll = true;
     bool deepOptimize = false;
+    bool timePhases = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string type;                 // 空表示未指定，默认 cli
     std::string platform;             // 空表示宿主
@@ -1311,6 +1312,8 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
             o.links.push_back(valueOf("--link="));
         } else if (a == "--deep-optimize") {
             o.deepOptimize = true;
+        } else if (a == "--time-phases") {
+            o.timePhases = true;
         } else if (a == "-g") {
             o.debugInfo = 1;
         } else if (a == "--no-debug-info") {
@@ -1320,7 +1323,7 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
         } else if (backend::isReservedOption(a)) {
             fail(where + " 中的 " + a.substr(0, a.find('=')) + " 尚未实现" + note("该选项已预留，当前版本不能使用", "从 args 中去掉该选项"));
         } else {
-            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link、--safepoints、--deep-optimize、-g、--no-debug-info、-w、-W<类别>", "检查拼写，或删除该选项"));
+            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link、--safepoints、--deep-optimize、--time-phases、-g、--no-debug-info、-w、-W<类别>", "检查拼写，或删除该选项"));
         }
     }
     return o;
@@ -1332,6 +1335,7 @@ struct ResolvedTarget {
     bool pollSafepoints = true;
     bool loopBackedgePoll = true;
     bool deepOptimize = false;
+    bool timePhases = false;
     int debugInfo = -1;               // -1 默认，0 关闭，1 开启
     std::string target;               // 内部目标名，如 linux-x64；空表示宿主
     std::string type;                 // cli 或 obj
@@ -1378,6 +1382,7 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
     r.loopSafepoints = o.loopSafepoints;
     r.loopBackedgePoll = o.loopBackedgePoll;
     r.deepOptimize = o.deepOptimize;
+    r.timePhases = o.timePhases;
     r.debugInfo = o.debugInfo;
     if (r.check) return r;
 
@@ -1660,6 +1665,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     opts.loopSafepoints = r.loopSafepoints;
     opts.loopBackedgePoll = r.loopBackedgePoll;
     opts.deepOptimize = r.deepOptimize;
+    opts.timePhases = r.timePhases;
     opts.debugInfo = r.debugInfo < 0 ? irgen::DebugInfo::Default
                    : (r.debugInfo == 0 ? irgen::DebugInfo::Off : irgen::DebugInfo::On);
 

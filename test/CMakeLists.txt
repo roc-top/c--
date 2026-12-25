@@ -836,6 +836,13 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
         -P "${CMINUS_ROOT}/test/cli_expect.cmake")
     set_tests_properties(cli_import_alias_missing_member PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
 
+    add_test(NAME cli_time_phases COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        "-DCMINUS_SOURCE=${CMINUS_ROOT}/test/e2e/boundary.c--"
+        "-DCMINUS_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/cli_time_phases.o"
+        -P "${CMINUS_ROOT}/test/phase_timing_expect.cmake")
+    set_tests_properties(cli_time_phases PROPERTIES TIMEOUT 120 LABELS "cli" DEPENDS c--)
+
     if(EXISTS "${CMINUS_ROOT}/test/lexer_err_column_cjk.c--")
         add_test(NAME diag_column_codepoint COMMAND ${CMAKE_COMMAND}
             -DCMINUS_COMPILER=$<TARGET_FILE:c-->

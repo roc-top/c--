@@ -1,4 +1,5 @@
 #include "CodeGenPassPipeline.h"
+#include "../PhaseTiming.h"
 
 #include "../SelectionDAG/SelectionDAG.h"
 #include "../IRTranslator/IRTranslator.h"
@@ -1209,16 +1210,19 @@ bool CodeGenPassPipeline::run(cminus::ir::Module& irModule,
 bool CodeGenPassPipeline::run(cminus::ir::Function& irFunction,
                               MachineFunction& function, std::string& error) {
     {
-        sd::SelectionDAG dag;
-        sd::SelectionDAGBuilder dagBuilder;
-        if (arm_) dagBuilder.setIntegerReturns(aarch64::X, aarch64::X + 1);
-        dagBuilder.setDeepOptimize(deepOptimize_);
-        IRTranslator translator;
-        if (!dagBuilder.build(irFunction, dag, error) ||
-            !translator.translate(dag, function, error)) return false;
+        PhaseTiming::Scope translate("ir-translate");
+        {
+            sd::SelectionDAG dag;
+            sd::SelectionDAGBuilder dagBuilder;
+            if (arm_) dagBuilder.setIntegerReturns(aarch64::X, aarch64::X + 1);
+            dagBuilder.setDeepOptimize(deepOptimize_);
+            IRTranslator translator;
+            if (!dagBuilder.build(irFunction, dag, error) ||
+                !translator.translate(dag, function, error)) return false;
+        }
+        if (!verifyMachineCFG(function, error)) return false;
+        markBranchOnlyCompares(function);
     }
-    if (!verifyMachineCFG(function, error)) return false;
-    markBranchOnlyCompares(function);
     PassManager passManager;
     attachDumpObserver(passManager);
 

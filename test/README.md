@@ -60,7 +60,9 @@ ctest --test-dir build-test -L runtime --no-tests=error
 
 `python3 test/runtime_suite.py --repeat 2` 会单独构建 Release 测试工程，运行 CTest、重复运行 runtime 标签、执行微基准与 GC 配置测试。若本地未安装可选的 test/stress 源码，脚本会明确提示并改跑仓库内的调度、GC 与栈用例。此时不包含外部百万任务和多核扩展性实验，`--tasks` 仅适用于外部 scaling 用例。
 
-用 `python3 test/bench_compile.py build-test/c-- --baseline /path/to/old/c--` 比较两版编译器从源码到目标文件的耗时。各预热一次，交替执行，取 7 轮中位数。负百分比表示耗时下降。省略 `--baseline` 可单独计时。两版应使用相同构建类型与标准库，计时期间避免同时跑其他测试。
+用 `python3 test/bench_compile.py build-test/c-- --baseline /path/to/old/c--` 比较两版编译器从源码到目标文件的耗时。各预热一次，交替执行，默认取 15 轮中位数；有 `resource` 计费的平台以子进程 CPU 时间为主要口径，同时报告墙钟时间；Windows 等无 CPU 计费时回退到墙钟。`--runs` 可增加/减少迭代，`--json` 可保存结果。负百分比表示耗时下降。省略 `--baseline` 可单独计时。两版应使用相同构建类型与标准库，计时期间避免同时跑其他测试。
+
+排查编译成本可用 `build-test/c-- --time-phases --type=obj test/e2e/boundary.c-- -o /tmp/boundary.o`。阶段耗时只输出到 stderr，包含默认 mid-end 优化、IR 翻译、机器 Pass 总量、寄存器分配、指令选择、MC 编码和对象写出；不改变产物。寄存器分配是 `machine-passes` 的子项，二者不能相加。x86 的 MC 编码在对象编码阶段，AArch64 的编码发生在指令选择内。
 
 GC 生产化观测见 `test/bench/README.md`；`python3 test/bench/run_gc_bench.py --compiler build-test/c-- --runs 5` 运行分配压力、稳态分代和 remembered 溢出三个负载。
 

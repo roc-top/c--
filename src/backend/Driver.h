@@ -33,6 +33,9 @@ struct Options {
     bool loopSafepoints = false;
     // 深度优化：在默认管线之后加重内联，并在 SelectionDAG 收位运算惯用法。
     bool deepOptimize = false;
+    // --time-phases：把 IR 翻译、机器 Pass、寄存器分配、指令选择、MC 编码和
+    // 对象写出耗时打印到 stderr。
+    bool timePhases = false;
     bool pollSafepoints = true; // loopSafepoints 时：true=Poll，false=每轮 cm_safepoint
     bool loopBackedgePoll = true; // 默认根槽回边 poll；--safepoints=off 关闭
     // iOS / iOS 模拟器：链完后打成没有窗口的 .app。

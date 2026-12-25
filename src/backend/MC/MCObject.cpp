@@ -1,6 +1,7 @@
 #include "MCObject.h"
 
 #include "../X86/X86MCCodeEmitter.h"
+#include "../PhaseTiming.h"
 
 #include <algorithm>
 #include <map>
@@ -535,6 +536,7 @@ bool MCObjectBuilder::build(
     for (size_t index = 0; index < functionCount; ++index) {
         MCFunction fn;
         if (!nextFunction(index, fn, error)) return false;
+        PhaseTiming::Scope encoding("mc-encoding");
         if (!fn.frameGcBitsName.empty()) {
             MCGlobal bits;
             bits.name = fn.frameGcBitsName;
