@@ -237,6 +237,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 2. **非逃逸局部对象标量替换**：无基类、无构造器、无字段初始化器、无 finalizer，且只作为直接字段读写基址的局部对象，不再分配堆对象，字段直接成为帧槽。`var` 字段因此走栈根直接写，跳过运行时调用；类和字段的 GC 生命周期仍由现有帧根/位图机制负责。
 3. **无 atomic 程序的 var 写快路径**：整程序没有 `atomic` 且没有 extern 时，`cm_var_store_noatomic` 在“新旧值都不是 GC 引用”的情况下只做 16 字节槽的条纹锁替换，不拿堆锁、不切系统栈；任一值是引用时回退到原有 `storeValue`/`onSystem` 写屏障路径。16 字节槽仍由 `SlotAccess` 保证与根扫描互斥。
 4. **IR 块内转发与聚合折简**：对地址未逃逸的 alloca 做同块 store→load 转发，并折简 `extractvalue(insertvalue(...), k)`，让 SCCP 看到已知的 var tag；随后删除只剩 store 的 alloca。引用槽只有在能证明所有 store 的 tag 都是编译期非引用表示时才删除，标量槽直接删除；`var_local`/`object_var` 的循环因此消掉了 tag 检查与重复 var 槽访问。
+5. **整数转换折简**：O2 现在把 `trunc(sext/zext(x))` 在目标宽度不超过 `x` 时直接改写成对 `x` 的截断；等宽时整条转换消失。`var` 装箱/拆箱经过 i64 载荷后留下的符号扩展链因此被消掉，`var_local`/`object_var` 的循环不再逐值做冗余 64 位扩展再截回 32 位。
 
 ### 7.2 运行时优化
 
@@ -256,26 +257,28 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 90.36 | 82.92 | 1.09× | 通用循环 |
-| loop_sum | 60.73 | 64.72 | 0.94× | 当前管线已更快 |
-| array_sum | 11.95 | 47.80 | 0.25× | C-- 数组求和显著更快 |
-| fib | 34.76 | 228.14 | 0.15× | C-- 递归累加器优化生效 |
-| object_fields | 21.34 | 21.10 | 1.01× | 类型化对象字段 |
-| object_this | 19.96 | 21.98 | 0.91× | 方法内字段访问 |
-| object_var | 16.21 | 10.30 | 1.57× | 动态 var 字段 |
-| var_local | 16.53 | 10.07 | 1.64× | 局部 var |
+| loop_mix | 81.61 | 74.85 | 1.09× | 通用循环 |
+| loop_sum | 54.01 | 55.97 | 0.97× | 当前管线已更快 |
+| array_sum | 10.41 | 41.96 | 0.25× | C-- 数组求和显著更快 |
+| fib | 31.71 | 202.31 | 0.16× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 65.50 | 53.16 | 1.23× | 互递归 + noinline；真实函数调用 |
+| object_fields | 20.03 | 20.15 | 0.99× | 类型化对象字段 |
+| object_this | 19.04 | 19.87 | 0.96× | 方法内字段访问 |
+| object_var | 11.75 | 8.53 | 1.38× | 动态 var 字段 |
+| var_local | 11.80 | 8.83 | 1.34× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 266.26 ms wall / 274.29 ms CPU | 114.05 ms wall / 121.99 ms CPU | 2.33× wall |
-| fanout_depth8（4 worker） | 198.84 ms wall / 616.48 ms CPU | 30.62 ms wall / 101.25 ms CPU | 6.49× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.52 ms | 21.86 ms | 1.53× CPU |
+| task_throughput（4 worker，20 万 await） | 230.09 ms wall / 236.32 ms CPU | 108.27 ms wall / 113.97 ms CPU | 2.13× wall |
+| fanout_depth8（4 worker） | 196.80 ms wall / 621.11 ms CPU | 27.80 ms wall / 90.37 ms CPU | 7.08× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 19.97 ms | 13.50 ms | 1.48× CPU |
 
 结果解释：
 
-- 通用计算/循环已与 C++ 持平，`object_fields` 在 1.0× 附近；`object_var` 从最初约 **1.1 s** 降到 **16.2 ms**，`var_local` 从约 **43 ms** 降到 **16.5 ms**。
-- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.266 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合的同一时段交错 A/B 为 task **280→256 ms**、fanout **209→199 ms**（约 8.5% / 4.7%）；首个 waiter 内联再测得 task **264.7→262.4 ms**、fanout **207.6→202.7 ms**。最终全量 harness 的 task 为 266 ms、fanout 199 ms。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 两层控制块、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
-- fanout 仍明显慢于 Go（6.5 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
+- 通用计算/循环已与 C++ 持平，`object_fields` 在 1.0× 附近；整数转换折简后 `object_var` 从最初约 **1.1 s** 降到 **11.8 ms**（1.38×），`var_local` 从约 **43 ms** 降到 **11.8 ms**（1.34×）。
+- `fib` 会被 O2 的递归累加器变换降成累加环，C++ 侧没有对应变换，因此它只作为递归优化展示。真正的函数调用开销由 `call_overhead` 衡量：互相递归、C++ 侧 `noinline`、带全局副作用防止常量消除；当前 C-- 1.23× wall（CPU 1.42×）。
+- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.230 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合的同一时段交错 A/B 为 task **280→256 ms**、fanout **209→199 ms**（约 8.5% / 4.7%）；首个 waiter 内联再测得 task **264.7→262.4 ms**、fanout **207.6→202.7 ms**。最终全量 harness 的 task 为 230 ms、fanout 197 ms。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 两层控制块、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
+- fanout 仍明显慢于 Go（7.1 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
 - 作为旁证，独立 C++ Scheduler 微基准（`runtime_bench`，不经过 C ABI/TaskCtx/GroupCtx）单次参考中，“提交并等待 1 个空任务”约 4460 ns、“批量提交空任务”约 2200 ns/任务、“任务内本地提交”约 1750 ns/任务，而语言栈入口约 158 ns。该微基准包含宿主 join 等不同口径，不能直接当作 C-- await 成本，但说明 `Scheduler::Task` 的提交/等待/生命周期本身已是微秒级，语言栈切换不是主要来源。
 - `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
 

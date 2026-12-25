@@ -27,7 +27,8 @@ python3 test/bench/compare/run_compare.py \
 ```
 
 - C-- 使用默认优化管线并加 `--no-debug-info`；C++ 使用 `g++ -O2 -std=c++17`，不再带人为的 `noinline`；Go 使用 `go build`。每个产物先预热一次，再取 5 次中位数，并逐次校验 stdout 一致。
-- 对照负载包括 `loop_mix`、`loop_sum`、`array_sum`、`fib`、`object_fields`、`object_this`、`object_var`、`var_local`、`var_field_read`、`var_field_write`，运行时包括 `task_throughput`、`fanout_depth8`、`idle_waiters`。
+- 对照负载包括 `loop_mix`、`loop_sum`、`array_sum`、`fib`、`call_overhead`、`object_fields`、`object_this`、`object_var`、`var_local`、`var_field_read`、`var_field_write`，运行时包括 `task_throughput`、`fanout_depth8`、`idle_waiters`。
+- `fib` 会被 C-- 的递归累加器变换改写成累加环，只用来看递归优化；函数调用开销看 `call_overhead`：它让两个函数互相递归（C-- 不能内联，C++ 侧用 `noinline`）并带全局副作用，避免被累加器或常量折叠消掉。
 - C++ 的 `var` 对照是普通 16 字节 tagged struct；C-- 版本保留动态 `var`、GC 和写屏障语义。`var_field_read`/`var_field_write` 的 C++ 编译器会把循环优化掉，可作为极端下界参考；判断动态 `var` 时应重点看 `object_var` 和 `var_local`。
 - 本仓库的 x64 观测和解释见 [performance-evaluation-2026-12-25.md](../../document/guides/performance-evaluation-2026-12-25.md) 第 7 节。该脚本不设 pass/fail 门限，只产出可复现的样本和 JSON。
 
