@@ -632,6 +632,73 @@ private:
 struct TaskCtx;
 struct GroupCtx;
 
+// 每个 await 组通常只有少数几个子任务；把前 4 个引用直接放进 GroupCtx，
+// 避免 GroupCtx 构造时固定 reserve 4 而每个组都多一次 64 字节堆分配。
+struct GroupChildren {
+    using Child = std::shared_ptr<TaskCtx>;
+    static constexpr size_t kInline = 4;
+    std::array<Child, kInline> inline_{};
+    std::vector<Child> overflow_;
+    size_t inlineCount_ = 0;
+
+    size_t size() const {
+        return overflow_.empty() ? inlineCount_ : overflow_.size();
+    }
+    const Child& at(size_t i) const {
+        return overflow_.empty() ? inline_[i] : overflow_[i];
+    }
+    struct ConstIterator {
+        const GroupChildren* owner = nullptr;
+        size_t index = 0;
+        const Child& operator*() const { return owner->at(index); }
+        ConstIterator& operator++() {
+            ++index;
+            return *this;
+        }
+        bool operator!=(const ConstIterator& other) const {
+            return index != other.index;
+        }
+    };
+    ConstIterator begin() const { return ConstIterator{this, 0}; }
+    ConstIterator end() const { return ConstIterator{this, size()}; }
+
+    void push_back(Child child) {
+        if (!overflow_.empty()) {
+            overflow_.push_back(std::move(child));
+            return;
+        }
+        if (inlineCount_ < kInline) {
+            inline_[inlineCount_++] = std::move(child);
+            return;
+        }
+        overflow_.reserve(kInline * 2);
+        for (size_t i = 0; i < inlineCount_; ++i)
+            overflow_.push_back(std::move(inline_[i]));
+        inlineCount_ = 0;
+        overflow_.push_back(std::move(child));
+    }
+    void clear() {
+        for (size_t i = 0; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = 0;
+        overflow_.clear();
+    }
+    void remove(const Child& child) {
+        if (!overflow_.empty()) {
+            overflow_.erase(std::remove(overflow_.begin(), overflow_.end(), child),
+                            overflow_.end());
+            return;
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < inlineCount_; ++i) {
+            if (inline_[i] == child) continue;
+            if (out != i) inline_[out] = std::move(inline_[i]);
+            ++out;
+        }
+        for (size_t i = out; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = out;
+    }
+};
+
 struct AtomicPathStep {
     void** slotAddr = nullptr;
     void* observed = nullptr;
@@ -685,7 +752,6 @@ struct TaskAux {
 };
 
 struct GroupCtx {
-    GroupCtx() { children.reserve(4); }
     TaskCtx* owner = nullptr;
     bool shielded = false;
     std::atomic<bool> stopped{false};
@@ -697,7 +763,7 @@ struct GroupCtx {
     std::atomic<bool> hasDeadline{false};
     std::chrono::steady_clock::time_point deadline{};
     Scheduler::Handle timerHandle;
-    std::vector<std::shared_ptr<TaskCtx>> children;
+    GroupChildren children;
     PendingState failure;
 };
 
@@ -708,7 +774,9 @@ struct TaskCtx {
     const CmSrcLoc* createdAt = nullptr;
     Heap::Root argRoot;
     Scheduler::Handle handle;
-    std::weak_ptr<GroupCtx> parentGroup;
+    // 由父组持有到调度器标记任务完成；失败/取消路径在完成回调内访问，
+    // 不在任务结束后继续使用，因此无需 weak_ptr 的原子计数。
+    GroupCtx* parentGroup = nullptr;
     bool atEntry = true;
     bool implicitJoined = false;
     bool joinShield = false;
@@ -872,6 +940,7 @@ bool reportUncaught() {
 }
 
 void cancelGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Scheduler::Handle>& toCancel);
+void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel);
 
 void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Scheduler::Handle>& toCancel) {
     if (!task || task->done) return;
@@ -890,6 +959,10 @@ void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Sche
 }
 
 void cancelGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Scheduler::Handle>& toCancel) {
+    cancelGroupLocked(group.get(), toCancel);
+}
+
+void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel) {
     if (!group || group->closed) return;
     group->stopped = true;
     for (const auto& child : group->children) {
@@ -1189,8 +1262,8 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     return Scheduler::Action{Scheduler::Action::Done};
 }
 
-static Scheduler::Action runSpawnedTask(const std::shared_ptr<TaskCtx>& self) {
-    Scheduler::setCurrentTaskContext(self.get());
+static Scheduler::Action runSpawnedTask(TaskCtx* self) {
+    Scheduler::setCurrentTaskContext(self);
     Scheduler::setCurrentPendingSlot(&self->pendingState.primary.exception);
     if (testFault("entry")) {
         Scheduler::Action failed{Scheduler::Action::Failed};
@@ -1209,7 +1282,7 @@ static Scheduler::Action runSpawnedTask(const std::shared_ptr<TaskCtx>& self) {
             Scheduler::markLanguageDone();
         }
     }
-    Scheduler::Action wait = pollImplicitJoin(self.get(), false, nullptr);
+    Scheduler::Action wait = pollImplicitJoin(self, false, nullptr);
     if (wait.kind != Scheduler::Action::Done) return wait;
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
@@ -1226,7 +1299,7 @@ static Scheduler::Action runSpawnedTask(const std::shared_ptr<TaskCtx>& self) {
                 self->unhandled.moveFrom(self->pendingState);
                 if (!self->unhandled.ensure().primary.created())
                     self->unhandled.ensure().primary.setCreated(self->createdAt);
-                if (auto pg = self->parentGroup.lock()) {
+                if (GroupCtx* pg = self->parentGroup) {
                     pg->failure.mergeIncoming(self->unhandled.ensure());
                     cancelGroupLocked(pg, toCancel);
                 }
@@ -1245,7 +1318,7 @@ static Scheduler::Action runSpawnedTask(const std::shared_ptr<TaskCtx>& self) {
     return Scheduler::Action{Scheduler::Action::Done};
 }
 
-static void completeSpawnedTask(const std::shared_ptr<TaskCtx>& self,
+static void completeSpawnedTask(TaskCtx* self,
                                 std::exception_ptr nativeError, bool cancelled) {
     self->argRoot.detach();
     std::vector<Scheduler::Handle> toCancel;
@@ -1255,7 +1328,7 @@ static void completeSpawnedTask(const std::shared_ptr<TaskCtx>& self,
         self->unhandled.mergeIncoming(self->pendingState);
         self->pendingState.clearAll();
         self->unhandled.ensure().primary.setCreated(self->createdAt);
-        if (auto pg = self->parentGroup.lock()) {
+        if (GroupCtx* pg = self->parentGroup) {
             pg->failure.mergeIncoming(self->unhandled.ensure());
             cancelGroupLocked(pg, toCancel);
         }
@@ -1277,10 +1350,10 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     child->arg = arg;
     child->createdAt = createdAt;
     child->argRoot.attach(*g_heap, child->arg);
-    if (group) child->parentGroup = group;
+    if (group) child->parentGroup = group.get();
 
     bool preCancelled = false;
-    std::weak_ptr<TaskCtx> weak = child;
+    TaskCtx* raw = child.get();
     // 分离任务没有外部 handle；由调度闭包自己持有 TaskCtx，并在提交后
     // 清掉 TaskCtx::handle 以避免「TaskCtx -> Scheduler::Task -> 闭包 -> TaskCtx」环。
     std::shared_ptr<TaskCtx> keep = detached ? child : std::shared_ptr<TaskCtx>();
@@ -1308,24 +1381,21 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
             if (detached) {
                 // 分离任务没有外部强引用，由回调自己持有 TaskCtx。
                 submitted = g_sched->submit(
-                    [keep]() -> Scheduler::Action { return runSpawnedTask(keep); },
+                    [keep]() -> Scheduler::Action { return runSpawnedTask(keep.get()); },
                     {},
                     [keep](std::exception_ptr nativeError, bool cancelled) {
-                        completeSpawnedTask(keep, std::move(nativeError), cancelled);
+                        completeSpawnedTask(keep.get(), std::move(nativeError), cancelled);
                     });
             } else {
-                // 普通任务由父 group/await 持强引用；回调只拿 weak_ptr，避免
-                // TaskCtx -> Task -> 回调 -> TaskCtx 的环，并让单指针闭包落在
-                // std::function 的小对象缓冲里，避免每个任务分配三块闭包堆内存。
+                // 普通任务由父 group/await 持强引用，且父方只在该 Task 完成回调
+                // 之后才释放 TaskCtx；回调直接用裸指针，避免每次 resume 都做
+                // weak_ptr 原子计数。TaskCtx -> handle -> Task 的环不会被闭包
+                // 反向强引用，因此不构成引用环。
                 submitted = g_sched->submit(
-                    [weak]() -> Scheduler::Action {
-                        if (auto self = weak.lock()) return runSpawnedTask(self);
-                        return Scheduler::Action{Scheduler::Action::Done};
-                    },
+                    [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
                     {},
-                    [weak](std::exception_ptr nativeError, bool cancelled) {
-                        if (auto self = weak.lock())
-                            completeSpawnedTask(self, std::move(nativeError), cancelled);
+                    [raw](std::exception_ptr nativeError, bool cancelled) {
+                        completeSpawnedTask(raw, std::move(nativeError), cancelled);
                     },
                     false, false, singleAwait);
             }
@@ -1336,8 +1406,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         child->argRoot.detach();
         if (group) {
             std::shared_lock<GroupMutex> lock(g_groupMutex);
-            auto& children = group->children;
-            children.erase(std::remove(children.begin(), children.end(), child), children.end());
+            group->children.remove(child);
         }
         if (auto* parent = currentTask()) {
             if (parent->singleAwaited == child) parent->singleAwaited.reset();
@@ -3241,7 +3310,7 @@ int cm_await(void* task) {
             onSystem([] { raiseRuntimeError("await on invalid task", nullptr); });
         return 1;
     }
-    std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
+    const std::shared_ptr<TaskCtx>& child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
     waitChildComplete(child, true);
     int failed = 0;
     onSystem([&] {
@@ -3423,7 +3492,7 @@ void cm_group_go(void* groupHandle, CmTaskFn fn, void* arg, const CmSrcLoc* crea
 
 void cm_group_wait(void* groupHandle) {
     if (!groupHandle) return;
-    std::shared_ptr<GroupCtx> group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+    const std::shared_ptr<GroupCtx>& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
     waitGroupChildren(group);
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
@@ -3452,7 +3521,8 @@ void cm_group_wait(void* groupHandle) {
 void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
     if (!groupHandle) return;
     onSystem([&] {
-        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
+        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(
+            static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
         std::shared_ptr<GroupCtx>& group = *holder;
         std::vector<Scheduler::Handle> toCancel;
         bool stopped = false;
@@ -3491,10 +3561,11 @@ void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
 
 void cm_group_abort(void* groupHandle) {
     if (!groupHandle) return;
-    std::shared_ptr<GroupCtx> group;
+    std::unique_ptr<std::shared_ptr<GroupCtx>> holder(
+        static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
+    std::shared_ptr<GroupCtx>& group = *holder;
     bool alreadyClosed = false;
     onSystem([&] {
-        group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
         std::vector<Scheduler::Handle> toCancel;
         {
             std::lock_guard<GroupMutex> lock(g_groupMutex);
@@ -3507,7 +3578,6 @@ void cm_group_abort(void* groupHandle) {
         waitGroupChildren(group);
     }
     onSystem([&] {
-        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
         {

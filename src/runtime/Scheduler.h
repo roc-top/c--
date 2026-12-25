@@ -1257,6 +1257,8 @@ private:
     std::deque<Machine> machines_;
     // sleep 到期表。不得在持有 mutex_ 时获取，也不得在持有它时获取 mutex_。
     std::multimap<int64_t, Task*> timers_;
+    // 无锁提示：绝大多数函数入口/循环检查不需要为了空定时器表去读时钟和拿锁。
+    std::atomic<size_t> sleepTimerCount_{0};
     mutable std::mutex timerMutex_;
     mutable std::atomic<int64_t> approxNowNs_{fastSteadyNs()};
     std::vector<Handle> live_;
@@ -1395,8 +1397,7 @@ private:
         return release_.load(std::memory_order_acquire);
     }
     bool sleepTimersPending() const {
-        std::lock_guard<std::mutex> timers(timerMutex_);
-        return !timers_.empty();
+        return sleepTimerCount_.load(std::memory_order_acquire) > 0;
     }
     int64_t nextSleepDeadlineNs() const {
         std::lock_guard<std::mutex> timers(timerMutex_);
@@ -1421,6 +1422,7 @@ private:
         while (!timers_.empty() && timers_.begin()->first <= now) {
             Task* task = timers_.begin()->second;
             timers_.erase(timers_.begin());
+            sleepTimerCount_.fetch_sub(1, std::memory_order_release);
             if (task) task->timerArmed = false;
             task->state.store(Task::Queued, std::memory_order_release);
             due.push_back(task);
@@ -1432,6 +1434,7 @@ private:
         std::lock_guard<std::mutex> timers(timerMutex_);
         if (!task->timerArmed) return false;
         timers_.erase(task->timerIt);
+        sleepTimerCount_.fetch_sub(1, std::memory_order_release);
         task->timerArmed = false;
         return true;
     }
@@ -1444,6 +1447,7 @@ private:
             timers_.erase(timers_.begin());
             if (task) task->timerArmed = false;
         }
+        sleepTimerCount_.store(0, std::memory_order_release);
         return all;
     }
     void enqueueDue(const std::vector<Task*>& due) {
@@ -2248,7 +2252,15 @@ private:
             std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
             if (!stopping_.load(std::memory_order_acquire) && !task->cancelledNow()) {
                 task->state.store(Task::Waiting, std::memory_order_seq_cst);
-                task->timerIt = timers_.emplace(wakeAt, task);
+                // 计数先于定时器表发布，使无锁读者不会看到“表里有定时器、
+                // 计数仍为零”的反向窗口。
+                sleepTimerCount_.fetch_add(1, std::memory_order_release);
+                try {
+                    task->timerIt = timers_.emplace(wakeAt, task);
+                } catch (...) {
+                    sleepTimerCount_.fetch_sub(1, std::memory_order_release);
+                    throw;
+                }
                 task->timerArmed = true;
                 armed = true;
             }
@@ -5141,14 +5153,16 @@ inline bool Scheduler::safepointQuiet(bool asynchronous, bool deliverCancellatio
         if (!machine) return true;
         // 单 worker 自旋时也要捞到期 sleep：否则定时器永不进队，cancelSoon 等
         // 唤醒任务会饿死（atomic_*_1proc / canceller 一类）。
-        // 无竞争时不会走 yield 刷时钟；这里必须先 nowSteadyNs，否则
-        // takeDueSleepers 的 approx 快路径会把早已到期的 sleep 永远判成「还早」。
+        // 无竞争且没有 sleep 定时器时直接走快路径；有定时器时才刷新
+        // approx 并收割，避免每个函数入口都读时钟和拿 timerMutex_。
         if (!scheduler->hasRunCompetition(machine)) {
-            scheduler->nowSteadyNs();
-            std::vector<Task*> due = scheduler->takeDueSleepers();
-            if (!due.empty()) {
-                std::lock_guard<std::mutex> lock(scheduler->mutex_);
-                scheduler->enqueueDue(due);
+            if (scheduler->sleepTimersPending()) {
+                scheduler->nowSteadyNs();
+                std::vector<Task*> due = scheduler->takeDueSleepers();
+                if (!due.empty()) {
+                    std::lock_guard<std::mutex> lock(scheduler->mutex_);
+                    scheduler->enqueueDue(due);
+                }
             }
             if (!scheduler->hasRunCompetition(machine)) return true;
         }
