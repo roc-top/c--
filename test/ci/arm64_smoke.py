@@ -18,7 +18,13 @@ exe = '.exe' if os.name == 'nt' else ''
 compiler = build / ('c--' + exe)
 
 
-def run(name, *cmd, timeout=600, expected=0, env_updates=None):
+def disable_core_dumps():
+    if os.name == 'posix':
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def run(name, *cmd, timeout=600, expected=0, env_updates=None, limit_core=False):
     print('::group::' + name, flush=True)
     log = logs / (name + '.log')
     env = os.environ.copy()
@@ -27,7 +33,8 @@ def run(name, *cmd, timeout=600, expected=0, env_updates=None):
     try:
         with log.open('wb') as out:
             result = subprocess.run(list(map(str, cmd)), cwd=root, stdout=out,
-                                    stderr=subprocess.STDOUT, timeout=timeout, env=env)
+                                    stderr=subprocess.STDOUT, timeout=timeout, env=env,
+                                    preexec_fn=disable_core_dumps if (limit_core and os.name == 'posix') else None)
     except subprocess.TimeoutExpired:
         text = log.read_text(encoding='utf-8', errors='replace')
         if text:
@@ -93,7 +100,8 @@ def main():
             env_updates={'CMINUS_WATCHDOG_MS': '90000',
                          'CMINUS_WATCHDOG_MODE': 'exit',
                          'CMINUS_WATCHDOG_EXIT_CODE': '124',
-                         'CMINUS_EDGE_TRACE': '1'})
+                         'CMINUS_EDGE_TRACE': '1'},
+            limit_core=True)
     sample = build / 'tasks.c--'
     sample.write_text('int identity(int n) { return n; }\n'
                       'int main() { for (int i=0; i<' + str(tasks) + '; i++) {'

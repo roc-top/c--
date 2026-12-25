@@ -67,4 +67,4 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 
 ## 10. macOS x64 六端 smoke 偶发 runtime-test 失败
 
-在 `macos-15-intel` runner 上重复运行 100 轮 `runtime-test` 的 six-end 任务中，观测到两次单轮失败：一次是 `edgeStackSafepointCollect` 的 `heap.objects() == 0` 断言失败，另一次是某一轮超过 120 秒没有退出并最终超时。本机使用相同构建命令连续运行 400 轮未复现，CI 重跑也通过，因此暂不能确认是运行时竞态、测试监听、还是 runner 资源/时序问题。失败发生在测试进程内部，不在编译或发行步骤中；当前仍以六端任务重跑作为 CI 缓解，并保留该观察项继续定位。
+在 `macos-15-intel` runner 上重复运行 100 轮 `runtime-test` 的 six-end 任务中，观测到单轮 `edgeStackSafepointCollect` 的 `heap.objects() == 0` 断言失败。一次失败产生了 3.18 GB 的 core dump，写 core 的时间超过 smoke 的 120 秒超时，因此表面上表现为“超时”，实际仍是同一个断言。本机使用相同构建命令完整运行 400 轮、单独循环该边界 20,000 轮均未复现，CI 重跑也通过，因此暂不能确认是运行时竞态、测试监听、还是 runner 资源/时序问题。`arm64_smoke.py` 现在对 100 轮 runtime-test 子进程关闭 core dump，避免断言后写多 GB core 拖慢 CI、掩盖真实退出原因；失败仍由日志和重跑报告。该观察项继续保留。
