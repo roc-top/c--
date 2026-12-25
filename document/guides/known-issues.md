@@ -65,6 +65,10 @@ Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox
 
 生成代码的 `.eh_frame` 在 macOS AArch64 上通过对象校验和 `_Unwind_Backtrace` 实测；但在 C FFI 回调里用 lldb 断下时，lldb 的栈回溯停在 `cm_ffi_thunk`/`callGeneratedFfiThunkRaw` 一带，看不到语言栈上的生成帧。该断点位于 `callOnSystem` 的系统栈，lldb 没有沿用 libgcc 的 x29 CFA 桥接。进一步在生成函数 `cm$eh_recursive_walk` 入口以 `n == 0` 条件断点停下时，lldb 仍只显示 6 个递归帧（`_Unwind_Backtrace` 显示 7 个），说明 AArch64 macOS 上 lldb 自身未能完整解开生成帧链；x86-64 macOS 的对应断点实测显示完整 7 帧。AArch64 的 `eh_frame_unwind` 因此保留 `_Unwind_Backtrace` 实测并跳过 lldb 断点回退验证。
 
-## 10. macOS x64 六端 smoke 偶发 runtime-test 失败
+## 10. 已修复：GC 标记开始窗口的根丢失竞态
 
-在 `macos-15-intel` runner 上重复运行 100 轮 `runtime-test` 的 six-end 任务中，观测到单轮 `edgeStackSafepointCollect` 的 `heap.objects() == 0` 断言失败。一次失败产生了 3.18 GB 的 core dump，写 core 的时间超过 smoke 的 120 秒超时，因此表面上表现为“超时”，实际仍是同一个断言。本机使用相同构建命令完整运行 400 轮、单独循环该边界 20,000 轮均未复现，CI 重跑也通过，因此暂不能确认是运行时竞态、测试监听、还是 runner 资源/时序问题。`arm64_smoke.py` 现在对 100 轮 runtime-test 子进程关闭 core dump，避免断言后写多 GB core 拖慢 CI、掩盖真实退出原因；失败仍由日志和重跑报告。该观察项继续保留。
+在 `macos-15-intel` runner 上重复运行 100 轮 `runtime-test` 的 six-end 任务中，曾观测到 `edgeStackSafepointCollect` 的 `heap.objects() == 0` 断言失败；其中一次产生了 3.18 GB core dump，写 core 超过 smoke 的 120 秒超时，表面上是“超时”。后续用全量 edge 压力复现了同类的 `edgeStackMap` 失败：`heap.memStats()` 显示 `roots=1`、native 根槽非空，但 `heap.objects()` 为 0。在标记开始窗口加诊断后确认，根扫描时 GC 的 `phase_` 已经从 `Mark` 变成了 `Sweep`。
+
+根因是 `beginLocked` 在根尚未导入时先发布 `Phase::Mark`，随后临时释放堆锁等待 mutator 退出；此时 GC worker 看到空的标记工作栈就开始收尾，导致已注册的 native 根在着色前被清扫。修复为在 `finishMark`、mark 空栈判定以及分配路径的早停判断中都要求 `markBeginComplete_` 为真，禁止在根/栈导入完成前进入 Sweep。旧代码在单独循环 `edgeStackMap` 时约 1.3 万至 3 万轮复现一次；修复后同样循环 200,000 轮通过。
+
+`arm64_smoke.py` 仍关闭 100 轮 runtime-test 子进程的 core dump，避免再次写出多 GB core；其余 edge 测试保留根数量和阶段诊断。`edgeGcPBuffer` 测试本身依赖手动标记保持到屏障写入结束，后台 worker 可能合法地提前结束空标记；该测试现在用 `Heap::setManualMarkHold` 显式保持标记到屏障写入完成，不再依赖调度时序。

@@ -426,6 +426,7 @@ inline void edgeGcPBuffer() {
     heap.store(*static_cast<void**>(box), child);
     runtime::Scheduler scheduler(1);
     scheduler.attach(heap);
+    heap.setManualMarkHold(true);
     heap.begin();
     auto task = scheduler.submit([&] {
         runtime::Scheduler::callOnLanguage(8 * 1024, {}, [&] {
@@ -435,10 +436,18 @@ inline void edgeGcPBuffer() {
     });
     scheduler.join(task);
     heap.flushThreadBarriers();
-    EDGE_CHECK(heap.stats().bufferedBarriers == 2);
+    const auto afterFirst = heap.stats();
+    if (afterFirst.bufferedBarriers != 2) {
+        std::fprintf(stderr,
+                     "[edge] edgeGcPBuffer: bufferedBarriers=%zu phase=%u\n",
+                     afterFirst.bufferedBarriers, static_cast<unsigned>(afterFirst.phase));
+        std::fflush(stderr);
+    }
+    EDGE_CHECK(afterFirst.bufferedBarriers == 2);
     heap.store(*static_cast<void**>(box), child);
     heap.flushThreadBarriers();
     EDGE_CHECK(heap.stats().bufferedBarriers == 2);
+    heap.setManualMarkHold(false);
     heap.collect();
     EDGE_CHECK(heap.objects() == 2);
 }
@@ -665,7 +674,16 @@ inline void edgeStackMap() {
     });
     scheduler.join(task);
     heap.collect();
-    EDGE_CHECK(heap.objects() == 1);
+    const size_t remaining = heap.objects();
+    if (remaining != 1) {
+        const auto stats = heap.memStats();
+        std::fprintf(stderr,
+                     "[edge] edgeStackMap: %zu objects remain after join collect; root=%p roots=%zu phase=%u epoch=%llu\n",
+                     remaining, outsideObj, stats.roots, static_cast<unsigned>(stats.phase),
+                     static_cast<unsigned long long>(stats.epoch));
+        std::fflush(stderr);
+    }
+    EDGE_CHECK(remaining == 1);
 }
 
 inline void edgeStackGuardSyscall() {
@@ -770,7 +788,17 @@ inline void edgeStackSafepointCollect() {
     phase.store(4);
     scheduler.join(hog);
     heap.collect();
-    EDGE_CHECK(heap.objects() == 0);
+    const size_t remaining = heap.objects();
+    if (remaining != 0) {
+        std::fprintf(stderr, "[edge] edgeStackSafepointCollect: %zu objects remain after join collect\n",
+                     remaining);
+        std::fflush(stderr);
+        heap.collect();
+        std::fprintf(stderr, "[edge] edgeStackSafepointCollect: %zu objects remain after an extra collect\n",
+                     heap.objects());
+        std::fflush(stderr);
+    }
+    EDGE_CHECK(remaining == 0);
 }
 
 inline void edgeWait() {

@@ -294,6 +294,9 @@ private:
     std::atomic<bool> markStartStwEnabled_{false};
     std::atomic<bool> markStartCheckpoint_{false};
     std::atomic<bool> markBeginComplete_{false};
+    // A manual driver (or a barrier test) may need to keep the current mark
+    // cycle open after publishing roots and before collecting it.
+    std::atomic<bool> manualMarkHold_{false};
     // 可观测计数：完成的完整回收轮次和标记开始/终结 STW 的成功/回退次数。
     std::atomic<uint64_t> gcCycles_{0};
     std::atomic<uint64_t> markStartStws_{0};
@@ -1612,7 +1615,8 @@ private:
                 }
             }
             if (!result) result = allocateUnlocked(effSize, spec);
-            terminate = phase_ == Phase::Mark && work_.empty();
+            terminate = phase_ == Phase::Mark && work_.empty() &&
+                        markBeginComplete_.load(std::memory_order_acquire);
             if (terminate) terminateWanted_.store(true, std::memory_order_release);
         }
         if (terminate) tryTerminate();
@@ -1667,7 +1671,8 @@ public:
             // 对象头已接管通用扫描器；即使后面的发布失败，也由堆在回收时释放。
             holder.release();
             writeUnlocked(nullptr, slot, object);
-            terminate = phase_ == Phase::Mark && work_.empty();
+            terminate = phase_ == Phase::Mark && work_.empty() &&
+                        markBeginComplete_.load(std::memory_order_acquire);
             if (terminate) terminateWanted_.store(true, std::memory_order_release);
         }
         if (terminate) tryTerminate();
@@ -1683,7 +1688,8 @@ public:
             Hold hold(*this);
             void* object = allocateUnlocked(size, spec);
             writeUnlocked(nullptr, slot, object);
-            terminate = phase_ == Phase::Mark && work_.empty();
+            terminate = phase_ == Phase::Mark && work_.empty() &&
+                        markBeginComplete_.load(std::memory_order_acquire);
             if (terminate) terminateWanted_.store(true, std::memory_order_release);
         }
         if (terminate) tryTerminate();
@@ -1858,6 +1864,11 @@ public:
         if (phase_ == Phase::Mark) shade(value::SlotAccess::load(slot).reference());
     }
     void begin() { Hold hold(*this); beginLocked(false, false, MajorReason::Explicit); }
+    // Manual GC drivers can prevent automatic mark finalization while they
+    // publish additional roots/barriers. Clear this before collect().
+    void setManualMarkHold(bool hold) {
+        manualMarkHold_.store(hold, std::memory_order_release);
+    }
     unsigned gcCpuPercent() const { return gcCpuPercent_; }
     // 弱引用：handle 不是 GC 根；目标未存活时 getWeak 返回 nullptr。
     // getWeak 在标记期间会顺带把目标着色，使返回给调用方的强引用当前轮安全。
@@ -2097,7 +2108,8 @@ public:
                         parallelMark();
                     markSomeLocked(budget);
                     // 无调度器时（单测 step 循环）也要能收尾；有调度器时由 call 上 finishMark 走同一条路。
-                    if (work_.empty()) terminateWanted_.store(true, std::memory_order_release);
+                    if (work_.empty() && markBeginComplete_.load(std::memory_order_acquire))
+                        terminateWanted_.store(true, std::memory_order_release);
                 }
             }
             if (phase_ == Phase::Sweep) sweepSomeLocked(budget);
@@ -2169,6 +2181,11 @@ public:
                !terminating_.load(std::memory_order_relaxed);
     }
     void finishMark() {
+        // beginLocked publishes Phase::Mark before importing roots and then
+        // temporarily drops the heap lock to close the mutator gate. A GC
+        // worker must not sweep a cycle whose root scan has not finished.
+        if (!markBeginComplete_.load(std::memory_order_acquire)) return;
+        if (manualMarkHold_.load(std::memory_order_acquire)) return;
         bool expected = false;
         if (!terminating_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
         struct FlagGuard {
