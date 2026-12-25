@@ -525,7 +525,7 @@ public:
                 auto count=stackfulCount_;count->fetch_add(1);StackfulBody* raw=nullptr;
                 try{raw=new StackfulBody(std::move(request->body), task);}catch(...){count->fetch_sub(1);throw;}
                 request->context=std::shared_ptr<StackfulBody>(raw,[count](StackfulBody* p){delete p;count->fetch_sub(1);});
-                stackfulActive_.push_back(task->shared_from_this());
+                stackfulActive_.push_back(task->selfHandle());
             }
             Action result{Action::Done};
             auto nativeError = blockingCall([&]{result=request->context->resume();});
@@ -698,7 +698,7 @@ public:
         }
     };
 
-    struct Task : std::enable_shared_from_this<Task> {
+    struct Task {
         enum State { Queued, Running, Waiting, Completed };
         enum AsyncRequest : uint32_t { AsyncGcPublish = 1, AsyncYield = 2 };
         static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t),
@@ -752,6 +752,22 @@ public:
         LanguageFastContext fastContext;
         Task* inboxNext = nullptr;
         Scheduler* owner = nullptr;
+        // 标量 fast path 会把 TaskCtx 和 Task 放进同一个分配块，不能只靠
+        // enable_shared_from_this 初始化自句柄，因此显式保存弱自引用。
+        std::weak_ptr<Task> selfWeak;
+        Handle selfHandle() const { return selfWeak.lock(); }
+        // 标量 fast path 直接使用裸函数指针，避开 std::function 的构造与
+        // 间接调用；resume/completion 共用任务上下文。
+        Action (*fastResume)(void*) = nullptr;
+        void (*fastCompleted)(void*, std::exception_ptr, bool) = nullptr;
+        void* fastCtx = nullptr;
+        Action invokeResume() {
+            return fastResume ? fastResume(fastCtx) : resume();
+        }
+        void invokeCompleted(std::exception_ptr error, bool cancelled) {
+            if (fastCompleted) fastCompleted(fastCtx, error, cancelled);
+            else if (completed) completed(error, cancelled);
+        }
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
         // 绝大多数任务只有一个等待者；首个等待者内联，只有并发多等待者才
         // 分配溢出向量。隐式 group 等待不经过这里。
@@ -2162,9 +2178,10 @@ private:
         bool cancelled = task->cancelled.load(std::memory_order_acquire);
         try { if (task->cleanup) (*task->cleanup)(); }
         catch (...) { if (!error) error = std::current_exception(); }
-        try { if (task->completed) task->completed(error, cancelled); }
+        try { task->invokeCompleted(error, cancelled); }
         catch (...) { if (!error) error = std::current_exception(); }
         task->resume = {}; task->cleanup.reset(); task->completed = {};
+        task->fastResume = nullptr; task->fastCompleted = nullptr; task->fastCtx = nullptr;
         task->error = error;
         task->completionStatus = error ? ResumeStatus::Failed :
             (cancelled ? ResumeStatus::Cancelled : ResumeStatus::Completed);
@@ -2230,12 +2247,12 @@ private:
             wakeNow = true;
         } else {
             if (!dep->inlineWaiterLive) {
-                dep->inlineWaiter = {task->shared_from_this(), ++task->waitGeneration};
+                dep->inlineWaiter = {task->selfHandle(), ++task->waitGeneration};
                 dep->inlineWaiterLive = true;
             } else {
                 if (!dep->waiterOverflow)
                     dep->waiterOverflow = std::make_unique<std::vector<Task::Waiter>>();
-                dep->waiterOverflow->push_back({task->shared_from_this(), ++task->waitGeneration});
+                dep->waiterOverflow->push_back({task->selfHandle(), ++task->waitGeneration});
             }
             task->state.store(Task::Waiting, std::memory_order_seq_cst);
         }
@@ -2306,7 +2323,7 @@ private:
                 gen = ++task->waitGeneration;
                 task->state.store(Task::Waiting, std::memory_order_seq_cst);
             }
-            handle = task->shared_from_this();
+            handle = task->selfHandle();
         }
         auto wake = [this, handle, gen]() {
             bool wakeNow = false;
@@ -2911,7 +2928,7 @@ private:
         stackThread().hostActive = 1;
         auto* task = static_cast<Task*>(stackThread().task);
         Action action{Action::Done};
-        action = task->resume();
+        action = task->invokeResume();
         // resume() 可能已在另一个 OS 线程上挂起并结束。该线程
         // 及其机器必须重新读取；g0 上下文属于那台机器。
         StackThread& thread = stackThread();
@@ -3605,7 +3622,7 @@ private:
             wakeLocal(self, task);
             return;
         }
-        Handle keepAlive = task->shared_from_this();
+        Handle keepAlive = task->selfHandle();
         short ev = events ? events : static_cast<short>(POLLIN);
         task->pollFailed = false;
         task->pollDesc.store(pd, std::memory_order_relaxed);
@@ -3795,7 +3812,7 @@ private:
         stackThread().hostActive = 0;
 #else
         (void)self; (void)resume;
-        action = task->resume();
+        action = task->invokeResume();
         error = nullptr;
         yielded = false;
 #endif
@@ -3864,7 +3881,7 @@ private:
         if (!task->state.compare_exchange_strong(queued, Task::Running, std::memory_order_acq_rel)) return;
         // finishTask 发布 retired 后，其他线程可移除 live_ 中的最后一个引用。
         // 必须让任务存活到扫描锁释放之后。
-        Handle executionLifetime = task->shared_from_this();
+        Handle executionLifetime = task->selfHandle();
         // 进入执行：深度 +1。仅当扫描者独占时短暂自旋。
         for (;;) {
             int cur = task->frameScanState.load(std::memory_order_acquire);
@@ -3940,7 +3957,7 @@ private:
                         }
                         continue;
                     }
-                    action = task->resume();
+                    action = task->invokeResume();
                     if (action.kind == Action::EnterLanguage) continue;
                     if (action.kind == Action::Failed)
                         error = action.error ? action.error : std::make_exception_ptr(std::runtime_error("task operation failed"));
@@ -4474,11 +4491,15 @@ public:
         wakeAnySleeper();
         tls() = nullptr;
     }
-    Handle submit(Continuation resume, std::function<void()> cleanup = {},
-                  std::function<void(std::exception_ptr, bool)> completed = {},
-                  bool capacityPending = false, bool exclusiveTask = false,
-                  bool suppressIdleWake = false) {
-        auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
+    // 提交一个已经构造好的 Task。标量 fast path 用它把 TaskCtx 和 Task
+    // 放进同一个分配块；普通路径只在 submit() 里分配 Task 后调用它。
+    Handle submitPrepared(Handle task, Continuation resume,
+                          std::function<void()> cleanup = {},
+                          std::function<void(std::exception_ptr, bool)> completed = {},
+                          bool capacityPending = false, bool exclusiveTask = false,
+                          bool suppressIdleWake = false) {
+        if (!task) return {};
+        task->selfWeak = task;
         task->capacityPending.store(capacityPending);
         task->resume = std::move(resume);
         if (cleanup)
@@ -4529,6 +4550,15 @@ public:
         else wakeAnySleeper();
         publishWork();
         return task;
+    }
+    Handle submit(Continuation resume, std::function<void()> cleanup = {},
+                  std::function<void(std::exception_ptr, bool)> completed = {},
+                  bool capacityPending = false, bool exclusiveTask = false,
+                  bool suppressIdleWake = false) {
+        auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
+        return submitPrepared(std::move(task), std::move(resume), std::move(cleanup),
+                              std::move(completed), capacityPending, exclusiveTask,
+                              suppressIdleWake);
     }
     bool taskCancelled(const Handle& task) {
         if (!validate(task)) return false;

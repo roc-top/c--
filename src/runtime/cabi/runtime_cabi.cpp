@@ -774,6 +774,9 @@ struct TaskCtx {
     const CmSrcLoc* createdAt = nullptr;
     Heap::Root argRoot;
     Scheduler::Handle handle;
+    // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；TaskCtx
+    // 只持弱句柄，避免“包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环。
+    std::weak_ptr<Scheduler::Task> weakHandle;
     // 由父组持有到调度器标记任务完成；失败/取消路径在完成回调内访问，
     // 不在任务结束后继续使用，因此无需 weak_ptr 的原子计数。
     GroupCtx* parentGroup = nullptr;
@@ -800,6 +803,20 @@ static constexpr size_t kScalarTaskInlineBytes = 64;
 struct ScalarTaskCtx : TaskCtx {
     alignas(16) unsigned char inlineArg[kScalarTaskInlineBytes];
 };
+
+// fast path 原型：标量任务把 TaskCtx 和 Scheduler::Task 放在同一个受控
+// 分配块里。TaskCtx 只存 Task 的弱句柄，父 group/await 的 TaskCtx 别名和
+// 调度器的 live_ 共同保活整个块。
+struct FastTaskBundle {
+    ScalarTaskCtx ctx;
+    Scheduler::Task task;
+};
+
+static Scheduler::Handle taskHandleOf(TaskCtx* task) {
+    if (!task) return {};
+    if (task->handle) return task->handle;
+    return task->weakHandle.lock();
+}
 
 static TaskAux& taskAux(TaskCtx* task) {
     if (!task->aux) task->aux = std::make_unique<TaskAux>();
@@ -951,7 +968,8 @@ void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel
 
 void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Scheduler::Handle>& toCancel) {
     if (!task || task->done) return;
-    if (task->handle) toCancel.push_back(task->handle);
+    if (Scheduler::Handle handle = taskHandleOf(task.get()))
+        toCancel.push_back(std::move(handle));
     if (task->singleAwaited && !task->singleAwaited->done)
         cancelTaskTreeLocked(task->singleAwaited, toCancel);
     if (task->implicitGroup && !task->implicitGroup->closed)
@@ -1046,7 +1064,7 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
         });
         if (finished) break;
         Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = child->handle;
+        action.dependency = taskHandleOf(child.get());
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1116,7 +1134,7 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
         });
         if (!nextChild) break;
         Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        action.dependency = taskHandleOf(nextChild);
         if (shieldedWait) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1158,7 +1176,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         });
         if (!nextChild) break;
         Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        action.dependency = taskHandleOf(nextChild);
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1230,7 +1248,7 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     if (nextChild) {
         shield = group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow();
         Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        action.dependency = taskHandleOf(nextChild);
         if (shield) {
             Scheduler::pushCancelShield();
             task->joinShield = true;
@@ -1350,12 +1368,31 @@ static void completeSpawnedTask(TaskCtx* self,
     applyCancels(toCancel);
 }
 
+static Scheduler::Action fastTaskResume(void* ctx) {
+    return runSpawnedTask(static_cast<TaskCtx*>(ctx));
+}
+
+static void fastTaskCompleted(void* ctx, std::exception_ptr nativeError, bool cancelled) {
+    completeSpawnedTask(static_cast<TaskCtx*>(ctx), std::move(nativeError), cancelled);
+}
+
 std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group,
                                           bool singleAwait, const CmSrcLoc* createdAt, bool detached = false,
                                           const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0) {
     std::shared_ptr<TaskCtx> child;
     std::shared_ptr<ScalarTaskCtx> scalarChild;
-    if (inlineArg) {
+    std::shared_ptr<FastTaskBundle> fastBundle;
+    Scheduler::Handle fastTaskHandle;
+    const bool useFastBundle = inlineArg && !detached;
+    if (useFastBundle) {
+        if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
+            throw std::invalid_argument("invalid scalar task argument");
+        fastBundle = std::make_shared<FastTaskBundle>();
+        fastTaskHandle = Scheduler::Handle(fastBundle, &fastBundle->task);
+        child = std::shared_ptr<TaskCtx>(fastBundle, &fastBundle->ctx);
+        std::memcpy(fastBundle->ctx.inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
+        child->arg = fastBundle->ctx.inlineArg;
+    } else if (inlineArg) {
         if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
             throw std::invalid_argument("invalid scalar task argument");
         scalarChild = std::make_shared<ScalarTaskCtx>();
@@ -1410,13 +1447,21 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 // 之后才释放 TaskCtx；回调直接用裸指针，避免每次 resume 都做
                 // weak_ptr 原子计数。TaskCtx -> handle -> Task 的环不会被闭包
                 // 反向强引用，因此不构成引用环。
-                submitted = g_sched->submit(
-                    [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
-                    {},
-                    [raw](std::exception_ptr nativeError, bool cancelled) {
-                        completeSpawnedTask(raw, std::move(nativeError), cancelled);
-                    },
-                    false, false, singleAwait);
+                if (useFastBundle) {
+                    fastTaskHandle->fastResume = &fastTaskResume;
+                    fastTaskHandle->fastCompleted = &fastTaskCompleted;
+                    fastTaskHandle->fastCtx = raw;
+                    submitted = g_sched->submitPrepared(
+                        fastTaskHandle, {}, {}, {}, false, false, singleAwait);
+                } else {
+                    submitted = g_sched->submit(
+                        [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
+                        {},
+                        [raw](std::exception_ptr nativeError, bool cancelled) {
+                            completeSpawnedTask(raw, std::move(nativeError), cancelled);
+                        },
+                        false, false, singleAwait);
+                }
             }
         }
     } catch (...) { submitError = std::current_exception(); }
@@ -1440,7 +1485,10 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     // actually cancel this child.
     {
         std::shared_lock<GroupMutex> lock(g_groupMutex);
-        child->handle = std::move(submitted);
+        if (useFastBundle)
+            child->weakHandle = submitted;
+        else
+            child->handle = std::move(submitted);
     }
 
     // Submission may have taken long enough for the group or the parent task to
@@ -1454,7 +1502,10 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 preCancelled = true;
         }
     }
-    if (preCancelled) g_sched->cancel(child->handle);
+    if (preCancelled) {
+        if (useFastBundle) g_sched->cancel(submitted);
+        else g_sched->cancel(child->handle);
+    }
     if (detached) child->handle.reset();
     return child;
 }
