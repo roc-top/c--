@@ -67,8 +67,11 @@ def extract_metrics(report: dict) -> dict[str, float]:
     fanout = result.get("fanout", {})
     records = fanout.get("records", []) if isinstance(fanout, dict) else []
     if records:
-        metrics["fanout.max_seconds"] = max(
-            to_float(record.get("seconds")) or 0.0 for record in records)
+        seconds = [to_float(record.get("seconds")) for record in records]
+        seconds = [value for value in seconds if value is not None]
+        if seconds:
+            metrics["fanout.median_seconds"] = median(seconds)
+            metrics["fanout.max_seconds"] = max(seconds)
         if fanout.get("memory_measured"):
             metrics["fanout.max_maps"] = float(max(
                 int(record.get("max_maps", 0)) for record in records))
@@ -90,7 +93,7 @@ def is_gated(key: str) -> bool:
         "task_throughput.tasks_per_sec",
         "async_preempt.wall_ms",
         "async_preempt.ms_per_preemption",
-        "fanout.max_seconds",
+        "fanout.median_seconds",
         "fanout.max_maps",
         "fanout.max_rss_mb",
     }

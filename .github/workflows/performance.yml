@@ -13,6 +13,10 @@ on:
         description: Await tasks in the throughput benchmark
         default: '200000'
         required: true
+      focus_samples:
+        description: Idle, async preemption and fanout samples per configuration
+        default: '5'
+        required: true
 
 permissions:
   contents: read
@@ -65,6 +69,26 @@ jobs:
         run: |
           cmake -S test -B build-perf -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-perf --target c-- cminus_rt runtime_bench runtime_idle_bench --parallel 2
+      - name: Compiler compile-time benchmark
+        run: |
+          python3 test/bench_compile.py "build-perf/c--${CMINUS_EXE}" \
+            --runs 20 \
+            --json "perf-results/compile-${{ matrix.name }}.json"
+      - name: Compiler phase timing
+        run: |
+          mkdir -p perf-results
+          "build-perf/c--${CMINUS_EXE}" --time-phases \
+            --type=obj --no-debug-info \
+            test/e2e/boundary.c-- -o perf-results/boundary.o \
+            2> "perf-results/compile-phases-${{ matrix.name }}.txt"
+          cat "perf-results/compile-phases-${{ matrix.name }}.txt"
+          for phase in mid-end ir-translate machine-passes register-allocation \
+              instruction-selection mc-encoding object-write; do
+            grep -q "  $phase " "perf-results/compile-phases-${{ matrix.name }}.txt" || {
+              echo "missing phase: $phase" >&2
+              exit 1
+            }
+          done
       - name: Collect production performance baseline
         run: |
           python3 test/bench/run_production_bench.py \
@@ -72,6 +96,8 @@ jobs:
             --build build-perf \
             --runs "${{ inputs.runs }}" \
             --task-count "${{ inputs.task_count }}" \
+            --focus-samples "${{ inputs.focus_samples }}" \
+            --fanout-workers 4 \
             --json "perf-results/production-${{ matrix.name }}.json" \
             --workdir "perf-results/work-${{ matrix.name }}"
       - name: Fanout worker-scale baseline (linux-x64)

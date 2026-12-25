@@ -64,17 +64,19 @@ cmake --build build-test --target c-- runtime_bench runtime_idle_bench -j 8
 python3 test/bench/run_production_bench.py \
     --compiler build-test/c-- --build build-test \
     --runs 3 --task-count 200000 \
+    --focus-samples 5 --fanout-workers 4 \
     --json perf-results/production.json
 ```
 
 - `results.gc`：`run_gc_bench.py` 的原始记录（每次回收的 STW max、GC CPU、存活/目标字节、remembered 统计等）。`start_max_ns`/`finish_max_ns` 是每个配置在采样运行内观察到的最大停世界暂停。
 - `results.scheduler`：`runtime_bench --json` 的任务提交、唤醒、语言栈入口、原生 P 交接和 atomic 路径微基准。
-- `results.idle`：256 个事件等待者下，无堆和有堆（后台 GC worker 存活）两种调度器的 3 秒窗口进程 CPU 时间。
+- `results.idle`：256 个事件等待者下，无堆和有堆（后台 GC worker 存活）两种调度器的 3 秒窗口进程 CPU 时间；`--focus-samples` 次采样的中位数，`samples` 保存每次原始值。
 - `results.task_throughput`：4 worker 下 20 万次 `await` 的墙钟、峰值 RSS 和吞吐。
-- `results.async_preempt`：单 worker 下 50 次无回边安全点自旋任务的异步抢占，`ms_per_preemption` 直接反映 POSIX 信号或 Windows SuspendThread 路径的延迟。
-- `results.fanout`：`run_fanout_bench.py` 的 depth 8/8 worker 记录；Linux 带 maps/RSS，其他平台 `memory_measured` 为 false。
+- `results.async_preempt`：单 worker 下每次 50 个无回边安全点自旋任务的异步抢占，`ms_per_preemption` 是 `--focus-samples` 次采样的中位数，`samples` 保存每次墙钟；用它反映 POSIX 信号或 Windows SuspendThread 路径的延迟。
+- `results.fanout`：`run_fanout_bench.py` 的 depth 8 / `--fanout-workers` worker 记录（默认 4，和 4 vCPU runner 对齐）；`--focus-samples` 决定每个配置的运行次数，Linux 带 maps/RSS，其他平台 `memory_measured` 为 false。
+- `platform.cpu_count` 和 `platform.runner` 记录 CPU 数及 GitHub runner 镜像信息，便于确认跨平台数据使用同一 runner 类型和采样口径。
 
-`.github/workflows/performance.yml` 在六个目标上手动触发同一采集并上传 JSON artifact（保留 90 天）。需要把历史数据接入定时任务时，可在默认分支给这个 workflow 添加 `schedule`；当前不自动占用 runner。`test/bench/compare_production_bench.py --baseline old.json --current new.json` 会按调度器、GC、空闲/吞吐/抢占等稳定字段输出变化；加 `--max-regression-percent N` 可对延迟、内存和吞吐指标设回归门限。
+`.github/workflows/performance.yml` 在六个目标上手动触发同一采集并上传 JSON artifact（保留 90 天）。需要把历史数据接入定时任务时，可在默认分支给这个 workflow 添加 `schedule`；当前不自动占用 runner。`test/bench/compare_production_bench.py --baseline old.json --current new.json` 会按调度器、GC、空闲/吞吐/抢占等稳定字段输出变化；加 `--max-regression-percent N` 可对延迟、内存和吞吐指标设回归门限。扇出时间以 `fanout.median_seconds` 为门禁字段，`fanout.max_seconds` 保留作诊断；配置全部来自同一 workflow dispatch 时才做跨平台比较。
 
 峰值内存是运行期采样值（Linux `/proc`、macOS `ps`、Windows `GetProcessMemoryInfo`），不是 allocator 内部统计；Linux 扇出另有精确的 `/proc/<pid>/maps` 行数门禁（见下节）。
 

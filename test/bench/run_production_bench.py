@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -279,12 +280,22 @@ def collect(args: argparse.Namespace) -> dict:
             binary = build / exe("runtime_idle_bench")
             if not binary.is_file():
                 raise RuntimeError(f"missing benchmark binary: {binary}")
-            result = run_command(
-                [binary], env={"CMINUS_WATCHDOG_MS": "60000"}, timeout=120,
-            )
-            require_ok(result, "runtime_idle_bench")
-            metrics = parse_bench_line(result.stdout)
-            return {key: float(value) for key, value in metrics.items()}
+            samples = []
+            for _ in range(args.focus_samples):
+                result = run_command(
+                    [binary], env={"CMINUS_WATCHDOG_MS": "60000"}, timeout=120,
+                )
+                require_ok(result, "runtime_idle_bench")
+                samples.append({
+                    key: float(value)
+                    for key, value in parse_bench_line(result.stdout).items()
+                })
+            metrics = {
+                key: statistics.median(sample[key] for sample in samples)
+                for key in samples[0]
+            }
+            metrics["samples"] = samples
+            return metrics
 
         def throughput_stage():
             source = scratch / "task_throughput.c--"
@@ -315,17 +326,32 @@ def collect(args: argparse.Namespace) -> dict:
             source = BENCH / "async_preempt.c--"
             binary = scratch / exe("async_preempt")
             compile_source(compiler, source, binary)
-            result = run_measured(
-                [binary], timeout=180, sample_memory=False,
-                env={"CMINUS_WORKERS": "1", "CMINUS_GC_GROWTH": "100",
-                     "CMINUS_WATCHDOG_MS": "120000"},
-            )
-            require_run(result, "async preemption")
-            result["iterations"] = 50
-            result["workers"] = 1
-            result["ms_per_preemption"] = result["wall_ms"] / 50.0
-            result.pop("stdout", None)
-            return result
+            samples = []
+            for _ in range(args.focus_samples):
+                result = run_measured(
+                    [binary], timeout=180, sample_memory=False,
+                    env={"CMINUS_WORKERS": "1", "CMINUS_GC_GROWTH": "100",
+                         "CMINUS_WATCHDOG_MS": "120000"},
+                )
+                require_run(result, "async preemption")
+                samples.append({
+                    "wall_ms": result["wall_ms"],
+                    "peak_rss_mb": result["peak_rss_mb"],
+                })
+            wall_ms = statistics.median(sample["wall_ms"] for sample in samples)
+            rss = [sample["peak_rss_mb"] for sample in samples
+                   if sample["peak_rss_mb"] is not None]
+            return {
+                "returncode": 0,
+                "timed_out": False,
+                "wall_ms": wall_ms,
+                "peak_rss_mb": statistics.median(rss) if rss else None,
+                "stderr": "",
+                "iterations": 50,
+                "workers": 1,
+                "ms_per_preemption": wall_ms / 50.0,
+                "samples": samples,
+            }
 
         def fanout_stage():
             if args.skip_fanout:
@@ -333,12 +359,16 @@ def collect(args: argparse.Namespace) -> dict:
             output = scratch / "fanout.json"
             result = run_command([
                 sys.executable, BENCH / "run_fanout_bench.py",
-                "--compiler", compiler, "--depth", "8", "--workers", "8",
-                "--runs", "1", "--timeout", "120", "--sample-interval", "0.05",
+                "--compiler", compiler, "--depth", "8",
+                "--workers", str(args.fanout_workers),
+                "--runs", str(args.focus_samples),
+                "--timeout", "120", "--sample-interval", "0.05",
                 "--json", output,
             ], timeout=300)
             require_ok(result, "run_fanout_bench.py")
-            return json.loads(output.read_text(encoding="utf-8"))
+            fanout = json.loads(output.read_text(encoding="utf-8"))
+            fanout["configured_workers"] = args.fanout_workers
+            return fanout
 
         stage("gc", gc_stage)
         stage("scheduler", scheduler_stage)
@@ -358,7 +388,14 @@ def collect(args: argparse.Namespace) -> dict:
             "system": platform.system(),
             "release": platform.release(),
             "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
             "python": platform.python_version(),
+            "runner": {
+                key: os.environ.get(key)
+                for key in ("GITHUB_RUN_ID", "RUNNER_OS", "RUNNER_ARCH",
+                            "ImageOS", "ImageVersion")
+                if os.environ.get(key)
+            },
         },
         "compiler": str(compiler),
         "build": str(build),
@@ -368,7 +405,8 @@ def collect(args: argparse.Namespace) -> dict:
             "task_workers": 4,
             "async_preempt_iterations": 50,
             "fanout_depth": 8,
-            "fanout_workers": 8,
+            "fanout_workers": args.fanout_workers,
+            "focus_samples": args.focus_samples,
         },
         "results": results,
         "errors": errors,
@@ -383,6 +421,10 @@ def main() -> int:
     parser.add_argument("--build", type=Path,
                         help="build directory containing runtime_bench/runtime_idle_bench")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--focus-samples", type=int, default=3,
+                        help="idle/async/fanout samples per configuration")
+    parser.add_argument("--fanout-workers", type=int, default=4,
+                        help="fixed fanout workers for cross-platform comparison")
     parser.add_argument("--task-count", type=int, default=200000)
     parser.add_argument("--json", type=Path,
                         default=ROOT / "perf-results" / "production-bench.json")
@@ -391,8 +433,8 @@ def main() -> int:
     parser.add_argument("--skip-gc", action="store_true")
     parser.add_argument("--skip-fanout", action="store_true")
     args = parser.parse_args()
-    if args.runs < 1 or args.task_count < 1:
-        parser.error("runs and task-count must be positive")
+    if args.runs < 1 or args.task_count < 1 or args.focus_samples < 1 or args.fanout_workers < 1:
+        parser.error("runs, task-count, focus-samples and fanout-workers must be positive")
 
     report, scratch = collect(args)
     args.json.parent.mkdir(parents=True, exist_ok=True)
