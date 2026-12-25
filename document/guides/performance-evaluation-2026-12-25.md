@@ -252,10 +252,11 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 9. **首个等待者内联**：`Task` 现在内联保存第一个 waiter，只有同一依赖存在并发多等待者时才分配溢出向量。单 await 和 fanout 的常见父子等待因此不再为 `unique_ptr<vector>` 和 waiter 缓冲区各做一次堆分配；溢出路径由 `runtime_multi_await` 覆盖。
 10. **任务发布改为每机器自旋锁**：`runningTask` 的绑定/解绑原来每个任务都拿一次全局 `interruptMutex_`，并和监控/GC 线程竞争。现在改为每台 `Machine` 一个 `SpinLock`；监控只在这个短窗口内读取或清除任务、写异步请求和抬代号，`hasRunCompetition` 移到临界区外。稳定负载下交错 A/B：task 272.4→253.2 ms、fanout 209.4→183.2 ms（约 7.1% / 12.5%）；同时移除了 `bindStack`/`unbindStack` 每任务两次 pthread mutex。
 11. **任务完成后延迟发布 retired**：`execute` 原来先 `task->selfHandle()` 锁一次弱自句柄保活，`finishTask` 又立刻把任务挂到 retired；现在把 retired 发布和 host join 通知移到 frame-scan 互斥释放之后，整段 execute 由 `live_` 的强引用保活，不再需要每任务一次 weak_ptr 加锁。交错 A/B：task 232.7→229.0 ms、fanout 154.9→146.6 ms（约 1.6% / 5.4%）。
+12. **sysmon 执行计数并入 worldState**：`execute` 原来同时维护 `worldState_` 低位的执行入口数和另一个全局 `executing_` 计数；两者语义重合。现在 sysmon 直接看 `worldState_` 低位，首次 0→1 时唤醒 sysmon，删除 `executing_` 的每任务 fetch_add/fetch_sub。交错 A/B：task 203.4→203.5 ms（基本持平）、fanout 141.7→135.5 ms（约 4.4%），fanout CPU 454.8→427.4 ms（约 6.0%）。
 
-### 7.3 本机 Linux x64 对照（5 次中位数；第 10 项后、第 11 项前）
+### 7.3 本机 Linux x64 对照（5 次中位数；第 10 项后；第 11/12 项 A/B 见 7.2）
 
-下表是每机器任务发布自旋锁（第 10 项）之后、retired 延迟发布（第 11 项）之前的一次完整对照；第 11 项的交错 A/B 见上方。该时段整机绝对时延有波动，后续应在稳定环境再重写整表。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
+下表是每机器任务发布自旋锁（第 10 项）之后的一次完整对照；第 11、12 项的交错 A/B 见 7.2。该时段整机绝对时延有波动，后续应在稳定环境再重写整表。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
@@ -289,7 +290,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（7.2 节第 10 项）和 retired 延迟发布（7.2 节第 11 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项）和 sysmon 执行计数合并（第 12 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -320,3 +321,6 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - `live_` 按 16 分片并加入提交中的任务计数：task 218.4→231.4 ms，fanout wall 157.6→151.4 ms 但 CPU 更差；计数和分片开销抵消了锁竞争收益，已撤回。
 - 等待子任务/组完成的常见路径搬出 `onSystem`：task 227.8→232.0 ms、fanout 150.2→155.4 ms；没有稳定收益，已撤回。
 - 每机器语言栈缓存从 1 块扩到 4 块：没有稳定收益且增加保留内存，已撤回。
+- 每机器语言栈缓存扩到 4 块并保留已提交窗口：17 次 A/B 中 task 243.9→250.6 ms、fanout 191.2→182.5 ms；fanout 受益但 task 回退，未保留。
+- 组句柄 `shared_ptr` 槽位内联到 `TaskAux`：task 225.7→225.4 ms、fanout 169.0→169.2 ms，没有收益，已撤回。
+- `run` 循环中 `awake_` 改为仅当前值不同时写：task 214.3→217.0 ms、fanout 161.1→166.6 ms，变慢，已撤回。
