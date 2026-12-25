@@ -1237,8 +1237,9 @@ private:
         HostBlock* hostCache = nullptr;
         uintptr_t g0Sp = 0;
         std::atomic<uint64_t> sliceGeneration{0};
-        // 拥有线程在 bind/unbind 时写；监控用 interruptMutex_ 保护读取和抬代号。
+        // 拥有线程在 bind/unbind 时写；监控用 interruptLock 保护读取和抬代号。
         std::atomic<Task*> runningTask{nullptr};
+        mutable sync::SpinLock interruptLock;
         std::atomic<bool> inLanguage{false};
         // 该 M 已完成备用信号栈/解除 SIGURG 屏蔽，监控线程可以安全投递抢占信号。
         std::atomic<bool> signalReady{false};
@@ -1262,8 +1263,6 @@ private:
 #endif
     mutable std::mutex mutex_; // 全局运行队列、空闲 P、等待者登记。不保护 timers_，也不保护 worker 停泊
     mutable std::mutex sleepListMu_;   // 只保护 machines_ 的增减和停泊扫描。先于 sleepMu，不和 mutex_ 反着拿
-    // 末端锁：只保护 runningTask 的发布/清除与监控读取，不获取其它锁。
-    mutable std::mutex interruptMutex_;
     mutable std::mutex liveMutex_;
     std::condition_variable changed_;
     std::atomic<int> sleepers_{0};
@@ -1549,12 +1548,12 @@ private:
             if (hasRunCompetition(&machine)) return true;
         return false;
     }
-    // 监控/GC 通知只读当前任务代号；interruptMutex_ 保证任务在读取期间不会
-    // 被 bind/unbind 释放，锁内不获取其它锁。
+    // 监控/GC 通知只读当前任务代号；每台机器的 interruptLock 保证任务在
+    // 读取期间不会被 bind/unbind 释放。
     void bumpRunningTaskEpochs() {
         std::lock_guard<std::mutex> list(sleepListMu_);
-        std::lock_guard<std::mutex> taskLock(interruptMutex_);
         for (auto& machine : machines_) {
+            std::lock_guard<sync::SpinLock> taskLock(machine.interruptLock);
             if (auto* task = machine.runningTask.load(std::memory_order_acquire))
                 task->pollEpoch.fetch_add(1, std::memory_order_release);
         }
@@ -2428,7 +2427,7 @@ private:
         refreshStackLimit(thread);
         task->refreshEntryLimit();
         {
-            std::lock_guard<std::mutex> taskLock(interruptMutex_);
+            std::lock_guard<sync::SpinLock> taskLock(machine->interruptLock);
             machine->runningTask.store(task, std::memory_order_release);
         }
         task->pollEpoch.fetch_add(1, std::memory_order_release);
@@ -2449,7 +2448,7 @@ private:
         StackThread& thread = stackThread();
         auto* boundTask = static_cast<Task*>(thread.task);
         if (auto* machine = static_cast<Machine*>(thread.machine)) {
-            std::lock_guard<std::mutex> taskLock(interruptMutex_);
+            std::lock_guard<sync::SpinLock> taskLock(machine->interruptLock);
             machine->runningTask.store(nullptr, std::memory_order_release);
         }
         thread.stack = nullptr;
@@ -5535,22 +5534,23 @@ inline void Scheduler::pollAsyncPreemption() {
     const bool marking = heap && heap->stackScanRequested();
     const uint64_t epoch = heap ? heap->publishedEpoch() : 0;
     const bool gate = executionGate().exclusivePending();
+    const bool worldStop = worldStopRequested();
     const int64_t now = nowSteadyNs();
+    const uint32_t baseRequest =
+        (gate || worldStop) ? Task::AsyncYield : 0;
     struct AsyncTarget { Machine* machine; Task* task; uintptr_t thread; };
     std::vector<AsyncTarget> targets;
     {
         std::lock_guard<std::mutex> list(sleepListMu_);
-        std::lock_guard<std::mutex> taskLock(interruptMutex_);
         for (auto& machine : machines_) {
             if (!machine.signalReady.load(std::memory_order_acquire)) continue;
+            if (!machine.runningTask.load(std::memory_order_acquire)) continue;
+            const bool competition = !machine.exclusive && hasRunCompetition(&machine);
+            std::lock_guard<sync::SpinLock> taskLock(machine.interruptLock);
             Task* task = machine.runningTask.load(std::memory_order_acquire);
             if (!task) continue;
-            uint32_t request = 0;
-            if (marking &&
-                (task->rootsDirty.load(std::memory_order_acquire) != 0 ||
-                 task->frameScanEpoch.load(std::memory_order_acquire) != epoch))
-                request |= Task::AsyncGcPublish;
-            if (!machine.exclusive && hasRunCompetition(&machine)) {
+            uint32_t request = baseRequest;
+            if (competition) {
                 const int64_t deadline = machine.sliceDeadlineNs.load(std::memory_order_acquire);
                 if (!deadline) {
                     machine.sliceDeadlineNs.store(now + kSliceNs, std::memory_order_release);
@@ -5559,9 +5559,10 @@ inline void Scheduler::pollAsyncPreemption() {
                     machine.sliceDeadlineNs.store(now + kSliceNs, std::memory_order_release);
                 }
             }
-            if (gate) request |= Task::AsyncYield;
-            if (worldStopRequested())
-                request |= Task::AsyncYield;
+            if (marking &&
+                (task->rootsDirty.load(std::memory_order_acquire) != 0 ||
+                 task->frameScanEpoch.load(std::memory_order_acquire) != epoch))
+                request |= Task::AsyncGcPublish;
             if (request) {
                 task->asyncRequests.fetch_or(request, std::memory_order_release);
                 const uintptr_t target = machine.interruptThread.load(std::memory_order_acquire);
