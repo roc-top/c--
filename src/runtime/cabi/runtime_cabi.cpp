@@ -968,11 +968,11 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
         action.dependency = child->handle;
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) {
+            if (!suspendLanguage(std::move(action))) {
                 resumeFailure();
                 continue;
             }
@@ -1036,11 +1036,11 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
         action.dependency = nextChild->handle;
         if (shieldedWait) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) resumeFailure();
+            if (!suspendLanguage(std::move(action))) resumeFailure();
         }
     }
 }
@@ -1078,11 +1078,11 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         action.dependency = nextChild->handle;
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) resumeFailure();
+            if (!suspendLanguage(std::move(action))) resumeFailure();
         }
     }
 
@@ -5606,7 +5606,7 @@ int waitFor(int fd, short events) {
     action.fd = fd;
     action.events = events ? events : static_cast<short>(POLLIN);
     action.delay = std::chrono::milliseconds(-1);
-    if (!suspendLanguage(action)) return resumeFailure();
+    if (!suspendLanguage(std::move(action))) return resumeFailure();
     return 0;
 }
 

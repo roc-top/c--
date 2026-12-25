@@ -430,7 +430,7 @@ public:
         short events = 0;
         PollDesc* pollDesc = nullptr;
         int64_t deadlineNs = 0;
-        std::function<void(std::function<void()>)> registerWake;
+        std::unique_ptr<std::function<void(std::function<void()>)>> registerWake;
         std::exception_ptr error;
     };
     enum class ResumeStatus { Completed, Cancelled, Stopped, WaitFailed, InvalidContext, Failed };
@@ -480,7 +480,7 @@ public:
                 changed.wait(lock, [this] { return yielded; });
             }
             if (error) { Action failed{Action::Failed}; failed.error = error; return failed; }
-            return next;
+            return std::move(next);
         }
         static bool active() { return current() != nullptr; }
         static ResumeStatus checkpoint() {
@@ -641,7 +641,7 @@ public:
         action.fd = fd;
         action.events = events ? events : static_cast<short>(POLLIN);
         action.delay = timeout;
-        return suspend(action);
+        return suspend(std::move(action));
     }
 
     struct PollDesc {
@@ -872,7 +872,7 @@ public:
             return task && action.dependency && action.dependency.get() != task &&
                    action.dependency->owner == task->owner;
         case Action::Poll: return action.pollDesc || action.fd >= 0;
-        case Action::Park: return bool(action.registerWake);
+        case Action::Park: return action.registerWake != nullptr;
         default: return false;
         }
     }
@@ -2235,7 +2235,8 @@ private:
         }
         breakShardIfEarlier(wakeAt);
     }
-    void suspendPark(Task* task, std::function<void(std::function<void()>)> registerWake) {
+    void suspendPark(Task* task,
+                     std::unique_ptr<std::function<void(std::function<void()>)>> registerWake) {
         uint64_t gen = 0;
         Handle handle;
         {
@@ -2266,7 +2267,7 @@ private:
                 if (!idlePs_.empty() && !searchers_.load(std::memory_order_seq_cst)) wakeSomeone();
             }
         };
-        if (registerWake) registerWake(std::move(wake));
+        if (registerWake) (*registerWake)(std::move(wake));
         else wake();
     }
     void requeueReady(Machine* self, Task* task) {
@@ -2849,7 +2850,7 @@ private:
         // 及其机器必须重新读取；g0 上下文属于那台机器。
         StackThread& thread = stackThread();
         thread.hostActive = 0;
-        task->parkedAction = action;
+        task->parkedAction = std::move(action);
         thread.yieldKind = 2;
         auto* machine = static_cast<Machine*>(thread.machine);
 #if defined(__x86_64__) || defined(__aarch64__)
@@ -4718,7 +4719,9 @@ inline bool Scheduler::waitPollQuiet(PollDesc* pd, short events, int64_t deadlin
 }
 template <class RegisterFn>
 inline bool Scheduler::parkQuiet(RegisterFn&& reg) {
-    Action action{Action::Park}; action.registerWake = std::forward<RegisterFn>(reg);
+    Action action{Action::Park};
+    action.registerWake =
+        std::make_unique<std::function<void(std::function<void()>)>>(std::forward<RegisterFn>(reg));
     return suspendQuiet(std::move(action));
 }
 inline void Scheduler::refillFramePool(Task* task) {
