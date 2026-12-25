@@ -753,10 +753,13 @@ public:
         Task* inboxNext = nullptr;
         Scheduler* owner = nullptr;
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
-        // 只有被其他任务显式 await 的任务才需要等待者列表；隐式 group 等待
-        // 不经过这里。列表按需分配，避免每个 Task 都带一个空 vector。
-        std::unique_ptr<std::vector<Waiter>> waiters;
-        // waitLock 保护 waiters、waitGeneration 以及 Waiting 状态的发布。
+        // 绝大多数任务只有一个等待者；首个等待者内联，只有并发多等待者才
+        // 分配溢出向量。隐式 group 等待不经过这里。
+        Waiter inlineWaiter;
+        bool inlineWaiterLive = false;
+        std::unique_ptr<std::vector<Waiter>> waiterOverflow;
+        // waitLock 保护 inlineWaiter/waiterOverflow、waitGeneration 以及
+        // Waiting 状态的发布。
         // waiter 列表按依赖项分锁；扫描 waiter 时只短暂嵌套等待者的锁。
         sync::SpinLock waitLock;
         uint64_t waitGeneration = 0;
@@ -2168,27 +2171,36 @@ private:
         task->state.store(Task::Completed, std::memory_order_seq_cst);
         task->done.store(true, std::memory_order_seq_cst);
         {
-            std::unique_ptr<std::vector<Task::Waiter>> waiters;
+            std::unique_ptr<std::vector<Task::Waiter>> waiterOverflow;
+            Task::Waiter inlineWaiter;
+            bool hasInlineWaiter = false;
             {
                 std::lock_guard<sync::SpinLock> lock(task->waitLock);
-                waiters = std::move(task->waiters);
+                if (task->inlineWaiterLive) {
+                    inlineWaiter = std::move(task->inlineWaiter);
+                    task->inlineWaiterLive = false;
+                    hasInlineWaiter = true;
+                }
+                waiterOverflow = std::move(task->waiterOverflow);
             }
             std::vector<Handle> ready;
-            if (waiters)
-                for (auto& registration : *waiters) {
-                    if (auto waiter = registration.task.lock()) {
-                        bool wake = false;
-                        {
-                            std::lock_guard<sync::SpinLock> lock(waiter->waitLock);
-                            if (waiter->waitGeneration != registration.generation) continue;
-                            unsigned waiting = Task::Waiting;
-                            if (waiter->state.compare_exchange_strong(waiting, Task::Queued,
-                                                                      std::memory_order_acq_rel))
-                                wake = true;
-                        }
-                        if (wake) ready.push_back(std::move(waiter));
+            const auto wakeOne = [&](Task::Waiter& registration) {
+                if (auto waiter = registration.task.lock()) {
+                    bool wake = false;
+                    {
+                        std::lock_guard<sync::SpinLock> lock(waiter->waitLock);
+                        if (waiter->waitGeneration != registration.generation) return;
+                        unsigned waiting = Task::Waiting;
+                        if (waiter->state.compare_exchange_strong(waiting, Task::Queued,
+                                                                  std::memory_order_acq_rel))
+                            wake = true;
                     }
+                    if (wake) ready.push_back(std::move(waiter));
                 }
+            };
+            if (hasInlineWaiter) wakeOne(inlineWaiter);
+            if (waiterOverflow)
+                for (auto& registration : *waiterOverflow) wakeOne(registration);
             for (auto& waiter : ready) wakeLocal(self, waiter.get());
         }
         Task* published = task;
@@ -2217,9 +2229,14 @@ private:
                    dep->done.load(std::memory_order_seq_cst)) {
             wakeNow = true;
         } else {
-            if (!dep->waiters)
-                dep->waiters = std::make_unique<std::vector<Task::Waiter>>();
-            dep->waiters->push_back({task->shared_from_this(), ++task->waitGeneration});
+            if (!dep->inlineWaiterLive) {
+                dep->inlineWaiter = {task->shared_from_this(), ++task->waitGeneration};
+                dep->inlineWaiterLive = true;
+            } else {
+                if (!dep->waiterOverflow)
+                    dep->waiterOverflow = std::make_unique<std::vector<Task::Waiter>>();
+                dep->waiterOverflow->push_back({task->shared_from_this(), ++task->waitGeneration});
+            }
             task->state.store(Task::Waiting, std::memory_order_seq_cst);
         }
         if (second != first) second->waitLock.unlock();

@@ -230,6 +230,32 @@ int main(int argc, char** argv) {
      auto parent=s.submit([&,child,n=0]() mutable {if(!n++) return Scheduler::Action{Scheduler::Action::Await,{},child}; ++count; return done();});
      s.join(parent);
    } CHECK(count==200);
+ } else if(name == "multi_await") {
+   Scheduler s(4); constexpr int kWaiters=16;
+   std::atomic<int> registered{0}, resumed{0}, settle{0};
+   auto child=s.submit([&]{
+     if(registered.load(std::memory_order_acquire)<kWaiters)
+       return Scheduler::Action{Scheduler::Action::Sleep,std::chrono::milliseconds(5)};
+     // 给最后一个等待者从返回 Await 到真正登记 waiter 留出窗口。
+     if(settle.fetch_add(1,std::memory_order_relaxed)==0)
+       return Scheduler::Action{Scheduler::Action::Sleep,std::chrono::milliseconds(20)};
+     return done();
+   });
+   std::vector<Scheduler::Handle> parents;
+   parents.reserve(kWaiters);
+   for(int i=0;i<kWaiters;++i)
+     parents.push_back(s.submit([&,child,n=0]() mutable {
+       if(!n++) {
+         registered.fetch_add(1,std::memory_order_release);
+         return Scheduler::Action{Scheduler::Action::Await,{},child};
+       }
+       resumed.fetch_add(1,std::memory_order_relaxed);
+       return done();
+     }));
+   for(auto& parent:parents)
+     CHECK(s.join(parent).status==Scheduler::ResumeStatus::Completed);
+   s.join(child);
+   CHECK(resumed.load()==kWaiters);
  } else if(name == "cancel_cleanup") {
    Scheduler s(1); std::atomic<int> cleanup{0};
    auto t=s.submit([]{return Scheduler::Action{Scheduler::Action::Sleep,std::chrono::hours(1)};},[&]{++cleanup;});

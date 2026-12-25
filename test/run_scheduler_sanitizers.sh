@@ -100,7 +100,7 @@ run_tsan_step() {
     return 1
 }
 
-for case in sched_inbox_backlog stack_map_edges sched_deterministic; do
+for case in sched_inbox_backlog stack_map_edges sched_deterministic multi_await; do
     run_tsan_step "case $case" "$case_timeout" "./$build/runtime_cases" "$case"
 done
 # 默认只跑 8 轮以规避 Apple Clang TSan 长跑时工具自身的崩溃；Linux CI 另有

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 在 Linux/macOS TSan 下逐进程运行 Scheduler/GC/stack 用例，避免同一进程累计
-# 运行触发 TSan 自身的栈/fiber 崩溃。Linux 覆盖 56 个 runtime_cases；macOS
+# 运行触发 TSan 自身的栈/fiber 崩溃。Linux 覆盖 57 个 runtime_cases；macOS
 # 覆盖 53 个。构建目录由 run_scheduler_sanitizers.sh 提供。
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -125,7 +125,7 @@ fi
 # 对它们仍不稳定。edgeMigration 在 Linux 上会卡住、sched_soak 会触发 TSan
 # 内部崩溃；这些由普通构建和 ASan 覆盖。
 cases+=(
-    atomic_fairness atomic_watch_boundary await_cancel_boundary await_race
+    atomic_fairness atomic_watch_boundary await_cancel_boundary await_race multi_await
     blocking_handoff cancel_cleanup cleanup_errors compute_checkpoint
     cross_scheduler foreign_handle gc_barrier gc_buffer gc_burst_allocate
     gc_finalizer_weak_stress gc_graph gc_minor_generation gc_minor_stress

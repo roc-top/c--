@@ -57,7 +57,7 @@ PY
 
 cases=(
     atomic_boundaries atomic_fairness atomic_watch_boundary await_cancel_boundary
-    await_race blocking_handoff cancel_cleanup cleanup_depth cleanup_errors
+    await_race multi_await blocking_handoff cancel_cleanup cleanup_depth cleanup_errors
     compute_checkpoint cross_scheduler entry_relocation foreign_handle
     gc_barrier gc_barrier_buffer gc_buffer gc_burst_allocate
     gc_finalizer_weak_stress gc_graph gc_interior_edge gc_mark_store
