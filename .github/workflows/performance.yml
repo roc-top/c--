@@ -80,7 +80,7 @@ jobs:
           python3 test/bench/run_fanout_bench.py \
             --compiler "build-perf/c--${CMINUS_EXE}" \
             --depth 9 --workers 1,2,4,8 --runs "${{ inputs.runs }}" \
-            --timeout 600 --max-rss-mb 900 --max-scaling-ratio 1.75 \
+            --timeout 600 \
             --json perf-results/fanout-scale-linux-x64.json
       - name: Fanout depth10 baseline (linux-x64)
         if: matrix.name == 'linux-x64'

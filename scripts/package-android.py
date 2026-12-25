@@ -306,8 +306,17 @@ def build(args: argparse.Namespace) -> None:
                 compiler, "--type=cli", "--platform=android", f"--arch={arch}",
                 "--no-debug-info", args.source, "-o", executable,
             ], f"compile C-- for Android {arch}")
-            require_16k_page_alignment(executable, arch)
-            libs.append((f"lib/{abi}/libcminus_program.so", executable))
+            # On Windows the compiler is allowed to append .exe to executable
+            # outputs even when the target is Android.
+            actual = executable
+            if not actual.is_file():
+                with_suffix = executable.with_name(executable.name + ".exe")
+                if with_suffix.is_file():
+                    actual = with_suffix
+                else:
+                    fail(f"C-- compiler did not produce an executable for Android {arch}: {executable}")
+            require_16k_page_alignment(actual, arch)
+            libs.append((f"lib/{abi}/libcminus_program.so", actual))
 
         classes = temp / "classes"
         classes.mkdir()
