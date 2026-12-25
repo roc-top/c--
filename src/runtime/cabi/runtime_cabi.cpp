@@ -1186,6 +1186,87 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     return Scheduler::Action{Scheduler::Action::Done};
 }
 
+static Scheduler::Action runSpawnedTask(const std::shared_ptr<TaskCtx>& self) {
+    Scheduler::setCurrentTaskContext(self.get());
+    Scheduler::setCurrentPendingSlot(&self->pendingState.primary.exception);
+    if (testFault("entry")) {
+        Scheduler::Action failed{Scheduler::Action::Failed};
+        failed.error = std::make_exception_ptr(std::runtime_error("native task entry failed"));
+        return failed;
+    }
+    if (!Scheduler::languageReturned()) {
+        self->atEntry = true;
+        if (!Scheduler::currentTaskCancelledNow()) {
+            // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
+            return Scheduler::callGenerated([self] {
+                invokeGeneratedTask(self->fn, self->arg);
+            }, languageEntryBudget());
+        } else {
+            self->pendingState.primary.set(g_cancelSentinel);
+            Scheduler::markLanguageDone();
+        }
+    }
+    Scheduler::Action wait = pollImplicitJoin(self.get(), false, nullptr);
+    if (wait.kind != Scheduler::Action::Done) return wait;
+    onSystem([&] {
+        std::vector<Scheduler::Handle> toCancel;
+        const bool failed = self->pendingState.hasRealError();
+        const bool cancelled = !failed &&
+            (self->pendingState.primary.exception == g_cancelSentinel ||
+             Scheduler::currentTaskCancelledNow());
+        // Normal completion only publishes local done/cancel flags.
+        // The group mutex is needed for error propagation and group
+        // cancellation, not for the common successful path.
+        if (failed || cancelled) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            if (failed) {
+                self->unhandled.moveFrom(self->pendingState);
+                if (!self->unhandled.ensure().primary.created())
+                    self->unhandled.ensure().primary.setCreated(self->createdAt);
+                if (auto pg = self->parentGroup.lock()) {
+                    pg->failure.mergeIncoming(self->unhandled.ensure());
+                    cancelGroupLocked(pg, toCancel);
+                }
+            } else {
+                self->cancelledEnded.store(true, std::memory_order_release);
+                self->pendingState.clearAll();
+            }
+            self->done.store(true, std::memory_order_release);
+        } else {
+            self->done.store(true, std::memory_order_release);
+        }
+        applyCancels(toCancel);
+    });
+    Scheduler::setCurrentTaskContext(nullptr);
+    Scheduler::setCurrentPendingSlot(nullptr);
+    return Scheduler::Action{Scheduler::Action::Done};
+}
+
+static void completeSpawnedTask(const std::shared_ptr<TaskCtx>& self,
+                                std::exception_ptr nativeError, bool cancelled) {
+    self->argRoot.reset();
+    std::vector<Scheduler::Handle> toCancel;
+    if (nativeError) {
+        reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
+        std::lock_guard<GroupMutex> lock(g_groupMutex);
+        self->unhandled.mergeIncoming(self->pendingState);
+        self->pendingState.clearAll();
+        self->unhandled.ensure().primary.setCreated(self->createdAt);
+        if (auto pg = self->parentGroup.lock()) {
+            pg->failure.mergeIncoming(self->unhandled.ensure());
+            cancelGroupLocked(pg, toCancel);
+        }
+        if (!self->done.load(std::memory_order_acquire))
+            self->cancelledEnded.store(false, std::memory_order_release);
+        self->done.store(true, std::memory_order_release);
+    } else {
+        if (!self->done.load(std::memory_order_acquire))
+            self->cancelledEnded.store(cancelled, std::memory_order_release);
+        self->done.store(true, std::memory_order_release);
+    }
+    applyCancels(toCancel);
+}
+
 std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group, bool singleAwait,
                                           const CmSrcLoc* createdAt, bool detached = false) {
     auto child = std::make_shared<TaskCtx>();
@@ -1218,91 +1299,31 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
 #ifdef CMINUS_RUNTIME_TESTING
         if (testFault("spawn_alloc")) throw std::bad_alloc();
 #endif
-        if (!testFault("spawn")) child->handle = g_sched->submit(
-            [weak, keep]() -> Scheduler::Action {
-                std::shared_ptr<TaskCtx> self = keep ? keep : weak.lock();
-                if (!self) return Scheduler::Action{Scheduler::Action::Done};
-                Scheduler::setCurrentTaskContext(self.get());
-                Scheduler::setCurrentPendingSlot(&self->pendingState.primary.exception);
-                if (testFault("entry")) {
-                    Scheduler::Action failed{Scheduler::Action::Failed};
-                    failed.error = std::make_exception_ptr(std::runtime_error("native task entry failed"));
-                    return failed;
-                }
-                if (!Scheduler::languageReturned()) {
-                    self->atEntry = true;
-                    if (!Scheduler::currentTaskCancelledNow()) {
-                        // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
-                        return Scheduler::callGenerated([self] {
-                            invokeGeneratedTask(self->fn, self->arg);
-                        }, languageEntryBudget());
-                    } else {
-                        self->pendingState.primary.set(g_cancelSentinel);
-                        Scheduler::markLanguageDone();
-                    }
-                }
-                Scheduler::Action wait = pollImplicitJoin(self.get(), false, nullptr);
-                if (wait.kind != Scheduler::Action::Done) return wait;
-                onSystem([&] {
-                    std::vector<Scheduler::Handle> toCancel;
-                    const bool failed = self->pendingState.hasRealError();
-                    const bool cancelled = !failed &&
-                        (self->pendingState.primary.exception == g_cancelSentinel ||
-                         Scheduler::currentTaskCancelledNow());
-                    // Normal completion only publishes local done/cancel flags.
-                    // The group mutex is needed for error propagation and group
-                    // cancellation, not for the common successful path.
-                    if (failed || cancelled) {
-                        std::lock_guard<GroupMutex> lock(g_groupMutex);
-                        if (failed) {
-                            self->unhandled.moveFrom(self->pendingState);
-                            if (!self->unhandled.ensure().primary.created())
-                                self->unhandled.ensure().primary.setCreated(self->createdAt);
-                            if (auto pg = self->parentGroup.lock()) {
-                                pg->failure.mergeIncoming(self->unhandled.ensure());
-                                cancelGroupLocked(pg, toCancel);
-                            }
-                        } else {
-                            self->cancelledEnded.store(true, std::memory_order_release);
-                            self->pendingState.clearAll();
-                        }
-                        self->done.store(true, std::memory_order_release);
-                    } else {
-                        self->done.store(true, std::memory_order_release);
-                    }
-                    applyCancels(toCancel);
-                });
-                Scheduler::setCurrentTaskContext(nullptr);
-                Scheduler::setCurrentPendingSlot(nullptr);
-                return Scheduler::Action{Scheduler::Action::Done};
-            },
-            [weak, keep] {
-                if (auto self = keep ? keep : weak.lock()) self->argRoot.reset();
-            },
-            [weak, keep](std::exception_ptr nativeError, bool cancelled) {
-                if (auto self = keep ? keep : weak.lock()) {
-                    std::vector<Scheduler::Handle> toCancel;
-                    if (nativeError) {
-                        reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
-                        std::lock_guard<GroupMutex> lock(g_groupMutex);
-                        self->unhandled.mergeIncoming(self->pendingState);
-                        self->pendingState.clearAll();
-                        self->unhandled.ensure().primary.setCreated(self->createdAt);
-                        if (auto pg = self->parentGroup.lock()) {
-                            pg->failure.mergeIncoming(self->unhandled.ensure());
-                            cancelGroupLocked(pg, toCancel);
-                        }
-                        if (!self->done.load(std::memory_order_acquire))
-                            self->cancelledEnded.store(false, std::memory_order_release);
-                        self->done.store(true, std::memory_order_release);
-                    } else {
-                        if (!self->done.load(std::memory_order_acquire))
-                            self->cancelledEnded.store(cancelled, std::memory_order_release);
-                        self->done.store(true, std::memory_order_release);
-                    }
-                    applyCancels(toCancel);
-                }
-            });
+        if (!testFault("spawn")) {
+            if (detached) {
+                // 分离任务没有外部强引用，由回调自己持有 TaskCtx。
+                child->handle = g_sched->submit(
+                    [keep]() -> Scheduler::Action { return runSpawnedTask(keep); },
+                    {},
+                    [keep](std::exception_ptr nativeError, bool cancelled) {
+                        completeSpawnedTask(keep, std::move(nativeError), cancelled);
+                    });
+            } else {
+                // 普通任务由父 group/await 持强引用；回调只拿 weak_ptr，避免
+                // TaskCtx -> Task -> 回调 -> TaskCtx 的环，并让单指针闭包落在
+                // std::function 的小对象缓冲里，避免每个任务分配三块闭包堆内存。
+                child->handle = g_sched->submit(
+                    [weak]() -> Scheduler::Action {
+                        if (auto self = weak.lock()) return runSpawnedTask(self);
+                        return Scheduler::Action{Scheduler::Action::Done};
+                    },
+                    {},
+                    [weak](std::exception_ptr nativeError, bool cancelled) {
+                        if (auto self = weak.lock())
+                            completeSpawnedTask(self, std::move(nativeError), cancelled);
+                    });
+            }
+        }
         } catch (...) { submitError = std::current_exception(); }
         if (!child->handle) {
             child->done.store(true, std::memory_order_release);

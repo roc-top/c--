@@ -757,7 +757,7 @@ public:
         // 不经过这里。列表按需分配，避免每个 Task 都带一个空 vector。
         std::unique_ptr<std::vector<Waiter>> waiters;
         uint64_t waitGeneration = 0; // 由调度器的 mutex_ 保护
-        std::function<void()> cleanup;
+        std::unique_ptr<std::function<void()>> cleanup;
         std::function<void(std::exception_ptr, bool)> completed;
         Continuation resume;
         std::atomic<unsigned> state{Queued};
@@ -2142,11 +2142,11 @@ private:
         task->stack = nullptr;
         task->scanFp = 0;
         bool cancelled = task->cancelled.load(std::memory_order_acquire);
-        try { if (task->cleanup) task->cleanup(); }
+        try { if (task->cleanup) (*task->cleanup)(); }
         catch (...) { if (!error) error = std::current_exception(); }
         try { if (task->completed) task->completed(error, cancelled); }
         catch (...) { if (!error) error = std::current_exception(); }
-        task->resume = {}; task->cleanup = {}; task->completed = {};
+        task->resume = {}; task->cleanup.reset(); task->completed = {};
         task->error = error;
         task->completionStatus = error ? ResumeStatus::Failed :
             (cancelled ? ResumeStatus::Cancelled : ResumeStatus::Completed);
@@ -4362,7 +4362,9 @@ public:
         auto task = std::allocate_shared<Task>(PoolAlloc<Task>(blocks_, this));
         task->capacityPending.store(capacityPending);
         task->resume = std::move(resume);
-        task->cleanup = std::move(cleanup); task->completed = std::move(completed);
+        if (cleanup)
+            task->cleanup = std::make_unique<std::function<void()>>(std::move(cleanup));
+        task->completed = std::move(completed);
         task->owner = this;
         task->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
