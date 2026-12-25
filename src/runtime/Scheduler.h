@@ -756,7 +756,10 @@ public:
         // 只有被其他任务显式 await 的任务才需要等待者列表；隐式 group 等待
         // 不经过这里。列表按需分配，避免每个 Task 都带一个空 vector。
         std::unique_ptr<std::vector<Waiter>> waiters;
-        uint64_t waitGeneration = 0; // 由调度器的 mutex_ 保护
+        // waitLock 保护 waiters、waitGeneration 以及 Waiting 状态的发布。
+        // waiter 列表按依赖项分锁；扫描 waiter 时只短暂嵌套等待者的锁。
+        sync::SpinLock waitLock;
+        uint64_t waitGeneration = 0;
         std::unique_ptr<std::function<void()>> cleanup;
         std::function<void(std::exception_ptr, bool)> completed;
         Continuation resume;
@@ -775,7 +778,6 @@ public:
             return cancelled.load(std::memory_order_acquire) &&
                    cancelShield.load(std::memory_order_acquire) == 0;
         }
-        std::atomic<bool> hasWaiters{false};
         // 宿主 join() 只等待自己指定的任务；与 await 的 waiters 分开统计，
         // 任务完成时不必为无关的 join 广播调度器条件变量。
         std::atomic<size_t> joinWaiters{0};
@@ -2150,24 +2152,30 @@ private:
         task->error = error;
         task->completionStatus = error ? ResumeStatus::Failed :
             (cancelled ? ResumeStatus::Cancelled : ResumeStatus::Completed);
-        // 顺序一致性与等待者在重新读取状态前发布 hasWaiters 配对。
         task->state.store(Task::Completed, std::memory_order_seq_cst);
         task->done.store(true, std::memory_order_seq_cst);
-        if (task->hasWaiters.load(std::memory_order_seq_cst)) {
-            std::vector<Handle> ready;
+        {
+            std::unique_ptr<std::vector<Task::Waiter>> waiters;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (task->waiters)
-                    for (auto& registration : *task->waiters)
-                        if (auto waiter = registration.task.lock()) {
+                std::lock_guard<sync::SpinLock> lock(task->waitLock);
+                waiters = std::move(task->waiters);
+            }
+            std::vector<Handle> ready;
+            if (waiters)
+                for (auto& registration : *waiters) {
+                    if (auto waiter = registration.task.lock()) {
+                        bool wake = false;
+                        {
+                            std::lock_guard<sync::SpinLock> lock(waiter->waitLock);
                             if (waiter->waitGeneration != registration.generation) continue;
                             unsigned waiting = Task::Waiting;
                             if (waiter->state.compare_exchange_strong(waiting, Task::Queued,
                                                                       std::memory_order_acq_rel))
-                                ready.push_back(waiter);
+                                wake = true;
                         }
-                task->waiters.reset();
-            }
+                        if (wake) ready.push_back(std::move(waiter));
+                    }
+                }
             for (auto& waiter : ready) wakeLocal(self, waiter.get());
         }
         Task* published = task;
@@ -2180,36 +2188,44 @@ private:
         }
     }
     void suspendAwait(Machine* self, Task* task, const Handle& dependency) {
+        Task* dep = dependency.get();
+        // 等待者登记只涉及两个 Task 的 waitLock；按地址顺序加锁避免等待图
+        // 出现环时把整个调度器锁死。等待者发布、完成通知与取消/停止的状态
+        // 转换走同一把 per-task 锁，不再占用调度器的全局 mutex_。
+        Task* first = std::less<Task*>()(task, dep) ? task : dep;
+        Task* second = first == task ? dep : task;
+        first->waitLock.lock();
+        if (second != first) second->waitLock.lock();
         bool wakeNow = false;
-        {
+        bool needEnqueue = false;
+        if (stopping_.load(std::memory_order_seq_cst) || task->cancelledNow()) {
+            needEnqueue = true;
+        } else if (dep->state.load(std::memory_order_seq_cst) == Task::Completed ||
+                   dep->done.load(std::memory_order_seq_cst)) {
+            wakeNow = true;
+        } else {
+            if (!dep->waiters)
+                dep->waiters = std::make_unique<std::vector<Task::Waiter>>();
+            dep->waiters->push_back({task->shared_from_this(), ++task->waitGeneration});
+            task->state.store(Task::Waiting, std::memory_order_seq_cst);
+        }
+        if (second != first) second->waitLock.unlock();
+        first->waitLock.unlock();
+        if (needEnqueue) {
             std::lock_guard<std::mutex> lock(mutex_);
-            // cancel() 使用同一把互斥锁：要么它看到 Waiting 并
-            // 唤醒我们，要么我们在发布 Waiting 之前就观察到取消。
-            if (stopping_.load(std::memory_order_acquire) ||
-                task->cancelledNow()) {
-                task->requestCancel(std::memory_order_release);
-                enqueueGlobal(task);
-                return;
-            }
-            // 在重新读取完成状态之前先发布等待者。否则
-            // 依赖项可能在未看到等待者的情况下完成，而本任务
-            // 可能读到完成前的状态并永远休眠。
-            if (!dependency->waiters)
-                dependency->waiters = std::make_unique<std::vector<Task::Waiter>>();
-            dependency->waiters->push_back({task->shared_from_this(), ++task->waitGeneration});
-            dependency->hasWaiters.store(true, std::memory_order_seq_cst);
-            if (dependency->state.load(std::memory_order_seq_cst) == Task::Completed ||
-                dependency->done.load(std::memory_order_seq_cst)) wakeNow = true;
-            else {
-                task->state.store(Task::Waiting, std::memory_order_seq_cst);
-            }
+            task->requestCancel(std::memory_order_relaxed);
+            enqueueGlobal(task);
+            return;
         }
         if (wakeNow) wakeLocal(self, task);
     }
     void suspendSleep(Task* task, std::chrono::milliseconds delay) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            ++task->waitGeneration;
+            {
+                std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
+                ++task->waitGeneration;
+            }
             if (stopping_.load(std::memory_order_acquire) || task->cancelledNow()) {
                 task->requestCancel(std::memory_order_release);
                 enqueueGlobal(task);
@@ -2220,8 +2236,9 @@ private:
         bool armed = false;
         {
             std::lock_guard<std::mutex> timers(timerMutex_);
+            std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
             if (!stopping_.load(std::memory_order_acquire) && !task->cancelledNow()) {
-                task->state.store(Task::Waiting, std::memory_order_release);
+                task->state.store(Task::Waiting, std::memory_order_seq_cst);
                 task->timerIt = timers_.emplace(wakeAt, task);
                 task->timerArmed = true;
                 armed = true;
@@ -2246,23 +2263,34 @@ private:
                 enqueueGlobal(task);
                 return;
             }
-            gen = ++task->waitGeneration;
-            task->state.store(Task::Waiting, std::memory_order_seq_cst);
+            {
+                std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
+                gen = ++task->waitGeneration;
+                task->state.store(Task::Waiting, std::memory_order_seq_cst);
+            }
             handle = task->shared_from_this();
         }
         auto wake = [this, handle, gen]() {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (handle->waitGeneration != gen) return;
-            unsigned waiting = Task::Waiting;
-            if (handle->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
-                if (auto* worker = here()) {
-                    if (worker->p) {
-                        // Hand a released resource to its waiter promptly.
-                        // External notifications still use the global queue.
-                        wakeLocal(worker, handle.get());
-                        return;
-                    }
+            bool wakeNow = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                std::lock_guard<sync::SpinLock> waitLock(handle->waitLock);
+                if (handle->waitGeneration != gen) return;
+                unsigned waiting = Task::Waiting;
+                wakeNow = handle->state.compare_exchange_strong(waiting, Task::Queued,
+                                                               std::memory_order_acq_rel);
+            }
+            if (!wakeNow) return;
+            if (auto* worker = here()) {
+                if (worker->p) {
+                    // Hand a released resource to its waiter promptly.
+                    // External notifications still use the global queue.
+                    wakeLocal(worker, handle.get());
+                    return;
                 }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
                 enqueueGlobal(handle.get());
                 if (!idlePs_.empty() && !searchers_.load(std::memory_order_seq_cst)) wakeSomeone();
             }
@@ -3498,7 +3526,11 @@ private:
         short ev = events ? events : static_cast<short>(POLLIN);
         task->pollFailed = false;
         task->pollDesc.store(pd, std::memory_order_relaxed);
-        task->state.store(Task::Waiting, std::memory_order_seq_cst);
+        {
+            std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
+            ++task->waitGeneration;
+            task->state.store(Task::Waiting, std::memory_order_seq_cst);
+        }
 
         auto armSlot = [&](std::atomic<uintptr_t>& slot, std::atomic<uint64_t>& gen, uint64_t& armedGen) -> bool {
             armedGen = gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -4426,6 +4458,7 @@ public:
             lock.unlock();
             eraseSleepTimer(task.get());
             lock.lock();
+            std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
             if (task->cancelShield.load(std::memory_order_seq_cst) == 0 &&
                 task->state.load(std::memory_order_seq_cst) == Task::Waiting) {
                 detachTaskPoll(task.get());
@@ -4614,6 +4647,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             for (Task* task : sleeping) {
                 task->requestCancel(std::memory_order_release);
+                std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
                 unsigned waiting = Task::Waiting;
                 if (task->state.compare_exchange_strong(waiting, Task::Queued, std::memory_order_acq_rel)) {
                     global_.push_back(task);
@@ -4631,6 +4665,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& task : alive) {
+                std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
                 if (task->state.load(std::memory_order_seq_cst) != Task::Waiting) continue;
                 detachTaskPoll(task.get());
                 unsigned waiting = Task::Waiting;
@@ -4672,6 +4707,7 @@ public:
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (auto& task : pending) {
+                    std::lock_guard<sync::SpinLock> waitLock(task->waitLock);
                     unsigned state = task->state.load(std::memory_order_seq_cst);
                     if (state == Task::Completed || state == Task::Running) continue;
                     if (state == Task::Waiting) {
