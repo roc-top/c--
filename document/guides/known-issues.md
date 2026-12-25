@@ -31,7 +31,7 @@
 `ubuntu-24.04` 标准 runner 只有 4 vCPU；在该环境上 8 worker 属于超订阅，实测约 2.69 秒对单 worker 1.46 秒。CI 的扩展门禁因此比较 1 与 4 worker（本地 16 vCPU 容器仍记录 1/2/4/8）；生产环境也不应配置超过可用 CPU 的 worker 数。
 
 - 2026-12-25：有堆空闲 CPU 先通过让 GC worker 无工作时等待条件变量下降（同一容器 3 秒窗口：133.9 → 78.3 ms）；随后又让 sysmon 在没有任务执行时用条件变量长等待（任务开始时立即唤醒），并跳过无执行者时的机器锁扫描。同一 Linux x64 容器 256 个等待任务、3 秒窗口的进程 CPU 从约 105 ms 降到约 32 ms（Go 对照约 22 ms）。定时器和异步抢占仍需周期检查，这一步不再需要每秒 1000 次加锁扫描。另，本轮实测标准 macOS ARM64 runner 只有 3 个逻辑 CPU，跨平台 worker 对比不能假设六端都是 4 vCPU。
-- 本机 x64 的新对照见 `performance-evaluation-2026-12-25.md` 第 7 节：通用循环已与 C++ 持平，`object_var` 约 1.7 倍，任务吞吐约 2.4 倍 Go，扇出约 6.5 倍 Go，空闲 CPU 约 1.4 倍 Go。任务运行时经历了两轮结构优化：组子任务内联/减少 shared_ptr 拷贝/Task 回调去 weak_ptr 原子/sleep 定时器无锁计数，以及标量单 await 与标量 await 组的参数/结果融合（去掉常见标量任务的 GC 参数对象、argRoot 和任务句柄包装）。任务/组控制块和调度热路径仍是 Go 对标的剩余主项，尚未收口；本轮不把 x64 结果外推到 ARM。
+- 本机 x64 的新对照见 `performance-evaluation-2026-12-25.md` 第 7 节：通用循环已与 C++ 持平，`object_var` 约 1.6 倍，任务吞吐约 2.3 倍 Go，扇出约 6.5 倍 Go，空闲 CPU 约 1.5 倍 Go。任务运行时经历了两轮结构优化：组子任务内联/减少 shared_ptr 拷贝/Task 回调去 weak_ptr 原子/sleep 定时器无锁计数，标量单 await 与标量 await 组的参数/结果融合（去掉常见标量任务的 GC 参数对象、argRoot 和任务句柄包装），以及首个等待者内联。任务/组控制块和调度热路径仍是 Go 对标的剩余主项，尚未收口；本轮不把 x64 结果外推到 ARM。
 
 ## 3. 大规模扇出耗时长
 
@@ -60,7 +60,7 @@ Windows 11 x64 / MSYS2 CLANG64 上：
 
 ## 6. 完整 runtime_test 不能稳定跑在 TSan 下
 
-Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 56 个 `runtime_cases`（排除 `edgeMigration`、语言栈 `sched_soak` 和 `sched_cancel_crowd`），3 轮通过并接入 CI；修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 53 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。Windows 没有可用 TSan 工具链，由 `test/run_windows_tsan_probe.sh` 显式记录。逐用例矩阵还会偶发 TSan 工具内部 hang；`run_scheduler_edges_tsan.sh` 为每条用例新增可配置的 120 秒超时（`CMINUS_TSAN_CASE_TIMEOUT`），超时与 TSan 内部信号一样最多重试三次，避免单条用例占满整个 120 分钟 CI job。
+Ubuntu 24.04 / GCC 13 容器中，稳定的 Scheduler TSan 门禁（`sched_inbox_backlog`、`stack_map_edges`、`sched_deterministic`、`multi_await`、`sched_cpp_soak` 与 `runtime_cabi_atomic_stress`）通过；但完整 `runtime_test` 在 TSan 下会触发工具自身 `DEADLYSIGNAL`/nested bug（已定位到 `edgeGcPerGParking` 等累积边界），日志没有数据竞争报告。完整 `runtime_test` 在 TSan 下只作诊断，不作为必需 CI 门禁；Linux 改用逐用例独立进程 TSan 矩阵、Scheduler TSan 稳定门禁、1000 轮 C++ soak、常规运行时测试和并发压力用例覆盖并发路径。Linux 矩阵覆盖 57 个 `runtime_cases`（排除 `edgeMigration`、语言栈 `sched_soak` 和 `sched_cancel_crowd`），此前全矩阵 3 轮通过并接入 CI；新增 `multi_await` 已先通过 Scheduler TSan 稳定门禁。修复前会间歇挂起的 `stackful_capacity_queue`/`stackful_nested` 已纳入。macOS 矩阵覆盖 54 个 `runtime_cases`，额外排除 `gc_per_g_parking`、`sched_event_waiters`、`sched_soak`、`stackful_nested`、`stackful_capacity_queue`；Apple TSan 下 `stackful_capacity_queue` 仍会间歇挂起。Windows 没有可用 TSan 工具链，由 `test/run_windows_tsan_probe.sh` 显式记录。逐用例矩阵还会偶发 TSan 工具内部 hang；`run_scheduler_edges_tsan.sh` 为每条用例新增可配置的 120 秒超时（`CMINUS_TSAN_CASE_TIMEOUT`），超时与 TSan 内部信号一样最多重试三次，避免单条用例占满整个 120 分钟 CI job。
 
 `sched_cancel_crowd` 在 TSan 的自定义语言栈上会集中触发工具自身 `FuncEntry`/`DEADLYSIGNAL`（本地约 1/10，CI 曾连续三次失败），日志没有数据竞争报告，因此 Linux 也将其移出逐用例 TSan 矩阵；该场景仍由常规 `runtime_test`、ASan 和并发取消测试覆盖。
 
