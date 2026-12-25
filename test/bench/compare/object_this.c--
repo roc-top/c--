@@ -1,0 +1,12 @@
+import @std.io;
+class Box {
+    public uint v;
+    public uint run(int n) {
+        for (int i = 0; i < n; i++) {
+            this.v = this.v + (uint)i;
+        }
+        return this.v;
+    }
+}
+int N = 50000000;
+int main() { Box b = new Box(); println("object_this " ~ b.run(N)); return 0; }

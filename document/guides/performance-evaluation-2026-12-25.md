@@ -226,3 +226,56 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
   - 阶段计时：`build-eval/c-- --time-phases --type=obj test/e2e/boundary.c-- -o /tmp/boundary.o`
   - 编译基准：`python3 test/bench_compile.py build-eval/c-- --runs 20`
   - 产物：`python3 test/bench/run_production_bench.py --compiler build-eval/c-- --build build-eval --runs 3 --focus-samples 5 --fanout-workers 4 --task-count 200000`
+
+## 7. 2026-12-25 x64 极端优化：对象/var 产物与任务运行时
+
+本轮只做本机 x64；ARM 改在下一阶段。本机 Linux 容器为 x86_64（16 逻辑 CPU，Intel i9-9880H，8 GiB 内存），编译器和运行时均为 Release。最终对照使用 `test/bench/compare/run_compare.py`：C-- 用默认 O2 管线并加 `--no-debug-info`，C++ 用 `g++ -O2 -std=c++17`，Go 用默认 `go build`，每个产物预热 1 次后取 5 次中位数，输出一致才计入。
+
+### 7.1 产物优化
+
+1. **循环外局部对象的非空事实**：初始化自 `new` 且函数内从未改绑的局部引用，在跨基本块时继续被视为非空；字段/方法访问只在可能为空时才发空检查。`object_fields` 的循环内空判断消失后，默认 O2 能继续做循环优化。
+2. **非逃逸局部对象标量替换**：无基类、无构造器、无字段初始化器、无 finalizer，且只作为直接字段读写基址的局部对象，不再分配堆对象，字段直接成为帧槽。`var` 字段因此走栈根直接写，跳过运行时调用；类和字段的 GC 生命周期仍由现有帧根/位图机制负责。
+3. **无 atomic 程序的 var 写快路径**：整程序没有 `atomic` 且没有 extern 时，`cm_var_store_noatomic` 在“新旧值都不是 GC 引用”的情况下只做 16 字节槽的条纹锁替换，不拿堆锁、不切系统栈；任一值是引用时回退到原有 `storeValue`/`onSystem` 写屏障路径。16 字节槽仍由 `SlotAccess` 保证与根扫描互斥。
+4. **IR 块内转发与聚合折简**：对地址未逃逸的 alloca 做同块 store→load 转发，并折简 `extractvalue(insertvalue(...), k)`，让 SCCP 看到已知的 var tag；随后删除只剩 store 的 alloca。引用槽只有在能证明所有 store 的 tag 都是编译期非引用表示时才删除，标量槽直接删除；`var_local`/`object_var` 的循环因此消掉了 tag 检查与重复 var 槽访问。
+
+### 7.2 运行时优化
+
+1. **单 await 不唤醒空闲 worker**：`await f(...)` 生成的单个任务在提交后父任务会立即挂起并让出 P，因此不再为它调用 `wakeAnySleeper`。父任务让出的 P 会直接运行本地队列里的子任务；fanout/显式任务组仍保留正常唤醒。
+2. **sysmon 事件驱动空闲等待**：当没有任务正在 `execute()` 时，sysmon 用条件变量等待（10 ms 上限），任务开始执行时由执行计数从 0→1 立即唤醒，之后恢复 1 ms 监控节奏；无执行者时跳过无意义的机器锁扫描。调度器停止时也唤醒 sysmon 退出。
+
+### 7.3 本机 Linux x64 最终对照（5 次中位数）
+
+单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
+
+| benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| loop_mix | 90.15 | 81.86 | 1.10× | 通用循环 |
+| loop_sum | 62.00 | 63.98 | 0.97× | 当前管线已持平/略快 |
+| array_sum | 11.17 | 47.63 | 0.23× | C-- 数组求和显著更快 |
+| fib | 37.14 | 245.12 | 0.15× | C-- 递归累加器优化生效 |
+| object_fields | 27.29 | 23.16 | 1.18× | 类型化对象字段 |
+| object_this | 21.99 | 22.49 | 0.98× | 方法内字段访问 |
+| object_var | 17.91 | 10.93 | 1.64× | 动态 var 字段 |
+| var_local | 17.21 | 10.26 | 1.68× | 局部 var |
+
+| runtime benchmark | C-- | Go | C-- / Go |
+| --- | ---: | ---: | ---: |
+| task_throughput（4 worker，20 万 await） | 329.93 ms wall / 337.70 ms CPU | 114.77 ms wall / 121.92 ms CPU | 2.87× wall |
+| fanout_depth8（4 worker） | 252.12 ms wall / 798.49 ms CPU | 32.29 ms wall / 105.50 ms CPU | 7.81× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 31.84 ms | 21.72 ms | 1.47× CPU |
+
+结果解释：
+
+- 通用计算/循环已与 C++ 持平，`object_fields` 在 1.2 倍内；`object_var` 从最初约 **1.1 s** 降到 **17.9 ms**（约 60 倍），`var_local` 从约 **43 ms** 降到 **17.2 ms**。
+- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.33 s**；剩余差距主要在每任务的 `TaskCtx`/`shared_ptr`/语言栈/任务完成链，属于运行时控制块和调度路径成本，不是单次 `await` 唤醒延迟。
+- fanout 仍明显慢于 Go（7.8 倍）。Go 的 WaitGroup 是栈上对象、goroutine 控制块由运行时池化；C-- 每个组节点有 group 控制块、4 个任务控制块、语言栈和 GC 根登记。继续缩小需要改任务/组控制块和调度热路径，不能用本轮的局部快路径解决。
+- `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
+
+### 7.4 验证
+
+- Linux 完整 CTest：**472/472**；macOS x64 本机完整 CTest：**474/474**（新增 `e2e_stack_object`/`_1proc`，覆盖局部对象字段默认值、string/var/对象引用和多代 GC 后读取）。
+- Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`）：通过。
+- 生成代码 ASan 门禁（`test/run_generated_asan.sh`）：19/19 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
+- 复现：
+  - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
+  - C++/Go 对照源码和 harness 在 `test/bench/compare/`；C++ 没有加 `noinline`，以便允许真实优化。

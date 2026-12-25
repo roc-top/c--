@@ -1,0 +1,13 @@
+int identity(int n) {
+    return n;
+}
+
+int main() {
+    for (int i = 0; i < 200000; i++) {
+        int r = await identity(i);
+        if (r != i) {
+            return 1;
+        }
+    }
+    return 0;
+}

@@ -16,6 +16,21 @@ python3 test/bench/run_gc_bench.py --compiler build-test/c-- --runs 5 \
 | `gc_steady` | 每轮加少量整数计算，让并发 GC 跟得上分配；观察多轮 minor、minor-limit major 与分代存活率。 |
 | `gc_remember_storm` | 先显式 major 把 holder 提升到 old，再无分配地写 800k 次 old→old 引用，撑满 remembered 缓冲区；最后分配触发自动回收，观察 overflow 与强制 major。 |
 
+## C-- 对照 C++ / Go（x64）
+
+`test/bench/compare/run_compare.py` 把同一组计算、对象/`var` 和运行时负载直接对照 C++/Go：
+
+```sh
+python3 test/bench/compare/run_compare.py \
+    --compiler build-eval/c-- --runs 5 --warmups 1 \
+    --json /tmp/compare-final.json
+```
+
+- C-- 使用默认优化管线并加 `--no-debug-info`；C++ 使用 `g++ -O2 -std=c++17`，不再带人为的 `noinline`；Go 使用 `go build`。每个产物先预热一次，再取 5 次中位数，并逐次校验 stdout 一致。
+- 对照负载包括 `loop_mix`、`loop_sum`、`array_sum`、`fib`、`object_fields`、`object_this`、`object_var`、`var_local`、`var_field_read`、`var_field_write`，运行时包括 `task_throughput`、`fanout_depth8`、`idle_waiters`。
+- C++ 的 `var` 对照是普通 16 字节 tagged struct；C-- 版本保留动态 `var`、GC 和写屏障语义。`var_field_read`/`var_field_write` 的 C++ 编译器会把循环优化掉，可作为极端下界参考；判断动态 `var` 时应重点看 `object_var` 和 `var_local`。
+- 本仓库的 x64 观测和解释见 [performance-evaluation-2026-12-25.md](../../document/guides/performance-evaluation-2026-12-25.md) 第 7 节。该脚本不设 pass/fail 门限，只产出可复现的样本和 JSON。
+
 ## 字段与口径
 
 - `gc_ns` 是 `GcStats.gcCpuNanos`；`gc%` 用 `gc_ns / process_ns`。`process_ns` 是进程累计 CPU 时间。

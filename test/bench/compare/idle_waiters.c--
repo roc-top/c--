@@ -1,0 +1,13 @@
+import @std.time;
+
+void waiter() {
+    sleep(3000);
+}
+
+int main() {
+    for (int i = 0; i < 256; i++) {
+        go waiter();
+    }
+    sleep(3100);
+    return 0;
+}
