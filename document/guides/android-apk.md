@@ -48,6 +48,19 @@ python3 scripts/package-android.py \
 
 也可以使用 `--ks-pass` / `--key-pass`，但建议通过环境变量提供密码，避免出现在进程参数中。`--key-pass` 未设置时与 keystore 密码相同。
 
+## 模拟器冒烟
+
+可用 `test/ci/android_emulator_smoke.py` 自动验证已配置的 AVD：
+
+```sh
+python3 test/ci/android_emulator_smoke.py \
+  --compiler build/c-- \
+  --source test/ci/mobile_smoke.c-- \
+  --expect "mobile smoke"
+```
+
+脚本默认使用名为 `cminus` 的 AVD（可用 `--avd` 指定，或通过 `CMINUS_ANDROID_AVD` 设置），必要时以无窗口模式启动模拟器，构建并安装 APK，启动 Activity，再从 UI 层级确认输出。它可以和 GitHub CI 并行在本地运行，不属于 GitHub workflow。
+
 ## 限制
 
 - 目前支持单个 C-- 源文件入口，还没有接入 `c-- build` 的项目目标。
