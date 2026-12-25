@@ -647,6 +647,16 @@ struct DeferFrame {
     std::shared_ptr<GroupCtx> shieldGroup;
 };
 
+// 只有使用 defer 或显式结构化组的任务才需要这三条链；把 72 字节的向量
+// 头从每个 TaskCtx 里挪到按需分配的附属块。
+struct TaskAux {
+    std::vector<std::shared_ptr<GroupCtx>> activeGroups;
+    std::vector<std::unique_ptr<DeferFrame>> deferStack;
+    // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
+    // 稳态不能碰堆。
+    std::vector<std::unique_ptr<DeferFrame>> deferFree;
+};
+
 struct GroupCtx {
     TaskCtx* owner = nullptr;
     bool shielded = false;
@@ -680,17 +690,18 @@ struct TaskCtx {
     PendingState pendingState;
     LazyPendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
-    std::vector<std::shared_ptr<GroupCtx>> activeGroups;
+    std::unique_ptr<TaskAux> aux;
     std::shared_ptr<TaskCtx> singleAwaited;
-    std::vector<std::unique_ptr<DeferFrame>> deferStack;
-    // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
-    // 稳态不能碰堆。
-    std::vector<std::unique_ptr<DeferFrame>> deferFree;
     // catch 接管期间的异常对象的根。catch 体里可能分配并触发 GC，
     // 而语言栈帧尚未参与扫描，所以由运行时持根。
     std::unique_ptr<SingleError> held;
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
+
+static TaskAux& taskAux(TaskCtx* task) {
+    if (!task->aux) task->aux = std::make_unique<TaskAux>();
+    return *task->aux;
+}
 
 // Group/task graphs are independent per parent; cancellation and error paths
 // need exclusive traversal, while normal spawn/wait paths scale with shared
@@ -841,10 +852,12 @@ void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Sche
         cancelTaskTreeLocked(task->singleAwaited, toCancel);
     if (task->implicitGroup && !task->implicitGroup->closed)
         cancelGroupLocked(task->implicitGroup, toCancel);
-    for (const auto& g : task->activeGroups) {
-        if (!g || g->closed) continue;
-        if (g->shielded) break; // defer 清理保护区不承接外层取消
-        cancelGroupLocked(g, toCancel);
+    if (task->aux) {
+        for (const auto& g : task->aux->activeGroups) {
+            if (!g || g->closed) continue;
+            if (g->shielded) break; // defer 清理保护区不承接外层取消
+            cancelGroupLocked(g, toCancel);
+        }
     }
 }
 
@@ -888,8 +901,8 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
         group->canceller = nullptr;
         group->cancellerRoot.reset();
     }
-    if (group->owner) {
-        auto& vec = group->owner->activeGroups;
+    if (group->owner && group->owner->aux) {
+        auto& vec = group->owner->aux->activeGroups;
         vec.erase(std::remove(vec.begin(), vec.end(), group), vec.end());
     }
     group->children.clear();
@@ -3000,27 +3013,29 @@ void cm_defer_enter(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
+        TaskAux& aux = taskAux(task);
         std::unique_ptr<DeferFrame> frame;
-        if (!task->deferFree.empty()) {
-            frame = std::move(task->deferFree.back());
-            task->deferFree.pop_back();
+        if (!aux.deferFree.empty()) {
+            frame = std::move(aux.deferFree.back());
+            aux.deferFree.pop_back();
         } else {
             frame.reset(new DeferFrame());
         }
         frame->saved.moveFrom(task->pendingState);
-        task->deferStack.push_back(std::move(frame));
+        aux.deferStack.push_back(std::move(frame));
     });
 }
 
 // defer 期间启动的子任务归入该 defer 的保护组。组长在第一次需要时才建。
 static std::shared_ptr<GroupCtx> deferShieldGroupLocked(TaskCtx* task) {
-    if (task->deferStack.empty()) return nullptr;
-    DeferFrame* frame = task->deferStack.back().get();
+    if (!task->aux || task->aux->deferStack.empty()) return nullptr;
+    TaskAux& aux = *task->aux;
+    DeferFrame* frame = aux.deferStack.back().get();
     if (!frame->shieldGroup) {
         frame->shieldGroup = std::make_shared<GroupCtx>();
         frame->shieldGroup->owner = task;
         frame->shieldGroup->shielded = true;
-        task->activeGroups.push_back(frame->shieldGroup);
+        aux.activeGroups.push_back(frame->shieldGroup);
     }
     return frame->shieldGroup;
 }
@@ -3029,16 +3044,17 @@ void cm_defer_leave(void) {
     std::shared_ptr<GroupCtx> shieldGroup;
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (task && !task->deferStack.empty()) {
-            shieldGroup = task->deferStack.back()->shieldGroup;
+        if (task && task->aux && !task->aux->deferStack.empty()) {
+            shieldGroup = task->aux->deferStack.back()->shieldGroup;
         }
     });
     if (shieldGroup) waitGroupChildren(shieldGroup);
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (!task || task->deferStack.empty()) return;
-        std::unique_ptr<DeferFrame> frame = std::move(task->deferStack.back());
-        task->deferStack.pop_back();
+        if (!task || !task->aux || task->aux->deferStack.empty()) return;
+        TaskAux& aux = *task->aux;
+        std::unique_ptr<DeferFrame> frame = std::move(aux.deferStack.back());
+        aux.deferStack.pop_back();
 
         PendingState cleanupErr;
         cleanupErr.moveFrom(task->pendingState);
@@ -3066,7 +3082,7 @@ void cm_defer_leave(void) {
         // 还回空闲链，供下一轮（循环体里的 defer）复用。
         frame->saved.clearAll();
         frame->shieldGroup.reset();
-        if (task->deferFree.size() < 32) task->deferFree.push_back(std::move(frame));
+        if (aux.deferFree.size() < 32) aux.deferFree.push_back(std::move(frame));
     });
     Scheduler::popCancelShield();
 }
@@ -3103,7 +3119,7 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
         std::shared_ptr<GroupCtx> targetGroup;
         if (parent) {
             // 若当前处于 defer 清理保护区，go 出的子任务归入该 defer 的保护组；否则归入本任务的隐式组。
-            if (!parent->deferStack.empty()) {
+            if (parent->aux && !parent->aux->deferStack.empty()) {
                 std::lock_guard<GroupMutex> lock(g_groupMutex);
                 targetGroup = deferShieldGroupLocked(parent);
             } else {
@@ -3206,7 +3222,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
 
         auto group = std::make_shared<GroupCtx>();
         group->owner = owner;
-        if (owner && !owner->deferStack.empty()) group->shielded = true;
+        if (owner && owner->aux && !owner->aux->deferStack.empty()) group->shielded = true;
 
         if (cancObj) {
             std::lock_guard<GroupMutex> lock(g_groupMutex);
@@ -3273,7 +3289,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
         {
             std::shared_lock<GroupMutex> lock(g_groupMutex);
             if (owner) {
-                owner->activeGroups.push_back(group);
+                taskAux(owner).activeGroups.push_back(group);
                 if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
                     group->stopped = true;
                 }
