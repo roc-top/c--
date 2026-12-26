@@ -1118,7 +1118,6 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
                         nextChild = c.get();
-                        break;
                     }
                 }
             }
@@ -1137,7 +1136,6 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
                     for (const auto& c : group->children) {
                         if (c && !taskFinished(c)) {
                             nextChild = c.get();
-                            break;
                         }
                     }
                 }
@@ -1180,7 +1178,6 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
                         nextChild = c.get();
-                        break;
                     }
                 }
             }
@@ -1251,7 +1248,6 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
             for (const auto& c : group->children) {
                 if (c && !taskFinished(c)) {
                     nextChild = c.get();
-                    break;
                 }
             }
         }
