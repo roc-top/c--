@@ -254,35 +254,36 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 11. **任务完成后延迟发布 retired**：`execute` 原来先 `task->selfHandle()` 锁一次弱自句柄保活，`finishTask` 又立刻把任务挂到 retired；现在把 retired 发布和 host join 通知移到 frame-scan 互斥释放之后，整段 execute 由 `live_` 的强引用保活，不再需要每任务一次 weak_ptr 加锁。交错 A/B：task 232.7→229.0 ms、fanout 154.9→146.6 ms（约 1.6% / 5.4%）。后续 TSan 发现发布 retired 后仍读取 `task->joinWaiters` 与任务析构竞争；现在在发布前读取该标志，发布后不再访问 Task。
 12. **sysmon 执行计数并入 worldState**：`execute` 原来同时维护 `worldState_` 低位的执行入口数和另一个全局 `executing_` 计数；两者语义重合。现在 sysmon 直接看 `worldState_` 低位，首次 0→1 时唤醒 sysmon，删除 `executing_` 的每任务 fetch_add/fetch_sub。交错 A/B：task 203.4→203.5 ms（基本持平）、fanout 141.7→135.5 ms（约 4.4%），fanout CPU 454.8→427.4 ms（约 6.0%）。
 13. **缩小 TaskCtx**：把仅非标量参数和 catch 才用的 `Heap::Root argRoot` 与 `held` 从每个 `TaskCtx` 移到按需分配的 `TaskAux`。fast bundle 因此少 32 字节；标量任务不产生额外分配。交错 A/B：task 202.4→202.1 ms（CPU 约 -0.9%）、fanout 137.0→130.9 ms（约 -4.5%），fanout CPU 445.6→422.5 ms（约 -5.2%）。
+14. **通用任务回调延迟分配**：`Scheduler::Task` 不再为每个任务内联两个 `std::function` 和一个 `cleanup` 包装；通用任务按需分配一个 `Callbacks` 对象，标量 fast 任务只保留 24 字节裸回调字段。固定 4 核、随机顺序 25 轮 tournament 中，`TaskCtx` 瘦身后 task 237.0→236.5 ms（持平）、fanout 187.4→180.9 ms（约 -3.5%），fanout CPU 580.9→563.7 ms（约 -3.0%）。代价是通用（非 fast）任务多一次 `Callbacks` 分配。
 
-### 7.3 本机 Linux x64 当前对照（5 次中位数；第 13 项后）
+### 7.3 本机 Linux x64 当前对照（5 次中位数；第 14 项后）
 
 下表是当前代码最近一次完整对照；第 11–13 项的交错 A/B 见 7.2。整机绝对时延仍有波动，优化决策以同条件 A/B 为准。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 97.53 | 88.25 | 1.11× | 通用循环 |
-| loop_sum | 56.55 | 61.14 | 0.93× | 当前管线已更快 |
-| array_sum | 18.49 | 62.84 | 0.29× | C-- 数组求和显著更快 |
-| fib | 38.93 | 254.55 | 0.15× | 递归累加器变换；不是函数调用基准 |
-| call_overhead | 73.00 | 61.45 | 1.19× | 互递归 + noinline；真实函数调用 |
-| object_fields | 19.73 | 21.15 | 0.93× | 类型化对象字段 |
-| object_this | 21.02 | 22.78 | 0.92× | 方法内字段访问 |
-| object_var | 12.40 | 10.25 | 1.21× | 动态 var 字段 |
-| var_local | 11.33 | 8.82 | 1.28× | 局部 var |
+| loop_mix | 87.01 | 79.37 | 1.10× | 通用循环 |
+| loop_sum | 57.16 | 60.16 | 0.95× | 当前管线已更快 |
+| array_sum | 11.09 | 46.54 | 0.24× | C-- 数组求和显著更快 |
+| fib | 35.30 | 222.29 | 0.16× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 73.30 | 56.80 | 1.29× | 互递归 + noinline；真实函数调用 |
+| object_fields | 20.30 | 22.06 | 0.92× | 类型化对象字段 |
+| object_this | 21.31 | 23.16 | 0.92× | 方法内字段访问 |
+| object_var | 12.16 | 10.11 | 1.20× | 动态 var 字段 |
+| var_local | 12.10 | 10.16 | 1.19× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 221.66 ms wall / 227.21 ms CPU | 112.89 ms wall / 118.90 ms CPU | 1.96× wall |
-| fanout_depth8（4 worker） | 139.60 ms wall / 447.39 ms CPU | 29.85 ms wall / 95.09 ms CPU | 4.68× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 34.21 ms | 21.37 ms | 1.60× CPU |
+| task_throughput（4 worker，20 万 await） | 219.72 ms wall / 226.40 ms CPU | 109.89 ms wall / 116.31 ms CPU | 2.00× wall |
+| fanout_depth8（4 worker） | 144.36 ms wall / 470.56 ms CPU | 34.15 ms wall / 108.10 ms CPU | 4.23× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 35.04 ms | 21.90 ms | 1.60× CPU |
 
 结果解释：
 
-- 通用计算/循环已与 C++ 持平，`object_fields`/`object_this` 在 1.0× 附近；整数转换折简后 `object_var` 从最初约 **1.1 s** 降到 **12.4 ms**（1.21×），`var_local` 从约 **43 ms** 降到 **11.3 ms**（1.28×）。
-- `fib` 会被 O2 的递归累加器变换降成累加环，C++ 侧没有对应变换，因此它只作为递归优化展示。真正的函数调用开销由 `call_overhead` 衡量：互相递归、C++ 侧 `noinline`、带全局副作用防止常量消除；当前 C-- 1.19× wall（CPU 1.36×）。
-- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.222 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合、首个 waiter 内联、标量 fast path 原型、每机器任务发布自旋锁和 TaskCtx 瘦身的 A/B 分别见上文与 7.5 节；当前全量 harness 的 task 为 222 ms、fanout 140 ms，task 首次低于 2× Go。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 控制块、`live_` 登记、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
-- fanout 仍明显慢于 Go（4.7 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
+- 通用计算/循环已与 C++ 持平，`object_fields`/`object_this` 在 1.0× 附近；整数转换折简后 `object_var` 从最初约 **1.1 s** 降到 **12.2 ms**（1.20×），`var_local` 从约 **43 ms** 降到 **12.1 ms**（1.19×）。
+- `fib` 会被 O2 的递归累加器变换降成累加环，C++ 侧没有对应变换，因此它只作为递归优化展示。真正的函数调用开销由 `call_overhead` 衡量：互相递归、C++ 侧 `noinline`、带全局副作用防止常量消除；当前 C-- 1.29× wall（CPU 1.48×）。
+- 任务吞吐已从约 **1.31 s（旧）** 降到 **0.220 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合、首个 waiter 内联、标量 fast path 原型、每机器任务发布自旋锁、worldState 计数合并和 Task 瘦身的 A/B 分别见上文与 7.5 节；当前全量 harness 的 task 为 220 ms、fanout 144 ms，任务吞吐在 2× Go 附近，fanout 为 4.2× Go。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 控制块、`live_` 登记、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
+- fanout 仍明显慢于 Go（4.2 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
 - 作为旁证，独立 C++ Scheduler 微基准（`runtime_bench`，不经过 C ABI/TaskCtx/GroupCtx）单次参考中，“提交并等待 1 个空任务”约 4460 ns、“批量提交空任务”约 2200 ns/任务、“任务内本地提交”约 1750 ns/任务，而语言栈入口约 158 ns。该微基准包含宿主 join 等不同口径，不能直接当作 C-- await 成本，但说明 `Scheduler::Task` 的提交/等待/生命周期本身已是微秒级，语言栈切换不是主要来源。
 - `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
 
@@ -291,7 +292,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）和 TaskCtx 瘦身（第 13 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）和通用 Task 回调延迟分配（第 14 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -328,3 +329,22 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - 普通无 canceller 组内嵌 `GroupCtx` 到 TaskAux、非拥有 shared_ptr 句柄：fanout 232.5→231.7 ms，基本持平；未保留。
 - fast TaskCtx 去掉 `weakHandle`、保存裸 Task 指针并用父 shared_ptr 构造别名的 Handle：task 250.6→260.5 ms、fanout 198.3→204.4 ms，均变慢；未保留。
 - 用每机器 busy 计数替代 `worldState_` 活动计数（同时驱动 STW 与 sysmon）：稳定负载 A/B task 220.0→228.2 ms、fanout 179.5→181.2 ms，变慢；未保留。
+- 将 `implicitGroup` 从 TaskCtx 移到 TaskAux：join 热路径多一次 aux 判空，task 221.8→226.3 ms、fanout 167.6→172.2 ms，变慢；未保留。
+- fast 任务的等待依赖改为裸 `Task*`（Action 新增 dependencyRaw）：task 持平，但 fanout 172.0→181.2 ms、CPU 547.4→567.3 ms，变慢；未保留。
+- 语言栈最小窗口改为 8 KiB 或 32 KiB：8 KiB 时 fanout 179.6→188.5 ms，32 KiB 时 173.0→185.8 ms；两个方向都回退，保持 16 KiB。
+
+### 7.7 固定 CPU 核的分阶段 tournament（2026-12-26）
+
+为降低前几轮观察到的整机时延漂移，所有二进制固定到 4 个逻辑 CPU（`taskset -c 0-3`、`CMINUS_WORKERS=4`），每轮随机顺序运行，取 25 轮中位数；`task_throughput` 使用 `CMINUS_GC_GROWTH=100`。阶段依次为：fast 原型（`fastbundleB3`）→ 每机器自旋锁（`intspin2`）→ retired 延迟发布（`retireguard`）→ worldState 计数合并（`world`）→ TSan 修复后的 retire 版本（`retirefix`）→ TaskCtx 瘦身（`slim`）→ Task 回调延迟分配（`callbacks`）。
+
+| 阶段 | task wall (ms) | fanout wall (ms) |
+| --- | ---: | ---: |
+| fast 原型 | 260.5 | 220.9 |
+| + 每机器任务发布自旋锁 | 247.5 | 188.9 |
+| + retired 延迟发布 | 243.6 | 193.5 |
+| + worldState 执行计数合并 | 237.7 | 194.1 |
+| + retireTask 竞态修复 | 240.5 | 192.6 |
+| + TaskCtx 冷字段移入 TaskAux | 237.0 | 187.4 |
+| + 通用任务回调延迟分配 | 236.5 | 180.9 |
+
+自旋锁和 worldState 合并的收益最明确；retireTask 修复是正确性必需项，性能大致中性；TaskCtx 瘦身和回调延迟分配在固定核 tournament 中继续改善 fanout、task 基本持平。未固定核的单次运行仍有明显波动，因此最终解释以该 tournament 和交错 A/B 为主，7.3 的完整 harness 作为当前绝对数参考。
