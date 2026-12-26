@@ -4014,6 +4014,9 @@ void cm_group_wait(void* groupHandle) {
     if (!groupHandle) return;
     const std::shared_ptr<GroupCtx>& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
     waitGroupChildren(group);
+    if (group->failure.empty() && !group->hasDeadline.load(std::memory_order_acquire) &&
+        !group->canceller)
+        return;
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
