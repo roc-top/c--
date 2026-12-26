@@ -1697,8 +1697,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     fastTaskHandle->fastResume = &fastTaskResume;
                     fastTaskHandle->fastCompleted = &fastTaskCompleted;
                     fastTaskHandle->fastCtx = raw;
-                    submitted = g_sched->submitPrepared(
-                        std::move(fastTaskHandle), {}, {}, {}, false, false, singleAwait);
+                    submitted = g_sched->submitFast(std::move(fastTaskHandle), singleAwait);
                 } else {
                     submitted = g_sched->submit(
                         [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },

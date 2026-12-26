@@ -4642,6 +4642,47 @@ public:
         publishWork();
         return task;
     }
+    // fast 任务的专用提交路径：没有 std::function 回调、cleanup 或
+    // capacityPending 设置；其余 live_ 登记和队列投递与通用路径一致。
+    Handle submitFast(Handle task, bool suppressIdleWake) {
+        if (!task) return {};
+        task->owner = this;
+        task->state.store(Task::Queued, std::memory_order_relaxed);
+        Machine* worker = here();
+        const size_t shardIndex =
+            (worker && worker->p) ? worker->p->index % kLiveWorkerShards : kLiveGlobalShard;
+        LiveShard& shard = liveShards_[shardIndex];
+        drainShard(shard);
+        {
+            std::lock_guard<sync::SpinLock> live(shard.lock);
+            if (stopping_.load(std::memory_order_acquire)) return {};
+            task->liveShard = static_cast<uint8_t>(shardIndex);
+            task->liveIndex = shard.tasks.size();
+            shard.tasks.push_back(task);
+        }
+        if (worker && worker->exclusive) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            enqueueGlobal(task.get());
+            return task;
+        }
+        if (worker && worker->p) {
+            if (worker->p->runq.push_back(task.get())) {
+                localSubmits_.fetch_add(1, std::memory_order_relaxed);
+                publishWork();
+                if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
+                    wakeAnySleeper();
+                return task;
+            }
+        }
+        Processor* home = awake_.load(std::memory_order_acquire);
+        if (!home) home = &processors_[submitCursor_.fetch_add(1, std::memory_order_relaxed) % processors_.size()];
+        pushInbox(home, task.get());
+        globalSubmits_.fetch_add(1, std::memory_order_relaxed);
+        if (Machine* owner = home->bound.load(std::memory_order_acquire)) wakeMachine(owner);
+        else wakeAnySleeper();
+        publishWork();
+        return task;
+    }
     Handle submit(Continuation resume, std::function<void()> cleanup = {},
                   std::function<void(std::exception_ptr, bool)> completed = {},
                   bool capacityPending = false, bool exclusiveTask = false,
