@@ -1094,6 +1094,21 @@ struct TaskCtx {
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
+__attribute__((noinline)) static void releaseSingleAwaitedSlow(TaskCtx* task) {
+    std::shared_ptr<TaskCtx> released;
+    {
+        std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+        if (task->aux->singleAwaited &&
+            task->aux->singleAwaited->done.load(std::memory_order_acquire))
+            released = std::move(task->aux->singleAwaited);
+    }
+}
+
+static inline void releaseSingleAwaited(TaskCtx* task) {
+    if (task && task->aux && task->aux->singleAwaited)
+        releaseSingleAwaitedSlow(task);
+}
+
 static constexpr size_t kScalarTaskInlineBytes = 64;
 // 标量单 await/await 组的参数记录：复制到任务控制块内联区后，子任务不需要
 // GC 参数对象或 argRoot；单 await 路径也省掉单独的任务句柄包装。
@@ -1687,6 +1702,7 @@ static Scheduler::Action runSpawnedTask(TaskCtx* self) {
     Scheduler::Action wait = pollImplicitJoin(self, false, nullptr);
     if (wait.kind != Scheduler::Action::Done) return wait;
     onSystem([&] {
+        releaseSingleAwaited(self);
         std::vector<Scheduler::Handle> toCancel;
         const bool failed = self->pendingState.hasRealError();
         const bool cancelled = !failed &&
@@ -1722,6 +1738,7 @@ static Scheduler::Action runSpawnedTask(TaskCtx* self) {
 
 static void completeSpawnedTask(TaskCtx* self,
                                 std::exception_ptr nativeError, bool cancelled) {
+    releaseSingleAwaited(self);
     if (self->aux) self->aux->argRoot.detach();
     std::vector<Scheduler::Handle> toCancel;
     if (nativeError) {
@@ -1868,6 +1885,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     // Publish the scheduler handle and finish group/parent registration.
     // 组登记仍由 g_groupMutex 保护；单 await 的父登记由 TaskAux 的小锁保护。
     auto publish = [&] {
+        std::shared_ptr<TaskCtx> previousChild;
         if (useFastBundle)
             child->fastTask = &fastBundle->task;
         else
@@ -1883,6 +1901,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         if (parentTask) {
             if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
             std::lock_guard<runtime::sync::SpinLock> lock(parentTask->aux->singleAwaitedLock);
+            previousChild = std::move(parentTask->aux->singleAwaited);
             if (ownedRaw) {
                 parentTask->aux->singleAwaited = std::move(child);
                 *ownedRaw = parentTask->aux->singleAwaited.get();
@@ -2729,6 +2748,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             // 退出码是 main 的返回值；未处理异常时为 1。
             bool uncaught = false;
             onSystem([&] {
+                releaseSingleAwaited(mainCtx.get());
                 uncaught = reportUncaught();
 #ifdef CMINUS_RUNTIME_TESTING
                 (void)cooperativePreemption;
@@ -3869,6 +3889,25 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
 
     waitChildComplete(*childSlot, true, waitPrechecked, waitCallerCancelling);
     uint64_t bits = 0;
+    if (parent) {
+        TaskCtx* childPtr = childSlot->get();
+        if (childPtr) {
+            const bool failed = childPtr->unhandled.hasRealError() ||
+                                childPtr->cancelledEnded ||
+                                Scheduler::currentTaskCancelledNow() ||
+                                pending().primary.exception != nullptr;
+            if (!failed) {
+                childPtr->observed = true;
+                if (resultSize)
+                    std::memcpy(&bits,
+                                static_cast<unsigned char*>(childPtr->arg) + resultOffset,
+                                static_cast<size_t>(resultSize));
+                // 正常路径的读取和 observed 标记可在语言栈完成；已完成的子任务
+                // 留在父 aux 中，由下一次 spawn 或任务完成的 onSystem 释放。
+                return bits;
+            }
+        }
+    }
     onSystem([&] {
         TaskCtx* childPtr = childSlot->get();
         TaskCtx* task = currentTask();
@@ -3921,6 +3960,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
     onSystem([&] {
         TaskCtx* owner = currentTask();
         if (owner) owner->atEntry = false;
+        releaseSingleAwaited(owner);
 
         // 若没有传 canceller，但源代码显式写了 await (c) 且 c 为空?
         // 注意：无取消器语法 await { ... } 传入特殊的哨兵指针 (void*)1 区分“未提供取消器”与“取消器表达式求值为 null”！
