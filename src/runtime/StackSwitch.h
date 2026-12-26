@@ -259,7 +259,7 @@ CM_NO_STACK_SWITCH_SANITIZE inline void callOnSystem(void (*fn)(void*), void* ar
         :
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
-          "r12", "r13", "r14", "r15", "memory", "cc");
+          "r13", "memory", "cc");
 #elif defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__)
     useSystemStackBounds(*thread);
     cm_call_on_system_aarch64(fn, arg, thread, getter);
