@@ -1718,10 +1718,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
             throw std::invalid_argument("invalid scalar task argument");
 #if CMINUS_USE_FAST_TASK_POOL
-        if (group)
-            fastBundle = std::allocate_shared<FastTaskBundle>(FastTaskAllocator<FastTaskBundle>());
-        else
-            fastBundle = std::make_shared<FastTaskBundle>();
+        fastBundle = std::allocate_shared<FastTaskBundle>(FastTaskAllocator<FastTaskBundle>());
 #else
         fastBundle = std::make_shared<FastTaskBundle>();
 #endif
