@@ -551,7 +551,8 @@ inline bool testFault(const char*) { return false; }
 
 bool suspendLanguage(Scheduler::Action action) {
     if ((action.kind == Scheduler::Action::Sleep && testFault("wait")) ||
-        (action.kind == Scheduler::Action::Await && testFault("await"))) {
+        ((action.kind == Scheduler::Action::Await ||
+          action.kind == Scheduler::Action::AwaitRaw) && testFault("await"))) {
         Scheduler::recordResumeStatus(Scheduler::ResumeStatus::WaitFailed);
         return false;
     }
@@ -1114,6 +1115,12 @@ static Scheduler::Handle taskHandleOf(const std::shared_ptr<TaskCtx>& task) {
     return {};
 }
 
+static Scheduler::Task* taskRawOf(const std::shared_ptr<TaskCtx>& task) {
+    if (!task) return nullptr;
+    if (task->handle) return task->handle.get();
+    return task->fastTask;
+}
+
 static TaskAux& taskAux(TaskCtx* task) {
     if (!task->aux) task->aux = std::make_unique<TaskAux>();
     return *task->aux;
@@ -1394,8 +1401,8 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
             }
         });
         if (finished) break;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = taskHandleOf(child);
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(child);
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1431,8 +1438,8 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
             }
             if (!nextChildPtr) break;
             std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
-            Scheduler::Action action{Scheduler::Action::Await};
-            action.dependency = taskHandleOf(nextChild);
+            Scheduler::Action action{Scheduler::Action::AwaitRaw};
+            action.delayOrRaw.raw = taskRawOf(nextChild);
             if (shieldedWait) {
                 Scheduler::pushCancelShield();
                 bool resumed = suspendLanguage(std::move(action));
@@ -1489,8 +1496,8 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
         });
         if (!nextChildPtr) break;
         std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = taskHandleOf(nextChild);
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (shieldedWait) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1531,8 +1538,8 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         });
         if (!nextChildPtr) break;
         std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = taskHandleOf(nextChild);
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1603,8 +1610,8 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     if (nextChildPtr) {
         std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
         shield = group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow();
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = taskHandleOf(nextChild);
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (shield) {
             Scheduler::pushCancelShield();
             task->joinShield = true;
@@ -6235,7 +6242,7 @@ int waitFor(int fd, short events) {
     action.kind = Scheduler::Action::Poll;
     action.fd = fd;
     action.events = events ? events : static_cast<short>(POLLIN);
-    action.delay = std::chrono::milliseconds(-1);
+    action.delayOrRaw.delay = std::chrono::milliseconds(-1);
     if (!suspendLanguage(std::move(action))) return resumeFailure();
     return 0;
 }

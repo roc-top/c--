@@ -424,8 +424,18 @@ public:
     struct PollDesc;
     using Handle = std::shared_ptr<Task>;
     struct Action {
-        enum Kind { Done, Ready, Sleep, Await, Poll, Park, EnterLanguage, Failed, Preempted } kind;
-        std::chrono::milliseconds delay{0};
+        enum Kind { Done, Ready, Sleep, Await, AwaitRaw, Poll, Park, EnterLanguage, Failed, Preempted } kind;
+        // Sleep 用 delay，AwaitRaw 复用同一 8 字节放裸 Task*；不增加 Action 大小。
+        union DelayOrRaw {
+            std::chrono::milliseconds delay;
+            Task* raw;
+            DelayOrRaw() : delay(0) {}
+            DelayOrRaw(Task* task) : raw(task) {}
+            template<class Rep, class Period>
+            DelayOrRaw(std::chrono::duration<Rep, Period> value)
+                : delay(std::chrono::duration_cast<std::chrono::milliseconds>(value)) {}
+        };
+        DelayOrRaw delayOrRaw;
         Handle dependency;
         int fd = -1;
         short events = 0;
@@ -642,7 +652,7 @@ public:
         action.kind = Action::Poll;
         action.fd = fd;
         action.events = events ? events : static_cast<short>(POLLIN);
-        action.delay = timeout;
+        action.delayOrRaw.delay = timeout;
         return suspend(std::move(action));
     }
 
@@ -906,10 +916,15 @@ public:
     static bool validSuspendAction(const Action& action, const Task* task) {
         switch (action.kind) {
         case Action::Ready: case Action::Preempted: return true;
-        case Action::Sleep: return action.delay.count() >= 0;
+        case Action::Sleep: return action.delayOrRaw.delay.count() >= 0;
         case Action::Await:
             return task && action.dependency && action.dependency.get() != task &&
                    action.dependency->owner == task->owner;
+        case Action::AwaitRaw: {
+            Task* dependency = action.delayOrRaw.raw;
+            return task && dependency && dependency != task &&
+                   dependency->owner == task->owner;
+        }
         case Action::Poll: return action.pollDesc || action.fd >= 0;
         case Action::Park: return action.registerWake != nullptr;
         default: return false;
@@ -2306,9 +2321,8 @@ private:
         if (index < shard.tasks.size() && shard.tasks[index].get() == task)
             task->selfWeak = shard.tasks[index];
     }
-    void suspendAwait(Machine* self, Task* task, const Handle& dependency) {
+    void suspendAwaitTask(Machine* self, Task* task, Task* dep) {
         ensureSelfWeak(task);
-        Task* dep = dependency.get();
         // 等待者登记只涉及两个 Task 的 waitLock；按地址顺序加锁避免等待图
         // 出现环时把整个调度器锁死。等待者发布、完成通知与取消/停止的状态
         // 转换走同一把 per-task 锁，不再占用调度器的全局 mutex_。
@@ -2343,6 +2357,12 @@ private:
             return;
         }
         if (wakeNow) wakeLocal(self, task);
+    }
+    void suspendAwait(Machine* self, Task* task, const Handle& dependency) {
+        suspendAwaitTask(self, task, dependency.get());
+    }
+    void suspendAwait(Machine* self, Task* task, Task* dependency) {
+        suspendAwaitTask(self, task, dependency);
     }
     void suspendSleep(Task* task, std::chrono::milliseconds delay) {
         {
@@ -3054,7 +3074,7 @@ private:
         {
             Action& dst = task->parkedAction;
             dst.kind = action.kind;
-            dst.delay = action.delay;
+            dst.delayOrRaw = action.delayOrRaw;
             dst.fd = action.fd;
             dst.events = action.events;
             dst.pollDesc = action.pollDesc;
@@ -3789,15 +3809,15 @@ private:
             wakeLocal(self, task);
             return;
         }
-        if (action.delay.count() == 0) {
+        if (action.delayOrRaw.delay.count() == 0) {
             closePoll(pd);
             wakeLocal(self, task);
             return;
         }
         task->oneshotPoll = pd;
-        int64_t deadlineNs = action.delay.count() < 0
+        int64_t deadlineNs = action.delayOrRaw.delay.count() < 0
             ? 0
-            : nowSteadyNs() + action.delay.count() * 1000000LL;
+            : nowSteadyNs() + action.delayOrRaw.delay.count() * 1000000LL;
         suspendNetPoll(self, task, pd, ev, deadlineNs);
     }
 
@@ -3872,7 +3892,7 @@ private:
         {
             Action& parked = task->parkedAction;
             action.kind = parked.kind;
-            action.delay = parked.delay;
+            action.delayOrRaw = parked.delayOrRaw;
             action.dependency = std::move(parked.dependency);
             action.error = std::move(parked.error);
             action.fd = parked.fd;
@@ -4073,12 +4093,18 @@ private:
         if (!error && !task->cancelledNow() && action.kind == Action::Await &&
             (!action.dependency || action.dependency->owner != this || action.dependency.get() == task))
             error = std::make_exception_ptr(std::invalid_argument("invalid await dependency"));
+        else if (!error && !task->cancelledNow() && action.kind == Action::AwaitRaw) {
+            Task* dependency = action.delayOrRaw.raw;
+            if (!dependency || dependency->owner != this || dependency == task)
+                error = std::make_exception_ptr(std::invalid_argument("invalid await dependency"));
+        }
         if (!yielded && (error || task->cancelled.load(std::memory_order_acquire) || action.kind == Action::Done)) {
             finishTask(self, task, error);
             retireGuard.task = task;
         }
         else if (action.kind == Action::Await) suspendAwait(self, task, action.dependency);
-        else if (action.kind == Action::Sleep) suspendSleep(task, action.delay);
+        else if (action.kind == Action::AwaitRaw) suspendAwait(self, task, action.delayOrRaw.raw);
+        else if (action.kind == Action::Sleep) suspendSleep(task, action.delayOrRaw.delay);
         else if (action.kind == Action::Poll) suspendPoll(self, task, action);
         else if (action.kind == Action::Park) suspendPark(task, std::move(action.registerWake));
         else if (action.kind == Action::Preempted) {
