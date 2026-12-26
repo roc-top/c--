@@ -4179,7 +4179,11 @@ private:
                 if (shouldExit()) break;
                 continue;
             }
-            if (self->p) awake_.store(self->p, std::memory_order_release);
+            if (self->p &&
+                (idlePCount_.load(std::memory_order_relaxed) > 0 ||
+                 awake_.load(std::memory_order_relaxed) == nullptr)) {
+                awake_.store(self->p, std::memory_order_release);
+            }
             Heap* heap = heapPtr();
             if (heap && self->p && heap->stackScanRequested()) {
                 heap->flushThreadBarriers();
