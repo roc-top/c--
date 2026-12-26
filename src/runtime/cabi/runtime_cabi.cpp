@@ -1384,30 +1384,37 @@ bool taskFinished(const std::shared_ptr<TaskCtx>& child) {
                          : child->done.load(std::memory_order_acquire);
 }
 
-void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
+void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel,
+                       bool firstCheckDone = false, bool callerCancellingFirst = false) {
     if (!child || !g_sched) return;
+    bool skipFirstCheck = firstCheckDone;
+    bool callerCancelling = callerCancellingFirst;
     for (;;) {
         // fast 子任务的 done 已是等待者可见的完成点；已完成后无需再切到
         // system 栈读取一次同一个状态。
         if (!child->handle && child->done.load(std::memory_order_acquire)) break;
         bool finished = false;
-        bool callerCancelling = false;
-        onSystem([&] {
-            finished = taskFinished(child);
-            if (!finished && propagateCallerCancel) {
-                PendingState& st = pending();
-                callerCancelling = (st.primary.exception != nullptr) || Scheduler::currentTaskCancelledNow();
-                if (callerCancelling) {
-                    std::vector<Scheduler::Handle> toCancel;
-                    {
-                        std::lock_guard<GroupMutex> lock(g_groupMutex);
-                        cancelTaskTreeLocked(child, toCancel);
+        if (skipFirstCheck) {
+            skipFirstCheck = false;
+        } else {
+            callerCancelling = false;
+            onSystem([&] {
+                finished = taskFinished(child);
+                if (!finished && propagateCallerCancel) {
+                    PendingState& st = pending();
+                    callerCancelling = (st.primary.exception != nullptr) || Scheduler::currentTaskCancelledNow();
+                    if (callerCancelling) {
+                        std::vector<Scheduler::Handle> toCancel;
+                        {
+                            std::lock_guard<GroupMutex> lock(g_groupMutex);
+                            cancelTaskTreeLocked(child, toCancel);
+                        }
+                        applyCancels(toCancel);
                     }
-                    applyCancels(toCancel);
                 }
-            }
-        });
-        if (finished) break;
+            });
+            if (finished) break;
+        }
         Scheduler::Action action{Scheduler::Action::AwaitRaw};
         action.delayOrRaw.raw = taskRawOf(child);
         if (callerCancelling || !propagateCallerCancel) {
@@ -3828,12 +3835,29 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
     std::shared_ptr<TaskCtx> child;
     TaskCtx* parent = currentTask();
     TaskCtx* rawChild = nullptr;
+    bool waitPrechecked = false;
+    bool waitCallerCancelling = false;
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (task) task->atEntry = false;
         child = spawnTaskInternal(fn, nullptr, nullptr, true, loc, false,
                                   argRecord, argBytes,
                                   parent ? &rawChild : nullptr);
+        if (parent && rawChild) {
+            PendingState& st = pending();
+            waitCallerCancelling =
+                (st.primary.exception != nullptr) ||
+                Scheduler::currentTaskCancelledNow();
+            if (waitCallerCancelling) {
+                std::vector<Scheduler::Handle> toCancel;
+                {
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
+                    cancelTaskTreeLocked(parent->aux->singleAwaited, toCancel);
+                }
+                applyCancels(toCancel);
+            }
+            waitPrechecked = true;
+        }
     });
     if (parent) {
         if (!rawChild || !parent->aux) return 0;
@@ -3843,7 +3867,7 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
     std::shared_ptr<TaskCtx>* childSlot =
         parent ? &parent->aux->singleAwaited : &child;
 
-    waitChildComplete(*childSlot, true);
+    waitChildComplete(*childSlot, true, waitPrechecked, waitCallerCancelling);
     uint64_t bits = 0;
     onSystem([&] {
         TaskCtx* childPtr = childSlot->get();
