@@ -278,28 +278,29 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 35. **fast 任务池改为 chunk 批量分配**：fanout 同时存活大量任务，池空时原来每个任务仍走一次 `malloc`/`free`，profile 中 `operator new`/`malloc` 和堆扩展 `mprotect` 占 spawn 的显著部分。现在线程本地 Bump 一次申请 64 个块切分，空池才批量申请；复用仍走 TLS 64 块缓存、全局无锁队列和溢出回收池；`hasFree` 标记使未发生过释放的路径（task）完全跳过池检查。101 轮固定核随机顺序 A/B：task 197.0→196.7 ms（约 -0.2%，CPU 201.6→201.2 ms）、fanout 127.8→120.5 ms（约 -5.7%，CPU 417.4→390.2 ms，约 -6.5%）。同一进程连续执行两次 `tree(8)` 结果均为 65536，峰值 RSS 129548 KB，相对单次的 122408 KB 未翻倍，说明回收路径生效。chunk 为进程生命周期持有，峰值 fast 对象数决定常驻内存；线程退出时丢弃其 TLS 残余块；sanitizer 构建仍回退默认分配器。
 36. **spawn 组登记与句柄发布合并为一次共享锁**：`spawnTaskInternal` 原来在提交前拿共享锁登记 `group->children`/父任务 `singleAwaited`，提交后再拿一次共享锁发布 fast 句柄或通用 Handle；task 和 fanout 每种 spawn 因此两次读锁。现在提交成功后在同一个共享锁内完成组登记、`singleAwaited` 写入和句柄发布，超过 4 个内联槽的组才在提交前预登记以避免发布阶段分配；父 TaskAux 在锁外预分配、锁内发布。取消与发布由现有的 `preCancelled` 复查和共享/独占锁顺序兜底。101 轮固定核随机顺序 A/B：task 174.6→171.5 ms（约 -1.8%，CPU 178.7→175.3 ms）、fanout 108.8→106.6 ms（约 -2.0%，CPU 347.4→340.6 ms）。
 37. **栈池空闲块保留最小入口窗口**：任务栈归还时原来统一缩到 `kStackMin`（16 KiB）；下一次任务入口又要扩到最小入口窗口（含保护区和增长储备，约 26 KiB），在支持撤销提交的平台上每个任务多一次 `madvise` 和再扩窗。现在池释放只缩到 `kStackMinWindow`，运行期超过该窗口的页仍回收；机器缓存本来已经如此。101 轮固定核随机顺序 A/B：task 199.2→198.5 ms（约 -0.35%，CPU 204.6→203.7 ms）、fanout 124.5→120.9 ms（约 -2.9%，CPU 398.7→384.8 ms，约 -3.5%）。fanout 峰值 RSS 141788→133844 KB，task 11444→11412 KB；空闲池块因此每块多保留约 10 KiB，目前没有自动收缩策略。32 块和 512 块保留上限版本都使 fanout 回退，已撤回。
+38. **栈池空闲链改用自旋锁**：`StackPool::mu` 原来用 `std::mutex`，所有任务的栈块借还都要经过 futex 锁。临界区只做空闲链表和 retire 列表增删，现改为 `sync::SpinLock`；arena 创建涉及 64 MiB 的 mmap，移到静态函数局部 `std::mutex`，避免长临界区占用自旋锁。101 轮固定核随机顺序 A/B：task 200.0→197.4 ms（约 -1.3%，CPU 204.1→201.6 ms）、fanout 122.1→112.6 ms（约 -7.8%，CPU 389.6→363.0 ms，约 -6.8%）。arena 锁放对象字段和静态局部的直接 101 轮 A/B 基本等价，最终选择静态局部以避免改变 `StackPool` 对象布局。
 
-### 7.3 本机 Linux x64 当前对照（5 次中位数；第 37 项后）
+### 7.3 本机 Linux x64 当前对照（5 次中位数；第 38 项后）
 
 下表是当前代码最近一次完整对照；第 11–15 项的交错 A/B 见 7.2。整机绝对时延仍有波动，最近多次运行的 task 约为 1.8–2.0× Go、fanout 约为 4.2–4.8× Go；优化决策以固定核 tournament 与同条件 A/B 为准。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 92.23 | 82.77 | 1.11× | 通用循环 |
-| loop_sum | 70.30 | 65.03 | 1.08× | 通用循环 |
-| array_sum | 10.99 | 48.86 | 0.23× | C-- 数组求和显著更快 |
-| fib | 34.85 | 226.56 | 0.15× | 递归累加器变换；不是函数调用基准 |
-| call_overhead | 88.50 | 58.81 | 1.50× | 互递归 + noinline；真实函数调用 |
-| object_fields | 21.14 | 23.10 | 0.92× | 类型化对象字段 |
-| object_this | 21.39 | 22.79 | 0.94× | 方法内字段访问 |
-| object_var | 12.24 | 10.23 | 1.20× | 动态 var 字段 |
-| var_local | 12.03 | 10.07 | 1.19× | 局部 var |
+| loop_mix | 93.54 | 83.29 | 1.12× | 通用循环 |
+| loop_sum | 71.84 | 63.70 | 1.13× | 通用循环 |
+| array_sum | 10.96 | 49.62 | 0.22× | C-- 数组求和显著更快 |
+| fib | 35.85 | 226.12 | 0.16× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 88.13 | 58.92 | 1.50× | 互递归 + noinline；真实函数调用 |
+| object_fields | 21.06 | 23.23 | 0.91× | 类型化对象字段 |
+| object_this | 22.07 | 23.32 | 0.95× | 方法内字段访问 |
+| object_var | 12.38 | 10.26 | 1.21× | 动态 var 字段 |
+| var_local | 12.13 | 10.17 | 1.19× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 190.23 ms wall / 196.44 ms CPU | 111.04 ms wall / 117.17 ms CPU | 1.71× wall |
-| fanout_depth8（4 worker） | 113.07 ms wall / 380.27 ms CPU | 35.71 ms wall / 115.66 ms CPU | 3.17× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.46 ms | 22.15 ms | 1.51× CPU |
+| task_throughput（4 worker，20 万 await） | 189.74 ms wall / 195.38 ms CPU | 115.09 ms wall / 121.04 ms CPU | 1.65× wall |
+| fanout_depth8（4 worker） | 102.84 ms wall / 346.78 ms CPU | 36.73 ms wall / 115.43 ms CPU | 2.80× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.47 ms | 21.85 ms | 1.53× CPU |
 
 结果解释：
 
@@ -315,7 +316,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）、live_ worker 分片（第 19 项）、组等待最后未完成子任务选择（第 20 项）、组任务/GroupCtx 对象池（第 21 项）、activeGroups 内联（第 22 项）、runningTask 读侧计数协议（第 23 项）、对象池跨线程兜底/TaskAux 池（第 24 项）、RunQueue 自旋锁（第 25 项）、异步信号延迟 XMM 保存（第 26 项）、单 await 父字段移入 TaskAux（第 27 项）、fast 等待依赖复用控制块别名（第 28 项）、完成路径单 waiter 内联（第 29 项）、正常完成跳过空取消调用（第 30 项）、Task 弱自引用延迟初始化（第 31 项）、fast 任务专用提交路径（第 32 项）、异步信号延迟 GPR 提取（第 33 项）、fast 提交不再返回 Handle（第 34 项）、fast 任务池 chunk 批量分配（第 35 项）、spawn 组登记/句柄发布合并为一次共享锁（第 36 项）和栈池空闲块保留最小入口窗口（第 37 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。对象池在 sanitizer 构建中自动回退到默认分配器，release 与 macOS CTest 覆盖池路径。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）、live_ worker 分片（第 19 项）、组等待最后未完成子任务选择（第 20 项）、组任务/GroupCtx 对象池（第 21 项）、activeGroups 内联（第 22 项）、runningTask 读侧计数协议（第 23 项）、对象池跨线程兜底/TaskAux 池（第 24 项）、RunQueue 自旋锁（第 25 项）、异步信号延迟 XMM 保存（第 26 项）、单 await 父字段移入 TaskAux（第 27 项）、fast 等待依赖复用控制块别名（第 28 项）、完成路径单 waiter 内联（第 29 项）、正常完成跳过空取消调用（第 30 项）、Task 弱自引用延迟初始化（第 31 项）、fast 任务专用提交路径（第 32 项）、异步信号延迟 GPR 提取（第 33 项）、fast 提交不再返回 Handle（第 34 项）、fast 任务池 chunk 批量分配（第 35 项）、spawn 组登记/句柄发布合并为一次共享锁（第 36 项）、栈池空闲块保留最小入口窗口（第 37 项）和栈池空闲链改自旋锁（第 38 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。对象池在 sanitizer 构建中自动回退到默认分配器，release 与 macOS CTest 覆盖池路径。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -433,3 +434,5 @@ fast 任务池 chunk 批量分配（第 35 项）以第 34 项版本为基线做
 spawn 组登记与句柄发布合并为一次共享锁（第 36 项）以第 35 项版本为基线做 101 轮 A/B：task 174.6→171.5 ms、fanout 108.8→106.6 ms（CPU 178.7→175.3 ms、347.4→340.6 ms）。
 
 栈池空闲块保留最小入口窗口（第 37 项）以第 36 项版本为基线做 101 轮 A/B：task 199.2→198.5 ms、fanout 124.5→120.9 ms（CPU 204.6→203.7 ms、398.7→384.8 ms）。
+
+栈池空闲链改自旋锁（第 38 项）以第 37 项版本为基线做 101 轮 A/B：task 200.0→197.4 ms、fanout 122.1→112.6 ms（CPU 204.1→201.6 ms、389.6→363.0 ms）。
