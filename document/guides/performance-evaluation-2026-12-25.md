@@ -388,6 +388,13 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - `frameScanState` 改为写者位 + 执行者 `fetch_add`（task 约 +1.2%、fanout 约 +3.9%）；把 retired drain 与 live 登记合并到同一 shard 锁（101 轮两端均持平）：均未保留。
 - live 退休列表改为每 64 次提交批量 drain：task 189.9→194.9 ms、fanout 104.3→102.9 ms；滞留 retired 任务让 task 明显回退，撤回。
 - live 分片数从 16 降到 8：task 188.3→188.8 ms、fanout 104.2→103.1 ms，收益不稳定，保留 16。
+- `driveLanguage` 在 `parked.kind == Done` 时跳过其余 Action 字段搬运：31 轮初测 task 约 -3.8%，101 轮 task/fanout 均完全持平；未保留。
+- 组等待从后向前找第一个未完成子任务（等价于原来的“最后一个未完成”）：101 轮 task 约 +0.25%、fanout 约 +0.24%，未保留。
+- `callOnSystem` 的 POSIX x86-64 汇编减少 callee-saved clobber / 合并 getter 调用：101 轮 task 约 +0.4~0.5%、fanout -0.6~+0.6%，方向不稳定且改动栈切换汇编风险高；未保留。
+- `Task` 内嵌的 `Action parkedAction` 改为按需分配、无载荷动作只留 `parkedKind`：101 轮 task 约 -0.4%、fanout 约 +0.6%，CPU 分别约 -0.2%/-0.6%；收益不足且所有挂起任务多一次分配，未保留。
+- x86-64 异常检查改为读取 `LanguageFastContext` 内的异常镜像单次装载（运行时同步 `SingleError` 主槽）：31 轮 task 约 +1.2%、fanout 约 -0.2%、`call_overhead` 约 -0.7%，但 `var_local`/`object_var` 分别约 +18%/+13%；仅保留运行时镜像、改回旧的两次装载时仍约 +5.7%/+6.2%，撤回。
+- 生成函数整段 64 字节对齐：31 轮 `call_overhead` 约 -8.2%，但 fanout 约 +1.1%、task 约 +0.2%；32 字节对齐时 `call_overhead` 约 +11.4%。收益高度依赖具体函数布局，整段对齐同时增加代码体积，未保留。
+- 测量注意：`var_local`/`object_var` 的紧循环对生成函数起始地址的模 32/64 对齐非常敏感；即使只改运行时或增加异常镜像、不改变循环指令，链接布局变化也可能造成约 5%~15% 的整程序时间摆动。后续评估这类循环基准时，应结合大量随机顺序轮次，并考虑消除或控制函数对齐变量，不能把单轮小差异当作代码生成收益。
 
 ### 7.7 固定 CPU 核的分阶段 tournament（2026-12-26）
 
