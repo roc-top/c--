@@ -1133,16 +1133,16 @@ private:
     // 保护 push/pop/steal 的整个操作，避免偷窃者尚未读取槽位时主人把新任务
     // 覆盖进去，造成任务从所有队列消失。
     struct RunQueue {
-        mutable std::mutex mu;
+        mutable sync::SpinLock mu;
         Task* slots[localCap]{};
         std::atomic<uint32_t> head{0};
         std::atomic<uint32_t> tail{0};
         bool empty() const {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<sync::SpinLock> lock(mu);
             return head.load(std::memory_order_relaxed) == tail.load(std::memory_order_relaxed);
         }
         size_t size() const {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<sync::SpinLock> lock(mu);
             return sizeUnlocked();
         }
         size_t sizeUnlocked() const {
@@ -1152,7 +1152,7 @@ private:
         }
         // 仅主人调用：无竞争写尾。
         bool push_back(Task* task) {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<sync::SpinLock> lock(mu);
             return pushBackUnlocked(task);
         }
         bool pushBackUnlocked(Task* task) {
@@ -1164,7 +1164,7 @@ private:
             return true;
         }
         Task* pop_front() {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<sync::SpinLock> lock(mu);
             for (;;) {
                 uint32_t h = head.load(std::memory_order_acquire);
                 uint32_t t = tail.load(std::memory_order_acquire);
@@ -1177,8 +1177,8 @@ private:
         // 从头部一次 CAS 取走至多 maxTake 个；成功则 first 返回，其余推进 dst。
         Task* stealTo(RunQueue& dst, uint32_t maxTake, Task** overflow, size_t* overflowN, size_t overflowCap) {
             if (this == &dst) return nullptr;
-            std::unique_lock<std::mutex> srcLock(mu, std::defer_lock);
-            std::unique_lock<std::mutex> dstLock(dst.mu, std::defer_lock);
+            std::unique_lock<sync::SpinLock> srcLock(mu, std::defer_lock);
+            std::unique_lock<sync::SpinLock> dstLock(dst.mu, std::defer_lock);
             std::lock(srcLock, dstLock);
             uint32_t h = head.load(std::memory_order_acquire);
             uint32_t t = tail.load(std::memory_order_acquire);
