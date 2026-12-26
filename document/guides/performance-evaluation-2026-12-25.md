@@ -256,28 +256,30 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 13. **缩小 TaskCtx**：把仅非标量参数和 catch 才用的 `Heap::Root argRoot` 与 `held` 从每个 `TaskCtx` 移到按需分配的 `TaskAux`。fast bundle 因此少 32 字节；标量任务不产生额外分配。交错 A/B：task 202.4→202.1 ms（CPU 约 -0.9%）、fanout 137.0→130.9 ms（约 -4.5%），fanout CPU 445.6→422.5 ms（约 -5.2%）。
 14. **通用任务回调延迟分配**：`Scheduler::Task` 不再为每个任务内联两个 `std::function` 和一个 `cleanup` 包装；通用任务按需分配一个 `Callbacks` 对象，标量 fast 任务只保留 24 字节裸回调字段。固定 4 核、随机顺序 25 轮 tournament 中，`TaskCtx` 瘦身后 task 237.0→236.5 ms（持平）、fanout 187.4→180.9 ms（约 -3.5%），fanout CPU 580.9→563.7 ms（约 -3.0%）。代价是通用（非 fast）任务多一次 `Callbacks` 分配。
 15. **等待者登记复用 selfWeak**：`suspendAwait` 原来每次登记等待者都先 `task->selfHandle()` 做一次弱→强锁，再拿临时 Handle 构造 `weak_ptr`。现在直接复制任务已有的 `selfWeak`，栈式任务列表也直接存 `selfWeak`，省掉临时强引用计数。固定 4 核、随机顺序 31 轮 A/B：task 245.3→236.7 ms（约 -3.5%，CPU 249.8→241.5 ms）、fanout 177.8→175.6 ms（约 -1.2%，CPU 基本持平）。
+16. **fast TaskCtx 不再保存第二份弱引用**：TaskCtx 原来另存一份指向同一 Scheduler::Task 的 `weakHandle`，Task 自身又存 `selfWeak`。现在 TaskCtx 只存裸 Task 指针，需要 Handle 时复用 `Task::selfWeak.lock()`；同时提交时把临时 Handle 移入 `submitPrepared`。固定 4 核、随机顺序 31 轮 A/B：task 214.0→208.1 ms（约 -2.8%，CPU 218.3→212.4 ms）、fanout 167.1→165.7 ms（约 -0.8%，CPU 516.5→509.1 ms）。
+17. **waitChildComplete 的 fast 完成检查**：fast 子任务以 `TaskCtx::done` 作为等待者可见完成点；父任务被唤醒后先在语言栈读取该原子标志，已完成就直接退出等待循环，不再为读取同一个状态切到 system 栈。固定 4 核、随机顺序 25 轮 A/B：task 218.6→216.0 ms（约 -1.2%，CPU 223.3→220.0 ms）；fanout 主等待走 `waitGroupChildren`，测得的 fanout 波动视为噪声。
 
-### 7.3 本机 Linux x64 当前对照（5 次中位数；第 15 项后）
+### 7.3 本机 Linux x64 当前对照（5 次中位数；第 17 项后）
 
 下表是当前代码最近一次完整对照；第 11–15 项的交错 A/B 见 7.2。整机绝对时延仍有波动，最近多次运行的 task 约为 1.8–2.0× Go、fanout 约为 4.2–4.8× Go；优化决策以固定核 tournament 与同条件 A/B 为准。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 93.63 | 88.62 | 1.06× | 通用循环 |
-| loop_sum | 50.48 | 66.67 | 0.76× | 当前管线已更快 |
-| array_sum | 13.52 | 60.83 | 0.22× | C-- 数组求和显著更快 |
-| fib | 42.55 | 277.23 | 0.15× | 递归累加器变换；不是函数调用基准 |
-| call_overhead | 81.72 | 61.63 | 1.33× | 互递归 + noinline；真实函数调用 |
-| object_fields | 22.07 | 23.65 | 0.93× | 类型化对象字段 |
-| object_this | 22.10 | 23.47 | 0.94× | 方法内字段访问 |
-| object_var | 15.30 | 11.72 | 1.31× | 动态 var 字段 |
-| var_local | 13.19 | 10.27 | 1.28× | 局部 var |
+| loop_mix | 87.69 | 85.38 | 1.03× | 通用循环 |
+| loop_sum | 60.78 | 59.97 | 1.01× | 接近 C++ |
+| array_sum | 10.83 | 48.75 | 0.22× | C-- 数组求和显著更快 |
+| fib | 33.69 | 222.33 | 0.15× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 70.52 | 56.90 | 1.24× | 互递归 + noinline；真实函数调用 |
+| object_fields | 19.87 | 21.82 | 0.91× | 类型化对象字段 |
+| object_this | 20.62 | 23.04 | 0.89× | 方法内字段访问 |
+| object_var | 12.33 | 10.18 | 1.21× | 动态 var 字段 |
+| var_local | 12.54 | 10.08 | 1.25× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 237.05 ms wall / 242.77 ms CPU | 134.58 ms wall / 144.55 ms CPU | 1.76× wall |
-| fanout_depth8（4 worker） | 172.31 ms wall / 549.54 ms CPU | 36.20 ms wall / 114.20 ms CPU | 4.76× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 33.00 ms | 20.61 ms | 1.60× CPU |
+| task_throughput（4 worker，20 万 await） | 212.80 ms wall / 217.89 ms CPU | 111.00 ms wall / 117.66 ms CPU | 1.92× wall |
+| fanout_depth8（4 worker） | 157.62 ms wall / 512.02 ms CPU | 33.37 ms wall / 109.62 ms CPU | 4.72× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 35.76 ms | 23.68 ms | 1.51× CPU |
 
 结果解释：
 
@@ -293,7 +295,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）和等待者复用 selfWeak（第 15 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）和 waitChildComplete fast 完成检查（第 17 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -302,7 +304,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 
 范围严格限制在编译器生成的标量任务，即 `spawnTaskInternal` 使用内联参数记录（单 await 与普通 await 组）且非 detached 的路径：
 
-1. `TaskCtx`（`ScalarTaskCtx`）和 `Scheduler::Task` 合并到同一个 `FastTaskBundle` 分配块，只保留一个 shared_ptr 控制块；`TaskCtx` 只保存 `Scheduler::Task` 的弱句柄，避免“TaskCtx 在控制块内又强引用该控制块”的环。
+1. `TaskCtx`（`ScalarTaskCtx`）和 `Scheduler::Task` 合并到同一个 `FastTaskBundle` 分配块，只保留一个 shared_ptr 控制块；`TaskCtx` 只保存裸 `Task` 指针（后续第 16 项进一步去掉了独立的 `weakHandle`），避免“TaskCtx 在控制块内又强引用该控制块”的环。
 2. `Scheduler::Task` 去掉 `enable_shared_from_this`，改为显式弱自句柄；标量任务的 resume/completion 使用裸函数指针和同一个上下文，跳过 `std::function` 的构造与间接调用。
 3. 普通（非标量）任务、显式任务句柄、C ABI `cm_go`/`cm_go_awaited` 路径继续走原有实现；取消、失败、GC 根和语言栈语义不改。
 
@@ -351,3 +353,5 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 自旋锁和 worldState 合并的收益最明确；retireTask 修复是正确性必需项，性能大致中性；TaskCtx 瘦身和回调延迟分配在固定核 tournament 中继续改善 fanout、task 基本持平。未固定核的单次运行仍有明显波动，因此最终解释以该 tournament 和交错 A/B 为主，7.3 的完整 harness 作为当前绝对数参考。
 
 等待者登记复用 `selfWeak`（第 15 项）随后单独做了 31 轮固定核随机顺序 A/B（基线为 callbacks 阶段）：task 245.3→236.7 ms、fanout 177.8→175.6 ms；这一项不受上述 tournament 的二进制阶段影响。
+
+fast TaskCtx 去掉第二份弱引用（第 16 项）另做 31 轮固定核随机顺序 A/B（基线为 selfWeak 阶段）：task 214.0→208.1 ms、fanout 167.1→165.7 ms。waitChildComplete 的 fast done 快速检查（第 17 项）再以上一版为基线做 25 轮 A/B：task 218.6→216.0 ms；fanout 主等待走 `waitGroupChildren`，该轮 fanout 差异按噪声处理。
