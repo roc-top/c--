@@ -1019,6 +1019,7 @@ struct TaskAux {
     Heap::Root argRoot;
     std::unique_ptr<SingleError> held;
     // 单 await 的父任务才需要；叶任务不必为它保留 shared_ptr 空间。
+    runtime::sync::SpinLock singleAwaitedLock;
     std::shared_ptr<TaskCtx> singleAwaited;
     static void* operator new(std::size_t size) {
         if (size != sizeof(TaskAux)) return ::operator new(size);
@@ -1300,8 +1301,14 @@ void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Sche
     if (!task || task->done) return;
     if (Scheduler::Handle handle = taskHandleOf(task))
         toCancel.push_back(std::move(handle));
-    if (task->aux && task->aux->singleAwaited && !task->aux->singleAwaited->done)
-        cancelTaskTreeLocked(task->aux->singleAwaited, toCancel);
+    if (task->aux) {
+        std::shared_ptr<TaskCtx> single;
+        {
+            std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+            single = task->aux->singleAwaited;
+        }
+        if (single && !single->done) cancelTaskTreeLocked(single, toCancel);
+    }
     if (task->implicitGroup && !task->implicitGroup->closed)
         cancelGroupLocked(task->implicitGroup, toCancel);
     bool shieldStopsCancel = false;
@@ -1841,20 +1848,19 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
             group->children.remove(child);
         }
         if (auto* parent = currentTask()) {
-            if (parent->aux && parent->aux->singleAwaited == child)
-                parent->aux->singleAwaited.reset();
+            if (parent->aux) {
+                std::lock_guard<runtime::sync::SpinLock> lock(parent->aux->singleAwaitedLock);
+                if (parent->aux->singleAwaited == child)
+                    parent->aux->singleAwaited.reset();
+            }
         }
         reportRuntimeFailure(pending(), submitError ? "coroutine creation failed" : "coroutine submission failed", createdAt);
         return {};
     }
 
-    // Publish the scheduler handle and finish group/parent registration under
-    // one group lock. Cancellation walks the task tree only while holding that
-    // lock, so it observes either no child or a child with its handle already
-    // published; a cancellation that raced with submission is caught by the
-    // post-publication checks below.
-    {
-        std::shared_lock<GroupMutex> lock(g_groupMutex);
+    // Publish the scheduler handle and finish group/parent registration.
+    // 组登记仍由 g_groupMutex 保护；单 await 的父登记由 TaskAux 的小锁保护。
+    auto publish = [&] {
         if (useFastBundle)
             child->fastTask = &fastBundle->task;
         else
@@ -1869,6 +1875,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         }
         if (parentTask) {
             if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
+            std::lock_guard<runtime::sync::SpinLock> lock(parentTask->aux->singleAwaitedLock);
             if (ownedRaw) {
                 parentTask->aux->singleAwaited = std::move(child);
                 *ownedRaw = parentTask->aux->singleAwaited.get();
@@ -1876,6 +1883,12 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 parentTask->aux->singleAwaited = child;
             }
         }
+    };
+    if (group || (parentTask && !parentTask->aux)) {
+        std::shared_lock<GroupMutex> lock(g_groupMutex);
+        publish();
+    } else {
+        publish();
     }
 
     // Submission may have taken long enough for the group or the parent task to
@@ -3782,8 +3795,11 @@ int cm_await(void* task) {
     int failed = 0;
     onSystem([&] {
         TaskCtx* parent = currentTask();
-        if (parent && parent->aux && parent->aux->singleAwaited == child)
-            parent->aux->singleAwaited.reset();
+        if (parent && parent->aux) {
+            std::lock_guard<runtime::sync::SpinLock> lock(parent->aux->singleAwaitedLock);
+            if (parent->aux->singleAwaited == child)
+                parent->aux->singleAwaited.reset();
+        }
         child->observed = true;
         if (child->unhandled.hasRealError()) {
             pending().mergeIncoming(child->unhandled.ensure());
@@ -3843,11 +3859,16 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
                    pending().primary.exception != nullptr) {
             if (!pending().primary.exception) pending().primary.set(g_cancelSentinel);
         }
-        if (task && task->aux &&
-            task->aux->singleAwaited.get() == childPtr)
-            task->aux->singleAwaited.reset();
-        else if (childSlot == &child)
+        if (task && task->aux) {
+            std::shared_ptr<TaskCtx> released;
+            {
+                std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+                if (task->aux->singleAwaited.get() == childPtr)
+                    released = std::move(task->aux->singleAwaited);
+            }
+        } else if (childSlot == &child) {
             child.reset();
+        }
     });
     return bits;
 }
