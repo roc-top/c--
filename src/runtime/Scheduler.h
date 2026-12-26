@@ -1244,6 +1244,7 @@ private:
         std::vector<PollTimer> timers;
         size_t timerCompactCap = 512;
         std::atomic<int64_t> nextTimerNs{INT64_MAX};
+        std::atomic<size_t> localSubmits{0};
         // submit/deallocate 的每 P 小 freelist，避开 BlockPool 全局锁。
         void* blockFree[localBlockFreeCap]{};
         size_t blockFreeN = 0;
@@ -1407,7 +1408,7 @@ private:
     // 宿主提交的任务交给已在轮询的工作线程，使其他
     // 机器可以保持休眠，而不是为一个生产者全部唤醒。
     std::atomic<Processor*> awake_{nullptr};
-    std::atomic<size_t> localSubmits_{0}, steals_{0}, globalPulls_{0};
+    std::atomic<size_t> steals_{0}, globalPulls_{0};
     std::atomic<size_t> globalSubmits_{0};
     std::atomic<size_t> nativeHandoffs_{0}, yields_{0};
     // 因时间片到期而让出的次数。验收「无竞争时为零」就是看这个。
@@ -4652,7 +4653,7 @@ public:
         }
         if (worker && worker->p) {
             if (worker->p->runq.push_back(task.get())) {
-                localSubmits_.fetch_add(1, std::memory_order_relaxed);
+                worker->p->localSubmits.fetch_add(1, std::memory_order_relaxed);
                 publishWork();
                 // 本 P 正在跑不能主动让出的代码时，新任务只在本地队列里。
                 // 已经睡下的 M 仍握着自己的 P，不会出现在 idlePs_，publishWork 叫不醒它们。
@@ -4698,7 +4699,7 @@ public:
         }
         if (worker && worker->p) {
             if (putRunnext(worker->p, rawTask) || worker->p->runq.push_back(rawTask)) {
-                localSubmits_.fetch_add(1, std::memory_order_relaxed);
+                worker->p->localSubmits.fetch_add(1, std::memory_order_relaxed);
                 publishWork();
                 if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
                     wakeAnySleeper();
@@ -4780,7 +4781,8 @@ public:
             s.machines = machines_.size();
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        s.localSubmits = localSubmits_.load(std::memory_order_relaxed);
+        for (const auto& p : processors_)
+            s.localSubmits += p.localSubmits.load(std::memory_order_relaxed);
         s.globalSubmits = globalSubmits_.load(std::memory_order_relaxed);
         s.steals = steals_.load(std::memory_order_relaxed);
         s.globalPulls = globalPulls_.load(std::memory_order_relaxed);
@@ -4813,7 +4815,13 @@ public:
         addPtr("awake_processor", awake_.load(std::memory_order_acquire));
         add("busy", busy_.load(std::memory_order_acquire));
         add("gc_worker_active", gcWorkerActive_.load(std::memory_order_acquire) ? 1 : 0);
-        add("local_submits", localSubmits_.load(std::memory_order_relaxed));
+        {
+            size_t localSubmits = 0;
+            for (const auto& p : processors_) {
+                localSubmits += p.localSubmits.load(std::memory_order_relaxed);
+            }
+            add("local_submits", localSubmits);
+        }
         add("global_submits", globalSubmits_.load(std::memory_order_relaxed));
         add("steals", steals_.load(std::memory_order_relaxed));
         add("native_handoffs", nativeHandoffs_.load(std::memory_order_relaxed));
