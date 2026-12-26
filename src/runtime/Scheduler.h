@@ -4644,8 +4644,8 @@ public:
     }
     // fast 任务的专用提交路径：没有 std::function 回调、cleanup 或
     // capacityPending 设置；其余 live_ 登记和队列投递与通用路径一致。
-    Handle submitFast(Handle task, bool suppressIdleWake) {
-        if (!task) return {};
+    bool submitFast(Handle task, bool suppressIdleWake) {
+        if (!task) return false;
         task->owner = this;
         task->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
@@ -4655,7 +4655,7 @@ public:
         drainShard(shard);
         {
             std::lock_guard<sync::SpinLock> live(shard.lock);
-            if (stopping_.load(std::memory_order_acquire)) return {};
+            if (stopping_.load(std::memory_order_acquire)) return false;
             task->liveShard = static_cast<uint8_t>(shardIndex);
             task->liveIndex = shard.tasks.size();
             shard.tasks.push_back(task);
@@ -4663,7 +4663,7 @@ public:
         if (worker && worker->exclusive) {
             std::lock_guard<std::mutex> lock(mutex_);
             enqueueGlobal(task.get());
-            return task;
+            return true;
         }
         if (worker && worker->p) {
             if (worker->p->runq.push_back(task.get())) {
@@ -4671,7 +4671,7 @@ public:
                 publishWork();
                 if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
                     wakeAnySleeper();
-                return task;
+                return true;
             }
         }
         Processor* home = awake_.load(std::memory_order_acquire);
@@ -4681,7 +4681,7 @@ public:
         if (Machine* owner = home->bound.load(std::memory_order_acquire)) wakeMachine(owner);
         else wakeAnySleeper();
         publishWork();
-        return task;
+        return true;
     }
     Handle submit(Continuation resume, std::function<void()> cleanup = {},
                   std::function<void(std::exception_ptr, bool)> completed = {},

@@ -303,46 +303,17 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     uintptr_t pc = 0;
     uintptr_t sp = 0;
     uintptr_t r15 = 0;
-    uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0, rsi = 0, rdi = 0, rbp = 0;
-    uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0;
-    uint64_t rflags = 0;
-    uint32_t mxcsr = 0;
-
 #if defined(__APPLE__)
     auto& ss = uc->uc_mcontext->__ss;
     auto& fs = uc->uc_mcontext->__fs;
     pc = static_cast<uintptr_t>(ss.__rip);
     sp = static_cast<uintptr_t>(ss.__rsp);
     r15 = static_cast<uintptr_t>(ss.__r15);
-    rax = ss.__rax; rbx = ss.__rbx; rcx = ss.__rcx; rdx = ss.__rdx;
-    rsi = ss.__rsi; rdi = ss.__rdi; rbp = ss.__rbp;
-    r8 = ss.__r8; r9 = ss.__r9; r10 = ss.__r10; r11 = ss.__r11;
-    r12 = ss.__r12; r13 = ss.__r13; r14 = ss.__r14;
-    rflags = ss.__rflags;
-    mxcsr = fs.__fpu_mxcsr;
 #elif defined(__linux__)
     auto& gr = uc->uc_mcontext.gregs;
     pc = static_cast<uintptr_t>(gr[REG_RIP]);
     sp = static_cast<uintptr_t>(gr[REG_RSP]);
     r15 = static_cast<uintptr_t>(gr[REG_R15]);
-    rax = static_cast<uint64_t>(gr[REG_RAX]);
-    rbx = static_cast<uint64_t>(gr[REG_RBX]);
-    rcx = static_cast<uint64_t>(gr[REG_RCX]);
-    rdx = static_cast<uint64_t>(gr[REG_RDX]);
-    rsi = static_cast<uint64_t>(gr[REG_RSI]);
-    rdi = static_cast<uint64_t>(gr[REG_RDI]);
-    rbp = static_cast<uint64_t>(gr[REG_RBP]);
-    r8 = static_cast<uint64_t>(gr[REG_R8]);
-    r9 = static_cast<uint64_t>(gr[REG_R9]);
-    r10 = static_cast<uint64_t>(gr[REG_R10]);
-    r11 = static_cast<uint64_t>(gr[REG_R11]);
-    r12 = static_cast<uint64_t>(gr[REG_R12]);
-    r13 = static_cast<uint64_t>(gr[REG_R13]);
-    r14 = static_cast<uint64_t>(gr[REG_R14]);
-    rflags = static_cast<uint64_t>(gr[REG_EFL]);
-    const auto* fp = uc->uc_mcontext.fpregs;
-    if (!fp) return;
-    mxcsr = fp->mxcsr;
 #endif
 
     if (!isAsyncSafePc(pc)) return;
@@ -364,15 +335,48 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
 
     if (!task->asyncContext) return;
     CmAsyncContext& out = *task->asyncContext;
+
+    uint64_t rax = 0, rbx = 0, rcx = 0, rdx = 0, rsi = 0, rdi = 0, rbp = 0;
+    uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0;
+    uint64_t rflags = 0;
+    uint32_t mxcsr = 0;
+#if defined(__APPLE__)
+    rax = ss.__rax; rbx = ss.__rbx; rcx = ss.__rcx; rdx = ss.__rdx;
+    rsi = ss.__rsi; rdi = ss.__rdi; rbp = ss.__rbp;
+    r8 = ss.__r8; r9 = ss.__r9; r10 = ss.__r10; r11 = ss.__r11;
+    r12 = ss.__r12; r13 = ss.__r13; r14 = ss.__r14;
+    rflags = ss.__rflags;
+    mxcsr = fs.__fpu_mxcsr;
     copyGprs(out, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15);
     out.rsp = sp;
     out.rip = pc;
     out.rflags = rflags;
     out.mxcsr = mxcsr;
-#if defined(__APPLE__)
     std::memcpy(out.xmm, &fs.__fpu_xmm0, sizeof(out.xmm));
 #elif defined(__linux__)
-    // glibc (and musl) x86-64 expose the SSE save area as _xmm[16].
+    rax = static_cast<uint64_t>(gr[REG_RAX]);
+    rbx = static_cast<uint64_t>(gr[REG_RBX]);
+    rcx = static_cast<uint64_t>(gr[REG_RCX]);
+    rdx = static_cast<uint64_t>(gr[REG_RDX]);
+    rsi = static_cast<uint64_t>(gr[REG_RSI]);
+    rdi = static_cast<uint64_t>(gr[REG_RDI]);
+    rbp = static_cast<uint64_t>(gr[REG_RBP]);
+    r8 = static_cast<uint64_t>(gr[REG_R8]);
+    r9 = static_cast<uint64_t>(gr[REG_R9]);
+    r10 = static_cast<uint64_t>(gr[REG_R10]);
+    r11 = static_cast<uint64_t>(gr[REG_R11]);
+    r12 = static_cast<uint64_t>(gr[REG_R12]);
+    r13 = static_cast<uint64_t>(gr[REG_R13]);
+    r14 = static_cast<uint64_t>(gr[REG_R14]);
+    rflags = static_cast<uint64_t>(gr[REG_EFL]);
+    const auto* fp = uc->uc_mcontext.fpregs;
+    if (!fp) return;
+    mxcsr = fp->mxcsr;
+    copyGprs(out, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15);
+    out.rsp = sp;
+    out.rip = pc;
+    out.rflags = rflags;
+    out.mxcsr = mxcsr;
     std::memcpy(out.xmm, &fp->_xmm[0], sizeof(out.xmm));
 #endif
     redirectAsyncPreempt(raw, out, sp, pc);

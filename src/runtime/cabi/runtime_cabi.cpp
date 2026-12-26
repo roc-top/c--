@@ -1675,6 +1675,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     }
     std::exception_ptr submitError;
     Scheduler::Handle submitted;
+    bool fastSubmitted = false;
     try {
 #ifdef CMINUS_RUNTIME_TESTING
         if (testFault("spawn_alloc")) throw std::bad_alloc();
@@ -1697,7 +1698,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     fastTaskHandle->fastResume = &fastTaskResume;
                     fastTaskHandle->fastCompleted = &fastTaskCompleted;
                     fastTaskHandle->fastCtx = raw;
-                    submitted = g_sched->submitFast(std::move(fastTaskHandle), singleAwait);
+                    fastSubmitted = g_sched->submitFast(std::move(fastTaskHandle), singleAwait);
                 } else {
                     submitted = g_sched->submit(
                         [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
@@ -1710,7 +1711,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
             }
         }
     } catch (...) { submitError = std::current_exception(); }
-    if (!submitted) {
+    if (!submitted && !fastSubmitted) {
         child->done.store(true, std::memory_order_release);
         if (child->aux) child->aux->argRoot.detach();
         if (group) {
@@ -1749,7 +1750,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         }
     }
     if (preCancelled) {
-        if (useFastBundle) g_sched->cancel(submitted);
+        if (useFastBundle) g_sched->cancel(Scheduler::Handle(child, &fastBundle->task));
         else g_sched->cancel(child->handle);
     }
     if (detached) child->handle.reset();
