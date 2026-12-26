@@ -1723,20 +1723,19 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     // 分离任务没有外部 handle；由调度闭包自己持有 TaskCtx，并在提交后
     // 清掉 TaskCtx::handle 以避免「TaskCtx -> Scheduler::Task -> 闭包 -> TaskCtx」环。
     std::shared_ptr<TaskCtx> keep = detached ? child : std::shared_ptr<TaskCtx>();
-    {
+    bool groupListed = false;
+    if (group && group->children.size() >= GroupChildren::kInline) {
+        // 超过内联容量的组可能需要分配 overflow 向量；把它放在提交前，
+        // 保证提交成功后发布阶段只做不抛异常的指针/内联槽写入。
         std::shared_lock<GroupMutex> lock(g_groupMutex);
-        if (group) {
-            group->children.push_back(child);
-            if (group->stopped) preCancelled = true;
-        }
-        if (singleAwait) {
-            if (TaskCtx* parent = currentTask()) {
-                taskAux(parent).singleAwaited = child;
-                if (parent->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
-                    preCancelled = true;
-            }
-        }
+        group->children.push_back(child);
+        groupListed = true;
+        if (group->stopped) preCancelled = true;
     }
+    TaskCtx* parentTask = singleAwait ? currentTask() : nullptr;
+    std::unique_ptr<TaskAux> pendingAux;
+    if (parentTask && !parentTask->aux)
+        pendingAux = std::make_unique<TaskAux>();
     std::exception_ptr submitError;
     Scheduler::Handle submitted;
     bool fastSubmitted = false;
@@ -1790,12 +1789,18 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         return {};
     }
 
-    // Publish the scheduler handle under the group lock. Cancellation walks the
-    // task tree only while holding that lock, so it must not observe a
-    // concurrently-written shared_ptr; the handle is also what lets the tree
-    // actually cancel this child.
+    // Publish the scheduler handle and finish group/parent registration under
+    // one group lock. Cancellation walks the task tree only while holding that
+    // lock, so it observes either no child or a child with its handle already
+    // published; a cancellation that raced with submission is caught by the
+    // post-publication checks below.
     {
         std::shared_lock<GroupMutex> lock(g_groupMutex);
+        if (group && !groupListed) group->children.push_back(child);
+        if (parentTask) {
+            if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
+            parentTask->aux->singleAwaited = child;
+        }
         if (useFastBundle)
             child->fastTask = &fastBundle->task;
         else
