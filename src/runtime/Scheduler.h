@@ -15,6 +15,7 @@
 #include "Heap.h"
 #include "HostStack.h"
 #include "StackSwitch.h"
+#include <array>
 #include <string>
 #include <type_traits>
 
@@ -698,6 +699,10 @@ public:
         }
     };
 
+    // fast C ABI 任务按提交 worker 分片登记；通用/宿主任务落在独立分片。
+    static constexpr size_t kLiveWorkerShards = 16;
+    static constexpr size_t kLiveGlobalShard = kLiveWorkerShards;
+    static constexpr size_t kLiveShardCount = kLiveWorkerShards + 1;
     struct Task {
         enum State { Queued, Running, Waiting, Completed };
         enum AsyncRequest : uint32_t { AsyncGcPublish = 1, AsyncYield = 2 };
@@ -808,6 +813,7 @@ public:
         std::atomic<size_t> joinWaiters{0};
         std::exception_ptr error;
         std::atomic<bool> done{false};
+        uint8_t liveShard = static_cast<uint8_t>(kLiveGlobalShard);
         size_t liveIndex = 0;
         Task* retiredNext = nullptr;
         StackBlock* stack = nullptr;
@@ -873,6 +879,11 @@ public:
                 live = next;
             }
         }
+    };
+    struct LiveShard {
+        alignas(64) sync::SpinLock lock;
+        std::vector<Handle> tasks;
+        std::atomic<Task*> retired{nullptr};
     };
     // 异步信号落地区（runtime_async_entry.cpp）调用：把任务从信号上下文
     // 安全地送入调度器；x86-64 恢复前把寄存器快照写入栈上的恢复块。
@@ -1269,9 +1280,6 @@ private:
 #endif
     mutable std::mutex mutex_; // 全局运行队列、空闲 P、等待者登记。不保护 timers_，也不保护 worker 停泊
     mutable std::mutex sleepListMu_;   // 只保护 machines_ 的增减和停泊扫描。先于 sleepMu，不和 mutex_ 反着拿
-    // 提交/退休的登记临界区很短；GC/STW 扫描期间没有执行中的任务，
-    // 这里用自旋锁避免每个任务一次 futex 锁抖动。
-    mutable sync::SpinLock liveMutex_;
     std::condition_variable changed_;
     std::atomic<int> sleepers_{0};
     std::atomic<int> searchers_{0};
@@ -1287,7 +1295,7 @@ private:
     std::atomic<size_t> sleepTimerCount_{0};
     mutable std::mutex timerMutex_;
     mutable std::atomic<int64_t> approxNowNs_{fastSteadyNs()};
-    std::vector<Handle> live_;
+    mutable std::array<LiveShard, kLiveShardCount> liveShards_;
     std::shared_ptr<std::atomic<size_t>> stackfulCount_{std::make_shared<std::atomic<size_t>>(0)};
     size_t maxStackful_ = 64;
     std::mutex stackfulMutex_;
@@ -1317,7 +1325,6 @@ private:
     std::mutex hostMu_;
     HostBlock* hostFree_ = nullptr;
     std::vector<HostBlock*> hostAll_;
-    std::atomic<Task*> retired_{nullptr};
     std::atomic<Heap*> heap_{nullptr};
     mutable std::mutex lifecycleMutex_;
     bool lifecycleAlive_ = true;
@@ -1980,22 +1987,43 @@ private:
         self->sleeping.store(false, std::memory_order_release);
         sleepers_.fetch_sub(1, std::memory_order_acq_rel);
     }
-    void unlinkLive(Task* task) {
+    static void unlinkLiveLocked(LiveShard& shard, Task* task) {
         size_t index = task->liveIndex;
-        size_t last = live_.size() - 1;
+        size_t last = shard.tasks.size() - 1;
         if (index != last) {
-            live_[last]->liveIndex = index;
-            live_[index] = std::move(live_[last]);
+            shard.tasks[last]->liveIndex = index;
+            shard.tasks[index] = std::move(shard.tasks[last]);
         }
-        live_.pop_back();
+        shard.tasks.pop_back();
     }
-    void drainRetired() {
-        Task* head = retired_.exchange(nullptr, std::memory_order_acquire);
+    static void drainShard(LiveShard& shard) {
+        Task* head = shard.retired.exchange(nullptr, std::memory_order_acquire);
+        if (!head) return;
+        std::lock_guard<sync::SpinLock> lock(shard.lock);
         while (head) {
             Task* next = head->retiredNext;
-            unlinkLive(head);
+            unlinkLiveLocked(shard, head);
             head = next;
         }
+    }
+    void drainRetired() {
+        for (auto& shard : liveShards_) drainShard(shard);
+    }
+    std::vector<Handle> snapshotLive() {
+        std::vector<Handle> out;
+        for (auto& shard : liveShards_) {
+            std::lock_guard<sync::SpinLock> lock(shard.lock);
+            out.insert(out.end(), shard.tasks.begin(), shard.tasks.end());
+        }
+        return out;
+    }
+    size_t liveTaskCount() {
+        size_t count = 0;
+        for (auto& shard : liveShards_) {
+            std::lock_guard<sync::SpinLock> lock(shard.lock);
+            count += shard.tasks.size();
+        }
+        return count;
     }
     void enqueueGlobal(Task* task) {
         if (task->exclusive) {
@@ -2234,9 +2262,10 @@ private:
     void retireTask(Task* task) {
         const bool notifyJoin = task->joinWaiters.load(std::memory_order_seq_cst) > 0;
         Task* published = task;
-        published->retiredNext = retired_.load(std::memory_order_relaxed);
-        while (!retired_.compare_exchange_weak(published->retiredNext, published,
-                                                std::memory_order_release, std::memory_order_relaxed)) {}
+        auto& retired = liveShards_[task->liveShard].retired;
+        published->retiredNext = retired.load(std::memory_order_relaxed);
+        while (!retired.compare_exchange_weak(published->retiredNext, published,
+                                              std::memory_order_release, std::memory_order_relaxed)) {}
         if (notifyJoin) {
             std::lock_guard<std::mutex> lock(mutex_);
             notifyWaiters();
@@ -2731,9 +2760,10 @@ private:
     }
     static void scanStackFrames(void* ctx, void (*visit)(void*, void*), void* visitCtx) {
         Scheduler* self = static_cast<Scheduler*>(ctx);
-        std::lock_guard<sync::SpinLock> live(self->liveMutex_);
         bool hole = false;
-        for (auto& task : self->live_) {
+        for (auto& shard : self->liveShards_) {
+            std::lock_guard<sync::SpinLock> lock(shard.lock);
+            for (auto& task : shard.tasks) {
             if (!task) continue;
             // 任务正在跑时帧链会摘、会复用。这里不跟过去，交给它自己的交帧。
             int idle = 0;
@@ -2768,6 +2798,7 @@ private:
                     } else std::memcpy(&value, reinterpret_cast<void*>(addr), sizeof(value));
                     if (value) visit(visitCtx, reinterpret_cast<void*>(value));
                 }
+            }
             }
         }
         self->stackScanHoles_.store(hole ? 1 : 0, std::memory_order_release);
@@ -4424,11 +4455,8 @@ public:
         out.poolChunks = blocks.chunks;
         out.poolReservedBytes = blocks.reservedBytes;
         out.poolFreeBytes = blocks.freeBytes;
-        {
-            std::lock_guard<sync::SpinLock> live(liveMutex_);
-            drainRetired();
-            out.tasksLive = live_.size();
-        }
+        drainRetired();
+        out.tasksLive = liveTaskCount();
         return out;
     }
     // 把 main 钉在随后 runExclusive 的那条线程上。挂起后仍只在这里恢复。
@@ -4531,12 +4559,17 @@ public:
         task->owner = this;
         task->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
+        size_t shardIndex = kLiveGlobalShard;
+        if (task->fastResume && worker && worker->p)
+            shardIndex = worker->p->index % kLiveWorkerShards;
+        LiveShard& shard = liveShards_[shardIndex];
+        drainShard(shard);
         {
-            std::lock_guard<sync::SpinLock> live(liveMutex_);
+            std::lock_guard<sync::SpinLock> live(shard.lock);
             if (stopping_.load(std::memory_order_acquire)) return {};
-            drainRetired();
-            task->liveIndex = live_.size();
-            live_.push_back(task);
+            task->liveShard = static_cast<uint8_t>(shardIndex);
+            task->liveIndex = shard.tasks.size();
+            shard.tasks.push_back(task);
         }
         if (exclusiveTask) {
             Machine* home = ensureExclusive();
@@ -4736,12 +4769,17 @@ public:
             }
         }
         {
-            std::unique_lock<sync::SpinLock> live(liveMutex_, std::try_to_lock);
-            if (!live.owns_lock()) {
-                out += "live_tasks_mutex=busy\n";
-            } else {
-                long long queued = 0, running = 0, waiting = 0, completed = 0;
-                for (const auto& task : live_) {
+            bool busy = false;
+            size_t total = 0;
+            long long queued = 0, running = 0, waiting = 0, completed = 0;
+            for (auto& shard : liveShards_) {
+                std::unique_lock<sync::SpinLock> live(shard.lock, std::try_to_lock);
+                if (!live.owns_lock()) {
+                    busy = true;
+                    break;
+                }
+                total += shard.tasks.size();
+                for (const auto& task : shard.tasks) {
                     if (!task) continue;
                     switch (task->state.load(std::memory_order_acquire)) {
                         case Task::Queued: ++queued; break;
@@ -4750,7 +4788,11 @@ public:
                         case Task::Completed: ++completed; break;
                     }
                 }
-                add("live_tasks", static_cast<long long>(live_.size()));
+            }
+            if (busy) {
+                out += "live_tasks_mutex=busy\n";
+            } else {
+                add("live_tasks", static_cast<long long>(total));
                 add("live_queued", queued);
                 add("live_running", running);
                 add("live_waiting", waiting);
@@ -4807,7 +4849,7 @@ public:
             }
             notifyWaiters();
         }
-        { std::lock_guard<sync::SpinLock> live(liveMutex_); alive = live_; }
+        alive = snapshotLive();
         for (auto& task : alive) {
             task->requestCancel(std::memory_order_seq_cst);
             if (task->state.load(std::memory_order_seq_cst) == Task::Waiting)
@@ -4837,7 +4879,8 @@ public:
                 while (totalBusy() != 0) changed_.wait(lock);
             }
             alive.clear();
-            { std::lock_guard<sync::SpinLock> live(liveMutex_); drainRetired(); alive = live_; }
+            drainRetired();
+            alive = snapshotLive();
             std::vector<Handle> pending;
             for (auto& task : alive) {
                 if (!task) continue;
@@ -5156,10 +5199,7 @@ inline bool Scheduler::rootsReadyForSweep() {
     noteCurrentFrames();
     const uint64_t epoch = heapPtr()->publishedEpoch();
     std::vector<Handle> tasks;
-    {
-        std::lock_guard<sync::SpinLock> live(liveMutex_);
-        tasks = live_;
-    }
+    tasks = snapshotLive();
     for (auto& task : tasks) {
         if (!task) continue;
         // 状态快照不能固定栈：Queued/Waiting 可随时恢复并弹帧或搬栈。
