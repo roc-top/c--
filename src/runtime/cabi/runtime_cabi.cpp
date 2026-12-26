@@ -236,16 +236,25 @@ struct FastTaskAllocator {
     struct rebind { using other = FastTaskAllocator<U>; };
 
     T* allocate(std::size_t n) {
+        static_assert(alignof(T) <= alignof(std::max_align_t),
+                      "fast task allocator requires max_align-compatible types");
         if (n == 1) {
-            if (void* p = cache().pop()) return static_cast<T*>(p);
-            if (void* p = global().pop()) return static_cast<T*>(p);
+            if (hasFree().load(std::memory_order_acquire)) {
+                if (void* p = cache().pop()) return static_cast<T*>(p);
+                if (void* p = global().pop()) return static_cast<T*>(p);
+                if (void* p = overflow().pop()) return static_cast<T*>(p);
+            }
+            return bump().get();
         }
         return static_cast<T*>(::operator new(n * sizeof(T)));
     }
     void deallocate(T* p, std::size_t n) noexcept {
         if (n == 1) {
+            hasFree().store(true, std::memory_order_release);
             if (cache().push(p)) return;
             if (global().push(p)) return;
+            overflow().push(p);
+            return;
         }
         ::operator delete(static_cast<void*>(p));
     }
@@ -270,19 +279,43 @@ struct FastTaskAllocator {
             return true;
         }
         ~Cache() {
-            while (head) {
-                void* p = head;
-                head = static_cast<Node*>(head)->next;
-                ::operator delete(p);
-            }
+            // 块由 Bump 的 chunk 持有；线程退出时直接放弃这些引用，
+            // 避免在退场路径构造全局队列或逐块释放 chunk 内存。
+            head = nullptr;
+            count = 0;
         }
     };
+    // fanout 会在短时间同时存活大量任务。池为空时按 chunk 批量切块，
+    // 避免每个任务一次 malloc 及随之而来的堆扩展 mprotect。
+    struct Bump {
+        static constexpr size_t kBatch = 64;
+        char* next = nullptr;
+        char* end = nullptr;
+        T* get() {
+            if (next == end) {
+                char* memory = static_cast<char*>(::operator new(sizeof(T) * kBatch));
+                next = memory;
+                end = memory + sizeof(T) * kBatch;
+            }
+            T* p = reinterpret_cast<T*>(next);
+            next += sizeof(T);
+            return p;
+        }
+        ~Bump() {
+            // 未拆分的尾部与已分配块同在 chunk 中；保持到进程结束。
+            next = end;
+        }
+    };
+    static Bump& bump() noexcept {
+        static thread_local Bump bump;
+        return bump;
+    }
     static Cache& cache() noexcept {
         static thread_local Cache cache;
         return cache;
     }
     struct GlobalQueue {
-        static constexpr size_t kMax = 2048;
+        static constexpr size_t kMax = 131072;
         static constexpr size_t kMask = kMax - 1;
         struct Cell {
             std::atomic<size_t> sequence{0};
@@ -338,12 +371,43 @@ struct FastTaskAllocator {
             }
         }
         ~GlobalQueue() {
-            while (void* p = pop()) ::operator delete(p);
+            // chunk 由 Bump 持有；逐块 delete 会与批量申请不匹配。
         }
     };
+    struct OverflowQueue {
+        std::mutex mutex;
+        std::vector<void*> blocks;
+        std::atomic<size_t> count{0};
+        void* pop() noexcept {
+            if (count.load(std::memory_order_acquire) == 0) return nullptr;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (blocks.empty()) return nullptr;
+            void* p = blocks.back();
+            blocks.pop_back();
+            count.fetch_sub(1, std::memory_order_release);
+            return p;
+        }
+        void push(void* p) noexcept {
+            try {
+                std::lock_guard<std::mutex> lock(mutex);
+                blocks.push_back(p);
+                count.fetch_add(1, std::memory_order_release);
+            } catch (...) {
+                // 极端的分配失败下保留在 chunk 中，不能单独释放。
+            }
+        }
+    };
+    static std::atomic<bool>& hasFree() noexcept {
+        static std::atomic<bool> flag{false};
+        return flag;
+    }
+    static OverflowQueue& overflow() noexcept {
+        static OverflowQueue* pool = new OverflowQueue();
+        return *pool;
+    }
     static GlobalQueue& global() noexcept {
-        static GlobalQueue pool;
-        return pool;
+        static GlobalQueue* pool = new GlobalQueue();
+        return *pool;
     }
 };
 template <typename T, typename U>
