@@ -1417,6 +1417,32 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
     for (;;) {
         const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
         bool shieldedWait = group->shielded;
+        const bool needsExclusiveNow =
+            group->hasDeadline.load(std::memory_order_acquire) ||
+            group->stopped.load(std::memory_order_acquire) ||
+            (!group->shielded &&
+             (pending().primary.exception != nullptr ||
+              Scheduler::currentTaskCancelledNow()));
+        if (!needsExclusiveNow) {
+            // 常见路径：没有取消或 deadline 时，组子任务列表只有当前 owner
+            // 写入；直接扫描后挂起，省掉一次只读检查的 system 栈切换。
+            for (const auto& c : group->children) {
+                if (c && !taskFinished(c)) nextChildPtr = &c;
+            }
+            if (!nextChildPtr) break;
+            std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
+            Scheduler::Action action{Scheduler::Action::Await};
+            action.dependency = taskHandleOf(nextChild);
+            if (shieldedWait) {
+                Scheduler::pushCancelShield();
+                bool resumed = suspendLanguage(std::move(action));
+                Scheduler::popCancelShield();
+                if (!resumed) resumeFailure();
+            } else if (!suspendLanguage(std::move(action))) {
+                resumeFailure();
+            }
+            continue;
+        }
         onSystem([&] {
             const auto needsExclusive = [&] {
                 return group->hasDeadline.load(std::memory_order_acquire) ||
