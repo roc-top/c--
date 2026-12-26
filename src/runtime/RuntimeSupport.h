@@ -445,6 +445,9 @@ public:
         while (held.exchange(true, std::memory_order_acquire))
             while (held.load(std::memory_order_relaxed)) relax();
     }
+    bool try_lock() {
+        return !held.exchange(true, std::memory_order_acquire);
+    }
     void unlock() { held.store(false, std::memory_order_release); }
 };
 }

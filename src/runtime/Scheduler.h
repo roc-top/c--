@@ -1269,7 +1269,9 @@ private:
 #endif
     mutable std::mutex mutex_; // 全局运行队列、空闲 P、等待者登记。不保护 timers_，也不保护 worker 停泊
     mutable std::mutex sleepListMu_;   // 只保护 machines_ 的增减和停泊扫描。先于 sleepMu，不和 mutex_ 反着拿
-    mutable std::mutex liveMutex_;
+    // 提交/退休的登记临界区很短；GC/STW 扫描期间没有执行中的任务，
+    // 这里用自旋锁避免每个任务一次 futex 锁抖动。
+    mutable sync::SpinLock liveMutex_;
     std::condition_variable changed_;
     std::atomic<int> sleepers_{0};
     std::atomic<int> searchers_{0};
@@ -2729,7 +2731,7 @@ private:
     }
     static void scanStackFrames(void* ctx, void (*visit)(void*, void*), void* visitCtx) {
         Scheduler* self = static_cast<Scheduler*>(ctx);
-        std::lock_guard<std::mutex> live(self->liveMutex_);
+        std::lock_guard<sync::SpinLock> live(self->liveMutex_);
         bool hole = false;
         for (auto& task : self->live_) {
             if (!task) continue;
@@ -4423,7 +4425,7 @@ public:
         out.poolReservedBytes = blocks.reservedBytes;
         out.poolFreeBytes = blocks.freeBytes;
         {
-            std::lock_guard<std::mutex> live(liveMutex_);
+            std::lock_guard<sync::SpinLock> live(liveMutex_);
             drainRetired();
             out.tasksLive = live_.size();
         }
@@ -4530,7 +4532,7 @@ public:
         task->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
         {
-            std::lock_guard<std::mutex> live(liveMutex_);
+            std::lock_guard<sync::SpinLock> live(liveMutex_);
             if (stopping_.load(std::memory_order_acquire)) return {};
             drainRetired();
             task->liveIndex = live_.size();
@@ -4734,7 +4736,7 @@ public:
             }
         }
         {
-            std::unique_lock<std::mutex> live(liveMutex_, std::try_to_lock);
+            std::unique_lock<sync::SpinLock> live(liveMutex_, std::try_to_lock);
             if (!live.owns_lock()) {
                 out += "live_tasks_mutex=busy\n";
             } else {
@@ -4805,7 +4807,7 @@ public:
             }
             notifyWaiters();
         }
-        { std::lock_guard<std::mutex> live(liveMutex_); alive = live_; }
+        { std::lock_guard<sync::SpinLock> live(liveMutex_); alive = live_; }
         for (auto& task : alive) {
             task->requestCancel(std::memory_order_seq_cst);
             if (task->state.load(std::memory_order_seq_cst) == Task::Waiting)
@@ -4835,7 +4837,7 @@ public:
                 while (totalBusy() != 0) changed_.wait(lock);
             }
             alive.clear();
-            { std::lock_guard<std::mutex> live(liveMutex_); drainRetired(); alive = live_; }
+            { std::lock_guard<sync::SpinLock> live(liveMutex_); drainRetired(); alive = live_; }
             std::vector<Handle> pending;
             for (auto& task : alive) {
                 if (!task) continue;
@@ -5155,7 +5157,7 @@ inline bool Scheduler::rootsReadyForSweep() {
     const uint64_t epoch = heapPtr()->publishedEpoch();
     std::vector<Handle> tasks;
     {
-        std::lock_guard<std::mutex> live(liveMutex_);
+        std::lock_guard<sync::SpinLock> live(liveMutex_);
         tasks = live_;
     }
     for (auto& task : tasks) {
