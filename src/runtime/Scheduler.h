@@ -2254,6 +2254,8 @@ private:
                 }
                 waiterOverflow = std::move(task->waiterOverflow);
             }
+            Handle inlineReady;
+            bool hasInlineReady = false;
             std::vector<Handle> ready;
             const auto wakeOne = [&](Task::Waiter& registration) {
                 if (auto waiter = registration.task.lock()) {
@@ -2266,12 +2268,20 @@ private:
                                                                   std::memory_order_acq_rel))
                             wake = true;
                     }
-                    if (wake) ready.push_back(std::move(waiter));
+                    if (wake) {
+                        if (!hasInlineReady) {
+                            inlineReady = std::move(waiter);
+                            hasInlineReady = true;
+                        } else {
+                            ready.push_back(std::move(waiter));
+                        }
+                    }
                 }
             };
             if (hasInlineWaiter) wakeOne(inlineWaiter);
             if (waiterOverflow)
                 for (auto& registration : *waiterOverflow) wakeOne(registration);
+            if (hasInlineReady) wakeLocal(self, inlineReady.get());
             for (auto& waiter : ready) wakeLocal(self, waiter.get());
         }
     }

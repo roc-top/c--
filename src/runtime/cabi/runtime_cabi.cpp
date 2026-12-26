@@ -1449,7 +1449,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
             }
             closeGroupLocked(group, toCancel);
         }
-        applyCancels(toCancel);
+        if (!toCancel.empty()) applyCancels(toCancel);
         if (!isRootMain && collected.hasRealError()) {
             task->pendingState.mergeIncoming(collected);
         } else if (!isRootMain && !task->pendingState.primary.exception && Scheduler::currentTaskCancelledNow()) {
@@ -1577,7 +1577,7 @@ static Scheduler::Action runSpawnedTask(TaskCtx* self) {
         } else {
             self->done.store(true, std::memory_order_release);
         }
-        applyCancels(toCancel);
+        if (!toCancel.empty()) applyCancels(toCancel);
     });
     Scheduler::setCurrentTaskContext(nullptr);
     Scheduler::setCurrentPendingSlot(nullptr);
@@ -1606,7 +1606,7 @@ static void completeSpawnedTask(TaskCtx* self,
             self->cancelledEnded.store(cancelled, std::memory_order_release);
         self->done.store(true, std::memory_order_release);
     }
-    applyCancels(toCancel);
+    if (!toCancel.empty()) applyCancels(toCancel);
 }
 
 static Scheduler::Action fastTaskResume(void* ctx) {
