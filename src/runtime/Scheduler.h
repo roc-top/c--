@@ -512,6 +512,7 @@ public:
         return submit([this, request] {
             auto* task=static_cast<Task*>(stackThread().task);
             if (!request->context) {
+                ensureSelfWeak(task);
                 std::lock_guard<std::mutex> admission(stackfulMutex_);
                 task->capacityPending.store(true);
                 stackfulActive_.erase(std::remove_if(stackfulActive_.begin(),stackfulActive_.end(),
@@ -2297,7 +2298,16 @@ private:
             notifyWaiters();
         }
     }
+    void ensureSelfWeak(Task* task) {
+        if (!task || !task->selfWeak.expired()) return;
+        auto& shard = liveShards_[task->liveShard];
+        std::lock_guard<sync::SpinLock> live(shard.lock);
+        size_t index = task->liveIndex;
+        if (index < shard.tasks.size() && shard.tasks[index].get() == task)
+            task->selfWeak = shard.tasks[index];
+    }
     void suspendAwait(Machine* self, Task* task, const Handle& dependency) {
+        ensureSelfWeak(task);
         Task* dep = dependency.get();
         // 等待者登记只涉及两个 Task 的 waitLock；按地址顺序加锁避免等待图
         // 出现环时把整个调度器锁死。等待者发布、完成通知与取消/停止的状态
@@ -2377,6 +2387,7 @@ private:
     }
     void suspendPark(Task* task,
                      std::unique_ptr<std::function<void(std::function<void()>)>> registerWake) {
+        ensureSelfWeak(task);
         uint64_t gen = 0;
         Handle handle;
         {
@@ -3687,6 +3698,7 @@ private:
             wakeLocal(self, task);
             return;
         }
+        ensureSelfWeak(task);
         Handle keepAlive = task->selfHandle();
         short ev = events ? events : static_cast<short>(POLLIN);
         task->pollFailed = false;
@@ -4569,7 +4581,6 @@ public:
                           bool capacityPending = false, bool exclusiveTask = false,
                           bool suppressIdleWake = false) {
         if (!task) return {};
-        task->selfWeak = task;
         task->capacityPending.store(capacityPending);
         if (!task->fastResume) {
             auto callbacks = std::make_unique<Task::Callbacks>();

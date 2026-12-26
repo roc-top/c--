@@ -1004,8 +1004,9 @@ struct TaskCtx {
     const CmSrcLoc* createdAt = nullptr;
     Scheduler::Handle handle;
     // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；这里只存
-    // 裸 Task 指针，等待/取消需要 Handle 时复用 Task::selfWeak。避免
-    // “包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环，也省掉第二份弱引用。
+    // 裸 Task 指针，等待/取消需要 Handle 时从同一个 TaskCtx 控制块做
+    // aliasing。避免“包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环，
+    // 也省掉第二份弱引用。
     Scheduler::Task* fastTask = nullptr;
     // 由父组持有到调度器标记任务完成；失败/取消路径在完成回调内访问，
     // 不在任务结束后继续使用，因此无需 weak_ptr 的原子计数。
@@ -1039,11 +1040,6 @@ struct FastTaskBundle {
     Scheduler::Task task;
 };
 
-static Scheduler::Handle taskHandleOf(TaskCtx* task) {
-    if (!task) return {};
-    if (task->handle) return task->handle;
-    return task->fastTask ? task->fastTask->selfWeak.lock() : Scheduler::Handle{};
-}
 static Scheduler::Handle taskHandleOf(const std::shared_ptr<TaskCtx>& task) {
     if (!task) return {};
     if (task->handle) return task->handle;
@@ -1400,7 +1396,7 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
     if (!group) return false;
 
     for (;;) {
-        TaskCtx* nextChild = nullptr;
+        const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
         onSystem([&] {
             std::vector<Scheduler::Handle> toCancel;
             {
@@ -1410,13 +1406,14 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
                 }
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
-                        nextChild = c.get();
+                        nextChildPtr = &c;
                     }
                 }
             }
             applyCancels(toCancel);
         });
-        if (!nextChild) break;
+        if (!nextChildPtr) break;
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
         Scheduler::Action action{Scheduler::Action::Await};
         action.dependency = taskHandleOf(nextChild);
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
@@ -1470,7 +1467,7 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     if (task->implicitJoined || !task->implicitGroup || !g_sched)
         return Scheduler::Action{Scheduler::Action::Done};
     std::shared_ptr<GroupCtx> group = task->implicitGroup;
-    TaskCtx* nextChild = nullptr;
+    const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
     bool shield = false;
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
@@ -1480,13 +1477,14 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
                 cancelGroupLocked(group, toCancel);
             for (const auto& c : group->children) {
                 if (c && !taskFinished(c)) {
-                    nextChild = c.get();
+                    nextChildPtr = &c;
                 }
             }
         }
         applyCancels(toCancel);
     });
-    if (nextChild) {
+    if (nextChildPtr) {
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
         shield = group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow();
         Scheduler::Action action{Scheduler::Action::Await};
         action.dependency = taskHandleOf(nextChild);
