@@ -1084,6 +1084,9 @@ struct TaskCtx {
     PendingState pendingState;
     LazyPendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
+    // 常见的单个活动组直接放在 TaskCtx；只有嵌套组或 defer 需要第二条链时
+    // 才分配 TaskAux。activeGroup 始终位于 aux->activeGroups 之前。
+    std::shared_ptr<GroupCtx> activeGroup;
     std::unique_ptr<TaskAux> aux;
     // catch 接管期间的异常根放在按需分配的 TaskAux::held 中。
     std::unique_ptr<AtomicRegion> atomicRegion;
@@ -1114,6 +1117,25 @@ static Scheduler::Handle taskHandleOf(const std::shared_ptr<TaskCtx>& task) {
 static TaskAux& taskAux(TaskCtx* task) {
     if (!task->aux) task->aux = std::make_unique<TaskAux>();
     return *task->aux;
+}
+
+static void addActiveGroup(TaskCtx* task, const std::shared_ptr<GroupCtx>& group) {
+    if (!task || !group) return;
+    if (!task->activeGroup &&
+        (!task->aux || task->aux->activeGroups.size() == 0)) {
+        task->activeGroup = group;
+        return;
+    }
+    taskAux(task).activeGroups.push_back(group);
+}
+
+static void removeActiveGroup(TaskCtx* task, const std::shared_ptr<GroupCtx>& group) {
+    if (!task) return;
+    if (task->activeGroup == group) {
+        task->activeGroup.reset();
+        return;
+    }
+    if (task->aux) task->aux->activeGroups.eraseValue(group);
 }
 
 // Group/task graphs are independent per parent; cancellation and error paths
@@ -1275,7 +1297,15 @@ void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Sche
         cancelTaskTreeLocked(task->aux->singleAwaited, toCancel);
     if (task->implicitGroup && !task->implicitGroup->closed)
         cancelGroupLocked(task->implicitGroup, toCancel);
-    if (task->aux) {
+    bool shieldStopsCancel = false;
+    if (task->activeGroup) {
+        const auto& g = task->activeGroup;
+        if (g && !g->closed) {
+            if (g->shielded) shieldStopsCancel = true;
+            else cancelGroupLocked(g, toCancel);
+        }
+    }
+    if (!shieldStopsCancel && task->aux) {
         for (const auto& g : task->aux->activeGroups) {
             if (!g || g->closed) continue;
             if (g->shielded) break; // defer 清理保护区不承接外层取消
@@ -1328,10 +1358,7 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
         group->canceller = nullptr;
         group->cancellerRoot.reset();
     }
-    if (group->owner && group->owner->aux) {
-        auto& vec = group->owner->aux->activeGroups;
-        vec.eraseValue(group);
-    }
+    if (group->owner) removeActiveGroup(group->owner, group);
     group->children.clear();
 }
 
@@ -3565,7 +3592,7 @@ static std::shared_ptr<GroupCtx> deferShieldGroupLocked(TaskCtx* task) {
         frame->shieldGroup = makeGroupCtx();
         frame->shieldGroup->owner = task;
         frame->shieldGroup->shielded = true;
-        aux.activeGroups.push_back(frame->shieldGroup);
+        addActiveGroup(task, frame->shieldGroup);
     }
     return frame->shieldGroup;
 }
@@ -3865,7 +3892,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
         {
             std::shared_lock<GroupMutex> lock(g_groupMutex);
             if (owner) {
-                taskAux(owner).activeGroups.push_back(group);
+                addActiveGroup(owner, group);
                 if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
                     group->stopped = true;
                 }
