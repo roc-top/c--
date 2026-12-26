@@ -267,28 +267,30 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 24. **对象池跨线程兜底与 TaskAux 池**：线程本地对象缓存上限收到 64，满/空时经有界无锁 MPMC 队列在 worker 间复用；同时给 `TaskAux` 增加类级 `operator new/delete`，复用其对象内存而不改变 `TaskCtx` 字段类型。固定 4 核、随机顺序 31 轮 A/B：task 212.4→210.8 ms（约 -0.8%，CPU 216.9→215.3 ms）、fanout 115.7→113.9 ms（约 -1.6%，CPU 372.5→371.3 ms）。此前全局互斥池让 fanout 回退，已改为无锁队列；自定义 `unique_ptr` deleter 版本让 task 回退，已改为类级 new/delete。
 25. **RunQueue 自旋锁**：每 P 本地运行队列的互斥锁改为 `sync::SpinLock`，临界区仍是短 push/pop/steal；`std::lock` 使用已有的 `try_lock` 做双队列加锁。固定 4 核、随机顺序 31 轮 A/B：task 219.4→217.6 ms（约 -0.8%，CPU 224.0→222.3 ms）、fanout 116.9→115.4 ms（约 -1.3%，CPU 384.1→376.6 ms，约 -2.0%）。
 26. **异步抢占信号延迟保存 XMM**：`asyncPreemptSignal` 原来在 `asyncRequests`、断言安全 PC、任务/栈状态等校验之前就复制 256 字节 XMM 上下文；现在只提前保存 GPR/标量上下文，XMM 延迟到所有校验通过后再直接写入任务异步上下文。保留 GPR 提取顺序，避免 task 热路径回退。固定 4 核、随机顺序 31 轮 A/B：task 231.2→227.9 ms（约 -1.4%，CPU 236.5→233.5 ms）、fanout 133.3→130.0 ms（约 -2.5%，CPU 434.4→422.4 ms，约 -2.8%）。
+27. **单 await 父字段移入 TaskAux**：`TaskCtx::singleAwaited` 只属于带单 await 的父任务，却被每个叶任务携带 16 字节。移到按需分配的 TaskAux 后，叶任务控制块再小 16 字节；父任务首次单 await 时分配一次并复用。两轮 31 轮 A/B：task 217.1→214.5 ms、再测 213.9→214.2 ms；fanout 121.9→122.7 ms、再测 129.8→129.4 ms，整体视为持平，保留为叶任务瘦身。
+28. **fast 等待依赖复用控制块别名**：`waitChildComplete`、`waitGroupChildren` 和取消遍历原来通过 `Task::selfWeak.lock()` 构造 Action 依赖 Handle。fast 子任务的 TaskCtx 与 Task 在同一控制块内，父/组已经持有 TaskCtx 强引用，因此改用 `shared_ptr` aliasing 构造同一个控制块的 Task Handle，省掉弱引用加锁。组等待只额外做一次强引用；101 轮固定核随机顺序 A/B：task 213.5→211.0 ms（约 -1.2%，CPU 217.8→216.4 ms）、fanout 132.9→132.1 ms（约 -0.6%，CPU 435.0→433.1 ms）。
 
-### 7.3 本机 Linux x64 当前对照（5 次中位数；第 26 项后）
+### 7.3 本机 Linux x64 当前对照（5 次中位数；第 28 项后）
 
 下表是当前代码最近一次完整对照；第 11–15 项的交错 A/B 见 7.2。整机绝对时延仍有波动，最近多次运行的 task 约为 1.8–2.0× Go、fanout 约为 4.2–4.8× Go；优化决策以固定核 tournament 与同条件 A/B 为准。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 94.42 | 88.90 | 1.06× | 通用循环 |
-| loop_sum | 61.40 | 67.21 | 0.91× | 当前管线更快 |
-| array_sum | 11.25 | 49.91 | 0.23× | C-- 数组求和显著更快 |
-| fib | 35.06 | 244.05 | 0.14× | 递归累加器变换；不是函数调用基准 |
-| call_overhead | 84.70 | 62.92 | 1.35× | 互递归 + noinline；真实函数调用 |
-| object_fields | 20.95 | 23.34 | 0.90× | 类型化对象字段 |
-| object_this | 21.29 | 23.43 | 0.91× | 方法内字段访问 |
-| object_var | 12.46 | 10.22 | 1.22× | 动态 var 字段 |
-| var_local | 12.34 | 10.36 | 1.19× | 局部 var |
+| loop_mix | 111.31 | 103.33 | 1.08× | 通用循环 |
+| loop_sum | 60.69 | 79.23 | 0.77× | 当前管线更快 |
+| array_sum | 13.19 | 57.73 | 0.23× | C-- 数组求和显著更快 |
+| fib | 41.82 | 260.35 | 0.16× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 94.76 | 66.59 | 1.42× | 互递归 + noinline；真实函数调用 |
+| object_fields | 26.12 | 26.72 | 0.98× | 类型化对象字段 |
+| object_this | 26.21 | 27.80 | 0.94× | 方法内字段访问 |
+| object_var | 16.80 | 12.22 | 1.38× | 动态 var 字段 |
+| var_local | 16.32 | 12.19 | 1.34× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 221.55 ms wall / 226.87 ms CPU | 113.16 ms wall / 118.68 ms CPU | 1.96× wall |
-| fanout_depth8（4 worker） | 131.07 ms wall / 439.96 ms CPU | 36.32 ms wall / 116.52 ms CPU | 3.61× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 32.80 ms | 19.94 ms | 1.64× CPU |
+| task_throughput（4 worker，20 万 await） | 242.13 ms wall / 249.56 ms CPU | 140.42 ms wall / 148.00 ms CPU | 1.72× wall |
+| fanout_depth8（4 worker） | 165.87 ms wall / 556.67 ms CPU | 46.30 ms wall / 148.47 ms CPU | 3.58× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 35.42 ms | 21.32 ms | 1.66× CPU |
 
 结果解释：
 
@@ -304,7 +306,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）、live_ worker 分片（第 19 项）、组等待最后未完成子任务选择（第 20 项）、组任务/GroupCtx 对象池（第 21 项）、activeGroups 内联（第 22 项）、runningTask 读侧计数协议（第 23 项）、对象池跨线程兜底/TaskAux 池（第 24 项）、RunQueue 自旋锁（第 25 项）和异步信号延迟 XMM 保存（第 26 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。对象池在 sanitizer 构建中自动回退到默认分配器，release 与 macOS CTest 覆盖池路径。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）、live_ worker 分片（第 19 项）、组等待最后未完成子任务选择（第 20 项）、组任务/GroupCtx 对象池（第 21 项）、activeGroups 内联（第 22 项）、runningTask 读侧计数协议（第 23 项）、对象池跨线程兜底/TaskAux 池（第 24 项）、RunQueue 自旋锁（第 25 项）、异步信号延迟 XMM 保存（第 26 项）、单 await 父字段移入 TaskAux（第 27 项）和 fast 等待依赖复用控制块别名（第 28 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。对象池在 sanitizer 构建中自动回退到默认分配器，release 与 macOS CTest 覆盖池路径。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -353,6 +355,9 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - TaskAux 池通过自定义 `unique_ptr` deleter 接入：task 209.8→211.6 ms、fanout 116.3→112.5 ms，task 回退；改为类级 `operator new/delete`。
 - RunQueue 的 `empty`/`size` 改成无锁读取：fanout 约 -0.8%，但两轮 task A/B 均回退约 0.3–0.7%；近似空队列干扰 task 的 park 判断，未保留。
 - 异步信号同时延后 GPR 提取和 XMM 保存：fanout 约 -2.5%，但 task 两轮 A/B 分别回退约 1.3%/4.1%；只延后 XMM 保存后两端均改善。
+- 把通用任务 Scheduler Handle 移入 TaskAux：task 两轮 A/B 基本持平，fanout 两轮分别回退约 1.3%/0.9%，已撤回。
+- 绑定任务时把机器时间片重置为未设置：task 约 -0.4%、fanout 约 +0.4%，不具稳定收益，已撤回。
+- 单 await 的 FastTaskBundle 也走对象池：task 约 -0.4%，fanout 两轮约 +2.8%，已撤回。
 - live 退休列表改为每 64 次提交批量 drain：task 189.9→194.9 ms、fanout 104.3→102.9 ms；滞留 retired 任务让 task 明显回退，撤回。
 - live 分片数从 16 降到 8：task 188.3→188.8 ms、fanout 104.2→103.1 ms，收益不稳定，保留 16。
 
@@ -393,3 +398,5 @@ runningTask 读侧计数协议（第 23 项）以第 22 项版本为基线做 31
 RunQueue 自旋锁（第 25 项）以第 24 项版本为基线做 31 轮固定核随机顺序 A/B：task 219.4→217.6 ms、fanout 116.9→115.4 ms（CPU 224.0→222.3 ms、384.1→376.6 ms）。
 
 异步抢占信号延迟 XMM 保存（第 26 项）以第 25 项版本为基线做 31 轮固定核随机顺序 A/B：task 231.2→227.9 ms、fanout 133.3→130.0 ms（CPU 236.5→233.5 ms、434.4→422.4 ms）。
+
+单 await 父字段移入 TaskAux（第 27 项）的 A/B 在两轮 31 轮中基本持平，作为叶任务控制块瘦身保留。fast 等待依赖复用控制块别名（第 28 项）以第 27 项版本为基线做 101 轮固定核随机顺序 A/B：task 213.5→211.0 ms、fanout 132.9→132.1 ms（CPU 217.8→216.4 ms、435.0→433.1 ms）。
