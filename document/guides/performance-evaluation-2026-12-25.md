@@ -412,6 +412,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - `drainInbox` 在 inbox 为空时先 load 再决定是否 exchange：31 轮 task/fanout 都约 +1%，撤回。
 - `fastBundle` 初始强引用 move 给 `fastTaskHandle`：101 轮 task/fanout 均持平，撤回。
 - `pollLocal` 先取 `runnext` 再 drain inbox：31 轮 task 持平、fanout 约 +2.3%，撤回。
+- `cm_await_call_scalar` 去掉每次 await 前的 result 预清零、失败路径再保持零：31 轮 task 约 +0.7%、fanout 约 +1.8%，撤回。
 - 测量注意：`var_local`/`object_var` 的紧循环对生成函数起始地址的模 32/64 对齐非常敏感；即使只改运行时或增加异常镜像、不改变循环指令，链接布局变化也可能造成约 5%~15% 的整程序时间摆动。后续评估这类循环基准时，应结合大量随机顺序轮次，并考虑消除或控制函数对齐变量，不能把单轮小差异当作代码生成收益。
 
 ### 7.7 固定 CPU 核的分阶段 tournament（2026-12-26）
