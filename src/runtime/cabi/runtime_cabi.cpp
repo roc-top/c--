@@ -749,6 +749,9 @@ struct TaskAux {
     // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
     // 稳态不能碰堆。
     std::vector<std::unique_ptr<DeferFrame>> deferFree;
+    // 仅非标量参数或 catch 接管需要；不占每个 fast TaskCtx 的空间。
+    Heap::Root argRoot;
+    std::unique_ptr<SingleError> held;
 };
 
 struct GroupCtx {
@@ -772,7 +775,6 @@ struct TaskCtx {
     CmTaskFn fn = nullptr;
     void* arg = nullptr;
     const CmSrcLoc* createdAt = nullptr;
-    Heap::Root argRoot;
     Scheduler::Handle handle;
     // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；TaskCtx
     // 只持弱句柄，避免“包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环。
@@ -791,9 +793,7 @@ struct TaskCtx {
     std::shared_ptr<GroupCtx> implicitGroup;
     std::unique_ptr<TaskAux> aux;
     std::shared_ptr<TaskCtx> singleAwaited;
-    // catch 接管期间的异常对象的根。catch 体里可能分配并触发 GC，
-    // 而语言栈帧尚未参与扫描，所以由运行时持根。
-    std::unique_ptr<SingleError> held;
+    // catch 接管期间的异常根放在按需分配的 TaskAux::held 中。
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
@@ -1345,7 +1345,7 @@ static Scheduler::Action runSpawnedTask(TaskCtx* self) {
 
 static void completeSpawnedTask(TaskCtx* self,
                                 std::exception_ptr nativeError, bool cancelled) {
-    self->argRoot.detach();
+    if (self->aux) self->aux->argRoot.detach();
     std::vector<Scheduler::Handle> toCancel;
     if (nativeError) {
         reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
@@ -1402,7 +1402,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     } else {
         child = std::make_shared<TaskCtx>();
         child->arg = arg;
-        child->argRoot.attach(*g_heap, child->arg);
+        taskAux(child.get()).argRoot.attach(*g_heap, child->arg);
     }
     child->fn = fn;
     child->createdAt = createdAt;
@@ -1467,7 +1467,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     } catch (...) { submitError = std::current_exception(); }
     if (!submitted) {
         child->done.store(true, std::memory_order_release);
-        child->argRoot.detach();
+        if (child->aux) child->aux->argRoot.detach();
         if (group) {
             std::shared_lock<GroupMutex> lock(g_groupMutex);
             group->children.remove(child);
@@ -3188,9 +3188,10 @@ void* cm_exc_hold(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        if (!task->held) task->held = std::make_unique<SingleError>();
-        task->held->moveFrom(task->pendingState.primary);
-        held = task->held->exception;
+        TaskAux& aux = taskAux(task);
+        if (!aux.held) aux.held = std::make_unique<SingleError>();
+        aux.held->moveFrom(task->pendingState.primary);
+        held = aux.held->exception;
     });
     return held;
 }
@@ -3199,9 +3200,9 @@ void* cm_exc_hold(void) {
 void cm_exc_release(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (task && task->held) {
-            task->held->clear();
-            task->held.reset();
+        if (task && task->aux && task->aux->held) {
+            task->aux->held->clear();
+            task->aux->held.reset();
         }
     });
 }

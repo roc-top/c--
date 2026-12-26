@@ -2224,11 +2224,12 @@ private:
         }
     }
     void retireTask(Task* task) {
+        const bool notifyJoin = task->joinWaiters.load(std::memory_order_seq_cst) > 0;
         Task* published = task;
         published->retiredNext = retired_.load(std::memory_order_relaxed);
         while (!retired_.compare_exchange_weak(published->retiredNext, published,
                                                 std::memory_order_release, std::memory_order_relaxed)) {}
-        if (task->joinWaiters.load(std::memory_order_seq_cst) > 0) {
+        if (notifyJoin) {
             std::lock_guard<std::mutex> lock(mutex_);
             notifyWaiters();
         }
