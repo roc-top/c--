@@ -40,13 +40,13 @@ constexpr size_t kStackWindow = size_t(1) << 18;
 // 不支持异步的回落平台仍用原来的 2 KiB，不增加它们的栈占用。
 constexpr size_t kGrowReserve = CM_ASYNC_PREEMPT ? 8192 : 2048;
 // 一次新语言入口至少要能装下 kStackMin 可用窗口、保护区和增长储备。
-// 归还到机器缓存时不能缩到比它更小，否则下一次入口会立刻再次扩窗，
+// 归还到机器缓存或栈池时不能缩到比它更小，否则下一次入口会立刻再次扩窗，
 // 在支持撤销提交的平台上每个任务都要多一次 madvise/VirtualFree。
 constexpr size_t kStackMinWindow = kStackMin + kStackGuard + kGrowReserve;
 // 单栈硬上限：只用来在耗尽内存之前给出干净的致命错误。
 constexpr size_t kStackMax = size_t(1) << 22;  // 4 MiB
-// 空闲栈块的缓存数量。池中的空块缩到 kStackMin，机器上的缓存块缩到 kStackMinWindow；
-// 超过缓存数量的块会被销毁并解除映射。
+// 空闲栈块的缓存数量。池与机器缓存都保留 kStackMinWindow，避免任务结束时
+// 缩掉保护区和增长储备、下一个任务又立刻扩窗；超过缓存数量的块会被销毁并解除映射。
 constexpr size_t kStackCacheBlocks = 8;
 
 inline size_t stackPage() {
@@ -276,12 +276,9 @@ struct StackPool {
     }
     void release(StackBlock* block) {
         if (!block) return;
-        // 任务结束时把运行期长出来的窗口还给系统：只改 lo/guard，页面随即丢弃。
-        // 注意：arena 块不再对整块 256 KiB slot 做 madvise。整块丢弃会为每个
-        // 完成的任务多一次系统调用，高并发下 sys 时间会随 worker 数暴涨；
-        // 上面的 normalize 已把超过最小窗口的页收回，free_ 中的块只保留
-        // 最小窗口的可复用页。
-        normalize(block);
+        // 保留最小入口窗口，避免紧接着的任务再次扩窗；运行期超过该窗口的页
+        // 仍会在这里收回。注意：arena 块不对整个 256 KiB slot 做 madvise。
+        normalize(block, kStackMinWindow);
         std::lock_guard<std::mutex> lock(mu);
         block->next = free_;
         free_ = block;
