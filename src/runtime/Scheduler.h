@@ -4693,7 +4693,7 @@ public:
             return true;
         }
         if (worker && worker->p) {
-            if (worker->p->runq.push_back(rawTask)) {
+            if (putRunnext(worker->p, rawTask) || worker->p->runq.push_back(rawTask)) {
                 localSubmits_.fetch_add(1, std::memory_order_relaxed);
                 publishWork();
                 if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
