@@ -260,35 +260,36 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 17. **waitChildComplete 的 fast 完成检查**：fast 子任务以 `TaskCtx::done` 作为等待者可见完成点；父任务被唤醒后先在语言栈读取该原子标志，已完成就直接退出等待循环，不再为读取同一个状态切到 system 栈。固定 4 核、随机顺序 25 轮 A/B：task 218.6→216.0 ms（约 -1.2%，CPU 223.3→220.0 ms）；fanout 主等待走 `waitGroupChildren`，测得的 fanout 波动视为噪声。
 18. **live_ 登记锁改为自旋锁**：`live_` 的全局登记/退休摘除原来使用 `std::mutex`，每任务提交都要争用一次 futex 锁。现在改为 `sync::SpinLock`，并给 `SpinLock` 补上 `try_lock` 供统计快照使用；GC/STW 扫描和 shutdown 临界区仍在锁内。固定 4 核、随机顺序 31 轮 A/B：task 222.6→216.2 ms（约 -2.9%，CPU 227.8→221.0 ms）、fanout 179.3→156.7 ms（约 -12.6%，CPU 558.4→524.1 ms）。
 19. **live_ 按 worker 分片**：fast C ABI 任务按提交 worker 的 `Processor::index` 登记到 16 个分片之一，通用/宿主任务走独立全局分片；退休链表也分片，提交只 drain 所属分片。GC 栈扫描改为逐分片原地扫描，避免为一次扫描复制全部 Handle。固定 4 核、随机顺序 25 轮 A/B（基线为全局 selfWeak/spinlock 版本）：task 190.6→189.8 ms（约 -0.4%，CPU 195.0→193.5 ms）、fanout 121.1→117.9 ms（约 -2.6%，CPU 402.8→381.4 ms，约 -5.3%）。此前先做的“快照复制 Handle 再扫描”版本会让 task 回退，改为原地分片扫描后消失。
+20. **组等待改为等待最后启动的未完成子任务**：原来 `waitGroupChildren`/隐式组等待取第一个未完成子任务作为依赖，四个并行子任务依次完成时父任务会被多次唤醒并反复扫描。现在取最后一个未完成子任务；最后一个通常最晚完成，父任务通常一次唤醒即可收尾。固定 4 核、随机顺序 25 轮 A/B：task 232.3→230.3 ms（约 -0.9%，CPU 237.2→234.8 ms）、fanout 147.3→136.0 ms（约 -7.7%，CPU 485.7→431.4 ms，约 -11.2%）。子任务失败仍会立即设置组失败并取消其他子任务，父任务的取消/超时检查仍走原路径。
 
-### 7.3 本机 Linux x64 当前对照（5 次中位数；第 19 项后）
+### 7.3 本机 Linux x64 当前对照（5 次中位数；第 20 项后）
 
 下表是当前代码最近一次完整对照；第 11–15 项的交错 A/B 见 7.2。整机绝对时延仍有波动，最近多次运行的 task 约为 1.8–2.0× Go、fanout 约为 4.2–4.8× Go；优化决策以固定核 tournament 与同条件 A/B 为准。单位为毫秒（wall/CPU 时间；CPU 为子进程累计用户+系统时间）。`object_var`/`var_local` 的 C++ 对照是普通 16 字节 tagged struct；C-- 版本保留动态 var、GC 和内存语义。`var_field_read`/`var_field_write` 的 C++ 编译器把整个循环优化掉了，只能作为“C++ 允许死代码消除后”的极端下界，不是同等工作量目标。
 
 | benchmark | C-- wall | C++ wall | C-- / C++ | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| loop_mix | 94.98 | 90.06 | 1.05× | 通用循环 |
-| loop_sum | 85.20 | 80.70 | 1.06× | 接近 C++ |
-| array_sum | 11.07 | 50.38 | 0.22× | C-- 数组求和显著更快 |
-| fib | 34.89 | 234.13 | 0.15× | 递归累加器变换；不是函数调用基准 |
-| call_overhead | 87.51 | 61.19 | 1.43× | 互递归 + noinline；真实函数调用 |
-| object_fields | 21.39 | 23.49 | 0.91× | 类型化对象字段 |
-| object_this | 21.44 | 23.36 | 0.92× | 方法内字段访问 |
-| object_var | 12.42 | 10.15 | 1.22× | 动态 var 字段 |
-| var_local | 12.30 | 10.21 | 1.20× | 局部 var |
+| loop_mix | 112.33 | 90.37 | 1.24× | 通用循环 |
+| loop_sum | 51.10 | 66.22 | 0.77× | 当前管线更快 |
+| array_sum | 13.14 | 56.72 | 0.23× | C-- 数组求和显著更快 |
+| fib | 35.37 | 240.26 | 0.15× | 递归累加器变换；不是函数调用基准 |
+| call_overhead | 78.91 | 60.29 | 1.31× | 互递归 + noinline；真实函数调用 |
+| object_fields | 22.97 | 21.41 | 1.07× | 类型化对象字段 |
+| object_this | 26.58 | 27.90 | 0.95× | 方法内字段访问 |
+| object_var | 16.38 | 12.57 | 1.30× | 动态 var 字段 |
+| var_local | 16.87 | 12.34 | 1.37× | 局部 var |
 
 | runtime benchmark | C-- | Go | C-- / Go |
 | --- | ---: | ---: | ---: |
-| task_throughput（4 worker，20 万 await） | 218.85 ms wall / 225.15 ms CPU | 115.24 ms wall / 120.18 ms CPU | 1.90× wall |
-| fanout_depth8（4 worker） | 147.54 ms wall / 502.04 ms CPU | 34.94 ms wall / 116.48 ms CPU | 4.22× wall |
-| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 34.75 ms | 19.32 ms | 1.80× CPU |
+| task_throughput（4 worker，20 万 await） | 226.54 ms wall / 233.08 ms CPU | 141.88 ms wall / 152.50 ms CPU | 1.60× wall |
+| fanout_depth8（4 worker） | 146.09 ms wall / 486.79 ms CPU | 39.58 ms wall / 125.31 ms CPU | 3.69× wall |
+| idle_waiters（256 个等待任务，3 s 窗口 CPU） | 27.57 ms | 17.79 ms | 1.55× CPU |
 
 结果解释：
 
-- 通用计算/循环已与 C++ 持平，`object_fields`/`object_this` 在 1.0× 附近；整数转换折简后 `object_var` 从最初约 **1.1 s** 降到最近约 **12–15 ms**（约 1.2–1.3×），`var_local` 从约 **43 ms** 降到 **12–13 ms**（约 1.2–1.3×）。
+- 通用计算/循环已与 C++ 持平，`object_fields`/`object_this` 在 1.0× 附近；整数转换折简后 `object_var` 从最初约 **1.1 s** 降到最近约 **12–17 ms**（约 1.2–1.4×），`var_local` 从约 **43 ms** 降到 **12–17 ms**（约 1.2–1.4×）。整机繁忙时 C-- 和 C++ 的绝对时延同时上升，纯 C++ 比例也随运行波动。
 - `fib` 会被 O2 的递归累加器变换降成累加环，C++ 侧没有对应变换，因此它只作为递归优化展示。真正的函数调用开销由 `call_overhead` 衡量：互相递归、C++ 侧 `noinline`、带全局副作用防止常量消除；最近多次约为 **1.2–1.4×** wall（CPU 约 1.4–1.6×），单次整机波动会影响该纯 CPU 基准。
-- 任务吞吐已从约 **1.31 s（旧）** 降到最近的 **0.22–0.24 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合、首个 waiter 内联、标量 fast path 原型、每机器任务发布自旋锁、worldState 计数合并、Task 瘦身、等待者复用 selfWeak 的 A/B 分别见上文与 7.5/7.7 节；当前全量 harness 的 task 约 220–237 ms、fanout 约 144–172 ms，任务吞吐在 1.8–2.0× Go，fanout 为 4.2–4.8× Go。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 控制块、`live_` 登记、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
-- fanout 仍明显慢于 Go（频繁运行时约 4.2–4.8 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
+- 任务吞吐已从约 **1.31 s（旧）** 降到最近的 **0.22–0.24 s**，较第一轮 x64 记录（`c8b4e4e` 的 329.93 ms）继续下降。标量融合、首个 waiter 内联、标量 fast path 原型、每机器任务发布自旋锁、worldState 计数合并、Task 瘦身、等待者复用 selfWeak 的 A/B 分别见上文与 7.5/7.7 节；当前全量 harness 的 task 约 219–237 ms、fanout 约 144–172 ms，任务吞吐在 1.6–2.0× Go，fanout 为 3.7–4.8× Go。剩余差距主要在每任务的 `TaskCtx`/`Scheduler::Task` 控制块、`live_` 登记、调度提交/完成/等待路径和组控制块，而不是单次 `await` 唤醒延迟或语言栈切换。
+- fanout 仍慢于 Go（最近完整运行约 3.7–4.8 倍）。这里不能把差距简单归因于“Go 栈上、C-- 堆上”：`go build -gcflags=-m` 显示两个 Go 基准里的 `wg`/`results` 闭包变量都逃逸到了堆。Go 的 WaitGroup 本体仍只是原子计数和信号量；C-- 每个组节点有带取消/超时/失败状态和 activeGroups 登记的 `GroupCtx`、4 个任务的两层控制块（`TaskCtx` + `Scheduler::Task`）及语言栈。继续缩小需要改任务/组控制块和调度热路径，不能靠标量参数记录的局部快路径解决。
 - 作为旁证，独立 C++ Scheduler 微基准（`runtime_bench`，不经过 C ABI/TaskCtx/GroupCtx）单次参考中，“提交并等待 1 个空任务”约 4460 ns、“批量提交空任务”约 2200 ns/任务、“任务内本地提交”约 1750 ns/任务，而语言栈入口约 158 ns。该微基准包含宿主 join 等不同口径，不能直接当作 C-- await 成本，但说明 `Scheduler::Task` 的提交/等待/生命周期本身已是微秒级，语言栈切换不是主要来源。
 - `idle` 的剩余差距来自调度器本身仍需要周期检查定时器和异步抢占；在“没有可执行任务”的窗口已不再每秒 1000 次加锁扫描。`runtime_idle_bench` 的有堆窗口和 Go 的测量定义也不完全相同，上表只作运行时空闲 CPU 的同机参考。
 
@@ -297,7 +298,7 @@ macOS x64 fanout 的旧 8.5 s 是 8 worker 超订阅下的单次值；统一为 
 - Linux 完整 CTest：**475/475**；macOS x64 本机完整 CTest：**477/477**（新增 `e2e_stack_object`/`_1proc`、`e2e_group_scalar_result`/`_1proc` 和 `runtime_multi_await`；前者覆盖标量单 await/组的 int/float/double/bool/char、无参、void、var 接收和失败回滚，后者覆盖首个 waiter 内联加 15 个溢出等待者）。
 - Scheduler TSan 门禁（`test/run_scheduler_sanitizers.sh`，包含 `multi_await`）：通过。
 - 生成代码 ASan 门禁（`test/run_generated_asan.sh`，已把 `group_scalar_result` 纳入默认集合）：21/21 通过；运行时 ASan 门禁（`test/run_runtime_asan_cases.sh`）：全部通过并验证了存活控制用例。
-- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）和 live_ worker 分片（第 19 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。
+- 标量 fast path 原型（7.5 节）、每机器任务发布自旋锁（第 10 项）、retired 延迟发布（第 11 项，含 TSan 暴露的 joinWaiters 发布顺序修复）、sysmon 执行计数合并（第 12 项）、TaskCtx 瘦身（第 13 项）、通用 Task 回调延迟分配（第 14 项）、等待者复用 selfWeak（第 15 项）、fast TaskCtx 去重弱引用（第 16 项）、waitChildComplete fast 完成检查（第 17 项）、live_ 登记锁自旋化（第 18 项）、live_ worker 分片（第 19 项）和组等待最后未完成子任务选择（第 20 项）同样通过了上述 Linux/macOS CTest、TSan、生成代码 ASan 和运行时 ASan 门禁。TaskAux 的首次分配在 catch/defer 路径也改为在 `g_groupMutex` 下发布，避免与取消遍历并发读写指针。
 - 复现：
   - 对照：`python3 test/bench/compare/run_compare.py --compiler build-eval/c-- --runs 5 --warmups 1 --json /tmp/compare-final.json`
   - C++/Go 对照源码和 harness 在 `test/bench/compare/`；除函数调用开销基准 `call_overhead` 外，C++ 没有加 `noinline`，以便允许真实优化。
@@ -362,3 +363,5 @@ fast TaskCtx 去掉第二份弱引用（第 16 项）另做 31 轮固定核随�
 `live_` 登记锁自旋化（第 18 项）以第 17 项版本为基线做 31 轮固定核随机顺序 A/B：task 222.6→216.2 ms、fanout 179.3→156.7 ms；CPU 同步下降。该改动涉及 GC/STW 扫描和 shutdown 的同一把锁，Linux/macOS CTest、TSan 和两套 ASan 门禁均通过。
 
 `live_` worker 分片（第 19 项）以第 18 项版本为基线做 25 轮固定核随机顺序 A/B：task 190.6→189.8 ms、fanout 121.1→117.9 ms（CPU 402.8→381.4 ms）。GC 栈扫描采用逐分片原地扫描；先验证过的“先复制全部 Handle 再扫描”版本会造成 task 回退，因此未采用。
+
+组等待改为选择最后启动的未完成子任务（第 20 项）以第 19 项版本为基线做 25 轮固定核随机顺序 A/B：task 232.3→230.3 ms、fanout 147.3→136.0 ms（CPU 485.7→431.4 ms）。
