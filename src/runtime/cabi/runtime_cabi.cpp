@@ -953,6 +953,8 @@ struct TaskAux {
     // 仅非标量参数或 catch 接管需要；不占每个 fast TaskCtx 的空间。
     Heap::Root argRoot;
     std::unique_ptr<SingleError> held;
+    // 单 await 的父任务才需要；叶任务不必为它保留 shared_ptr 空间。
+    std::shared_ptr<TaskCtx> singleAwaited;
     static void* operator new(std::size_t size) {
         if (size != sizeof(TaskAux)) return ::operator new(size);
 #if CMINUS_USE_FAST_TASK_POOL
@@ -1018,7 +1020,6 @@ struct TaskCtx {
     LazyPendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
     std::unique_ptr<TaskAux> aux;
-    std::shared_ptr<TaskCtx> singleAwaited;
     // catch 接管期间的异常根放在按需分配的 TaskAux::held 中。
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
@@ -1042,6 +1043,12 @@ static Scheduler::Handle taskHandleOf(TaskCtx* task) {
     if (!task) return {};
     if (task->handle) return task->handle;
     return task->fastTask ? task->fastTask->selfWeak.lock() : Scheduler::Handle{};
+}
+static Scheduler::Handle taskHandleOf(const std::shared_ptr<TaskCtx>& task) {
+    if (!task) return {};
+    if (task->handle) return task->handle;
+    if (task->fastTask) return Scheduler::Handle(task, task->fastTask);
+    return {};
 }
 
 static TaskAux& taskAux(TaskCtx* task) {
@@ -1202,10 +1209,10 @@ void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel
 
 void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Scheduler::Handle>& toCancel) {
     if (!task || task->done) return;
-    if (Scheduler::Handle handle = taskHandleOf(task.get()))
+    if (Scheduler::Handle handle = taskHandleOf(task))
         toCancel.push_back(std::move(handle));
-    if (task->singleAwaited && !task->singleAwaited->done)
-        cancelTaskTreeLocked(task->singleAwaited, toCancel);
+    if (task->aux && task->aux->singleAwaited && !task->aux->singleAwaited->done)
+        cancelTaskTreeLocked(task->aux->singleAwaited, toCancel);
     if (task->implicitGroup && !task->implicitGroup->closed)
         cancelGroupLocked(task->implicitGroup, toCancel);
     if (task->aux) {
@@ -1301,7 +1308,7 @@ void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCall
         });
         if (finished) break;
         Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = taskHandleOf(child.get());
+        action.dependency = taskHandleOf(child);
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
             bool resumed = suspendLanguage(std::move(action));
@@ -1321,7 +1328,7 @@ __attribute__((noinline))
 void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
     if (!group || !g_sched) return;
     for (;;) {
-        TaskCtx* nextChild = nullptr;
+        const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
         bool shieldedWait = group->shielded;
         onSystem([&] {
             const auto needsExclusive = [&] {
@@ -1342,7 +1349,7 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
                 // changes group state or starts cancellation.
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
-                        nextChild = c.get();
+                        nextChildPtr = &c;
                     }
                 }
             }
@@ -1360,14 +1367,15 @@ void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
                     if (group->stopped) shieldedWait = true;
                     for (const auto& c : group->children) {
                         if (c && !taskFinished(c)) {
-                            nextChild = c.get();
+                            nextChildPtr = &c;
                         }
                     }
                 }
                 applyCancels(toCancel);
             }
         });
-        if (!nextChild) break;
+        if (!nextChildPtr) break;
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
         Scheduler::Action action{Scheduler::Action::Await};
         action.dependency = taskHandleOf(nextChild);
         if (shieldedWait) {
@@ -1661,7 +1669,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         }
         if (singleAwait) {
             if (TaskCtx* parent = currentTask()) {
-                parent->singleAwaited = child;
+                taskAux(parent).singleAwaited = child;
                 if (parent->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
                     preCancelled = true;
             }
@@ -1713,7 +1721,8 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
             group->children.remove(child);
         }
         if (auto* parent = currentTask()) {
-            if (parent->singleAwaited == child) parent->singleAwaited.reset();
+            if (parent->aux && parent->aux->singleAwaited == child)
+                parent->aux->singleAwaited.reset();
         }
         reportRuntimeFailure(pending(), submitError ? "coroutine creation failed" : "coroutine submission failed", createdAt);
         return {};
@@ -3626,7 +3635,8 @@ int cm_await(void* task) {
     int failed = 0;
     onSystem([&] {
         TaskCtx* parent = currentTask();
-        if (parent && parent->singleAwaited == child) parent->singleAwaited.reset();
+        if (parent && parent->aux && parent->aux->singleAwaited == child)
+            parent->aux->singleAwaited.reset();
         child->observed = true;
         if (child->unhandled.hasRealError()) {
             pending().mergeIncoming(child->unhandled.ensure());
@@ -3669,7 +3679,8 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
             ~ReleaseChild() { child.reset(); }
         } release{child};
         TaskCtx* parent = currentTask();
-        if (parent && parent->singleAwaited == child) parent->singleAwaited.reset();
+        if (parent && parent->aux && parent->aux->singleAwaited == child)
+            parent->aux->singleAwaited.reset();
         child->observed = true;
         if (resultSize)
             std::memcpy(&bits, static_cast<unsigned char*>(child->arg) + resultOffset,
