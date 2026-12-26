@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -209,6 +210,78 @@ extern "C" int cm_call_language_entry(int (CM_LANG_ABI *entry)(void)) {
 }
 
 namespace {
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CMINUS_USE_FAST_TASK_POOL 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define CMINUS_USE_FAST_TASK_POOL 0
+#else
+#define CMINUS_USE_FAST_TASK_POOL 1
+#endif
+#else
+#define CMINUS_USE_FAST_TASK_POOL 1
+#endif
+
+// fast 任务控制块的线程本地空闲链：任务与其控制块在同一 worker 上归还，
+// 避免每任务一次 malloc/free（以及堆扩展时的 mprotect）。有界缓存，线程退出
+// 时归还全部块；sanitizer 构建回退到默认分配器。
+template <typename T>
+struct FastTaskAllocator {
+    using value_type = T;
+    FastTaskAllocator() noexcept = default;
+    template <typename U>
+    FastTaskAllocator(const FastTaskAllocator<U>&) noexcept {}
+    template <typename U>
+    struct rebind { using other = FastTaskAllocator<U>; };
+
+    T* allocate(std::size_t n) {
+        if (n == 1) {
+            if (void* p = cache().pop()) return static_cast<T*>(p);
+        }
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T* p, std::size_t n) noexcept {
+        if (n == 1 && cache().push(p)) return;
+        ::operator delete(static_cast<void*>(p));
+    }
+
+    struct Cache {
+        struct Node { void* next; };
+        static constexpr size_t kMax = 256;
+        void* head = nullptr;
+        size_t count = 0;
+        void* pop() noexcept {
+            if (!head) return nullptr;
+            void* p = head;
+            head = static_cast<Node*>(head)->next;
+            --count;
+            return p;
+        }
+        bool push(void* p) noexcept {
+            if (count >= kMax) return false;
+            static_cast<Node*>(p)->next = head;
+            head = p;
+            ++count;
+            return true;
+        }
+        ~Cache() {
+            while (head) {
+                void* p = head;
+                head = static_cast<Node*>(head)->next;
+                ::operator delete(p);
+            }
+        }
+    };
+    static Cache& cache() noexcept {
+        static thread_local Cache cache;
+        return cache;
+    }
+};
+template <typename T, typename U>
+bool operator==(const FastTaskAllocator<T>&, const FastTaskAllocator<U>&) noexcept { return true; }
+template <typename T, typename U>
+bool operator!=(const FastTaskAllocator<T>&, const FastTaskAllocator<U>&) noexcept { return false; }
 
 #ifdef CMINUS_RUNTIME_TESTING
 // 测试挂钩：旧异步抢占探测位；生产路径不再置位。
@@ -769,6 +842,14 @@ struct GroupCtx {
     GroupChildren children;
     PendingState failure;
 };
+
+static std::shared_ptr<GroupCtx> makeGroupCtx() {
+#if CMINUS_USE_FAST_TASK_POOL
+    return std::allocate_shared<GroupCtx>(FastTaskAllocator<GroupCtx>());
+#else
+    return std::make_shared<GroupCtx>();
+#endif
+}
 
 struct TaskCtx {
     int ffiErrno = 0;
@@ -1395,7 +1476,14 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     if (useFastBundle) {
         if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
             throw std::invalid_argument("invalid scalar task argument");
+#if CMINUS_USE_FAST_TASK_POOL
+        if (group)
+            fastBundle = std::allocate_shared<FastTaskBundle>(FastTaskAllocator<FastTaskBundle>());
+        else
+            fastBundle = std::make_shared<FastTaskBundle>();
+#else
         fastBundle = std::make_shared<FastTaskBundle>();
+#endif
         fastTaskHandle = Scheduler::Handle(fastBundle, &fastBundle->task);
         child = std::shared_ptr<TaskCtx>(fastBundle, &fastBundle->ctx);
         std::memcpy(fastBundle->ctx.inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
@@ -2293,7 +2381,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         g_activeAtomicCount.store(0, std::memory_order_relaxed);
 
         auto mainCtx = std::make_shared<TaskCtx>();
-        mainCtx->implicitGroup = std::make_shared<GroupCtx>();
+        mainCtx->implicitGroup = makeGroupCtx();
         mainCtx->implicitGroup->owner = mainCtx.get();
 
         auto submitMain = [&](auto resume) {
@@ -3254,7 +3342,7 @@ static std::shared_ptr<GroupCtx> deferShieldGroupLocked(TaskCtx* task) {
     TaskAux& aux = *task->aux;
     DeferFrame* frame = aux.deferStack.back().get();
     if (!frame->shieldGroup) {
-        frame->shieldGroup = std::make_shared<GroupCtx>();
+        frame->shieldGroup = makeGroupCtx();
         frame->shieldGroup->owner = task;
         frame->shieldGroup->shielded = true;
         aux.activeGroups.push_back(frame->shieldGroup);
@@ -3352,7 +3440,7 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
                     // the only writer, so the optimistic read above is safe.
                     std::lock_guard<GroupMutex> lock(g_groupMutex);
                     if (!parent->implicitGroup) {
-                        auto created = std::make_shared<GroupCtx>();
+                        auto created = makeGroupCtx();
                         created->owner = parent;
                         if (Scheduler::currentTaskCancelledNow() ||
                             parent->pendingState.primary.exception != nullptr)
@@ -3486,7 +3574,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
             return;
         }
 
-        auto group = std::make_shared<GroupCtx>();
+        auto group = makeGroupCtx();
         group->owner = owner;
         if (owner && owner->aux && !owner->aux->deferStack.empty()) group->shielded = true;
 
