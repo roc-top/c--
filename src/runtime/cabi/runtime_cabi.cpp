@@ -828,6 +828,14 @@ static TaskAux& taskAux(TaskCtx* task) {
 // access. Keep the lock writer-preferring and use shared_lock on the hot path.
 using GroupMutex = std::shared_timed_mutex;
 GroupMutex g_groupMutex;
+
+static TaskAux& taskAuxReady(TaskCtx* task) {
+    if (!task->aux) {
+        std::lock_guard<GroupMutex> lock(g_groupMutex);
+        taskAux(task);
+    }
+    return *task->aux;
+}
 std::unordered_map<void*, std::weak_ptr<GroupCtx>> g_cancellers;
 
 inline TaskCtx* currentTask() {
@@ -3188,7 +3196,7 @@ void* cm_exc_hold(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        TaskAux& aux = taskAux(task);
+        TaskAux& aux = taskAuxReady(task);
         if (!aux.held) aux.held = std::make_unique<SingleError>();
         aux.held->moveFrom(task->pendingState.primary);
         held = aux.held->exception;
@@ -3227,7 +3235,7 @@ void cm_defer_enter(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        TaskAux& aux = taskAux(task);
+        TaskAux& aux = taskAuxReady(task);
         std::unique_ptr<DeferFrame> frame;
         if (!aux.deferFree.empty()) {
             frame = std::move(aux.deferFree.back());

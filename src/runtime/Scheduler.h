@@ -761,12 +761,21 @@ public:
         Action (*fastResume)(void*) = nullptr;
         void (*fastCompleted)(void*, std::exception_ptr, bool) = nullptr;
         void* fastCtx = nullptr;
+        // 通用任务才需要的 std::function 存储；fast 任务不构造也不析构它。
+        struct Callbacks {
+            Continuation resume;
+            std::unique_ptr<std::function<void()>> cleanup;
+            std::function<void(std::exception_ptr, bool)> completed;
+        };
+        std::unique_ptr<Callbacks> callbacks;
         Action invokeResume() {
-            return fastResume ? fastResume(fastCtx) : resume();
+            if (fastResume) return fastResume(fastCtx);
+            if (!callbacks) throw std::bad_function_call();
+            return callbacks->resume();
         }
         void invokeCompleted(std::exception_ptr error, bool cancelled) {
             if (fastCompleted) fastCompleted(fastCtx, error, cancelled);
-            else if (completed) completed(error, cancelled);
+            else if (callbacks && callbacks->completed) callbacks->completed(error, cancelled);
         }
         struct Waiter { std::weak_ptr<Task> task; uint64_t generation; };
         // 绝大多数任务只有一个等待者；首个等待者内联，只有并发多等待者才
@@ -779,9 +788,6 @@ public:
         // waiter 列表按依赖项分锁；扫描 waiter 时只短暂嵌套等待者的锁。
         sync::SpinLock waitLock;
         uint64_t waitGeneration = 0;
-        std::unique_ptr<std::function<void()>> cleanup;
-        std::function<void(std::exception_ptr, bool)> completed;
-        Continuation resume;
         std::atomic<unsigned> state{Queued};
         std::atomic<bool> cancelled{false};
         std::atomic<unsigned> cancelShield{0};
@@ -2178,11 +2184,11 @@ private:
         task->stack = nullptr;
         task->scanFp = 0;
         bool cancelled = task->cancelled.load(std::memory_order_acquire);
-        try { if (task->cleanup) (*task->cleanup)(); }
+        try { if (task->callbacks && task->callbacks->cleanup) (*task->callbacks->cleanup)(); }
         catch (...) { if (!error) error = std::current_exception(); }
         try { task->invokeCompleted(error, cancelled); }
         catch (...) { if (!error) error = std::current_exception(); }
-        task->resume = {}; task->cleanup.reset(); task->completed = {};
+        task->callbacks.reset();
         task->fastResume = nullptr; task->fastCompleted = nullptr; task->fastCtx = nullptr;
         task->error = error;
         task->completionStatus = error ? ResumeStatus::Failed :
@@ -4511,10 +4517,15 @@ public:
         if (!task) return {};
         task->selfWeak = task;
         task->capacityPending.store(capacityPending);
-        task->resume = std::move(resume);
-        if (cleanup)
-            task->cleanup = std::make_unique<std::function<void()>>(std::move(cleanup));
-        task->completed = std::move(completed);
+        if (!task->fastResume) {
+            auto callbacks = std::make_unique<Task::Callbacks>();
+            callbacks->resume = std::move(resume);
+            if (cleanup)
+                callbacks->cleanup =
+                    std::make_unique<std::function<void()>>(std::move(cleanup));
+            callbacks->completed = std::move(completed);
+            task->callbacks = std::move(callbacks);
+        }
         task->owner = this;
         task->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
