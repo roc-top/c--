@@ -776,9 +776,10 @@ struct TaskCtx {
     void* arg = nullptr;
     const CmSrcLoc* createdAt = nullptr;
     Scheduler::Handle handle;
-    // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；TaskCtx
-    // 只持弱句柄，避免“包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环。
-    std::weak_ptr<Scheduler::Task> weakHandle;
+    // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；这里只存
+    // 裸 Task 指针，等待/取消需要 Handle 时复用 Task::selfWeak。避免
+    // “包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环，也省掉第二份弱引用。
+    Scheduler::Task* fastTask = nullptr;
     // 由父组持有到调度器标记任务完成；失败/取消路径在完成回调内访问，
     // 不在任务结束后继续使用，因此无需 weak_ptr 的原子计数。
     GroupCtx* parentGroup = nullptr;
@@ -815,7 +816,7 @@ struct FastTaskBundle {
 static Scheduler::Handle taskHandleOf(TaskCtx* task) {
     if (!task) return {};
     if (task->handle) return task->handle;
-    return task->weakHandle.lock();
+    return task->fastTask ? task->fastTask->selfWeak.lock() : Scheduler::Handle{};
 }
 
 static TaskAux& taskAux(TaskCtx* task) {
@@ -1053,6 +1054,9 @@ bool taskFinished(const std::shared_ptr<TaskCtx>& child) {
 void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
     if (!child || !g_sched) return;
     for (;;) {
+        // fast 子任务的 done 已是等待者可见的完成点；已完成后无需再切到
+        // system 栈读取一次同一个状态。
+        if (!child->handle && child->done.load(std::memory_order_acquire)) break;
         bool finished = false;
         bool callerCancelling = false;
         onSystem([&] {
@@ -1460,7 +1464,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                     fastTaskHandle->fastCompleted = &fastTaskCompleted;
                     fastTaskHandle->fastCtx = raw;
                     submitted = g_sched->submitPrepared(
-                        fastTaskHandle, {}, {}, {}, false, false, singleAwait);
+                        std::move(fastTaskHandle), {}, {}, {}, false, false, singleAwait);
                 } else {
                     submitted = g_sched->submit(
                         [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
@@ -1494,7 +1498,7 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     {
         std::shared_lock<GroupMutex> lock(g_groupMutex);
         if (useFastBundle)
-            child->weakHandle = submitted;
+            child->fastTask = &fastBundle->task;
         else
             child->handle = std::move(submitted);
     }
