@@ -772,6 +772,66 @@ struct GroupChildren {
     }
 };
 
+struct ActiveGroupList {
+    using Item = std::shared_ptr<GroupCtx>;
+    static constexpr size_t kInline = 2;
+    std::array<Item, kInline> inline_{};
+    std::vector<Item> overflow_;
+    size_t inlineCount_ = 0;
+
+    size_t size() const {
+        return overflow_.empty() ? inlineCount_ : overflow_.size();
+    }
+    const Item& at(size_t i) const {
+        return overflow_.empty() ? inline_[i] : overflow_[i];
+    }
+    struct ConstIterator {
+        const ActiveGroupList* owner = nullptr;
+        size_t index = 0;
+        const Item& operator*() const { return owner->at(index); }
+        ConstIterator& operator++() {
+            ++index;
+            return *this;
+        }
+        bool operator!=(const ConstIterator& other) const {
+            return index != other.index;
+        }
+    };
+    ConstIterator begin() const { return ConstIterator{this, 0}; }
+    ConstIterator end() const { return ConstIterator{this, size()}; }
+
+    void push_back(Item item) {
+        if (!overflow_.empty()) {
+            overflow_.push_back(std::move(item));
+            return;
+        }
+        if (inlineCount_ < kInline) {
+            inline_[inlineCount_++] = std::move(item);
+            return;
+        }
+        overflow_.reserve(kInline * 2);
+        for (size_t i = 0; i < inlineCount_; ++i)
+            overflow_.push_back(std::move(inline_[i]));
+        inlineCount_ = 0;
+        overflow_.push_back(std::move(item));
+    }
+    void eraseValue(const Item& item) {
+        if (!overflow_.empty()) {
+            overflow_.erase(std::remove(overflow_.begin(), overflow_.end(), item),
+                            overflow_.end());
+            return;
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < inlineCount_; ++i) {
+            if (inline_[i] == item) continue;
+            if (out != i) inline_[out] = std::move(inline_[i]);
+            ++out;
+        }
+        for (size_t i = out; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = out;
+    }
+};
+
 struct AtomicPathStep {
     void** slotAddr = nullptr;
     void* observed = nullptr;
@@ -817,7 +877,7 @@ struct DeferFrame {
 // 只有使用 defer 或显式结构化组的任务才需要这三条链；把 72 字节的向量
 // 头从每个 TaskCtx 里挪到按需分配的附属块。
 struct TaskAux {
-    std::vector<std::shared_ptr<GroupCtx>> activeGroups;
+    ActiveGroupList activeGroups;
     std::vector<std::unique_ptr<DeferFrame>> deferStack;
     // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
     // 稳态不能碰堆。
@@ -1119,7 +1179,7 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
     }
     if (group->owner && group->owner->aux) {
         auto& vec = group->owner->aux->activeGroups;
-        vec.erase(std::remove(vec.begin(), vec.end(), group), vec.end());
+        vec.eraseValue(group);
     }
     group->children.clear();
 }
