@@ -89,7 +89,7 @@ struct StackBlock {
 // （lo..hi）；扩窗/收缩只移动 lo 与保护区，不复制内容；超过预留上限时
 // 搬迁到新块（由 Scheduler::relocateStack 完成，旧块经 retire 延迟归还）。
 struct StackPool {
-    std::mutex mu;
+    runtime::sync::SpinLock mu;
     StackBlock* free_ = nullptr;
     size_t freeBlocks_ = 0;
 #if defined(__linux__)
@@ -163,12 +163,16 @@ struct StackPool {
         block->reserved = reserved;
         return block;
     }
+    static std::mutex& arenaMutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
     StackBlock* createFromArena(size_t reserved) {
 #if defined(__linux__)
         if (reserved != kStackWindow) return nullptr;
         void* mem = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<std::mutex> lock(arenaMutex());
             Arena* arena = arenas_;
             if (!arena || arena->used + reserved > arena->bytes) {
                 void* base = runtime::platform::reserveStackMemory(kArenaBytes);
@@ -222,7 +226,7 @@ struct StackPool {
         const size_t reserved = roundReserved(bytes);
         StackBlock* block = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<runtime::sync::SpinLock> lock(mu);
             StackBlock* previous = nullptr;
             for (StackBlock* candidate = free_; candidate; candidate = candidate->next) {
                 if (candidate->reserved < reserved) { previous = candidate; continue; }
@@ -240,7 +244,7 @@ struct StackPool {
 #endif
             if (!block) block = create(reserved);
             try {
-                std::lock_guard<std::mutex> lock(mu);
+                std::lock_guard<runtime::sync::SpinLock> lock(mu);
                 block->allNext = all_;
                 all_ = block;
                 ++allCount_;
@@ -256,14 +260,14 @@ struct StackPool {
     // 旧块退休：现在还在它上面执行，等下一次 drainRetired() 再归还。
     void retire(StackBlock* block) {
         if (!block) return;
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<runtime::sync::SpinLock> lock(mu);
         block->retiredNext = retired_;
         retired_ = block;
     }
     void drainRetired() {
         StackBlock* pending = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mu);
+            std::lock_guard<runtime::sync::SpinLock> lock(mu);
             pending = retired_;
             retired_ = nullptr;
         }
@@ -279,7 +283,7 @@ struct StackPool {
         // 保留最小入口窗口，避免紧接着的任务再次扩窗；运行期超过该窗口的页
         // 仍会在这里收回。注意：arena 块不对整个 256 KiB slot 做 madvise。
         normalize(block, kStackMinWindow);
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<runtime::sync::SpinLock> lock(mu);
         block->next = free_;
         free_ = block;
         if (++freeBlocks_ <= kStackCacheBlocks) return;
@@ -306,7 +310,7 @@ struct StackPool {
         size_t spans = 0, reservedBytes = 0, liveBytes = 0, freeBytes = 0;
     };
     Stats stats() {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<runtime::sync::SpinLock> lock(mu);
         Stats s;
         s.spans = allCount_;
         for (StackBlock* block = all_; block; block = block->allNext)
