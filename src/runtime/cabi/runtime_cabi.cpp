@@ -1742,8 +1742,8 @@ static void fastTaskCompleted(void* ctx, std::exception_ptr nativeError, bool ca
 std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group,
                                           bool singleAwait, const CmSrcLoc* createdAt, bool detached = false,
                                           const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0,
-                                          TaskCtx** singleOwnedRaw = nullptr) {
-    if (singleOwnedRaw) *singleOwnedRaw = nullptr;
+                                          TaskCtx** ownedRaw = nullptr) {
+    if (ownedRaw) *ownedRaw = nullptr;
     std::shared_ptr<TaskCtx> child;
     std::shared_ptr<ScalarTaskCtx> scalarChild;
     std::shared_ptr<FastTaskBundle> fastBundle;
@@ -1855,16 +1855,23 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     // post-publication checks below.
     {
         std::shared_lock<GroupMutex> lock(g_groupMutex);
-        if (group && !groupListed) group->children.push_back(child);
         if (useFastBundle)
             child->fastTask = &fastBundle->task;
         else
             child->handle = std::move(submitted);
+        if (group && !groupListed) {
+            if (ownedRaw) {
+                group->children.push_back(std::move(child));
+                *ownedRaw = group->children.at(group->children.size() - 1).get();
+            } else {
+                group->children.push_back(child);
+            }
+        }
         if (parentTask) {
             if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
-            if (singleOwnedRaw) {
+            if (ownedRaw) {
                 parentTask->aux->singleAwaited = std::move(child);
-                *singleOwnedRaw = parentTask->aux->singleAwaited.get();
+                *ownedRaw = parentTask->aux->singleAwaited.get();
             } else {
                 parentTask->aux->singleAwaited = child;
             }
@@ -1883,11 +1890,13 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
         }
     }
     TaskCtx* publishedChild = child ? child.get()
-                                    : (singleOwnedRaw ? *singleOwnedRaw : nullptr);
+                                    : (ownedRaw ? *ownedRaw : nullptr);
     if (preCancelled) {
         if (useFastBundle) {
             const std::shared_ptr<TaskCtx>& owner =
-                child ? child : parentTask->aux->singleAwaited;
+                child ? child
+                      : (parentTask ? parentTask->aux->singleAwaited
+                                    : group->children.at(group->children.size() - 1));
             g_sched->cancel(Scheduler::Handle(owner, &fastBundle->task));
         } else {
             g_sched->cancel(publishedChild->handle);
@@ -4024,9 +4033,10 @@ void* cm_group_go_scalar(void* groupHandle, CmTaskFn fn, void* argRecord,
         } else if (group->stopped.load(std::memory_order_acquire)) {
             return;
         }
+        TaskCtx* rawChild = nullptr;
         auto child = spawnTaskInternal(fn, nullptr, group, false, createdAt, false,
-                                       argRecord, argBytes);
-        token = child.get();
+                                       argRecord, argBytes, &rawChild);
+        token = rawChild ? rawChild : child.get();
     });
     return token;
 }
