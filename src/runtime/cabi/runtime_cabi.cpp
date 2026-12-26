@@ -1741,7 +1741,9 @@ static void fastTaskCompleted(void* ctx, std::exception_ptr nativeError, bool ca
 
 std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group,
                                           bool singleAwait, const CmSrcLoc* createdAt, bool detached = false,
-                                          const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0) {
+                                          const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0,
+                                          TaskCtx** singleOwnedRaw = nullptr) {
+    if (singleOwnedRaw) *singleOwnedRaw = nullptr;
     std::shared_ptr<TaskCtx> child;
     std::shared_ptr<ScalarTaskCtx> scalarChild;
     std::shared_ptr<FastTaskBundle> fastBundle;
@@ -1854,14 +1856,19 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
     {
         std::shared_lock<GroupMutex> lock(g_groupMutex);
         if (group && !groupListed) group->children.push_back(child);
-        if (parentTask) {
-            if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
-            parentTask->aux->singleAwaited = child;
-        }
         if (useFastBundle)
             child->fastTask = &fastBundle->task;
         else
             child->handle = std::move(submitted);
+        if (parentTask) {
+            if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
+            if (singleOwnedRaw) {
+                parentTask->aux->singleAwaited = std::move(child);
+                *singleOwnedRaw = parentTask->aux->singleAwaited.get();
+            } else {
+                parentTask->aux->singleAwaited = child;
+            }
+        }
     }
 
     // Submission may have taken long enough for the group or the parent task to
@@ -1875,11 +1882,18 @@ std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::sh
                 preCancelled = true;
         }
     }
+    TaskCtx* publishedChild = child ? child.get()
+                                    : (singleOwnedRaw ? *singleOwnedRaw : nullptr);
     if (preCancelled) {
-        if (useFastBundle) g_sched->cancel(Scheduler::Handle(child, &fastBundle->task));
-        else g_sched->cancel(child->handle);
+        if (useFastBundle) {
+            const std::shared_ptr<TaskCtx>& owner =
+                child ? child : parentTask->aux->singleAwaited;
+            g_sched->cancel(Scheduler::Handle(owner, &fastBundle->task));
+        } else {
+            g_sched->cancel(publishedChild->handle);
+        }
     }
-    if (detached) child->handle.reset();
+    if (detached) publishedChild->handle.reset();
     return child;
 }
 
@@ -3787,34 +3801,44 @@ uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
                     static_cast<size_t>(resultSize));
 
     std::shared_ptr<TaskCtx> child;
+    TaskCtx* parent = currentTask();
+    TaskCtx* rawChild = nullptr;
     onSystem([&] {
-        TaskCtx* parent = currentTask();
-        if (parent) parent->atEntry = false;
+        TaskCtx* task = currentTask();
+        if (task) task->atEntry = false;
         child = spawnTaskInternal(fn, nullptr, nullptr, true, loc, false,
-                                  argRecord, argBytes);
+                                  argRecord, argBytes,
+                                  parent ? &rawChild : nullptr);
     });
-    if (!child) return 0;
+    if (parent) {
+        if (!rawChild || !parent->aux) return 0;
+    } else if (!child) {
+        return 0;
+    }
+    std::shared_ptr<TaskCtx>* childSlot =
+        parent ? &parent->aux->singleAwaited : &child;
 
-    waitChildComplete(child, true);
+    waitChildComplete(*childSlot, true);
     uint64_t bits = 0;
     onSystem([&] {
-        struct ReleaseChild {
-            std::shared_ptr<TaskCtx>& child;
-            ~ReleaseChild() { child.reset(); }
-        } release{child};
-        TaskCtx* parent = currentTask();
-        if (parent && parent->aux && parent->aux->singleAwaited == child)
-            parent->aux->singleAwaited.reset();
-        child->observed = true;
+        TaskCtx* childPtr = childSlot->get();
+        TaskCtx* task = currentTask();
+        if (!childPtr) return;
+        childPtr->observed = true;
         if (resultSize)
-            std::memcpy(&bits, static_cast<unsigned char*>(child->arg) + resultOffset,
+            std::memcpy(&bits, static_cast<unsigned char*>(childPtr->arg) + resultOffset,
                         static_cast<size_t>(resultSize));
-        if (child->unhandled.hasRealError()) {
-            pending().mergeIncoming(child->unhandled.ensure());
-        } else if (child->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
+        if (childPtr->unhandled.hasRealError()) {
+            pending().mergeIncoming(childPtr->unhandled.ensure());
+        } else if (childPtr->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
                    pending().primary.exception != nullptr) {
             if (!pending().primary.exception) pending().primary.set(g_cancelSentinel);
         }
+        if (task && task->aux &&
+            task->aux->singleAwaited.get() == childPtr)
+            task->aux->singleAwaited.reset();
+        else if (childSlot == &child)
+            child.reset();
     });
     return bits;
 }
