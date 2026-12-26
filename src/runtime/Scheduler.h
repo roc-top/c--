@@ -525,7 +525,7 @@ public:
                 auto count=stackfulCount_;count->fetch_add(1);StackfulBody* raw=nullptr;
                 try{raw=new StackfulBody(std::move(request->body), task);}catch(...){count->fetch_sub(1);throw;}
                 request->context=std::shared_ptr<StackfulBody>(raw,[count](StackfulBody* p){delete p;count->fetch_sub(1);});
-                stackfulActive_.push_back(task->selfHandle());
+                stackfulActive_.push_back(task->selfWeak);
             }
             Action result{Action::Done};
             auto nativeError = blockingCall([&]{result=request->context->resume();});
@@ -2258,12 +2258,12 @@ private:
             wakeNow = true;
         } else {
             if (!dep->inlineWaiterLive) {
-                dep->inlineWaiter = {task->selfHandle(), ++task->waitGeneration};
+                dep->inlineWaiter = {task->selfWeak, ++task->waitGeneration};
                 dep->inlineWaiterLive = true;
             } else {
                 if (!dep->waiterOverflow)
                     dep->waiterOverflow = std::make_unique<std::vector<Task::Waiter>>();
-                dep->waiterOverflow->push_back({task->selfHandle(), ++task->waitGeneration});
+                dep->waiterOverflow->push_back({task->selfWeak, ++task->waitGeneration});
             }
             task->state.store(Task::Waiting, std::memory_order_seq_cst);
         }
