@@ -223,9 +223,9 @@ namespace {
 #define CMINUS_USE_FAST_TASK_POOL 1
 #endif
 
-// fast 任务控制块的线程本地空闲链：任务与其控制块在同一 worker 上归还，
-// 避免每任务一次 malloc/free（以及堆扩展时的 mprotect）。有界缓存，线程退出
-// 时归还全部块；sanitizer 构建回退到默认分配器。
+// fast 任务控制块的线程本地空闲链：任务与其控制块通常在同一 worker 上归还，
+// 避免每任务一次 malloc/free（以及堆扩展时的 mprotect）。线程本地缓存满/空时
+// 经有界全局池跨线程复用；线程退出时归还全部块。sanitizer 构建回退默认分配器。
 template <typename T>
 struct FastTaskAllocator {
     using value_type = T;
@@ -238,17 +238,21 @@ struct FastTaskAllocator {
     T* allocate(std::size_t n) {
         if (n == 1) {
             if (void* p = cache().pop()) return static_cast<T*>(p);
+            if (void* p = global().pop()) return static_cast<T*>(p);
         }
         return static_cast<T*>(::operator new(n * sizeof(T)));
     }
     void deallocate(T* p, std::size_t n) noexcept {
-        if (n == 1 && cache().push(p)) return;
+        if (n == 1) {
+            if (cache().push(p)) return;
+            if (global().push(p)) return;
+        }
         ::operator delete(static_cast<void*>(p));
     }
 
     struct Cache {
         struct Node { void* next; };
-        static constexpr size_t kMax = 256;
+        static constexpr size_t kMax = 64;
         void* head = nullptr;
         size_t count = 0;
         void* pop() noexcept {
@@ -276,6 +280,70 @@ struct FastTaskAllocator {
     static Cache& cache() noexcept {
         static thread_local Cache cache;
         return cache;
+    }
+    struct GlobalQueue {
+        static constexpr size_t kMax = 2048;
+        static constexpr size_t kMask = kMax - 1;
+        struct Cell {
+            std::atomic<size_t> sequence{0};
+            void* data = nullptr;
+        };
+        std::array<Cell, kMax> cells{};
+        alignas(64) std::atomic<size_t> enqueue{0};
+        alignas(64) std::atomic<size_t> dequeue{0};
+        GlobalQueue() {
+            for (size_t i = 0; i < kMax; ++i)
+                cells[i].sequence.store(i, std::memory_order_relaxed);
+        }
+        void* pop() noexcept {
+            size_t pos = dequeue.load(std::memory_order_relaxed);
+            for (;;) {
+                Cell& cell = cells[pos & kMask];
+                size_t seq = cell.sequence.load(std::memory_order_acquire);
+                ptrdiff_t dif = static_cast<ptrdiff_t>(seq) -
+                                static_cast<ptrdiff_t>(pos + 1);
+                if (dif == 0) {
+                    if (dequeue.compare_exchange_weak(pos, pos + 1,
+                            std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        void* data = cell.data;
+                        cell.sequence.store(pos + kMax, std::memory_order_release);
+                        return data;
+                    }
+                } else if (dif < 0) {
+                    return nullptr;
+                } else {
+                    pos = dequeue.load(std::memory_order_relaxed);
+                }
+            }
+        }
+        bool push(void* p) noexcept {
+            size_t pos = enqueue.load(std::memory_order_relaxed);
+            for (;;) {
+                Cell& cell = cells[pos & kMask];
+                size_t seq = cell.sequence.load(std::memory_order_acquire);
+                ptrdiff_t dif = static_cast<ptrdiff_t>(seq) -
+                                static_cast<ptrdiff_t>(pos);
+                if (dif == 0) {
+                    if (enqueue.compare_exchange_weak(pos, pos + 1,
+                            std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        cell.data = p;
+                        cell.sequence.store(pos + 1, std::memory_order_release);
+                        return true;
+                    }
+                } else if (dif < 0) {
+                    return false;
+                } else {
+                    pos = enqueue.load(std::memory_order_relaxed);
+                }
+            }
+        }
+        ~GlobalQueue() {
+            while (void* p = pop()) ::operator delete(p);
+        }
+    };
+    static GlobalQueue& global() noexcept {
+        static GlobalQueue pool;
+        return pool;
     }
 };
 template <typename T, typename U>
@@ -885,6 +953,22 @@ struct TaskAux {
     // 仅非标量参数或 catch 接管需要；不占每个 fast TaskCtx 的空间。
     Heap::Root argRoot;
     std::unique_ptr<SingleError> held;
+    static void* operator new(std::size_t size) {
+        if (size != sizeof(TaskAux)) return ::operator new(size);
+#if CMINUS_USE_FAST_TASK_POOL
+        return FastTaskAllocator<TaskAux>().allocate(1);
+#else
+        return ::operator new(size);
+#endif
+    }
+    static void operator delete(void* p) noexcept {
+        if (!p) return;
+#if CMINUS_USE_FAST_TASK_POOL
+        FastTaskAllocator<TaskAux>().deallocate(static_cast<TaskAux*>(p), 1);
+#else
+        ::operator delete(p);
+#endif
+    }
 };
 
 struct GroupCtx {
