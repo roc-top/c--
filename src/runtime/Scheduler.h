@@ -4672,8 +4672,9 @@ public:
     // capacityPending 设置；其余 live_ 登记和队列投递与通用路径一致。
     bool submitFast(Handle task, bool suppressIdleWake) {
         if (!task) return false;
-        task->owner = this;
-        task->state.store(Task::Queued, std::memory_order_relaxed);
+        Task* rawTask = task.get();
+        rawTask->owner = this;
+        rawTask->state.store(Task::Queued, std::memory_order_relaxed);
         Machine* worker = here();
         const size_t shardIndex =
             (worker && worker->p) ? worker->p->index % kLiveWorkerShards : kLiveGlobalShard;
@@ -4682,17 +4683,17 @@ public:
         {
             std::lock_guard<sync::SpinLock> live(shard.lock);
             if (stopping_.load(std::memory_order_acquire)) return false;
-            task->liveShard = static_cast<uint8_t>(shardIndex);
-            task->liveIndex = shard.tasks.size();
-            shard.tasks.push_back(task);
+            rawTask->liveShard = static_cast<uint8_t>(shardIndex);
+            rawTask->liveIndex = shard.tasks.size();
+            shard.tasks.push_back(std::move(task));
         }
         if (worker && worker->exclusive) {
             std::lock_guard<std::mutex> lock(mutex_);
-            enqueueGlobal(task.get());
+            enqueueGlobal(rawTask);
             return true;
         }
         if (worker && worker->p) {
-            if (worker->p->runq.push_back(task.get())) {
+            if (worker->p->runq.push_back(rawTask)) {
                 localSubmits_.fetch_add(1, std::memory_order_relaxed);
                 publishWork();
                 if (!suppressIdleWake && sleepers_.load(std::memory_order_acquire) > 0)
@@ -4702,7 +4703,7 @@ public:
         }
         Processor* home = awake_.load(std::memory_order_acquire);
         if (!home) home = &processors_[submitCursor_.fetch_add(1, std::memory_order_relaxed) % processors_.size()];
-        pushInbox(home, task.get());
+        pushInbox(home, rawTask);
         globalSubmits_.fetch_add(1, std::memory_order_relaxed);
         if (Machine* owner = home->bound.load(std::memory_order_acquire)) wakeMachine(owner);
         else wakeAnySleeper();
