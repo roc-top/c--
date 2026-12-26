@@ -307,7 +307,6 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     uint64_t r8 = 0, r9 = 0, r10 = 0, r11 = 0, r12 = 0, r13 = 0, r14 = 0;
     uint64_t rflags = 0;
     uint32_t mxcsr = 0;
-    unsigned char xmm[256] = {};
 
 #if defined(__APPLE__)
     auto& ss = uc->uc_mcontext->__ss;
@@ -321,7 +320,6 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     r12 = ss.__r12; r13 = ss.__r13; r14 = ss.__r14;
     rflags = ss.__rflags;
     mxcsr = fs.__fpu_mxcsr;
-    std::memcpy(xmm, &fs.__fpu_xmm0, sizeof(xmm));
 #elif defined(__linux__)
     auto& gr = uc->uc_mcontext.gregs;
     pc = static_cast<uintptr_t>(gr[REG_RIP]);
@@ -345,8 +343,6 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     const auto* fp = uc->uc_mcontext.fpregs;
     if (!fp) return;
     mxcsr = fp->mxcsr;
-    // glibc (and musl) x86-64 expose the SSE save area as _xmm[16].
-    std::memcpy(xmm, &fp->_xmm[0], sizeof(xmm));
 #endif
 
     if (!isAsyncSafePc(pc)) return;
@@ -373,7 +369,12 @@ static void asyncPreemptSignal(int, siginfo_t*, void* raw) {
     out.rip = pc;
     out.rflags = rflags;
     out.mxcsr = mxcsr;
-    std::memcpy(out.xmm, xmm, sizeof(out.xmm));
+#if defined(__APPLE__)
+    std::memcpy(out.xmm, &fs.__fpu_xmm0, sizeof(out.xmm));
+#elif defined(__linux__)
+    // glibc (and musl) x86-64 expose the SSE save area as _xmm[16].
+    std::memcpy(out.xmm, &fp->_xmm[0], sizeof(out.xmm));
+#endif
     redirectAsyncPreempt(raw, out, sp, pc);
 }
 
