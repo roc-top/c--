@@ -1,0 +1,41 @@
+import @std.net;
+import @std.task;
+import @std.exception { TimeoutError };
+import @std.time;
+
+// The peer accepts and then stays silent for longer than the test window.
+void holdOpen(TcpListener server) {
+    TcpStream conn = server.accept();
+    sleep(400);
+    conn.close();
+}
+
+int main() {
+    TcpListener server = TcpListener::listen("127.0.0.1", 0);
+    int64 port = server.localPort();
+    go holdOpen(server);
+    sleep(20);
+
+    TcpStream client = TcpStream::connect("127.0.0.1", port);
+    // Near INT64_MAX: deadline * 1e6 must saturate, not wrap into a past/immediate timeout.
+    client.setReadDeadline(9223372036854775807);
+    int64 start = monotonicMilliseconds();
+    Canceller c = Canceller::withTimeout(80);
+    try {
+        await (c) {
+            go client.read(10);
+        }
+        println("unexpected read");
+        return 1;
+    } catch (TimeoutError e) {
+        // The cancellation timeout, not the huge read deadline, must end the wait.
+    }
+    if (monotonicMilliseconds() - start < 50) {
+        println("deadline wrapped early");
+        return 1;
+    }
+    println("huge deadline waited");
+    client.close();
+    server.close();
+    return 0;
+}

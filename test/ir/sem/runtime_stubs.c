@@ -8,12 +8,14 @@ typedef struct { char* data; int64_t len; } Str;
 
 void* cm_alloc(uint64_t size, void* desc) { (void)desc; return calloc(1, size ? size : 1); }
 void* cm_alloc_array(uint64_t elem, uint64_t count, void* desc) { (void)desc; return calloc(count ? count : 1, elem ? elem : 1); }
+void* cm_alloc_array_loc(uint64_t elem, uint64_t count, void* desc, void* loc) { (void)desc; (void)loc; return calloc(count ? count : 1, elem ? elem : 1); }
 void cm_panic(int32_t kind, void* loc) { (void)loc; fprintf(stderr, "panic kind=%d\n", kind); exit(70); }
 
 /* 函数入口协作点。桩里没有语言栈，也没有待处理异常：直接返回空。 */
 void cm_stack_check(uint64_t frameBytes) { (void)frameBytes; }
 void* cm_function_enter(uint64_t frameBytes) { (void)frameBytes; return 0; }
 void* cm_cancel_enter(void) { return 0; }
+void* cm_exc_pending_fast(void) { return 0; }
 
 /* 类描述的前缀：与 runtime_cabi.h 的 CmTypeDesc / CmClassInfo 同布局。 */
 typedef struct { uint32_t nbits; uint32_t reserved; const uint8_t* bits; } StubTypeDesc;
@@ -70,6 +72,50 @@ int64_t cm_str_length(const char* s, int64_t n) {
     }
     return count;
 }
+static int64_t stub_untag_len(int64_t stored) {
+    if (stored > 0) return stored;
+    if (stored == 0) return 0;
+    return stored & 0x7fffffffffffffffLL;
+}
+
+int32_t cm_str_try_append(Str* out, const char* base, int64_t baseLen,
+                          const char* add, int64_t addLen) {
+    (void)out; (void)base; (void)baseLen; (void)add; (void)addLen;
+    return 0;
+}
+
+void cm_str_append(Str* out, const char* base, int64_t baseLen,
+                   const uint64_t* words, int64_t n, const void* loc) {
+    int64_t oldLen = stub_untag_len(baseLen);
+    int64_t add = 0;
+    int64_t i;
+    (void)loc;
+    if (oldLen < 0) oldLen = 0;
+    for (i = 0; i < n; ++i) {
+        const uint64_t* w = words + i * 4;
+        if (w[2] == 0 && w[0] && (int64_t)w[1] > 0) add += (int64_t)w[1];
+    }
+    if (oldLen + add <= 0) { out->data = NULL; out->len = 0; return; }
+    out->data = (char*)malloc((size_t)(oldLen + add) + 1);
+    if (oldLen > 0 && base) memcpy(out->data, base, (size_t)oldLen);
+    {
+        int64_t at = oldLen;
+        for (i = 0; i < n; ++i) {
+            const uint64_t* w = words + i * 4;
+            int64_t len = (int64_t)w[1];
+            if (w[2] != 0 || !w[0] || len <= 0) continue;
+            memcpy(out->data + at, (const void*)(uintptr_t)w[0], (size_t)len);
+            at += len;
+        }
+    }
+    out->data[oldLen + add] = 0;
+    out->len = oldLen + add;
+}
+
+void cm_str_build(Str* out, const uint64_t* words, int64_t n, const void* loc) {
+    cm_str_append(out, NULL, 0, words, n, loc);
+}
+
 void cm_str_concat(Str* out, const char* a, int64_t an, const char* b, int64_t bn) {
     out->data = malloc((size_t)(an + bn) + 1);
     if (an) memcpy(out->data, a, (size_t)an);

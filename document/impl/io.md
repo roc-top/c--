@@ -59,6 +59,7 @@
 | 3 个任务 sleep 并发重叠、await 失败任务 | e2e：`io_tasks` |
 | 取消正在 sleep / 读 FIFO 的任务，取消后流仍可用 | `cabi_test`（C ABI 层，经 `cm_task_cancel`） |
 | C ABI 层的读写、seek、错误码 | `cabi_test` |
+| I/O 性能基准 | `runtime_io_bench`：文件 readLine/read/readAll 与 UDP receiveFrom；不注册为 CTest |
 | 导入错误、内建限制 | `types_err_intrinsic`、`types_err_import_*` |
 | 其他目标 | `objfmt_io_*`：只验证能生成 Mach-O/ELF/COFF 目标文件，未运行 |
 
@@ -219,7 +220,7 @@ server.sendTo(packet.host, packet.port, packet.data);
 2. 接收先尝试 `recvfrom`；返回 `EAGAIN` 时把协程登记到读槽并挂起。每次接收都先做系统调用，不依赖事件次数：一次边沿可能对应多个报文，过早地只读一个之后停下，会导致后续报文停滞。
 3. 发送遇到 `EAGAIN`（发送缓冲已满）时挂起写槽，其余同 TCP。
 4. 错误（例如 ICMP 端口不可达产生的 `ECONNREFUSED`）只用于唤醒，错误值由下一次系统调用的返回值报告，不解析事件标志。
-5. 每次接收都需要一个 65535 字节的临时缓冲，成功后复制为语言对象。实现时可以用每个工作线程的复用缓冲，减少分配。
+5. 接收缓冲按套接字复用：首次接收时分配 65536 字节（未初始化）和来源地址存储，读方向锁保护它并使其跨挂起和换线程保留；报文复制到 `PacketRec` 后才释放方向锁。每个接收过的 UDP 套接字保留这块缓冲，关闭时释放。没有采用每线程 TLS 缓冲，因为协程可在等待中迁移，多个套接字也可能共享一个工作线程。
 
 ### C ABI
 
@@ -274,6 +275,8 @@ server.sendTo(packet.host, packet.port, packet.data);
 - 运行时位于 `src/runtime/cabi/runtime_cabi.cpp` 的 `cm_net_*` 与 `cm_time_monotonic_ms`。
 - 端到端测试：`test/e2e/net_tcp.c--`、`net_udp.c--`、`net_cancel.c--`，各有单进程与 `1proc` 变体。
 - 验证：默认测试配置（-O0，`build-test`）与 Release 配置下 net 程序输出一致。
+- UDP 接收缓冲按套接字复用；文件 `readAll` 在 UTF-8 校验成功后直接移交读缓冲，避免整文件复制。
+- 性能基准：`test/runtime_io_bench.cpp`（独立可执行目标，不在 CTest 计数内）。
 
 ### 与设计的偏差
 

@@ -1,0 +1,68 @@
+import @std.task;
+
+class Box {
+    public int value;
+}
+
+int done = 0;
+var savedVar;
+string savedString;
+Box pointerSaved;
+
+// 纯计算自旋，栈上还有 middle 的 var/string 根。
+void spin() {
+    while (done == 0) {
+    }
+}
+
+void middle() {
+    var v = new Box();
+    Box b = (Box)v;
+    b.value = 777;
+    string s = "async-" ~ 42;
+    spin();
+    savedVar = v;
+    savedString = s;
+}
+
+// 纯指针祖先帧：keep 在递归调用返回后仍被使用，迫使每个祖先帧在
+// 子调用期间保留这个类引用。该函数不含 var/string/聚合类型，用来
+// 覆盖逐 PC 指针溢出槽根表对调用者帧的扫描。
+void pointerLevel(Box keep, int depth) {
+    if (depth > 0) {
+        pointerLevel(keep, depth - 1);
+        pointerSaved = keep;
+    } else {
+        while (done == 0) {
+        }
+        pointerSaved = keep;
+    }
+}
+
+void churn() {
+    int total = 0;
+    for (int i = 0; i < 800000; i++) {
+        Box b = new Box();
+        b.value = i;
+        total += b.value;
+    }
+    if (total == 0) {
+        println("bad total");
+    }
+    done = 1;
+}
+
+int main() {
+    Box pointerBox = new Box();
+    pointerBox.value = 999;
+    await {
+        go middle();
+        go churn();
+        go pointerLevel(pointerBox, 8);
+    }
+    Box b = (Box)savedVar;
+    println("" ~ b.value);
+    println("" ~ (savedString == "async-42"));
+    println("" ~ pointerSaved.value);
+    return 0;
+}

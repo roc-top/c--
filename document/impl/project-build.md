@@ -11,6 +11,7 @@
 - 目标只有三个字段：`entry`、`dependencies`、`args`。
 - `args` 是一段字符串，内容与直接编译的选项集合相同（不含源文件）。
 - 没有字段与 `args` 的合并；每个编译选项只在 `args` 中出现一次。
+- 应用包名、显示名、版本、图标和签名写在顶层 `package`，不进入命令行或 `args`。
 - `c-- build` 只接受 `--all`、目标名与 `--config=路径`。
 
 ## 项目根
@@ -25,7 +26,7 @@
 
 ## config.json
 
-配置文件是严格 JSON：不允许注释、尾逗号和重复键。顶层只允许 `defaultTarget` 与 `targets`，其他键报错。
+配置文件是严格 JSON：不允许注释、尾逗号和重复键。顶层只允许 `defaultTarget`、`targets` 与 `package`，其他键报错。
 
 ```json
 {
@@ -56,8 +57,31 @@
 | --- | --- |
 | `defaultTarget` | 未指定目标名时使用的目标，必须存在于 `targets` 中 |
 | `targets` | 目标表，键为目标名 |
+| `package` | 应用包信息，见下文 |
 
 目标名不能为空、`.`、`..`，也不能包含 `/`、`\` 或换行。
+
+### package
+
+`--type=app` 的包名、显示名、版本、图标和签名从这里读取。直接编译与 `c-- build` 都使用同一份配置。路径相对项目根。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | 字符串 | Android 包名或 iOS `CFBundleIdentifier`，默认 `org.cminus.app` |
+| `label` | 字符串 | 显示名 |
+| `version` | 字符串或数字 | Android `versionName` 或 iOS 短版本号，默认 `1.0` |
+| `build` | 字符串或数字 | Android `versionCode` 或 iOS `CFBundleVersion`，默认 `1` |
+| `icon` | 字符串 | PNG 图标路径 |
+| `android.minSdk` | 正整数 | 默认 24 |
+| `android.targetSdk` | 正整数 | 默认 35 |
+| `android.keystore` | 字符串 | 发行 keystore；省略则用 debug keystore |
+| `android.keyAlias` | 字符串 | keystore 密钥别名 |
+| `ios.identity` | 字符串 | 签名身份；省略则 ad-hoc |
+| `ios.provisioningProfile` | 字符串 | `.mobileprovision` |
+| `ios.entitlements` | 字符串 | 显式 entitlements |
+| `ios.timestamp` | 布尔 | 发行签名请求时间戳 |
+
+Android SDK 用 `ANDROID_HOME` / `ANDROID_SDK_ROOT`。发行 keystore 密码用 `CMINUS_ANDROID_KS_PASS` / `CMINUS_ANDROID_KEY_PASS`，不写进配置文件。
 
 ### 目标字段
 
@@ -67,7 +91,7 @@
 | `args` | 字符串 | 编译选项，见下文；缺省为空 |
 | `dependencies` | 对象 | 该目标的依赖，见下文 |
 
-出现其他字段（例如 `output`、`arch`、`platform`、`link`、`type`、`check`、`package`）直接报未知字段。
+出现其他字段（例如 `output`、`arch`、`platform`、`link`、`type`、`check`）直接报未知字段。
 
 ### args
 
@@ -96,10 +120,11 @@
 | --- | --- | --- |
 | `cli` | 可执行文件 | `build/bin/<目标名>`（Windows 追加 `.exe`） |
 | `obj` | 目标文件，不链接 | `build/bin/<目标名>.o` |
+| `app` | Android 控制台 APK，或 iOS IPA | Android 为 `build/bin/<目标名>.apk`，iOS 为 `build/bin/<目标名>.ipa` |
 
 直接编译时，多个源文件合并为一个 `.o`（与可执行文件相同的程序范围）。`build` 的目标只有一个入口，因此只产生一个 `.o`。
 
-`desktop`、`app`、`web` 为预留类型，当前报“尚未实现”。桌面打包配置不放在 `args` 中，其位置与字段待打包功能实现时确定。
+`desktop`、`web` 为预留类型，当前报“尚未实现”。`app` 用于 `android`、`ios` 和 `ios-simulator`：Android 打控制台 APK，iOS 打 IPA。Android 命令行程序用 `cli`。应用包信息写在顶层 `package`，不放在 `args` 中。桌面打包配置的位置与字段待打包功能实现时确定。
 
 ## 依赖
 
@@ -113,7 +138,7 @@
 | `version` | 从本地 Hub 的精确目录解析：`<hub>/<包名>/<版本>`；缺失时从远端注册表拉取 |
 
 - Hub 位置由环境变量 `CMINUS_HUB_ROOT` 指定，未设置时为 `~/.cminus/hub`。
-- 本地 Hub 缺少声明版本时，编译器读取注册表的 `packages/<包名>/<版本>.json`，下载归档、校验 SHA-256 后原子安装到 `<hub>/<包名>/<版本>/`。默认远端为 `http://cminus.roc.top/`，可用 `CMINUS_HUB_URL` 覆盖。
+- 本地 Hub 缺少声明版本时，编译器读取注册表的 `packages/<包名>/<版本>.json` 与 `.json.sig`，验证清单签名和归档 SHA-256 后原子安装到 `<hub>/<包名>/<版本>/`。默认远端为 `https://cminus.roc.top/`，可用 `CMINUS_HUB_URL` 覆盖；远端必须使用 HTTPS（或本地测试的 `file://`），并配置受信任公钥。
 - 锁文件中已有同版本且快照校验通过时，不访问网络，直接离线构建。
 - 包名只允许字母、数字、`_` 和 `.`。`std` 为保留包名。
 - 版本只接受精确值，不支持范围。
@@ -159,6 +184,12 @@ c-- build [目标名...] [--all] [--config=路径]
 
 多个目标各自在独立进程中构建。同一次构建中，两个目标的输出路径不能相同。
 
+### 平台实现
+
+- macOS/Linux 使用 `flock`、`posix_spawnp` 和 POSIX 目录接口。
+- Windows 使用 `std::filesystem` 处理目录与路径、`CreateProcessA` 启动子进程、`LockFileEx` 持有项目构建锁、`MoveFileExA` 替换锁文件与快照等需要原子替换的文件。内部路径统一为 `/`，配置中的 `\` 在 Windows 上按分隔符处理。直接编译同样会加载目标依赖。
+- 远端 Hub 拉取依赖、解压归档和校验清单签名分别调用 `curl`、`tar` 和 `openssl`；这三个命令需在 `PATH` 中。项目构建测试在 Windows 上也会运行。
+
 ## 校验
 
 以下情况直接报错，不产生任何输出：
@@ -175,4 +206,5 @@ c-- build [目标名...] [--all] [--config=路径]
 
 - 顶层 `cliDependencies`：直接编译使用的依赖，只接受精确版本号；缺失时从 Hub 取最新版本并写回配置。
 - 锁文件按目标分组，允许不同目标使用同一包的不同版本。
-- 桌面、移动与 Web 产物及其打包配置。
+- 桌面与 Web 产物及其打包配置。
+- Android APK 与 iOS IPA 已可由直接编译和 `c-- build` 的 `--type=app` 生成；包信息写在 `package` 中。仓库不包含证书或描述文件。

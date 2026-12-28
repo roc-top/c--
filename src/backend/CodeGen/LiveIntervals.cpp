@@ -4,6 +4,7 @@
 #include "MachineFunction.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 
 namespace backend {
@@ -11,8 +12,11 @@ namespace backend {
 unsigned numberInstructions(MachineFunction& function) {
     unsigned next = 0;
     for (MachineBasicBlock& block : function.blocks())
-        for (MachineInstr& inst : block.instrs())
-            inst.setId(next++);
+        for (MachineInstr& inst : block.instrs()) {
+            inst.setId(next);
+            inst.setGcPointId(next);
+            ++next;
+        }
     return next;
 }
 
@@ -35,17 +39,57 @@ bool LiveIntervals::run(MachineFunction& function) {
     // 编号必须在分析前确定：区间两端用的是全函数单调编号。
     numberInstructions(function);
 
-    // 第一步：每块的 use / def。
-    // use 是「在块内被使用、且尚未在本块内定义」的值；
-    // def 是「在块内被定义」的值（不管之后是否再被使用）。
-    std::vector<std::unordered_set<unsigned>> blockUse(numBlocks), blockDef(numBlocks);
+    auto eachVirt = [](const MachineInstr& inst, bool defs, auto&& fn) {
+        for (const MachineOperand& op : inst.operands()) {
+            if (op.isVirtualReg() && op.isDef() == defs) fn(op.reg());
+            if (!defs && op.isMemory() && MachineOperand::isVirtualRegister(op.memoryBase()))
+                fn(op.memoryBase());
+        }
+    };
+
+    unsigned maxVirt = 0;
     for (size_t bi = 0; bi < numBlocks; ++bi) {
         for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
-            for (const MachineOperand& op : inst.operands())
-                if (op.isVirtualReg() && !op.isDef() && !blockDef[bi].count(op.reg()))
-                    blockUse[bi].insert(op.reg());
-            for (const MachineOperand& op : inst.operands())
-                if (op.isVirtualReg() && op.isDef()) blockDef[bi].insert(op.reg());
+            eachVirt(inst, true, [&](unsigned reg) {
+                if (reg > maxVirt) maxVirt = reg;
+            });
+            eachVirt(inst, false, [&](unsigned reg) {
+                if (reg > maxVirt) maxVirt = reg;
+            });
+        }
+    }
+    const unsigned virtCount = maxVirt + 1;
+    const size_t words = (static_cast<size_t>(virtCount) + 63) / 64;
+    auto bitIndex = [&](size_t bi, unsigned reg) { return bi * words + (reg >> 6); };
+    auto bitMask = [](unsigned reg) { return 1ull << (reg & 63); };
+    auto testBit = [&](const std::vector<uint64_t>& bits, size_t bi, unsigned reg) {
+        return reg < virtCount && (bits[bitIndex(bi, reg)] & bitMask(reg)) != 0;
+    };
+    auto setBit = [&](std::vector<uint64_t>& bits, size_t bi, unsigned reg) {
+        bits[bitIndex(bi, reg)] |= bitMask(reg);
+    };
+
+    // 第一步：每块的 use / def。整函数共用一块位图，避免按块分配 virtCount。
+    std::vector<uint64_t> blockDefBits(numBlocks * words, 0);
+    std::vector<uint64_t> liveInBits(numBlocks * words, 0);
+    std::vector<uint64_t> liveOutBits(numBlocks * words, 0);
+    std::vector<std::vector<unsigned>> liveInList(numBlocks);
+    std::vector<std::vector<unsigned>> liveOutList(numBlocks);
+    std::vector<uint64_t> seenDef(words, 0);
+    for (size_t bi = 0; bi < numBlocks; ++bi) {
+        std::fill(seenDef.begin(), seenDef.end(), 0);
+        for (const MachineInstr& inst : function.blocks()[bi].instrs()) {
+            eachVirt(inst, false, [&](unsigned reg) {
+                if (reg >= virtCount) return;
+                if ((seenDef[reg >> 6] & bitMask(reg)) || testBit(liveInBits, bi, reg)) return;
+                setBit(liveInBits, bi, reg);
+                liveInList[bi].push_back(reg);
+            });
+            eachVirt(inst, true, [&](unsigned reg) {
+                if (reg >= virtCount) return;
+                seenDef[reg >> 6] |= bitMask(reg);
+                setBit(blockDefBits, bi, reg);
+            });
         }
     }
 
@@ -56,30 +100,35 @@ bool LiveIntervals::run(MachineFunction& function) {
             if (succ < numBlocks) predecessors[succ].push_back(bi);
 
     // Each newly live register is propagated once along each incoming edge.
-    liveIn_ = std::move(blockUse);
-    std::vector<std::vector<unsigned>> pending(numBlocks);
+    std::vector<std::vector<unsigned>> pending = liveInList;
     std::deque<size_t> work;
-    std::vector<bool> queued(numBlocks, false);
+    std::vector<char> queued(numBlocks, 0);
     for (size_t bi = numBlocks; bi-- > 0;) {
-        pending[bi].assign(liveIn_[bi].begin(), liveIn_[bi].end());
         if (pending[bi].empty()) continue;
-        queued[bi] = true;
+        queued[bi] = 1;
         work.push_back(bi);
     }
     std::vector<unsigned> delta;
     while (!work.empty()) {
         const size_t bi = work.front();
         work.pop_front();
-        queued[bi] = false;
+        queued[bi] = 0;
         delta.swap(pending[bi]);
         for (size_t pred : predecessors[bi]) {
             for (unsigned reg : delta) {
-                liveOut_[pred].insert(reg);
-                if (!blockDef[pred].count(reg) && liveIn_[pred].insert(reg).second)
+                if (reg >= virtCount) continue;
+                if (!testBit(liveOutBits, pred, reg)) {
+                    setBit(liveOutBits, pred, reg);
+                    liveOutList[pred].push_back(reg);
+                }
+                if (!testBit(blockDefBits, pred, reg) && !testBit(liveInBits, pred, reg)) {
+                    setBit(liveInBits, pred, reg);
+                    liveInList[pred].push_back(reg);
                     pending[pred].push_back(reg);
+                }
             }
             if (!queued[pred] && !pending[pred].empty()) {
-                queued[pred] = true;
+                queued[pred] = 1;
                 work.push_back(pred);
             }
         }
@@ -107,7 +156,7 @@ bool LiveIntervals::run(MachineFunction& function) {
         const Slot blockEntry = LiveSegment::instructionSlot(instructions.front().id()) - 1;
         const Slot blockExit = LiveSegment::instructionSlot(instructions.back().id()) + 2;
         std::unordered_map<unsigned, Slot> pendingEnds;
-        for (unsigned reg : liveOut_[bi]) pendingEnds.emplace(reg, blockExit);
+        for (unsigned reg : liveOutList[bi]) pendingEnds.emplace(reg, blockExit);
 
         // Process defs before uses when scanning backward. A dead def still
         // needs a slot since it writes its assigned register.
@@ -124,9 +173,13 @@ bool LiveIntervals::run(MachineFunction& function) {
                 }
             }
             for (const MachineOperand& op : inst->operands()) {
-                if (!op.isVirtualReg() || op.isDef()) continue;
-                pendingEnds.emplace(op.reg(), slot + 1);
-                intervals_[op.reg()].weight += frequency;
+                unsigned used = 0;
+                if (op.isVirtualReg() && !op.isDef()) used = op.reg();
+                else if (op.isMemory() && MachineOperand::isVirtualRegister(op.memoryBase()))
+                    used = op.memoryBase();
+                if (!used) continue;
+                pendingEnds.emplace(used, slot + 1);
+                intervals_[used].weight += frequency;
             }
         }
 

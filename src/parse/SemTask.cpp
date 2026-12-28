@@ -15,31 +15,18 @@ using namespace sem;
 static FunctionDeclaration* concurrentCallee(Parser* p, BlockExprNode* b, ExprNode* call, Loc at, const char* what) {
     auto c = as<CallExpr>(call);
     require(p, at, c != nullptr, std::string(what) + " 后面必须是函数或方法调用");
-    c->keepType(p, b);
-    FunctionDeclaration* fn = nullptr;
-    size_t extra = 0;
     if (auto m = as<MemberAccessExpr>(c->callee)) {
         const std::string& name = m->memberName().spell();
-        if (m->opKind() == TokEnum::FIND_STATIC) {
-            auto cls = as<VariableExpr>(m->object);
-            require(p, at, cls != nullptr, "静态调用需要类名");
-            fn = lookupMethod(p, Type::object(cls->spell()), name);
-            require(p, at, fn != nullptr, std::string(what) + " 找不到被调用的函数");
-            require(p, at, fn->nparams <= 32, "协程调用最多 32 个参数(含实例方法的接收者)");
-            return fn;
+        if (m->opKind() != TokEnum::FIND_STATIC) {
+            Type recv = m->object->keepType(p, b);
+            require(p, at, !((recv.isArray() || recv.isString()) && name == "dup"), std::string(what) + " 不支持 dup()");
         }
-        Type recv = m->object->keepType(p, b);
-        require(p, at, !((recv.isArray() || recv.isString()) && name == "dup"), std::string(what) + " 不支持 dup()");
-        if ((fn = lookupMethod(p, recv, name))) {
-            extra = (enclosingClass(fn->parent) && !fn->isStatic) ? 1 : 0;
-        } else {
-            fn = lookupFunction(p, name);
-        }
-    } else if (auto v = as<VariableExpr>(c->callee)) {
-        fn = lookupFunction(p, v->spell());
     }
+    c->keepType(p, b);
+    FunctionDeclaration* fn = c->function;
     require(p, at, fn != nullptr, std::string(what) + " 找不到被调用的函数");
     require(p, at, !fn->isBuiltin, std::string(what) + " 不能用于内建函数 " + fn->name().spell());
+    size_t extra = (c->target == CallExpr::Target::Method) ? 1 : 0;
     require(p, at, fn->nparams + extra <= 32,
             "协程调用最多 32 个参数(含实例方法的接收者)");
     return fn;

@@ -1,0 +1,15 @@
+import @std.io;
+
+class Box { public var v; }
+int N = 20000000;
+
+int varFieldWrite(int n) {
+    Box box = new Box();
+    box.v = 0;
+    for (int i = 0; i < n; i++) {
+        box.v = i;
+    }
+    return (int)box.v;
+}
+
+int main() { println("var_field_write " ~ varFieldWrite(N)); return 0; }

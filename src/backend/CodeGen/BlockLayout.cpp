@@ -3,6 +3,8 @@
 #include "MachineFunction.h"
 #include "MachineInstr.h"
 
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace backend {
@@ -11,8 +13,44 @@ bool BlockLayout::run(MachineFunction& function, std::string& error) {
     error.clear();
     auto& blocks = function.blocks();
     const size_t n = blocks.size();
-    if (n <= 2) return true;
+    auto bypassJumpOnly = [&]() {
+        std::unordered_map<std::string, std::string> jumpOnly;
+        for (const auto& block : blocks) {
+            if (block.instrs().size() != 1) continue;
+            const MachineInstr& term = block.instrs().front();
+            if (term.opcode() != MachineInstr::Opcode::Jump || term.operands().empty() ||
+                term.operands()[0].kind() != MachineOperand::Kind::BlockAddress)
+                continue;
+            if (term.operands()[0].symbol() == block.name()) continue;
+            jumpOnly[block.name()] = term.operands()[0].symbol();
+        }
+        if (jumpOnly.empty()) return;
+        auto resolve = [&](std::string name) {
+            for (int hop = 0; hop < 8; ++hop) {
+                auto found = jumpOnly.find(name);
+                if (found == jumpOnly.end() || found->second == name) break;
+                name = found->second;
+            }
+            return name;
+        };
+        for (auto& block : blocks) {
+            for (auto& inst : block.instrs()) {
+                for (auto& op : inst.operands()) {
+                    if (op.kind() != MachineOperand::Kind::BlockAddress) continue;
+                    const std::string next = resolve(op.symbol());
+                    if (next != op.symbol()) op = MachineOperand::block(next);
+                }
+            }
+        }
+    };
+    if (n <= 2) {
+        bypassJumpOnly();
+        return true;
+    }
 
+    std::unordered_map<std::string, size_t> indexOf;
+    indexOf.reserve(n);
+    for (size_t i = 0; i < n; ++i) indexOf[blocks[i].name()] = i;
     auto preferredNext = [&](size_t bi) -> size_t {
         const auto& instrs = blocks[bi].instrs();
         if (instrs.empty()) return n;
@@ -20,16 +58,14 @@ bool BlockLayout::run(MachineFunction& function, std::string& error) {
         if (term.opcode() == MachineInstr::Opcode::CondJump &&
             term.operands().size() == 3 &&
             term.operands()[2].kind() == MachineOperand::Kind::BlockAddress) {
-            const std::string& name = term.operands()[2].symbol();
-            for (size_t i = 0; i < n; ++i)
-                if (blocks[i].name() == name) return i;
+            auto found = indexOf.find(term.operands()[2].symbol());
+            if (found != indexOf.end()) return found->second;
         }
         if (term.opcode() == MachineInstr::Opcode::Jump &&
             !term.operands().empty() &&
             term.operands()[0].kind() == MachineOperand::Kind::BlockAddress) {
-            const std::string& name = term.operands()[0].symbol();
-            for (size_t i = 0; i < n; ++i)
-                if (blocks[i].name() == name) return i;
+            auto found = indexOf.find(term.operands()[0].symbol());
+            if (found != indexOf.end()) return found->second;
         }
         if (!blocks[bi].successors().empty()) return blocks[bi].successors().front();
         return n;
@@ -57,7 +93,10 @@ bool BlockLayout::run(MachineFunction& function, std::string& error) {
     bool identity = true;
     for (size_t i = 0; i < n; ++i)
         if (order[i] != i) { identity = false; break; }
-    if (identity) return true;
+    if (identity) {
+        bypassJumpOnly();
+        return true;
+    }
 
     // oldIndex -> newIndex
     std::vector<size_t> remap(n);
@@ -73,6 +112,7 @@ bool BlockLayout::run(MachineFunction& function, std::string& error) {
             if (p < n) p = remap[p];
     }
     blocks = std::move(rebuilt);
+    bypassJumpOnly();
     return true;
 }
 

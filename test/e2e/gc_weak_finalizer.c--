@@ -1,0 +1,172 @@
+import @std.gc;
+import @std.time;
+
+int64 finalized = 0;
+int64 varFinalized = 0;
+int64 fieldFinalized = 0;
+Box keep = null;
+var keepVar = null;
+VarHolder varHolder = null;
+string keepText = "";
+
+class Box {
+    public int value;
+    public void finalize() {
+        finalized = finalized + 1;
+    }
+}
+
+class VarBox {
+    public int value;
+    public void finalize() {
+        varFinalized = varFinalized + 1;
+    }
+}
+
+class FieldBox {
+    public int value;
+    public void finalize() {
+        fieldFinalized = fieldFinalized + 1;
+    }
+}
+
+class VarHolder {
+    public var slot = null;
+}
+
+class Item {
+    public int value;
+}
+
+// 递归阻止内联，避免辅助函数里的临时帧根延长对象生命。
+int makeKeep(int n) {
+    if (n > 0) {
+        return makeKeep(n - 1);
+    }
+    Box b = new Box();
+    b.value = 9;
+    keep = b;
+    b = null;
+    return 0;
+}
+
+int makeVarKeep(int n) {
+    if (n > 0) {
+        return makeVarKeep(n - 1);
+    }
+    VarBox item = new VarBox();
+    item.value = 11;
+    keepVar = item;
+    item = null;
+    return 0;
+}
+
+int makeFieldKeep(int n) {
+    if (n > 0) { return makeFieldKeep(n - 1); }
+    VarHolder holder = new VarHolder();
+    FieldBox box = new FieldBox();
+    box.value = 22;
+    holder.slot = box;
+    box = null;
+    varHolder = holder;
+    holder = null;
+    return 0;
+}
+
+int64 makeWeak(int n) {
+    if (n > 0) {
+        return makeWeak(n - 1);
+    }
+    Item item = new Item();
+    item.value = 7;
+    return weakCreate(item);
+}
+
+// 在独立帧中读取弱引用，避免内联后的临时根在本帧滞留目标。
+int weakIsNull(int64 handle, int n) {
+    if (n > 0) {
+        return weakIsNull(handle, n - 1);
+    }
+    var value = weakGet(handle);
+    if (value == null) {
+        return 1;
+    }
+    return 0;
+}
+
+int main() {
+    makeKeep(1);
+    int64 beforeKeep = GcStats::sample().gcCycles;
+    gcCollect();
+    for (int i = 0; i < 300; i++) {
+        if (GcStats::sample().gcCycles > beforeKeep) { break; }
+        gcCollect();
+        sleep(5);
+    }
+    println("kept " ~ keep.value);
+    if (finalized != 0) {
+        println("premature");
+        return 1;
+    }
+
+    makeVarKeep(1);
+    keepText = "text-" ~ 7;
+    int64 beforeVar = GcStats::sample().gcCycles;
+    gcCollect();
+    for (int i = 0; i < 300; i++) {
+        if (GcStats::sample().gcCycles > beforeVar) { break; }
+        gcCollect();
+        sleep(5);
+    }
+    if (varFinalized != 0) {
+        println("var premature");
+        return 5;
+    }
+    VarBox item = (VarBox)keepVar;
+    println("var " ~ item.value);
+    println(keepText);
+    keepVar = null;
+
+    makeFieldKeep(1);
+    int64 beforeField = GcStats::sample().gcCycles;
+    gcCollect();
+    for (int i = 0; i < 300; i++) {
+        if (GcStats::sample().gcCycles > beforeField) { break; }
+        gcCollect();
+        sleep(5);
+    }
+    if (fieldFinalized != 0) {
+        println("field premature");
+        return 6;
+    }
+    FieldBox fieldBox = (FieldBox)varHolder.slot;
+    println("field " ~ fieldBox.value);
+    varHolder = null;
+
+    int64 handle = makeWeak(1);
+    if (handle == 0) {
+        println("weak create failed");
+        return 2;
+    }
+
+    keep = null;
+    gcCollect();
+    for (int i = 0; i < 300; i++) {
+        if (finalized >= 1 && weakIsNull(handle, 1) == 1) {
+            break;
+        }
+        gcCollect();
+        sleep(5);
+    }
+
+    println("finalized " ~ finalized);
+    if (finalized != 1) {
+        return 3;
+    }
+    if (weakIsNull(handle, 1) != 1) {
+        println("weak still alive");
+        return 4;
+    }
+    println("weak null");
+    return 0;
+}

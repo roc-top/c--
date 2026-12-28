@@ -1,4 +1,5 @@
 #include "DeepOptimize.h"
+#include "DefaultOptimize.h"
 
 #include "../../ir/Instruction.h"
 #include "../../ir/Module.h"
@@ -30,18 +31,24 @@ Function* asFunction(Value* v) { return dynamic_cast<Function*>(v); }
 bool isRuntimeHelperName(const std::string& name) {
     return name == "cm_function_enter" || name == "cm_cancel_enter" ||
            name == "cm_frame_push" || name == "cm_frame_pop" ||
-           name == "cm_exc_pending" || name == "cm_exc_trace" ||
-           name == "cm_gc_stack_dirty" || name == "cm_panic";
+           name == "cm_exc_pending" || name == "cm_exc_pending_fast" ||
+           name == "cm_exc_trace" ||
+           name == "cm_gc_stack_dirty" || name == "cm_panic" ||
+           name == "cm_task_join_implicit";
+}
+
+bool isEnterName(const std::string& name) {
+    return name == "cm_function_enter" || name == "cm_cancel_enter";
 }
 
 bool isSkippedOnInline(const std::string& name) {
-    // 内联后由调用方承担入口/帧；取消门与 pending 探测随 enter 一起去掉。
-    return name == "cm_function_enter" || name == "cm_cancel_enter" ||
-           name == "cm_frame_push" || name == "cm_frame_pop";
+    // 帧发布已不走 cm_frame_push/pop，克隆时仍丢掉以免留下空调用。
+    return name == "cm_frame_push" || name == "cm_frame_pop";
 }
 
 bool isExcProtocolName(const std::string& name) {
-    return name == "cm_exc_pending" || name == "cm_exc_trace";
+    return name == "cm_exc_pending" || name == "cm_exc_pending_fast" ||
+           name == "cm_exc_trace";
 }
 
 bool isHeapRuntimeName(const std::string& name) {
@@ -55,37 +62,87 @@ bool isCallNamed(Instruction* call, const char* name) {
     return fn && fn->name() == name;
 }
 
-// 纯算术叶：除入口/帧/异常探测协议外无任何调用（无 panic/dirty/alloc）。
-// 内联时可安全剥掉 callee 体内的 pending，以及 caller 在 Call 后的探测。
-bool isPureMathLeaf(Function* fn) {
-    if (!fn || fn->isDeclaration()) return false;
-    unsigned blocks = 0;
-    for (BasicBlock* bb : fn->blocks()) {
-        ++blocks;
-        if (blocks > 64) return false;
-        for (Instruction* inst : bb->instructions()) {
-            if (inst->opcode() != Opcode::Call) continue;
-            auto* target = asFunction(inst->operand(0));
-            if (!target) return false;
-            const std::string& name = target->name();
-            if (isSkippedOnInline(name) || isExcProtocolName(name)) continue;
-            return false;
+Instruction* asInst(Value* v) { return dynamic_cast<Instruction*>(v); }
+
+// 指针是否落在本函数 alloca 上。GEP/bitcast/addrspacecast 继续往上看。
+bool pointerRootsAtAlloca(Value* ptr) {
+    for (unsigned depth = 0; ptr && depth < 16; ++depth) {
+        Instruction* inst = asInst(ptr);
+        if (!inst) return false;
+        if (inst->opcode() == Opcode::Alloca) return true;
+        if ((inst->opcode() == Opcode::GetElementPtr || inst->opcode() == Opcode::BitCast ||
+             inst->opcode() == Opcode::AddrSpaceCast) &&
+            inst->numOperands() >= 1) {
+            ptr = inst->operand(0);
+            continue;
         }
+        return false;
     }
-    return blocks > 0;
+    return false;
 }
 
-bool isSkippedOnInlineCall(Instruction* call, bool pureMathCallee) {
+bool isQuietRuntimeName(const std::string& name) {
+    return isRuntimeHelperName(name) || isExcProtocolName(name) || isSkippedOnInline(name) ||
+           name == "cm_gc_point" || name == "cm_poll_address" || name == "cm_safepoint" ||
+           name == "cm_load_ref" || name == "cm_store_ref";
+}
+
+// 写堆/全局、或调用用户函数/分配，取消后必须还能在入口看到。
+// 只写本函数栈槽的纯计算可以在内联后丢掉入口，热环才不会每轮进运行时。
+bool hasObservableSideEffect(Function* fn) {
+    if (!fn || fn->isDeclaration()) return true;
+    for (BasicBlock* bb : fn->blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (inst->opcode() == Opcode::Store && inst->numOperands() >= 2 &&
+                !pointerRootsAtAlloca(inst->operand(1)))
+                return true;
+            if (inst->opcode() != Opcode::Call || inst->numOperands() < 1) continue;
+            auto* target = asFunction(inst->operand(0));
+            if (!target) return true;
+            if (!isQuietRuntimeName(target->name())) return true;
+        }
+    }
+    return false;
+}
+
+bool isSkippedOnInlineCall(Instruction* call, bool quietCallee, bool computeLeafCallee) {
     if (!call || call->opcode() != Opcode::Call || call->numOperands() < 1) return false;
     auto* fn = asFunction(call->operand(0));
     if (!fn) return false;
     if (isSkippedOnInline(fn->name())) return true;
-    // 纯算术叶：enter 后的 pending/trace 随入口一起去掉，避免热循环里每轮探测。
-    return pureMathCallee && isExcProtocolName(fn->name());
+    (void)computeLeafCallee;
+    // 无外部副作用的 callee 内联后不必再留入口：调用方已经进过函数。
+    // `c.cancel(); touch();` 里 touch 会写全局，入口必须留下。
+    if (quietCallee && (isEnterName(fn->name()) || isExcProtocolName(fn->name())))
+        return true;
+    return false;
 }
 
-// 硬禁止：声明、递归、堆分配、非运行时用户调用、协程入口等。
-// 多块「纯计算叶」允许（AES 轮函数等）。
+bool calleeReaches(Function* from, Function* target) {
+    if (!from || !target) return false;
+    std::unordered_set<Function*> seen;
+    std::vector<Function*> work;
+    work.push_back(from);
+    seen.insert(from);
+    while (!work.empty()) {
+        Function* cur = work.back();
+        work.pop_back();
+        if (cur == target) return true;
+        if (cur->isDeclaration()) continue;
+        for (BasicBlock* bb : cur->blocks()) {
+            for (Instruction* inst : bb->instructions()) {
+                if (inst->opcode() != Opcode::Call || inst->numOperands() < 1) continue;
+                auto* next = asFunction(inst->operand(0));
+                if (!next || !seen.insert(next).second) continue;
+                work.push_back(next);
+            }
+        }
+    }
+    return false;
+}
+
+// 硬禁止：声明、自递归、间接调用、协程入口。
+// LLVM -O2 会内联调用其它用户函数的 callee；互递归在 shouldInline 里另禁。
 bool hardBan(Function* callee) {
     if (!callee || callee->isDeclaration()) return true;
     unsigned blocks = 0;
@@ -99,11 +156,10 @@ bool hardBan(Function* callee) {
             if (target == callee) return true;
             const std::string& name = target->name();
             if (isRuntimeHelperName(name)) continue;
-            if (isHeapRuntimeName(name)) return true;
+            if (isHeapRuntimeName(name)) continue;
             if (name.find("cm_go") == 0 || name.find("cm_await") == 0 ||
                 name.find("async") != std::string::npos) return true;
-            // 其它模块内函数：不允许（避免递归爆炸与 defer 等）
-            if (!target->isDeclaration() || name.rfind("cm$", 0) == 0) return true;
+            if (!target->isDeclaration() || name.rfind("cm$", 0) == 0) continue;
             // 外部声明且非运行时白名单
             return true;
         }
@@ -112,17 +168,64 @@ bool hardBan(Function* callee) {
 }
 
 bool isComputeLeaf(Function* fn) {
-    if (hardBan(fn)) return false;
-    return true; // hardBan 已要求无用户调用、无堆分配
+    if (!fn || fn->isDeclaration() || hardBan(fn)) return false;
+    for (BasicBlock* bb : fn->blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (inst->opcode() != Opcode::Call) continue;
+            auto* target = asFunction(inst->operand(0));
+            if (!target) return false;
+            const std::string& name = target->name();
+            if (isRuntimeHelperName(name) || isExcProtocolName(name) || isSkippedOnInline(name))
+                continue;
+            return false;
+        }
+    }
+    return true;
+}
+
+// panic、分配和用户调用都会留下 pending。这种 callee 内联后，
+// 调用点后面的探测必须保留，否则展开时调用方不会 cm_exc_trace，异常也会被当成返回。
+// 入口取消由 unwind 前递处理，不单靠这次探测。
+bool calleeMayRaise(Function* callee) {
+    if (!callee || callee->isDeclaration()) return true;
+    for (BasicBlock* bb : callee->blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (inst->opcode() != Opcode::Call || inst->numOperands() < 1) continue;
+            auto* target = asFunction(inst->operand(0));
+            if (!target) return true;
+            const std::string& name = target->name();
+            if (name == "cm_exc_pending" || name == "cm_exc_pending_fast" ||
+                name == "cm_exc_trace" ||
+                name == "cm_gc_stack_dirty" || name == "cm_frame_push" ||
+                name == "cm_frame_pop" || name == "cm_task_join_implicit")
+                continue;
+            // 入口取消走内联后的 unwind 前递；其它调用仍可能留下 pending。
+            if (isEnterName(name)) continue;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool functionHasEnter(Function* fn) {
+    if (!fn || fn->isDeclaration()) return false;
+    for (BasicBlock* bb : fn->blocks()) {
+        for (Instruction* inst : bb->instructions()) {
+            if (inst->opcode() != Opcode::Call || inst->numOperands() < 1) continue;
+            auto* target = asFunction(inst->operand(0));
+            if (target && isEnterName(target->name())) return true;
+        }
+    }
+    return false;
 }
 
 unsigned functionCost(Function* callee) {
-    const bool pure = isPureMathLeaf(callee);
+    const bool quiet = !hasObservableSideEffect(callee);
     unsigned cost = 0;
     for (BasicBlock* bb : callee->blocks()) {
         for (Instruction* inst : bb->instructions()) {
             if (inst->opcode() == Opcode::Alloca) continue;
-            if (isSkippedOnInlineCall(inst, pure)) continue;
+            if (isSkippedOnInlineCall(inst, quiet, isComputeLeaf(callee))) continue;
             if (inst->opcode() == Opcode::Ret) continue;
             ++cost;
         }
@@ -158,9 +261,30 @@ unsigned deepThreshold(Module& module, Function* callee) {
     return 128;
 }
 
+// 默认档 Threshold 对齐 LLVM -O2：普通 225，唯一调用点 325。
+unsigned defaultThreshold(Module& module, Function* callee) {
+    if (callSiteCount(module, callee) == 1) return 325;
+    return 225;
+}
+
+bool gDeepInline = true;
+
 bool shouldInline(Module& module, Function* callee) {
     if (hardBan(callee)) return false;
-    return functionCost(callee) < deepThreshold(module, callee);
+    const unsigned limit = gDeepInline ? deepThreshold(module, callee)
+                                       : defaultThreshold(module, callee);
+    return functionCost(callee) < limit;
+}
+
+void insertEntryAlloca(Function* caller, Instruction* alloca) {
+    BasicBlock* entry = caller ? caller->entry() : nullptr;
+    if (!entry) return;
+    const auto& insts = entry->instructions();
+    size_t i = 0;
+    while (i < insts.size() && insts[i]->opcode() == Opcode::Phi) ++i;
+    while (i < insts.size() && insts[i]->opcode() == Opcode::Alloca) ++i;
+    if (i < insts.size()) entry->insertBefore(insts[i], alloca);
+    else entry->append(alloca);
 }
 
 Value* remapValue(Value* v, const std::unordered_map<Value*, Value*>& map) {
@@ -204,9 +328,92 @@ using cminus::ir::IPred;
 
 // 剥掉 emitExcCheck 形态：pending → icmp ne null → condbr take, cont
 // 改为 br cont。用于内联无抛叶后去掉 Call 站点残留探测。
+bool blockHasPhi(BasicBlock* bb) {
+    if (!bb) return false;
+    for (Instruction* inst : bb->instructions()) {
+        if (inst->opcode() == Opcode::Phi) return true;
+    }
+    return false;
+}
+
+bool retargetTerminator(Module& module, Function* caller, BasicBlock* bb,
+                        BasicBlock* target) {
+    if (!bb || !target || bb->instructions().empty()) return false;
+    Instruction* term = bb->instructions().back();
+    if (!cminus::ir::isTerminator(term->opcode())) return false;
+    if (term->opcode() == Opcode::Br && term->successors().size() == 1 &&
+        term->successors()[0] == target)
+        return true;
+    Instruction* br = makeBr(module, caller, target);
+    bb->insertBefore(term, br);
+    term->dropAllReferences();
+    bb->erase(term);
+    return true;
+}
+
+// 内联后的入口检查仍是 enter → icmp → condbr unwind, body。
+// 把 unwind 边改到调用点原来的展开块，取消就不会变成空返回。
+bool redirectClonedEnterUnwind(Module& module, Function* caller, Function* callee,
+                               const std::unordered_map<BasicBlock*, BasicBlock*>& blockMap,
+                               BasicBlock* callerUnwind) {
+    if (!callerUnwind || blockHasPhi(callerUnwind)) return false;
+    bool redirected = false;
+    for (BasicBlock* srcBB : callee->blocks()) {
+        auto it = blockMap.find(srcBB);
+        if (it == blockMap.end()) continue;
+        BasicBlock* dstBB = it->second;
+        bool sawEnter = false;
+        for (Instruction* inst : dstBB->instructions()) {
+            if (inst->opcode() != Opcode::Call || inst->numOperands() < 1) continue;
+            auto* fn = asFunction(inst->operand(0));
+            if (fn && isEnterName(fn->name())) {
+                sawEnter = true;
+                break;
+            }
+        }
+        if (!sawEnter || dstBB->instructions().empty()) continue;
+        Instruction* term = dstBB->instructions().back();
+        if (term->opcode() != Opcode::CondBr || term->successors().size() != 2) continue;
+        if (retargetTerminator(module, caller, term->successors()[0], callerUnwind))
+            redirected = true;
+    }
+    return redirected;
+}
+
+// 调用点后续块若是 pending → unwindtrace, cont，返回 unwindtrace。
+BasicBlock* postCallUnwindTarget(BasicBlock* contBB, Instruction* afterCall) {
+    if (!contBB || !afterCall) return nullptr;
+    Instruction* cursor = afterCall;
+    if (cursor->opcode() == Opcode::Load) {
+        const auto& insts = contBB->instructions();
+        for (size_t i = 0; i + 1 < insts.size(); ++i) {
+            if (insts[i] == cursor) {
+                cursor = insts[i + 1];
+                break;
+            }
+        }
+    }
+    if (!isCallNamed(cursor, "cm_exc_pending") &&
+        !isCallNamed(cursor, "cm_exc_pending_fast")) return nullptr;
+    const auto& insts = contBB->instructions();
+    size_t i = 0;
+    for (; i < insts.size(); ++i) {
+        if (insts[i] == cursor) break;
+    }
+    if (i + 2 >= insts.size()) return nullptr;
+    Instruction* cmp = insts[i + 1];
+    Instruction* cbr = insts[i + 2];
+    if (cmp->opcode() != Opcode::ICmp || cbr->opcode() != Opcode::CondBr ||
+        cbr->successors().size() != 2)
+        return nullptr;
+    return cbr->successors()[0];
+}
+
 bool stripExcCheckStartingAt(Module& module, Function* caller, BasicBlock* bb,
                              Instruction* first) {
-    if (!bb || !first || !isCallNamed(first, "cm_exc_pending")) return false;
+    if (!bb || !first ||
+        (!isCallNamed(first, "cm_exc_pending") && !isCallNamed(first, "cm_exc_pending_fast")))
+        return false;
     const auto& insts = bb->instructions();
     size_t i = 0;
     for (; i < insts.size(); ++i) {
@@ -253,7 +460,8 @@ void stripCallerPostCallExcCheck(Module& module, Function* caller, BasicBlock* b
 // 单块快路径（原逻辑）。
 bool inlineSingleBlock(Module& module, Function* caller, BasicBlock* callBB,
                        Instruction* call, Function* callee) {
-    const bool pure = isPureMathLeaf(callee);
+    const bool quiet = !hasObservableSideEffect(callee);
+    const bool leaf = isComputeLeaf(callee);
     Instruction* afterCall = nullptr;
     {
         const auto& insts = callBB->instructions();
@@ -273,7 +481,7 @@ bool inlineSingleBlock(Module& module, Function* caller, BasicBlock* callBB,
     BasicBlock* callerEntry = caller->entry();
     Value* retVal = nullptr;
     for (Instruction* inst : entry->instructions()) {
-        if (isSkippedOnInlineCall(inst, pure)) {
+        if (isSkippedOnInlineCall(inst, quiet, leaf)) {
             // 跳过的定义仍可能被后续指令引用，必须映射到安全占位值。
             if (inst->type() && !inst->type()->isVoid()) {
                 if (inst->type()->isPtr())
@@ -292,7 +500,7 @@ bool inlineSingleBlock(Module& module, Function* caller, BasicBlock* callBB,
         for (unsigned i = 0; i < copy->numOperands(); ++i)
             copy->setOperand(i, remapValue(copy->operand(i), map));
         if (copy->opcode() == Opcode::Alloca) {
-            if (callerEntry) callerEntry->insertBeforeFirstNonAlloca(copy);
+            if (callerEntry) insertEntryAlloca(caller, copy);
             else callBB->insertBefore(call, copy);
         } else {
             callBB->insertBefore(call, copy);
@@ -305,7 +513,10 @@ bool inlineSingleBlock(Module& module, Function* caller, BasicBlock* callBB,
     }
     call->dropAllReferences();
     callBB->erase(call);
-    stripCallerPostCallExcCheck(module, caller, callBB, afterCall);
+    // 单块叶若仍带入口，取消会变成空返回；此时必须留下调用点探测。
+    // 无外部副作用的 callee 内联时入口已剥掉，调用点探测也可以去掉。
+    if (!calleeMayRaise(callee) && (!functionHasEnter(callee) || quiet))
+        stripCallerPostCallExcCheck(module, caller, callBB, afterCall);
     return true;
 }
 
@@ -314,7 +525,8 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
                       Instruction* call, Function* callee) {
     static unsigned inlineSeq = 0;
     const unsigned seq = ++inlineSeq;
-    const bool pure = isPureMathLeaf(callee);
+    const bool quiet = !hasObservableSideEffect(callee);
+    const bool leaf = isComputeLeaf(callee);
 
     // 1) 续块：搬移 call 之后的指令
     BasicBlock* contBB = caller->addBlock("inl.cont." + std::to_string(seq));
@@ -328,6 +540,25 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
         }
         if (!tail.empty()) contHead = tail.front();
         for (Instruction* inst : tail) callBB->transferTo(contBB, inst);
+    }
+
+    // 原 call 块的终结边现在从续块出发。后继 φ 的入边仍写着 call 块，
+    // 不改的话后续 repair 对不上前驱，合流值会变成 undef。
+    if (Instruction* movedTerm = contBB->instructions().empty()
+            ? nullptr
+            : contBB->instructions().back()) {
+        if (cminus::ir::isTerminator(movedTerm->opcode())) {
+            for (BasicBlock* succ : movedTerm->successors()) {
+                if (!succ) continue;
+                for (Instruction* inst : succ->instructions()) {
+                    if (inst->opcode() != Opcode::Phi) break;
+                    for (unsigned i = 0; i < inst->incomingBlocks().size(); ++i) {
+                        if (inst->incomingBlocks()[i] == callBB)
+                            inst->setIncomingBlock(i, contBB);
+                    }
+                }
+            }
+        }
     }
 
     // 2) 为每个 callee 块建克隆块
@@ -355,7 +586,7 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
         retSlot->setSourceElementType(retTy);
         retSlot->setImm(1);
         retSlot->attachSide(&caller->sideTable());
-        if (caller->entry()) caller->entry()->insertBeforeFirstNonAlloca(retSlot);
+        if (caller->entry()) insertEntryAlloca(caller, retSlot);
         else callBB->insertBefore(call, retSlot);
     }
 
@@ -373,7 +604,7 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
     for (BasicBlock* srcBB : callee->blocks()) {
         BasicBlock* dstBB = blockMap[srcBB];
         for (Instruction* inst : srcBB->instructions()) {
-            if (isSkippedOnInlineCall(inst, pure)) {
+            if (isSkippedOnInlineCall(inst, quiet, leaf)) {
                 if (inst->type() && !inst->type()->isVoid()) {
                     if (inst->type()->isPtr())
                         valueMap[inst] = module.context().getNull(inst->type());
@@ -391,7 +622,7 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
             Instruction* copy = inst->clone();
             copy->attachSide(&caller->sideTable());
             if (inst->opcode() == Opcode::Alloca) {
-                if (callerEntry) callerEntry->insertBeforeFirstNonAlloca(copy);
+                if (callerEntry) insertEntryAlloca(caller, copy);
                 else dstBB->append(copy);
             } else {
                 dstBB->append(copy);
@@ -453,15 +684,25 @@ bool inlineMultiBlock(Module& module, Function* caller, BasicBlock* callBB,
 
     call->dropAllReferences();
     callBB->erase(call);
+    // 调用点后面的 pending 检查给出调用方 unwind 目标。内联后入口取消
+    // 必须跳到这里，不能把 0 当成正常返回再靠续块探测。
+    BasicBlock* callerUnwind = postCallUnwindTarget(contBB, retLoad ? retLoad : contHead);
+    const bool forwardedUnwind =
+        redirectClonedEnterUnwind(module, caller, callee, blockMap, callerUnwind);
     // Call 后的 pending 探测已迁到续块首（可能在 ret load 之后）。
+    // 会抛或会响应取消的 callee 必须留下这次探测，调用方才能记栈并继续展开。
     Instruction* stripAt = retLoad ? retLoad : contHead;
-    stripCallerPostCallExcCheck(module, caller, contBB, stripAt);
+    // 入口展开已前递到调用方 unwind 时，续块上的 pending 是重复探测。
+    // callee 若还有其它可展开调用，仍保留探测。带入口却没能前递时也保留。
+    if (!calleeMayRaise(callee) && (forwardedUnwind || !functionHasEnter(callee) || quiet))
+        stripCallerPostCallExcCheck(module, caller, contBB, stripAt);
     return true;
 }
 
 bool inlineCall(Module& module, Function* caller, BasicBlock* callBB, Instruction* call) {
     auto* callee = asFunction(call->operand(0));
     if (!shouldInline(module, callee)) return false;
+    if (caller && calleeReaches(callee, caller)) return false;
     if (!callee->entry()) return false;
     if (blockCount(callee) <= 1)
         return inlineSingleBlock(module, caller, callBB, call, callee);
@@ -503,13 +744,12 @@ bool inlineModule(Module& module) {
     return changed;
 }
 
-// B: 纯计算叶去掉 cm_function_enter；纯算术叶再去掉 pending/trace。
+// B: 无外部副作用的叶去掉入口；有写全局/堆的函数保留，取消才能在入口看到。
 bool omitLeafEnters(Module& module) {
     bool changed = false;
     Value* nullPtr = module.context().getNull(module.context().ptrTy());
     for (const auto& fn : module.functions()) {
-        if (fn->isDeclaration() || !isComputeLeaf(fn.get())) continue;
-        const bool pure = isPureMathLeaf(fn.get());
+        if (fn->isDeclaration() || hasObservableSideEffect(fn.get())) continue;
         std::vector<Instruction*> deadCalls;
         for (BasicBlock* bb : fn->blocks()) {
             for (Instruction* inst : bb->instructions()) {
@@ -517,9 +757,8 @@ bool omitLeafEnters(Module& module) {
                 auto* target = asFunction(inst->operand(0));
                 if (!target) continue;
                 const std::string& name = target->name();
-                if (name == "cm_function_enter" || name == "cm_cancel_enter")
-                    deadCalls.push_back(inst);
-                else if (pure && isExcProtocolName(name))
+                if (name == "cm_function_enter" || name == "cm_cancel_enter" ||
+                    isExcProtocolName(name))
                     deadCalls.push_back(inst);
             }
         }
@@ -604,8 +843,38 @@ Value* foldCast(Module& module, Opcode op, Value* src, Type* ty) {
 
 bool simplifyFunction(Module& module, Function& fn) {
     bool changed = false;
+    // 内联后常量实参常停在入口块的 alloca 里，真正使用在 enter 之后的后继块。
+    // 单前驱边把槽值传下去，常量移位才能收成 ror/rol。
+    std::unordered_map<BasicBlock*, std::unordered_map<Value*, Value*>> outSlots;
     for (BasicBlock* bb : fn.blocks()) {
         std::unordered_map<Value*, Value*> slotValue;
+        const std::vector<BasicBlock*>& preds = bb->predecessors();
+        if (preds.size() == 1) {
+            auto it = outSlots.find(preds[0]);
+            if (it != outSlots.end()) slotValue = it->second;
+        } else if (preds.size() > 1) {
+            bool first = true;
+            for (BasicBlock* pred : preds) {
+                auto it = outSlots.find(pred);
+                if (it == outSlots.end()) {
+                    slotValue.clear();
+                    first = false;
+                    break;
+                }
+                if (first) {
+                    slotValue = it->second;
+                    first = false;
+                    continue;
+                }
+                for (auto sit = slotValue.begin(); sit != slotValue.end();) {
+                    auto found = it->second.find(sit->first);
+                    if (found == it->second.end() || found->second != sit->second)
+                        sit = slotValue.erase(sit);
+                    else
+                        ++sit;
+                }
+            }
+        }
         std::vector<Instruction*> dead;
         std::vector<std::pair<Instruction*, BasicBlock*>> constBr; // CondBr → 目标
         for (Instruction* inst : bb->instructions()) {
@@ -618,7 +887,11 @@ bool simplifyFunction(Module& module, Function& fn) {
             }
             if (inst->opcode() == Opcode::Load && inst->numOperands() >= 1) {
                 auto it = slotValue.find(inst->operand(0));
-                if (it != slotValue.end() && it->second) {
+                // 同一槽可能被按不同类型读写（异常对象会先按 ptr addrspace(2) 存，
+                // 再按 ptr addrspace(1) 取）。类型不一致时不能转发。
+                if (it != slotValue.end() && it->second && inst->type() &&
+                    it->second->type() &&
+                    inst->type()->key() == it->second->type()->key()) {
                     inst->replaceAllUsesWith(it->second);
                     dead.push_back(inst);
                     changed = true;
@@ -688,6 +961,7 @@ bool simplifyFunction(Module& module, Function& fn) {
             cbr->dropAllReferences();
             bb->erase(cbr);
         }
+        outSlots[bb] = std::move(slotValue);
     }
     return changed;
 }
@@ -708,11 +982,38 @@ bool simplifyModule(Module& module) {
 
 } // namespace
 
+bool simplifyOptimizedModule(cminus::ir::Module& module) {
+    return simplifyModule(module);
+}
+
+bool inlineOptimizedModule(cminus::ir::Module& module, bool deep) {
+    const bool previous = gDeepInline;
+    gDeepInline = deep;
+    const bool changed = inlineModule(module);
+    gDeepInline = previous;
+    return changed;
+}
+
+bool omitQuietLeafEnters(cminus::ir::Module& module) {
+    return omitLeafEnters(module);
+}
+
 void runDeepOptimize(cminus::ir::Module& module) {
-    inlineModule(module);
+    // 入口 pending 分支让纯计算叶变成多块。先去掉叶入口并折掉恒假分支，
+    // 内联后常量移位才能收成 ror/rol。
+    gDeepInline = true;
     omitLeafEnters(module);
+    rebuildCFG(module);
     simplifyModule(module);
     rebuildCFG(module);
+    inlineModule(module);
+    omitLeafEnters(module);
+    rebuildCFG(module);
+    relaxLoopEnters(module);
+    dropRedundantDirty(module);
+    simplifyModule(module);
+    rebuildCFG(module);
+    refreshEnterFrameSizes(module);
 }
 
 } // namespace backend

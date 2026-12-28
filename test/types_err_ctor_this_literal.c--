@@ -1,0 +1,9 @@
+class A {
+    public A(var v) {}
+}
+
+class B : A {
+    public B() : A({k: this}) {}
+}
+
+int main() { return 0; }

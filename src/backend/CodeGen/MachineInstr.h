@@ -10,6 +10,8 @@ namespace backend {
 
 class MachineInstr {
 public:
+    static constexpr unsigned kNoGcPoint = ~0u;
+
     enum class Opcode : uint16_t {
         Copy, Add, Sub, Mul, UDiv, SDiv, URem, SRem,
         And, Or, Xor, Shl, LShr, AShr, Rotr, Rotl,
@@ -20,6 +22,7 @@ public:
         FPToSI, FPToUI, SIToFP, UIToFP,
         PtrToInt, IntToPtr, BitCast, AddrSpaceCast,
         Select, ExtractValue, InsertValue,
+        InsertElement, ExtractElement, ShuffleVector,
         Call, Jump, CondJump, Switch, Ret, Trap,
         CopyToReg, CopyFromReg,
         // 已经选定目标指令的形态：opcode 与操作数由 MCInst 承载。
@@ -39,12 +42,21 @@ public:
     unsigned id() const { return id_; }
     void setId(unsigned id) { id_ = id; }
 
+    // 指令在编译前的稳定编号。插入的溢出访存/序言/尾声指令不携带此值；
+    // 后续用它把编译期根图映射到最终 PC。
+    unsigned gcPointId() const { return gcPointId_; }
+    void setGcPointId(unsigned id) { gcPointId_ = id; }
+    bool hasGcPoint() const { return gcPointId_ != kNoGcPoint; }
+
     // ICmp/FCmp 的比较谓词（IR 的 IPred 编号）。其它指令无意义。
     unsigned predicate() const { return predicate_; }
     void setPredicate(unsigned p) { predicate_ = p; }
 
     bool branchOnlyCompare() const { return branchOnlyCompare_; }
     void setBranchOnlyCompare() { branchOnlyCompare_ = true; }
+
+    unsigned align() const { return align_; }
+    void setAlign(unsigned a) { align_ = a; }
 
     // RawMC 形态的载荷。只有 opcode() == RawMC 时有意义。
     MCInst& mc() { return mc_; }
@@ -57,8 +69,10 @@ private:
     Opcode opcode_;
     unsigned width_;
     unsigned id_ = 0;
+    unsigned gcPointId_ = kNoGcPoint;
     unsigned predicate_ = 0;
     bool branchOnlyCompare_ = false;
+    unsigned align_ = 0;
     MCInst mc_;
     std::vector<MachineOperand> operands_;
 };

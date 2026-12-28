@@ -1,5 +1,5 @@
 int inner(int i) {
-    int a[2];
+    int a[] = [0, 0];
     a[i] = 1;
     return a[0];
 }
@@ -7,14 +7,14 @@ int middle(int i) {
     return inner(i) + 1;
 }
 int main() {
-    int a[2];
-    int i = 5;
+    int a[] = [0, 0];
+    int i = 32;
     try {
         a[i] = 3;
     } catch (RuntimeError e) {
         println("caught " ~ e.message);
     }
     println("start");
-    middle(5);
+    middle(32);
     return 0;
 }

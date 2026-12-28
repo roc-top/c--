@@ -1,13 +1,13 @@
 # C-- 文档中心
 
-按「构建 → 语言用法 → 命令行 / 专题」阅读即可。本文档描述当前仓库实现。
+本目录只收录语言设计、语言实现与使用教程。按「构建 → 语言用法 → 命令行 / 专题」阅读即可。
 
 ## 目录怎么分
 
 | 目录 | 职责 |
 | --- | --- |
 | [language/](language/README.md) | **怎么写**：语法与语义（权威） |
-| [guides/](guides/build-from-source.md) | **怎么用工程**：构建、命令行、网络、调试等 |
+| [guides/](guides/build-from-source.md) | **教程与指南**：构建、命令行、网络、调试等 |
 | [design.md](design.md) | **实现总览**：前端 / IR / 后端 / GC / 调度 / 栈 |
 | [impl/](impl/README.md) | **实现分篇**：帧布局、优化、安全点等细则 |
 | [examples/](examples/README.md) | 可编译示例 |
@@ -50,8 +50,9 @@
 | [并发与调度边界](guides/await.md) | `CMINUS_WORKERS`、安全点、阻塞调用边界 |
 | [文件操作](guides/files.md) | 字节读写、定位、EOF 和关闭 |
 | [网络接口](guides/network.md) | TCP/UDP、显式组包、协程等待 |
+| [Android APK 打包](guides/android-apk.md) | 用 `--platform=android --type=app` 生成可在 Android 运行的控制台 APK |
+| [iOS IPA 打包](guides/ios-ipa.md) | 用 `--platform=ios --type=app` 生成 IPA，并可改包信息、重签名 |
 | [源码调试](guides/debugging.md) | 调试信息、断点、变量和支持范围 |
-| [已知问题](guides/known-issues.md) | 尚未解决的问题与限制 |
 | [switch](guides/switch.md) · [var](guides/var.md) · [exceptions](guides/exceptions.md) · [atomic](guides/atomic.md) | 指向 `language/` / `impl/` 的短索引 |
 
 ## 设计与实现

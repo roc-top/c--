@@ -1,0 +1,66 @@
+import @std.gc;
+import @std.time;
+
+// 生产化 GC 基准：先把 holder 提升为 old，再在没有分配的情况下连续写
+// old→old 引用，撑满 remembered 缓冲区，最后分配触发下一次自动 GC。
+// 预期 rememberedOverflowEvents/rememberedForcedMajors 为正。
+class Node {
+    public int value;
+}
+
+class Holder {
+    public Node ref = null;
+    public var slot = null;
+}
+
+Node target = new Node();
+Holder holder = new Holder();
+int sink = 0;
+
+void waitIdle() {
+    GcStats s = GcStats::sample();
+    while (s.phase != 0) {
+        gcCollect();
+        sleep(1);
+        s = GcStats::sample();
+    }
+}
+
+void waitIdleQuiet() {
+    for (int i = 0; i < 5000; i++) {
+        GcStats s = GcStats::sample();
+        if (s.phase == 0) { return; }
+        sleep(1);
+    }
+}
+
+int main() {
+    int64 started = monotonicMilliseconds();
+    gcCollect();
+    waitIdle();
+    for (int i = 0; i < 400000; i++) {
+        holder.ref = target;
+        holder.slot = target;
+    }
+    for (int i = 0; i < 400000; i++) {
+        Node junk = new Node();
+        junk.value = i;
+        if (junk.value == -123456789) { sink = 1; }
+    }
+    waitIdleQuiet();
+    int64 elapsed = monotonicMilliseconds() - started;
+    GcStats s = GcStats::sample();
+    while (s.phase != 0) {
+        waitIdleQuiet();
+        s = GcStats::sample();
+    }
+    println("bench name=gc_remember_storm elapsed_ms=" ~ elapsed);
+    println("bench heap live_bytes=" ~ s.liveBytes ~ " target_bytes=" ~ s.targetBytes ~ " span_bytes=" ~ s.spanBytes ~ " allocated_bytes=" ~ s.allocatedBytes);
+    println("bench gc cycles=" ~ s.gcCycles ~ " minor=" ~ s.minorCycles ~ " major=" ~ s.majorCycles ~ " mark_ns=" ~ s.markNanos ~ " sweep_ns=" ~ s.sweepNanos);
+    println("bench cpu gc_ns=" ~ s.gcCpuNanos ~ " worker_ns=" ~ s.gcWorkerCpuNanos ~ " assist_ns=" ~ s.gcAssistCpuNanos ~ " parallel_ns=" ~ s.gcParallelCpuNanos ~ " monitor_ns=" ~ s.gcMonitorCpuNanos ~ " other_ns=" ~ s.gcOtherCpuNanos ~ " process_ns=" ~ s.processCpuNanos);
+    println("bench stw start_wait_ns=" ~ s.markStartStwWaitNanos ~ " start_pause_ns=" ~ s.markStartStwPauseNanos ~ " start_max_ns=" ~ s.markStartStwMaxPauseNanos ~ " finish_wait_ns=" ~ s.markFinishStwWaitNanos ~ " finish_pause_ns=" ~ s.markFinishStwPauseNanos ~ " finish_max_ns=" ~ s.markFinishStwMaxPauseNanos);
+    println("bench survival last_promoted=" ~ s.lastMinorPromotedObjects ~ " last_collected=" ~ s.lastMinorCollectedObjects ~ " promoted_total=" ~ s.youngPromotedTotal ~ " collected_total=" ~ s.youngCollectedTotal);
+    println("bench remembered recorded=" ~ s.rememberedRecorded ~ " drained=" ~ s.rememberedDrained ~ " current=" ~ s.rememberedCurrent ~ " overflow_events=" ~ s.rememberedOverflowEvents ~ " forced_majors=" ~ s.rememberedForcedMajors);
+    println("bench major_reasons first=" ~ s.majorFirstCycles ~ " explicit=" ~ s.majorExplicitCycles ~ " minor_limit=" ~ s.majorMinorLimitCycles ~ " memory_limit=" ~ s.majorMemoryLimitCycles ~ " remembered_overflow=" ~ s.majorRememberedOverflowCycles);
+    return 0;
+}

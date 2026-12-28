@@ -53,6 +53,7 @@ enum class Opcode : uint8_t {
     // --- 其他 ---
     Phi, Select, Call, Freeze,
     ExtractValue, InsertValue,
+    InsertElement, ExtractElement, ShuffleVector,
 };
 
 // 整数比较谓词。名字与 LLVM 一致。
@@ -93,6 +94,11 @@ public:
 
     Opcode opcode() const { return op_; }
     bool isInstruction() const override { return true; }
+
+    // 指令进入基本块时记下所属块。优化遍据此 O(1) 找到 home，避免每查一次
+    // 就扫完整函数。detach 后回到 nullptr；clone 不继承所属块。
+    BasicBlock* parent() const { return parent_; }
+    void setParent(BasicBlock* bb) { parent_ = bb; }
 
     // --- 附加字段 ---
     InstFlags& flags() { return flags_; }
@@ -169,6 +175,13 @@ public:
     // Phi 的入边来自哪个前驱块，与操作数一一对应。
     const std::vector<BasicBlock*>& incomingBlocks() const { return side().incoming; }
     void addIncoming(BasicBlock* b) { mutableSide().incoming.push_back(b); }
+    void setIncomingBlock(unsigned i, BasicBlock* b) {
+        if (i < mutableSide().incoming.size()) mutableSide().incoming[i] = b;
+    }
+    void replaceSuccessor(BasicBlock* from, BasicBlock* to) {
+        for (BasicBlock*& succ : mutableSide().succs)
+            if (succ == from) succ = to;
+    }
 
     // 源码位置：文件编号（0 表示未知）+ 行 + 列。
     // 行列用 32 位：生成代码里超过 65535 行的文件是常态，压成 16 位会静默回绕，
@@ -221,6 +234,7 @@ private:
     unsigned dbgLine_ = 0;
     unsigned dbgCol_ = 0;
     unsigned nameId_ = 0;
+    BasicBlock* parent_ = nullptr;
     // 后继/分支/phi 入边存放在所属 Function 的 sideTable 里，指令只存下标。
     // 独立构造（没有所属函数）的指令自持一份 SideInfo。三个 side* 因此是
     // mutable：只读查询也会惰性登记槽位。

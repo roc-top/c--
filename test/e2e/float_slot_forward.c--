@@ -1,0 +1,12 @@
+double bump(double x) {
+    double slot = x;
+    slot = slot + 1.0;
+    double y = slot;
+    slot = 0.5;
+    return y + slot;
+}
+
+int main() {
+    println("" ~ bump(1.5));
+    return 0;
+}

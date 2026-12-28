@@ -175,7 +175,7 @@ def main():
             cm_ll = os.path.join(work, name + ".cminus.ll")
             c_ll = os.path.join(work, name + ".clang.ll")
 
-            rc, out, err = run([args.compiler, "--emit-llvm", cm_src, "-o", cm_ll])
+            rc, out, err = run([args.compiler, "--emit-ir", cm_src, "-o", cm_ll])
             if rc != 0:
                 failures.append("%s: C-- 生成 IR 失败: %s" % (name, (err or out).strip()[-300:]))
                 continue

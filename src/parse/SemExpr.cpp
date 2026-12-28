@@ -3,6 +3,7 @@
 #include "../lexer/Lexer.h"
 #include "../exception/ParseException.h"
 #include <cmath>
+#include <unordered_set>
 
 // 表达式的类型。
 using namespace sem;
@@ -461,6 +462,33 @@ static void checkIntrinsic(Parser* p, Loc at, FunctionDeclaration* fn) {
     require(p, at, !fn->intrinsic || p->isStd, "内部函数 " + fn->name().spell() + " 只能在标准库中使用");
 }
 
+// 沿继承链收集「最先声明该方法名的那一层」上的重载。
+// 基类同签名方法是覆写关系，不能和子类同名方法一起当重载候选。
+static void collectMethodOverloads(Parser* p, ObjectDeclaration* start, const std::string& name,
+                                   bool wantStatic, std::vector<FunctionDeclaration*>& cands) {
+    std::unordered_set<ObjectDeclaration*> visited;
+    for (ObjectDeclaration* cls = start; cls; ) {
+        if (!visited.insert(cls).second) break;
+        std::string ck = cls->name().spell().str() + "::" + name;
+        auto it = p->overloads.find(ck);
+        if (it != p->overloads.end()) {
+            for (FunctionDeclaration* fn : it->second)
+                if (fn->isStatic == wantStatic) cands.push_back(fn);
+        } else if (FunctionDeclaration* fn = p->funcTable.get(ck)) {
+            if (fn->isStatic == wantStatic) cands.push_back(fn);
+        }
+        if (!cands.empty()) break;
+        if (!cls->extends()) break;
+        cls = p->classTable.get(cls->extends().text, cls->extends().length);
+    }
+}
+
+static ObjectDeclaration* ownerOfMethod(FunctionDeclaration* method) {
+    if (!method) return nullptr;
+    if (method->owner) return method->owner;
+    return enclosingClass(method->parent);
+}
+
 // 调用分成四种，结果写在 target 上。
 //   f(1)         自由函数
 //   o.m(1)       对象方法
@@ -478,10 +506,14 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             require(p, cls->loc(), hasClass(p, cls->spell()), "未声明的类 " + cls->spell());
             FunctionDeclaration* method = lookupMethod(p, Type::object(cls->spell()), name);
             require(p, member->memberName(), method != nullptr, cls->spell() + " 没有方法 " + name);
-            require(p, member->memberName(), method->isStatic, "实例方法 " + name + " 需要通过对象调用");
-            checkAccess(p, b, member->memberName(), methodOwner(p, Type::object(cls->spell()), name),
+            std::vector<FunctionDeclaration*> cands;
+            collectMethodOverloads(p, p->classTable.get(cls->spell().data(), cls->spell().size()),
+                                   name, true, cands);
+            require(p, member->memberName(), !cands.empty(), "实例方法 " + name + " 需要通过对象调用");
+            method = resolveOverload(p, b, cands, arguments(), parenToken(), false, Type::none(),
+                                     cls->spell() + "::" + name);
+            checkAccess(p, b, member->memberName(), ownerOfMethod(method),
                         method->access, "方法 " + cls->spell() + "::" + name);
-            checkCallArgs(p, b, method, arguments(), parenToken(), false, Type::none());
             target = Target::Function;
             function = method;
             return method->resultType();
@@ -513,30 +545,16 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             return Type::character();
         }
         if (FunctionDeclaration* method = lookupMethod(p, recv, name)) {
-            require(p, member->memberName(), !method->isStatic, "静态方法 " + name + " 需要通过类名调用(类名::方法)");
-            ObjectDeclaration* owner = methodOwner(p, recv, name);
-            checkAccess(p, b, member->memberName(), owner, method->access,
-                        "方法 " + recv.name + "." + name);
-            // 重载只在「静态类型上最先出现该方法名的那一层」收集。
-            // 基类同签名方法是覆写关系，不能当重载候选（否则 Bird.legs 与 Animal.legs 冲突）。
             std::vector<FunctionDeclaration*> cands;
-            ObjectDeclaration* cls = p->classTable.get(recv.name.c_str(), recv.name.size());
-            for (int hop = 0; cls && hop < 32; ++hop) {
-                std::string ck = cls->name().spell().str() + "::" + name;
-                auto it = p->overloads.find(ck);
-                if (it != p->overloads.end()) {
-                    for (FunctionDeclaration* fn : it->second)
-                        if (!fn->isStatic) cands.push_back(fn);
-                } else if (FunctionDeclaration* fn = p->funcTable.get(ck)) {
-                    if (!fn->isStatic) cands.push_back(fn);
-                }
-                if (!cands.empty()) break;
-                if (!cls->extends()) break;
-                cls = p->classTable.get(cls->extends().text, cls->extends().length);
-            }
-            if (cands.empty()) cands.push_back(method);
+            ObjectDeclaration* cls = recv.isClass()
+                ? p->classTable.get(recv.name.c_str(), recv.name.size()) : nullptr;
+            collectMethodOverloads(p, cls, name, false, cands);
+            require(p, member->memberName(), !cands.empty(),
+                    "静态方法 " + name + " 需要通过类名调用(类名::方法)");
             method = resolveOverload(p, b, cands, arguments(), parenToken(), false, Type::none(),
                                      recv.name + "." + name);
+            checkAccess(p, b, member->memberName(), ownerOfMethod(method), method->access,
+                        "方法 " + recv.name + "." + name);
             target = Target::Method;
             function = method;
             return method->resultType();
@@ -567,7 +585,8 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             std::vector<std::string> methodNames;
             if (recv.isClass()) {
                 ObjectDeclaration* cls = p->classTable.get(recv.name.c_str(), recv.name.size());
-                for (int hop = 0; cls && hop < 32; ++hop) {
+                std::unordered_set<ObjectDeclaration*> visited;
+                for (; cls && visited.insert(cls).second; ) {
                     // 类的方法以 FunctionDeclaration 的形式挂在 body 里，
                     // 名字用节点自己的 Loc 拼出临时串即可 —— 这里只在出错路径上，
                     // 不会影响正常编译的分配次数。
@@ -642,6 +661,7 @@ Type ArrayAppendExpr::inferType(Parser* p, BlockExprNode* b) const {
     require(p, bracket(), assignTarget(), "追加写法 a[] 只能作为 = 赋值的左侧");
     Type arr = array->keepType(p, b);
     require(p, bracket(), arr.isArray(), arr.toString() + " 不能使用追加写法 a[]");
+    require(p, bracket(), !knownFixedArray(array), "定长数组不能追加");
     return arr.element();
 }
 bool ArrayAppendExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {

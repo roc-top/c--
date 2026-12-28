@@ -1,0 +1,8 @@
+class C {
+    public static int foo(int x) { return x; }
+    public static int foo(string s) { return 2; }
+}
+
+int main() {
+    return C::foo(1) + C::foo("a");
+}

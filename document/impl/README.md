@@ -37,6 +37,7 @@
 | [scheduler-mn.md](scheduler-mn.md) | 实现 | G/M/P 协作调度：本地环与窃取、10 ms 时间片、执行门闩、P 交接与 GC 协调 |
 | [growable-stack.md](growable-stack.md) | 实现 | 可增长语言栈：16 KiB 预算起步、256 KiB 原地扩窗、之后整块搬迁与平台状态 |
 | [loop-poll.md](loop-poll.md) | 实现 | 循环安全点轮询：默认不插、`--safepoints=poll\|always` 对照与请求代号协议 |
+| [async-preemption.md](async-preemption.md) | 实现 | x86-64 POSIX 异步信号抢占：监控线程、完整上下文、全栈/全寄存器 GC 交帧与平台限制 |
 | [windows-runtime.md](windows-runtime.md) | 实现 | Windows 特有约束：TEB 栈边界、宿主栈、线程固定与网络等待路径 |
 | [program-exit.md](program-exit.md) | 设计 | main 返回、未处理异常与外部信号时的退出语义 |
 
@@ -49,7 +50,6 @@
 | [build-targets.md](build-targets.md) | 设计 | platform、arch、type 对外语法，移动平台变体与 Web JavaScript 后端原则 |
 | [native-backend.md](native-backend.md) | 设计 | 原生代码生成、模块目标文件、发行包链接器集成与跨平台资源 |
 | [optimize.md](optimize.md) | 设计 | 默认优化与深度优化分档、寄存器分配等管线约定 |
-| [backend-conformance.md](backend-conformance.md) | 评估 | 原生后端与 LLVM/clang 的逐项差距 |
 | [eh-frame.md](eh-frame.md) | 设计 | 栈展开元数据：DWARF CFI 布局、FDE 回填时机、与 GC 的边界 |
 | [frame-layout.md](frame-layout.md) | 设计 | 值的机器表示、调用约定、帧与栈映射、复合值进栈判定 |
 | [safepoint.md](safepoint.md) | 设计 | 逐点 GC 根元数据与安全点布置策略 |

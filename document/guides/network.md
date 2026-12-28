@@ -58,7 +58,7 @@ TCP 没有消息边界：一次发送可能对应多次读取，多次发送也�
 | `clearReadDeadline()` / `clearWriteDeadline()` | 清除期限 |
 | `localPort()` / `remoteAddress()` | 本端端口、对端 `"IP:端口"` |
 
-示例中的回显服务（读满 5 字节后写回，再 `closeWrite()`）见 `test/e2e/net_tcp.c--`。
+回显服务可以读满 5 字节后写回，再调用 `closeWrite()`。
 
 ## 按分隔符读取：BufferedReader
 
@@ -131,7 +131,7 @@ void readWithBudget(TcpStream stream) {
 }
 ```
 
-`await (c)` 中的任务被取消时，正在等待的读取在等待点展开。`Canceller::withTimeout` 的期限与套接字期限相互独立，先到者生效。完整示例见 `test/e2e/net_cancel.c--`。
+`await (c)` 中的任务被取消时，正在等待的读取在等待点展开。`Canceller::withTimeout` 的期限与套接字期限相互独立，先到者生效。
 
 ## HTTP 示例
 
@@ -173,6 +173,5 @@ ab -n 100000 -c 100 -k -p body.txt http://127.0.0.1:18080/echo
 - `TcpListener` 没有期限设置。
 - 等待套接字方向锁的任务不受期限约束（期限只作用于已经开始的等待）。修改期限不影响已在等待中的操作。
 - 域名解析通过后台通道执行，系统 DNS 调用本身无法中途终止，退出时可能需要等待它返回。
-- 尚未与 Go 的 `net` 包做行为对照测试。
 
 TLS、HTTP、WebSocket 等由上层包实现。

@@ -27,14 +27,18 @@ constexpr unsigned FP = X + 29, SP = X + 31;
 
 class CallLowering final : public MachineFunctionPass {
     bool darwin_;
+    bool fastContext_;
 
   public:
-    explicit CallLowering(bool darwin) : darwin_(darwin) {}
+    CallLowering(bool darwin, bool fastContext)
+        : darwin_(darwin), fastContext_(fastContext) {}
     const char* name() const override { return "aarch64-call-lowering"; }
     bool run(MachineFunction&, std::string&) override;
 };
 class RegisterAllocation final : public MachineFunctionPass {
+    bool fastContext_;
   public:
+    explicit RegisterAllocation(bool fastContext = false) : fastContext_(fastContext) {}
     const char* name() const override { return "aarch64-linear-scan"; }
     bool run(MachineFunction&, std::string&) override;
 };

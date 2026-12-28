@@ -1,0 +1,29 @@
+class C {
+    public int foo(int x) { return x; }
+    int foo(string s) { return 9; }
+    public int callSecret() { return this.foo("secret"); }
+}
+
+class D {
+    int foo(string s) { return 1; }
+    public int foo(int x) { return x + 4; }
+}
+
+int pick(int x) { return x; }
+int pick(string s) { return 5; }
+
+class CWait {
+    public static int later() {
+        return await pick("hi");
+    }
+}
+
+int main() {
+    C c = new C();
+    D d = new D();
+    println("" ~ c.callSecret());
+    println("" ~ d.foo(3));
+    println("" ~ CWait::later());
+    println("" ~ pick("a"));
+    return 0;
+}

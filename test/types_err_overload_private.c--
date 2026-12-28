@@ -1,0 +1,9 @@
+class C {
+    public int foo(int x) { return x; }
+    int foo(string s) { return 9; }
+}
+
+int main() {
+    C c = new C();
+    return c.foo("secret");
+}

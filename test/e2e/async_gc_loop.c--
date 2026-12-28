@@ -1,0 +1,41 @@
+import @std.task;
+
+class Box {
+    public int value;
+}
+
+int done = 0;
+Box saved;
+
+// 只把 keep 保存在本地参数/根槽和寄存器里，循环内不分配、不调用。
+// 另一个任务持续分配触发标记；回收必须靠异步停靠把这个任务的栈和寄存器交齐，
+// 否则 keep 会被误回收，最后的 saved.value 就不再是 12345。
+void holdKeep(Box keep) {
+    while (done == 0) {
+    }
+    saved = keep;
+}
+
+void churn() {
+    int total = 0;
+    for (int i = 0; i < 800000; i++) {
+        Box b = new Box();
+        b.value = i;
+        total += b.value;
+    }
+    if (total == 0) {
+        println("bad total");
+    }
+    done = 1;
+}
+
+int main() {
+    Box keep = new Box();
+    keep.value = 12345;
+    await {
+        go holdKeep(keep);
+        go churn();
+    }
+    println("" ~ saved.value);
+    return 0;
+}

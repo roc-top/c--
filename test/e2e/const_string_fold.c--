@@ -1,0 +1,16 @@
+import @std.io;
+
+int main() {
+    string s = "hello";
+    s = s ~ "world";
+    s ~= "!";
+    println(s);
+    println("hello" ~ "world" ~ "!");
+    string grow = "";
+    for (int i = 0; i < 40; i++) {
+        grow ~= "x";
+    }
+    println("" ~ grow.byteLength);
+    println(grow[0:3] ~ grow[37:]);
+    return 0;
+}

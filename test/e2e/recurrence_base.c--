@@ -1,0 +1,18 @@
+// Different decrements and a nonzero base. Exercise both sides of the
+// extended range, including negative inputs and the first recursive step.
+int series(int n) {
+    if (n < 3) { return n; }
+    return series(n - 2) + series(n - 3);
+}
+
+int shifted(int n) {
+    if (n < 2) { return n + 1; }
+    return shifted(n - 1) + shifted(n - 2);
+}
+
+int main() {
+    for (int i = -1; i <= 13; i++) {
+        println("" ~ series(i) ~ " " ~ shifted(i));
+    }
+    return 0;
+}

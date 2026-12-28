@@ -1,0 +1,8 @@
+int foo(int x) { return x; }
+int foo(string s) { return 4; }
+
+int main() {
+    int a = await foo("hi");
+    int b = await foo(3);
+    return a + b;
+}

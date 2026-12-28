@@ -1,0 +1,43 @@
+import @std.io;
+
+class Box { public var v; }
+
+int readSum(int n) {
+    Box box = new Box();
+    box.v = 7;
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        s = s + (int)box.v;
+    }
+    return s;
+}
+
+int writeLast(int n) {
+    Box box = new Box();
+    box.v = 0;
+    for (int i = 0; i < n; i++) {
+        box.v = i;
+    }
+    return (int)box.v;
+}
+
+uint seriesSum(int n) {
+    uint s = 1;
+    for (int i = 0; i < n; i++) {
+        s = s + (uint)i;
+    }
+    return s;
+}
+
+int main() {
+    println("read0 " ~ readSum(0));
+    println("read1 " ~ readSum(1));
+    println("read8 " ~ readSum(8));
+    println("write0 " ~ writeLast(0));
+    println("write1 " ~ writeLast(1));
+    println("write8 " ~ writeLast(8));
+    println("series0 " ~ seriesSum(0));
+    println("series1 " ~ seriesSum(1));
+    println("series8 " ~ seriesSum(8));
+    return 0;
+}

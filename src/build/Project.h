@@ -30,6 +30,7 @@ struct ProjectConfig {
     std::string root;            // 项目根(绝对路径)
     std::string defaultTarget;
     std::vector<TargetSpec> targets;  // 按声明顺序
+    backend::PackageOptions package;  // 顶层 package：应用包名、图标、签名等
     const TargetSpec* find(const std::string& name) const;
 };
 
@@ -73,8 +74,9 @@ int runBuild(const std::vector<std::string>& args, const std::string& argv0, con
              const CompileFn& compileOne);
 
 // 直接编译入口文件：若入口恰是某个目标的 entry，则准备该目标的依赖包路径。
+// 打 --type=app 时同时把 config.json 的 package 填进 options。
 void prepareDirectCompile(const std::string& entryFile, std::map<std::string, std::string>& packageRoots,
-                          std::string& projectRoot);
+                          std::string& projectRoot, backend::Options* options = nullptr);
 
 } // 结束 build 命名空间。
 

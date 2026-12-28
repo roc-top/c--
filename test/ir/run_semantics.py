@@ -81,7 +81,7 @@ def main():
             obj = os.path.join(work, stem + ".o")
             exe = os.path.join(work, stem)
 
-            rc, out, err = run([args.compiler, "--emit-llvm", src, "-o", ll])
+            rc, out, err = run([args.compiler, "--emit-ir", src, "-o", ll])
             if rc != 0:
                 failures.append("%s: 生成 IR 失败: %s" % (stem, (err or out).strip().splitlines()[-1:]))
                 continue

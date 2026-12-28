@@ -1,0 +1,13 @@
+// 触发 AArch64 向量寄存器分配：FDE 必须列出 v8..v15 的 DWARF 规则。
+// 两个单位步长 i32 环分别向量化；不依赖外部运行时，只用于目标文件检查。
+int eh_vector_sum(int n) {
+    int a[16];
+    for (int i = 0; i < n; i++) { a[i] = i + 1; }
+    int s = 0;
+    for (int i = 0; i < n; i++) { s = s + a[i]; }
+    return s;
+}
+
+int main() {
+    return eh_vector_sum(16) == 136 ? 0 : 1;
+}

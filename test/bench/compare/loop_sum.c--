@@ -1,0 +1,16 @@
+import @std.io;
+
+int N = 150000000;
+
+uint64 sumLoop(int n) {
+    uint64 s = 0;
+    for (int i = 0; i < n; i++) {
+        s = s + (uint)i;
+    }
+    return s;
+}
+
+int main() {
+    println("loop_sum " ~ sumLoop(N));
+    return 0;
+}

@@ -55,6 +55,9 @@ const char* opcodeName(MachineInstr::Opcode op) {
         case O::Select: return "select";
         case O::ExtractValue: return "extractvalue";
         case O::InsertValue: return "insertvalue";
+        case O::InsertElement: return "insertelement";
+        case O::ExtractElement: return "extractelement";
+        case O::ShuffleVector: return "shufflevector";
         case O::Call: return "call";
         case O::Jump: return "jump";
         case O::CondJump: return "condjump";
@@ -113,7 +116,10 @@ void printOperand(std::ostringstream& os, const MachineOperand& op) {
             os << "outgoing(" << op.imm() << ")";
             break;
         case K::Memory:
-            os << "[" << physName(op.memoryBase());
+            if (MachineOperand::isVirtualRegister(op.memoryBase()))
+                os << "[%" << op.memoryBase();
+            else
+                os << "[" << physName(op.memoryBase());
             if (op.memoryDisp() > 0) os << "+" << op.memoryDisp();
             else if (op.memoryDisp() < 0) os << op.memoryDisp();
             os << "]";

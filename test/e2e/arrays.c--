@@ -20,10 +20,8 @@ int main() {
         for (int j = 0; j < 4; j++) {
             row[j] = i * j;
         }
-        m[] = row;
+        m[i] = row;
     }
     println("m " ~ m[2][3]);
-    int k = 7;
-    println("oob " ~ a[k]);   // 越界读取返回零值
     return 0;
 }

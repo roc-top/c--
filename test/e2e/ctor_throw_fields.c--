@@ -1,0 +1,42 @@
+int marks = 0;
+
+int mark() {
+    marks = marks + 1;
+    println("field init");
+    return 1;
+}
+
+class A {
+    public A() {
+        println("base ctor");
+        throw new RuntimeError("base fail");
+    }
+}
+
+class B : A {
+    public int x = mark();
+    public B() : A() {
+        println("derived body");
+    }
+}
+
+class C : A {
+    public int y = mark();
+}
+
+int main() {
+    try {
+        B b = new B();
+        println("created b " ~ b.x);
+    } catch (RuntimeError e) {
+        println("caught explicit");
+    }
+    try {
+        C c = new C();
+        println("created c " ~ c.y);
+    } catch (RuntimeError e) {
+        println("caught implicit");
+    }
+    println("marks " ~ marks);
+    return 0;
+}

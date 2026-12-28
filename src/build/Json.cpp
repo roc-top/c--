@@ -29,6 +29,8 @@ public:
 private:
     const std::string& text_;
     size_t pos_ = 0;
+    size_t depth_ = 0;
+    static constexpr size_t kMaxDepth = 256;
 
     [[noreturn]] void fail(const std::string& what) const {
         int line = 1, col = 1;
@@ -56,6 +58,13 @@ private:
     }
 
     JsonValue parseValue() {
+        if (depth_ >= kMaxDepth)
+            fail("JSON 嵌套层数超过上限 " + std::to_string(kMaxDepth));
+        struct DepthGuard {
+            size_t& depth;
+            explicit DepthGuard(size_t& d) : depth(d) { ++depth; }
+            ~DepthGuard() { --depth; }
+        } guard(depth_);
         if (pos_ >= text_.size()) fail("意外的文件结束");
         char c = text_[pos_];
         JsonValue v;

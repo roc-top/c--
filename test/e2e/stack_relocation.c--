@@ -29,17 +29,96 @@ int wide(int n, int acc) {
     return r;
 }
 
-// 定长数组进帧：帧超过 256B，序言在 sub rsp 之前调用 cm_stack_check，
-// 递归几层就把预留窗口用完。搬迁必须连调用者跨调用保存在 rbx/r12-r15
+// 定长数组进帧：每块不超过 128 个元素。32 块 int64[128] 约 32 KiB，
+// 帧超过 256B，序言在 sub rsp 之前调用 cm_stack_check，递归几层就把
+// 256 KiB 预留窗口用完。搬迁必须连调用者跨调用保存在 rbx/r12-r15
 // 里的常量和帧内数组一起保住，否则下标判断读到残留值。
 int bigFrame(int n) {
-    char buf[65536];
-    buf[0] = (char)n;
+    int64 p0[128];
+    int64 p1[128];
+    int64 p2[128];
+    int64 p3[128];
+    int64 p4[128];
+    int64 p5[128];
+    int64 p6[128];
+    int64 p7[128];
+    int64 p8[128];
+    int64 p9[128];
+    int64 p10[128];
+    int64 p11[128];
+    int64 p12[128];
+    int64 p13[128];
+    int64 p14[128];
+    int64 p15[128];
+    int64 p16[128];
+    int64 p17[128];
+    int64 p18[128];
+    int64 p19[128];
+    int64 p20[128];
+    int64 p21[128];
+    int64 p22[128];
+    int64 p23[128];
+    int64 p24[128];
+    int64 p25[128];
+    int64 p26[128];
+    int64 p27[128];
+    int64 p28[128];
+    int64 p29[128];
+    int64 p30[128];
+    int64 p31[128];
+    p0[0] = n;
+    p1[0] = n;
+    p2[0] = n;
+    p3[0] = n;
+    p4[0] = n;
+    p5[0] = n;
+    p6[0] = n;
+    p7[0] = n;
+    p8[0] = n;
+    p9[0] = n;
+    p10[0] = n;
+    p11[0] = n;
+    p12[0] = n;
+    p13[0] = n;
+    p14[0] = n;
+    p15[0] = n;
+    p16[0] = n;
+    p17[0] = n;
+    p18[0] = n;
+    p19[0] = n;
+    p20[0] = n;
+    p21[0] = n;
+    p22[0] = n;
+    p23[0] = n;
+    p24[0] = n;
+    p25[0] = n;
+    p26[0] = n;
+    p27[0] = n;
+    p28[0] = n;
+    p29[0] = n;
+    p30[0] = n;
+    p31[0] = n;
     if (n == 0) {
-        return buf[0];
+        return (int)p0[0];
     }
     int r = bigFrame(n - 1);
-    return r + buf[0];
+    return r + (int)p0[0]
+        + ((int)p1[0] - (int)p1[0]) + ((int)p2[0] - (int)p2[0])
+        + ((int)p3[0] - (int)p3[0]) + ((int)p4[0] - (int)p4[0])
+        + ((int)p5[0] - (int)p5[0]) + ((int)p6[0] - (int)p6[0])
+        + ((int)p7[0] - (int)p7[0]) + ((int)p8[0] - (int)p8[0])
+        + ((int)p9[0] - (int)p9[0]) + ((int)p10[0] - (int)p10[0])
+        + ((int)p11[0] - (int)p11[0]) + ((int)p12[0] - (int)p12[0])
+        + ((int)p13[0] - (int)p13[0]) + ((int)p14[0] - (int)p14[0])
+        + ((int)p15[0] - (int)p15[0]) + ((int)p16[0] - (int)p16[0])
+        + ((int)p17[0] - (int)p17[0]) + ((int)p18[0] - (int)p18[0])
+        + ((int)p19[0] - (int)p19[0]) + ((int)p20[0] - (int)p20[0])
+        + ((int)p21[0] - (int)p21[0]) + ((int)p22[0] - (int)p22[0])
+        + ((int)p23[0] - (int)p23[0]) + ((int)p24[0] - (int)p24[0])
+        + ((int)p25[0] - (int)p25[0]) + ((int)p26[0] - (int)p26[0])
+        + ((int)p27[0] - (int)p27[0]) + ((int)p28[0] - (int)p28[0])
+        + ((int)p29[0] - (int)p29[0]) + ((int)p30[0] - (int)p30[0])
+        + ((int)p31[0] - (int)p31[0]);
 }
 
 int main() {

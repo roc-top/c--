@@ -1,0 +1,14 @@
+class Base {
+    public int foo(string s) { return 1; }
+    public int foo(int x) { return x; }
+}
+
+class Child : Base {
+    public int foo(int x) { return x + 1; }
+}
+
+int main() {
+    Child c = new Child();
+    Base b = c;
+    return c.foo(3) + b.foo("a");
+}

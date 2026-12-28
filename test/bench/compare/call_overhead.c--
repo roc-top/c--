@@ -1,0 +1,29 @@
+import @std.io;
+
+int N = 1000000;
+int sink = 0;
+
+int ping(int n) {
+    if (n <= 0) {
+        sink = sink + 1;
+        return 0;
+    }
+    return pong(n - 1) + 1;
+}
+
+int pong(int n) {
+    if (n <= 0) {
+        sink = sink + 1;
+        return 1;
+    }
+    return ping(n - 1) + 1;
+}
+
+int main() {
+    int total = 0;
+    for (int i = 0; i < N; i++) {
+        total = total + ping(20);
+    }
+    println("call " ~ total ~ " " ~ sink);
+    return 0;
+}

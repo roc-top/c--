@@ -25,7 +25,7 @@ def run(cmd, env=None):
 
 
 def compile_ir(compiler, src, out, extra=(), env=None):
-    rc, _, err = run([compiler, src, "--emit-llvm", "-o", out, *extra], env=env)
+    rc, _, err = run([compiler, src, "--emit-ir", "-o", out, *extra], env=env)
     if rc != 0:
         raise RuntimeError("编译失败 %s: %s" % (src, err.strip()[:400]))
     with open(out, encoding="utf-8") as f:

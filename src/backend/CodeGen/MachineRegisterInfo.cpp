@@ -27,9 +27,11 @@ MachineRegisterInfo::MachineRegisterInfo()
     // 可分配集合必须排除专用寄存器：
     //   RSP —— 栈指针，分配出去会直接破坏栈（曾导致段错误）
     //   RBP —— 帧指针，所有局部访问都靠它，帧链与诊断也依赖它保持有效
+    //   R15 —— 语言快速上下文寄存器（LanguageFastContext*），运行时的入口探针与
+    //          调用点异常检查直接读它；生成代码不得把它分给普通值。
     // R10/R11 保留给溢出重载与调用参数的并行搬运。
     for (unsigned r = PHYS_RAX; r <= PHYS_R15; ++r) {
-        if (r == PHYS_RSP || r == PHYS_RBP ||
+        if (r == PHYS_RSP || r == PHYS_RBP || r == PHYS_R15 ||
             r == kFirstReloadRegister || r == kSecondReloadRegister) continue;
         gpr_.addRegister(r);
     }

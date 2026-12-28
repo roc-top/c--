@@ -41,6 +41,8 @@ std::string Type::buildText() const {
             return addrSpace_ == 0 ? "ptr" : "ptr addrspace(" + std::to_string(addrSpace_) + ")";
         case TypeKind::Array:
             return "[" + std::to_string(count_) + " x " + elem_->toString() + "]";
+        case TypeKind::Vector:
+            return "<" + std::to_string(count_) + " x " + elem_->toString() + ">";
         case TypeKind::Struct: {
             if (!name_.empty()) return "%" + formatLocalName(name_);
             return structBody();
@@ -132,6 +134,16 @@ Type* Context::arrayTy(Type* elem, uint64_t count) {
     Type* t = intern(TypeKind::Array, key);
     t->elem_ = elem;
     t->count_ = count;
+    return t;
+}
+
+Type* Context::vectorTy(Type* elem, unsigned count) {
+    if (!elem || !elem->isInt() || elem->bits() != 32 || count != 4) return nullptr;
+    std::string key = "<" + std::to_string(count) + "x" + elem->key() + ">";
+    Type* t = intern(TypeKind::Vector, key);
+    t->elem_ = elem;
+    t->count_ = count;
+    t->bits_ = elem->bits() * count;
     return t;
 }
 
@@ -229,6 +241,8 @@ uint64_t DataLayout::sizeInBits(const Type* t) const {
         case TypeKind::Array:
             // 元素间距取 alloc size（sizeInBits 已含补齐），与 LLVM 的 GEP 步进一致。
             return t->count() * sizeInBits(t->element());
+        case TypeKind::Vector:
+            return t->count() * sizeInBits(t->element());
         case TypeKind::Var:
             return 128;   // { i64, i64 }
         case TypeKind::Struct: {
@@ -296,6 +310,8 @@ unsigned DataLayout::abiAlign(const Type* t) const {
             return static_cast<unsigned>(pointerBits(t->addrSpace()) / 8);
         case TypeKind::Array:
             return abiAlign(t->element());
+        case TypeKind::Vector:
+            return 16;
         case TypeKind::Var:
             return 8;
         case TypeKind::Struct: {

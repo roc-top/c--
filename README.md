@@ -4,8 +4,10 @@ C-- 是一门原生编译语言，提供类与模块、动态数组、GC、协�
 
 ## 开始使用
 
-- [从源码构建编译器](document/guides/build-from-source.md)：macOS、Linux、Windows 的依赖、构建、测试与发行包制作。
+- [从源码构建编译器](document/guides/build-from-source.md)：macOS、Linux、Windows 的依赖、构建与发行包制作。
 - [命令行用法](document/guides/command-line.md)：源码编译、项目目标、跨平台与预留选项。
+- [Android APK 打包](document/guides/android-apk.md)：用 `c-- --platform=android --type=app` 生成 Android 控制台 APK。
+- [iOS IPA 打包](document/guides/ios-ipa.md)：用 `c-- --platform=ios --type=app` 生成 IPA，并可改包信息、签名。
 - [文档中心](document/README.md)：语言专题指南、示例与运行时说明。
 
 当前仓库提供源码构建流程。不同平台请按构建指南准备工具链，构建成功后使用对应目录下的编译器。
@@ -38,27 +40,25 @@ Windows PowerShell：
 
 ## 平台与发行范围
 
-| 编译器宿主 | 构建方式 | 状态 |
-| --- | --- | --- |
-| macOS Intel / Apple Silicon | Apple Clang + macOS SDK | 已有构建验证 |
-| Linux GNU/glibc | GCC + GNU 链接资源 | Linux 原生构建已获实机确认，含 Fedora 42 |
-| Linux ARM64 | GCC + GNU 链接资源 | GitHub Actions 原生 ARM64 全量回归通过 |
-| Windows x64 | MSYS2 UCRT64 / MinGW-w64 POSIX | Windows 原生构建已获实机确认 |
-| Windows ARM64 | MSYS2 CLANGARM64 | GitHub Actions 原生 ARM64 全量回归通过 |
+| 编译器宿主 | 构建方式 |
+| --- | --- |
+| macOS Intel / Apple Silicon | Apple Clang + macOS SDK |
+| Linux GNU/glibc (x64) | GCC 13 / Clang 18 + GNU 链接资源 |
+| Linux ARM64 | GCC + GNU 链接资源 |
+| Windows x64 | MSYS2 UCRT64 / MinGW-w64 POSIX |
+| Windows ARM64 | MSYS2 CLANGARM64 |
 
-Linux、macOS、Windows 三个平台的 ARM64 均已在 GitHub Actions 原生 ARM64 运行器上完成全量回归与 `runtime` 重复压测，六端（三种系统 × x64/ARM64）HTTP 服务器集成探测亦全部通过；入口见 [arm64.yml](.github/workflows/arm64.yml)。
+Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具链。Linux x64 同时验证 GCC 13 与 Clang 18；Linux ARM64 当前仍使用 GCC。
 
-Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具链。构建成功、自动化测试通过和目标设备验收分别记录，不能相互替代。
+目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。没有界面时，Android 用 `--platform=android --arch=arm64` 或 `x86_64` 得到可执行文件，用 adb 运行；应用包用 `--type=app` 得到 APK。iOS 真机和模拟器用 `--type=app` 得到 IPA。`--platform=ipados`、`--type=desktop`、`--type=web` 仍会报错。交叉链接需要本机的 Android NDK 或 Xcode，以及对应的 `rt/<目标>/libcminus_rt.a`。移动真机交互与 RISC-V 等架构的运行时仍待实现。
 
-目标程序当前支持桌面 macOS/Linux/Windows 的可执行文件（`--type=cli`，默认）以及目标文件（`--type=obj`）。Android/iOS/iPadOS 与移动打包尚未实现，`--platform=android|ios|ipados` 会报错。跨平台链接需要匹配目标的运行时、系统库和可在宿主执行的链接器；选择 `--platform` 不会自动下载这些资源。移动真机交互与 RISC-V 等架构的运行时验收仍有待办。
-
-发行时分发 `cmake --install` 生成的完整目录，保留标准库和链接资源。普通用户编译源码不依赖仓库的 Python 脚本；移动打包仍需对应 SDK、JDK 和签名工具。详情见 [构建与发行指南](document/guides/build-from-source.md)。
+发行时分发 `cmake --install` 生成的完整目录，保留标准库和链接资源。普通用户编译源码和打移动包都不依赖仓库的 Python 脚本；移动打包仍需对应 SDK、JDK 和签名工具。详情见 [构建与发行指南](document/guides/build-from-source.md)。
 
 ## 文档导航
 
 | 内容 | 入口 |
 | --- | --- |
-| 文档中心（用法 + 设计入口） | [document/](document/README.md) |
+| 语言文档中心（设计、实现与教程） | [document/](document/README.md) |
 | 语言怎么写 | [语言使用指南](document/language/README.md) |
 | 编译器 / 运行时实现概览 | [设计与实现](document/design.md) |
 | 模块、依赖与多目标配置 | [项目指南](document/guides/projects.md) |
@@ -72,7 +72,7 @@ Windows 宿主暂不支持 MSVC；Windows ARM64 使用 MSYS2 CLANGARM64 工具�
 
 ## 参与开发
 
-修改前请先查阅 [语言使用指南](document/language/README.md) 与 [设计与实现](document/design.md)。新增功能应同步实现、回归测试与使用说明。
+修改前请先查阅 [语言使用指南](document/language/README.md) 与 [设计与实现](document/design.md)。新增功能应同步实现与使用说明。
 
 | 联系方式 | 信息 |
 | --- | --- |

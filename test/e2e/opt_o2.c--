@@ -1,0 +1,22 @@
+// 默认 -O2 管线回归：常量实参、小函数内联、两块环、自尾递归。
+int add3(int x) {
+    return x + 3;
+}
+
+int sumTo(int n, int acc) {
+    if (n <= 0) {
+        return acc;
+    }
+    return sumTo(n - 1, acc + n);
+}
+
+int main() {
+    int s = 0;
+    for (int i = 0; i < 8; i++) {
+        s = s + add3(i);
+    }
+    int t = sumTo(10, 0);
+    println("s " ~ s);
+    println("t " ~ t);
+    return 0;
+}

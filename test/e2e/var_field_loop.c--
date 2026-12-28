@@ -1,0 +1,28 @@
+import @std.io;
+
+class Box { public var v; }
+
+int readSum(int n) {
+    Box box = new Box();
+    box.v = 7;
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        s = s + (int)box.v;
+    }
+    return s;
+}
+
+int writeLast(int n) {
+    Box box = new Box();
+    box.v = 0;
+    for (int i = 0; i < n; i++) {
+        box.v = i;
+    }
+    return (int)box.v;
+}
+
+int main() {
+    println("read " ~ readSum(8));
+    println("write " ~ writeLast(8));
+    return 0;
+}

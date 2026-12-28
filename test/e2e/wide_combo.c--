@@ -12,7 +12,7 @@ string abc() { return "abc"; }
 int sq(int n) { return n * n; }
 
 int[][] sheet() {
-    int g[2][2] = [[1, 2], [3, 4]];
+    int g[][] = [[1, 2], [3, 4]];
     return g;
 }
 

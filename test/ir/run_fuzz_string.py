@@ -143,7 +143,7 @@ def main():
             with open(cm, "w", encoding="utf-8") as f:
                 f.write(source)
 
-            rc, _, log = run([args.compiler, "--emit-llvm", cm, "-o", ll])
+            rc, _, log = run([args.compiler, "--emit-ir", cm, "-o", ll])
             if rc != 0:
                 rejected += 1
                 if os.environ.get("CMINUS_FUZZ_VERBOSE"):

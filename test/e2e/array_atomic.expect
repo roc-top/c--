@@ -1,6 +1,5 @@
 0
 len 600 cap 1024 sum 659700
-q 5 8 17895
-oob 0
+q 5 32 17895
 write oob caught
 views 901 901

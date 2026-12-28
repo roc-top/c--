@@ -1,0 +1,42 @@
+import @std.gc;
+
+class Pair {
+    public int n;
+    public string s;
+    public var v;
+    public Pair next;
+}
+
+int main() {
+    Pair p = new Pair();
+    int dn = p.n;
+    bool ds = (p.s == "");
+    bool dv = (p.v is null);
+    bool dnext = (p.next == null);
+    println("defaults " ~ dn ~ " " ~ ds ~ " " ~ dv ~ " " ~ dnext);
+
+    p.n = 7;
+    p.s = "alpha-" ~ 123456789012345;
+    p.v = "var-" ~ 123456789012345;
+    p.next = new Pair();
+    p.next.n = 99;
+    p.next.s = "nested-" ~ 123456789012345;
+
+    // 字段引用全部在帧里：强制一轮标记/清扫后必须仍然可达。
+    for (int i = 0; i < 20000; i++) {
+        Pair q = new Pair();
+        q.n = i;
+        q.s = "junk-" ~ i;
+    }
+    gcCollect();
+
+    int n = p.n;
+    string s = p.s;
+    string vs = (string)p.v;
+    int cn = p.next.n;
+    string cs = p.next.s;
+    println("fields " ~ n ~ " " ~ (s == "alpha-123456789012345") ~ " " ~
+            (vs == "var-123456789012345") ~ " " ~ cn ~ " " ~
+            (cs == "nested-123456789012345"));
+    return 0;
+}

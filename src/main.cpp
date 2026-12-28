@@ -7,6 +7,7 @@
 #include "parse/Sem.h"
 #include "parse/CompileSession.h"
 #include "backend/Driver.h"
+#include "backend/Target/MobilePackage.h"
 #include "build/Project.h"
 #include <cstdlib>
 #include <iostream>
@@ -111,6 +112,16 @@ static int compileEntry(const std::string& entry, const std::string& projectRoot
     Helper::packageRoots = packageRoots;
 
     try {
+        if (options.packageApk || options.packageIosApp) {
+            return backend::packageMobile(options, [&](backend::Options compileOpts) {
+                Helper::reset();
+                if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
+                Helper::packageRoots = packageRoots;
+                Helper::drive(entry);
+                Helper::semanticAnalysis();
+                return backend::compile(compileOpts);
+            });
+        }
         Helper::drive(entry);
         Helper::semanticAnalysis();
         return backend::compile(options);
@@ -187,21 +198,28 @@ static int runMain(int argc, char* argv[]){
     std::map<std::string, std::string> packageRoots;
     std::string projectRoot;
     try {
-        for (const std::string& file : files) build::prepareDirectCompile(file, packageRoots, projectRoot);
+        for (const std::string& file : files) build::prepareDirectCompile(file, packageRoots, projectRoot, &options);
     } catch (const std::runtime_error& e) {
         std::cerr << "错误: " << e.what() << "\n";
         return 1;
     }
 
     try {
-        for (const std::string& file : files) {
+        auto compileOnce = [&](backend::Options compileOpts) {
+            Helper::reset();
             if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
             Helper::packageRoots = packageRoots;
-            Helper::drive(file);
-        }
-
-        Helper::semanticAnalysis();
-        return backend::compile(options);
+            for (const std::string& file : files) {
+                if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
+                Helper::packageRoots = packageRoots;
+                Helper::drive(file);
+            }
+            Helper::semanticAnalysis();
+            return backend::compile(compileOpts);
+        };
+        if (options.packageApk || options.packageIosApp)
+            return backend::packageMobile(options, compileOnce);
+        return compileOnce(options);
     } catch (const ParseException& e) {
         return reportFrontendError(e);
     } catch (const LexerException& e) {

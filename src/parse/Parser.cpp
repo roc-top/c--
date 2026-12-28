@@ -70,6 +70,9 @@ static void registerBuiltins(Parser* p) {
         {"__task_cancel",  "cm_canceller_cancel", "c",   'v', true},
         {"__ffi_errno", "cm_ffi_errno", "", 'i', false},
         {"__gc_collect",   "cm_gc_collect",       "",    'v', false},
+        {"__weak_create",  "cm_weak_create_var",  "v",   'i', false},
+        {"__weak_get",     "cm_weak_get_var",     "i",   'V', false},
+        {"__weak_remove",  "cm_weak_remove",      "i",   'v', false},
         {"__runtime_stat", "cm_runtime_stat",     "i",   'i', false},
         {"__text_check",   "cm_text_check",       "a",   'i', false},
         {"__text_slice_valid", "cm_text_slice_valid", "aii", 's', false},
@@ -106,6 +109,7 @@ static void registerBuiltins(Parser* p) {
     for (const Intrinsic& item : table) {
         Token* ret = item.ret == 's' ? typeToken(p->pool, TokEnum::type_string, "string")
                    : item.ret == 'v' ? typeToken(p->pool, TokEnum::type_void, "void")
+                   : item.ret == 'V' ? typeToken(p->pool, TokEnum::type_var, "var")
                    : item.ret == 'a' ? typeToken(p->pool, TokEnum::type_char, "char")
                                      : typeToken(p->pool, TokEnum::type_int64, "int64");
         Token* id = p->pool.make<Token>(item.name, TokEnum::IDENTIFIER);
@@ -119,6 +123,7 @@ static void registerBuiltins(Parser* p) {
             std::string name = "a" + std::to_string(index);
             Token* type = *c == 's' ? typeToken(p->pool, TokEnum::type_string, "string")
                         : *c == 'c' ? p->pool.make<Token>("Canceller", TokEnum::IDENTIFIER)
+                        : *c == 'v' ? typeToken(p->pool, TokEnum::type_var, "var")
                         : *c == 'a' ? typeToken(p->pool, TokEnum::type_char, "char")
                                     : typeToken(p->pool, TokEnum::type_int64, "int64");
             fn->addParam(p->pool, name, type, *c == 'a' ? 1 : 0);
@@ -544,8 +549,8 @@ int Parser::parseTypeSuffix() {
     return dims;
 }
 
-// 变量声明符后的维度。prefixDims 个来自 `type[]` 前缀(无容量)；否则读取 name[cap][cap]...，
-// 容量必须是正整数数字字面量，空括号表示省略(默认 32)。allowCapacity 为 false(函数形参)时不允许写容量。
+// 变量声明符后的维度。prefixDims 个来自 `type[]` 前缀(可增长)；否则读取 name[len][len]...，
+// 写出的长度必须是正整数，空括号表示可增长数组(默认容量 32)。allowCapacity 为 false(函数形参)时不允许写长度。
 void Parser::parseDeclaratorDims(int prefixDims, std::vector<ExprNode*>& dims, bool allowCapacity) {
     for (int i = 0; i < prefixDims; ++i) dims.push_back(nullptr);
     bool hasPostfix = false;
@@ -559,14 +564,14 @@ void Parser::parseDeclaratorDims(int prefixDims, std::vector<ExprNode*>& dims, b
             dims.push_back(nullptr);
         } else {
             if (!allowCapacity) {
-                throw ParseException(lexer, current, "函数签名中的数组维度不能写容量");
+                throw ParseException(lexer, current, "函数签名中的数组维度不能写长度");
             }
             // 字面量：编译期检查为正整数。表达式（如 char buf[n]）：语义期要求整数，
             // 运行时由 irgen 求值并与下限取 max。
             if (current->tokenType >= TokEnum::NUM_DECIMAL && current->tokenType <= TokEnum::NUM_HEX) {
                 std::uint64_t cap = 0;
                 if (!parseIntegerLiteralValue(current, cap) || cap == 0 || cap > (1ull << 40)) {
-                    throw ParseException(lexer, current, "数组容量必须是正整数");
+                    throw ParseException(lexer, current, "数组长度必须是正整数");
                 }
                 dims.push_back(pool.make<LiteralExpr>(current));
                 advance();
@@ -1572,19 +1577,28 @@ void Parser::resolveImport(ImportExpr* import) {
             file = Helper::stdRoot + "/" + relative.substr(relative.find('/') + 1) + ".c--";
             standard = true;
         } else {
-            // 依赖包：只能导入包内的模块，不支持整个包。模块名为 包名$模块，与项目模块的符号区分
+            // 已声明的带点包名可直接导入，统一加载包根目录的 index.c--。
+            // 模块名为 包名$模块，与项目模块的符号区分
             // （标识符不含 $，因此不会与项目模块名冲突，符号中也不含 @ 这类链接器保留字符）。
-            auto pkg = Helper::packageRoots.find(at->spell());
-            if (pkg == Helper::packageRoots.end()) {
-                throw ParseException(lexer, at, "找不到依赖包 " + at->spell() + "(需要在 config.json 的目标 dependencies 中声明)");
-            }
             if (import->path.size() < 2) {
                 throw ParseException(lexer, at, "需要指定依赖包中的模块，例如 import @" + at->spell() + ".module;");
             }
-            file = pkg->second + "/" + relative.substr(relative.find('/') + 1) + ".c--";
-            // moduleName 目前是 "包名.模块路径"，改写为 "包名$模块路径"。
-            moduleName = at->spell() + "$" + moduleName.substr(moduleName.find('.') + 1);
-            targetPackage = at->spell();
+            auto pkg = Helper::packageRoots.find(moduleName);
+            std::string modulePath;
+            if (pkg != Helper::packageRoots.end()) {
+                modulePath = "index";
+                moduleName = modulePath;
+            } else {
+                pkg = Helper::packageRoots.find(at->spell());
+                if (pkg == Helper::packageRoots.end()) {
+                    throw ParseException(lexer, at, "找不到依赖包 " + at->spell() + "(需要在 config.json 的目标 dependencies 中声明)");
+                }
+                modulePath = relative.substr(relative.find('/') + 1);
+                moduleName = moduleName.substr(moduleName.find('.') + 1);
+            }
+            targetPackage = pkg->first;
+            file = pkg->second + "/" + modulePath + ".c--";
+            moduleName = targetPackage + "$" + moduleName;
             targetPackageRoot = pkg->second;
         }
     } else {
@@ -1761,7 +1775,12 @@ void Parser::foldModuleAlias() {
             throw ParseException(lexer, current,
                                  "模块成员 " + name + " 不是 public，无法通过别名 " +
                                      mod.alias + " 访问");
-        } else return;
+        } else {
+            // 模块别名后的成员不存在。不能把它留给后续语义分析，否则会报
+            // 「未声明的变量 m」（m 是别名），掩盖真正的问题。
+            throw ParseException(lexer, member,
+                                 "模块 " + mod.alias + " 没有成员 " + name);
+        }
         lexer->dropLook(1, 2);
         current = lexer->at();
         current->retarget(text, len);

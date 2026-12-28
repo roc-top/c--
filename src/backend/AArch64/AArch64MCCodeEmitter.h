@@ -90,6 +90,14 @@ class MCCodeEmitter {
         branches_.push_back({mc.words.size(), target, true});
         put(0x54000000u | (cond & 0xf));
     }
+    void jumpIfZero(unsigned reg, const std::string& target, bool wide = true) {
+        branches_.push_back({mc.words.size(), target, true});
+        put((wide ? 0xb4000000u : 0x34000000u) | (reg & 0x1f));
+    }
+    void jumpIfNotZero(unsigned reg, const std::string& target, bool wide = true) {
+        branches_.push_back({mc.words.size(), target, true});
+        put((wide ? 0xb5000000u : 0x35000000u) | (reg & 0x1f));
+    }
     void finish() {
         for (auto& br : branches_) {
             const int64_t offset = int64_t(labels_.at(br.target)) - int64_t(br.word);

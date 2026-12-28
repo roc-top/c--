@@ -1,0 +1,43 @@
+import @std.task;
+import @std.exception;
+import @std.file;
+
+// 运行时故障注入探针。每个 CMINUS_TEST_FAULT 目标都应在对应调用点变成
+// 可捕获的 RuntimeError，且后续阶段继续执行；main 目标则走未捕获失败路径。
+int child() {
+    return 7;
+}
+
+int main() {
+    int v = 0;
+    try {
+        await {
+            v = go child();
+        }
+        println("spawn1-ok " ~ v);
+    } catch (Exception e) {
+        println("spawn1-caught " ~ e.message);
+    }
+    try {
+        await {
+            v = go child();
+        }
+        println("spawn2-ok " ~ v);
+    } catch (Exception e) {
+        println("spawn2-caught " ~ e.message);
+    }
+    try {
+        sleep(1);
+        println("sleep-ok");
+    } catch (Exception e) {
+        println("sleep-caught " ~ e.message);
+    }
+    try {
+        bool here = exists("__cminus_fault_missing_file__");
+        println("exists-ok " ~ here);
+    } catch (Exception e) {
+        println("exists-caught " ~ e.message);
+    }
+    println("done");
+    return 0;
+}

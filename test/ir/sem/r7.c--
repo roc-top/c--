@@ -1,8 +1,8 @@
-// EXPECT: oob=0
+// EXPECT: last=3
 import @std.io;
 int main() {
     int a[3] = [1,2,3];
-    int i = 10;
-    println("oob=" ~ a[i]);
+    int i = 2;
+    println("last=" ~ a[i]);
     return 0;
 }

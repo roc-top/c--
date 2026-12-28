@@ -28,6 +28,12 @@ public:
         return block < frequencies_.size() ? frequencies_[block] : 1.0;
     }
     bool isLoopHeader(size_t block) const;
+    // 包含 block、且循环头深度为 depth 的循环头。没有则返回 SIZE_MAX。
+    size_t headerAtDepth(size_t block, unsigned depth) const;
+    // a 是否支配 b。入口支配所有可达块。
+    bool dominates(size_t a, size_t b) const;
+    // b 的直接支配者。入口或不可达块返回 SIZE_MAX。
+    size_t immediateDominator(size_t block) const;
 
 private:
     // 一条自然循环：header + 回边集合。
@@ -38,6 +44,8 @@ private:
     std::vector<unsigned> depths_;
     std::vector<double> frequencies_;
     std::vector<Loop> loops_;
+    std::vector<std::vector<uint64_t>> dominators_;
+    std::vector<size_t> idom_;
 };
 
 } // namespace backend

@@ -56,6 +56,9 @@ public class Stream {
         if (count <= 0) {
             throw new RuntimeError("read: count 必须大于 0");
         }
+        if (count > 67108864) {
+            throw new RuntimeError("read: count 超过上限");
+        }
         int64 result = __io_read(this.handle, count);
         if (result < 0) {
             fail("读取失败", result);

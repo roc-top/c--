@@ -1,0 +1,15 @@
+import @std.io;
+
+int N = 40;
+
+int fib(int n) {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+int main() {
+    println("fib " ~ fib(N));
+    return 0;
+}

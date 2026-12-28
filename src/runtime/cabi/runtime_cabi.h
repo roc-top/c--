@@ -89,8 +89,14 @@ int cm_rt_run_with_policy(int (*entry)(void), const struct CmAsyncPreemptSite* s
 #define CM_LANG_ABI
 #endif
 
-// 语言程序入口。由编译器输出的目标文件定义，运行时库中的 main 调用它。
+// 语言程序入口。由编译器输出的目标文件定义；宿主入口包装须经
+// cm_call_language_entry 调用它，以便安装 x86-64 语言上下文寄存器。
 int CM_LANG_ABI cm_main(void);
+
+// 宿主入口包装调用生成入口的桥。x86-64 上它在调用生成代码前把语言上下文
+// 放进 R15，AArch64（非 Windows/Android）放进 x28；别的宿主包装如果直接
+// 调用生成代码，也必须走这条桥。
+int cm_call_language_entry(int (CM_LANG_ABI *entry)(void));
 
 // thunk 入口与语言代码一样走 SysV。Win64 上未标注的函数指针默认是 ms_abi，
 // 那样 cm_ffi_call 会把 slots 放进 rcx，而生成的 thunk 从 rdi 读取。
@@ -124,6 +130,7 @@ void* CM_LANG_ABI cm_frame_push_values(uintptr_t base, uint32_t nbits, const uin
 void CM_LANG_ABI cm_var_root_register(CmVar* slot);
 void CM_LANG_ABI cm_var_load(CmVar* out, const CmVar* slot);
 void CM_LANG_ABI cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload);
+void CM_LANG_ABI cm_var_store_noatomic(CmVar* slot, uint64_t tag, uint64_t payload);
 void CM_LANG_ABI cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length);
 void CM_LANG_ABI cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc);
 // 动态对象（var 的 Object 载荷）：创建、读写、删除、键快照。
@@ -177,6 +184,9 @@ void* CM_LANG_ABI cm_poll_address(void);
 void* CM_LANG_ABI cm_alloc(uint64_t size, const CmTypeDesc* desc);
 // 分配 count 个元素的数组存储，每个元素 elemSize 字节，按 elem 位图重复扫描。
 void* CM_LANG_ABI cm_alloc_array(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem);
+// 同 cm_alloc_array，但溢出诊断带源码位置。生成代码使用这个入口。
+void* CM_LANG_ABI cm_alloc_array_loc(uint64_t elemSize, uint64_t count,
+                                      const CmTypeDesc* elem, const CmSrcLoc* loc);
 
 // 数组对象是 {data, length, capacity, identity}(32 字节，仅 data 是引用)；下面三个函数的 elem 描述一个
 // 元素里哪些字是引用，arr 描述数组对象本身。数组引用不能为空，由生成代码先检查。
@@ -200,6 +210,21 @@ void* CM_LANG_ABI cm_load_ref(void** slot);
 
 // 注册静态区中一个引用槽为永久根(全局变量、静态字段)。
 void CM_LANG_ABI cm_root_register(void** slot);
+
+typedef void (CM_LANG_ABI *CmTaskFn)(void* arg);
+
+// 弱引用运行时入口：handle 不是 GC 根，目标死亡后 get 返回 nullptr。
+// get 返回的是裸对象指针；语言包装必须立即把它写入根槽，C/宿主调用方
+// 也必须保证返回期间对象有强根。
+uint64_t CM_LANG_ABI cm_weak_create(void* target);
+uint64_t CM_LANG_ABI cm_weak_create_var(const CmVar* source);
+void* CM_LANG_ABI cm_weak_get(uint64_t handle);
+void CM_LANG_ABI cm_weak_get_var(CmVar* out, uint64_t handle);
+void CM_LANG_ABI cm_weak_remove(uint64_t handle);
+
+// 语言级终结器：目标对象注册一个由 holder 发起的一次性 finalize 任务。
+// fn 是与最终化方法对应的生成任务入口。
+void CM_LANG_ABI cm_finalizer_attach(void* target, CmTaskFn fn);
 
 // 请求推进一次协作 GC；未交齐根时保留当前轮，后续由分配/调度继续推进，不进行 STW。
 void CM_LANG_ABI cm_gc_collect(void);
@@ -237,6 +262,42 @@ typedef struct CmRuntimeStats {
     uint64_t poolReservedBytes;
     uint64_t poolFreeBytes;
     uint64_t tasksLive;
+    uint64_t gcCycles;
+    uint64_t markStartStws;
+    uint64_t markStartStwFallbacks;
+    uint64_t markFinishStws;
+    uint64_t markFinishStwFallbacks;
+    uint64_t markNanos;
+    uint64_t sweepNanos;
+    uint64_t minorCycles;
+    uint64_t majorCycles;
+    uint64_t rememberedRecorded;
+    uint64_t rememberedDrained;
+    uint64_t rememberedOverflowEvents;
+    uint64_t rememberedForcedMajors;
+    uint64_t rememberedCurrent;
+    uint64_t majorFirstCycles;
+    uint64_t majorExplicitCycles;
+    uint64_t majorMinorLimitCycles;
+    uint64_t majorMemoryLimitCycles;
+    uint64_t majorRememberedOverflowCycles;
+    uint64_t lastMinorPromotedObjects;
+    uint64_t lastMinorCollectedObjects;
+    uint64_t youngPromotedTotal;
+    uint64_t youngCollectedTotal;
+    uint64_t gcCpuNanos;
+    uint64_t gcWorkerCpuNanos;
+    uint64_t gcAssistCpuNanos;
+    uint64_t gcParallelCpuNanos;
+    uint64_t gcMonitorCpuNanos;
+    uint64_t gcOtherCpuNanos;
+    uint64_t processCpuNanos;
+    uint64_t markStartStwWaitNanos;
+    uint64_t markStartStwPauseNanos;
+    uint64_t markStartStwMaxPauseNanos;
+    uint64_t markFinishStwWaitNanos;
+    uint64_t markFinishStwPauseNanos;
+    uint64_t markFinishStwMaxPauseNanos;
 } CmRuntimeStats;
 
 // 一次填充完整快照。out 为空时忽略。
@@ -253,7 +314,27 @@ enum {
     CM_STAT_EPOCH, CM_STAT_PHASE, CM_STAT_GROWTH_PERCENT,
     CM_STAT_STACK_SPANS, CM_STAT_STACK_RESERVED_BYTES, CM_STAT_STACK_LIVE_BYTES,
     CM_STAT_STACK_FREE_BYTES, CM_STAT_POOL_CHUNKS, CM_STAT_POOL_RESERVED_BYTES,
-    CM_STAT_POOL_FREE_BYTES, CM_STAT_TASKS_LIVE
+    CM_STAT_POOL_FREE_BYTES, CM_STAT_TASKS_LIVE,
+    CM_STAT_GC_CYCLES, CM_STAT_MARK_START_STWS, CM_STAT_MARK_START_STW_FALLBACKS,
+    CM_STAT_MARK_FINISH_STWS, CM_STAT_MARK_FINISH_STW_FALLBACKS,
+    CM_STAT_MARK_NANOS, CM_STAT_SWEEP_NANOS,
+    CM_STAT_MINOR_CYCLES, CM_STAT_MAJOR_CYCLES,
+    CM_STAT_REMEMBERED_RECORDED, CM_STAT_REMEMBERED_DRAINED,
+    CM_STAT_REMEMBERED_OVERFLOW_EVENTS, CM_STAT_REMEMBERED_FORCED_MAJORS,
+    CM_STAT_REMEMBERED_CURRENT,
+    CM_STAT_MAJOR_FIRST_CYCLES, CM_STAT_MAJOR_EXPLICIT_CYCLES,
+    CM_STAT_MAJOR_MINOR_LIMIT_CYCLES, CM_STAT_MAJOR_MEMORY_LIMIT_CYCLES,
+    CM_STAT_MAJOR_REMEMBERED_OVERFLOW_CYCLES,
+    CM_STAT_LAST_MINOR_PROMOTED_OBJECTS, CM_STAT_LAST_MINOR_COLLECTED_OBJECTS,
+    CM_STAT_YOUNG_PROMOTED_TOTAL, CM_STAT_YOUNG_COLLECTED_TOTAL,
+    CM_STAT_GC_CPU_NANOS, CM_STAT_GC_WORKER_CPU_NANOS,
+    CM_STAT_GC_ASSIST_CPU_NANOS, CM_STAT_GC_PARALLEL_CPU_NANOS,
+    CM_STAT_GC_MONITOR_CPU_NANOS, CM_STAT_GC_OTHER_CPU_NANOS,
+    CM_STAT_PROCESS_CPU_NANOS,
+    CM_STAT_MARK_START_STW_WAIT_NANOS, CM_STAT_MARK_START_STW_PAUSE_NANOS,
+    CM_STAT_MARK_START_STW_MAX_PAUSE_NANOS,
+    CM_STAT_MARK_FINISH_STW_WAIT_NANOS, CM_STAT_MARK_FINISH_STW_PAUSE_NANOS,
+    CM_STAT_MARK_FINISH_STW_MAX_PAUSE_NANOS
 };
 
 // ---------------------------------------------------------------------------
@@ -266,9 +347,13 @@ void CM_LANG_ABI cm_panic(int kind, const CmSrcLoc* loc);
 
 // 语言异常使用“待处理槽 + 调用点检查”模型：
 // cm_throw 记录异常并返回，生成代码随后沿清理表退出当前函数；
-// 调用点在返回后用 cm_exc_pending 检查是否正在展开。
+// 调用点在返回后检查是否正在展开：生成代码用 cm_exc_pending_fast，
+// 其它入口与运行时内部仍可用 cm_exc_pending。
 void CM_LANG_ABI cm_throw(void* exception, const CmSrcLoc* loc);
 void* CM_LANG_ABI cm_exc_pending(void);
+// 生成代码调用点检查的快速入口。x86-64 上从保留寄存器读待处理槽，
+// 没有线程局部存储查找；其它目标回退到 cm_exc_pending。
+void* CM_LANG_ABI cm_exc_pending_fast(void);
 // 取出并清空待处理异常。运行 defer 或 catch 之前使用，结果应放进帧内被标记的槽。
 void* CM_LANG_ABI cm_exc_take(void);
 // 恢复先前取出的异常(NULL 为空操作)。运行 defer 之后用它放回主异常。
@@ -297,7 +382,6 @@ void CM_LANG_ABI cm_defer_leave(void);
 // 协程、结构化并发组与取消器
 // ---------------------------------------------------------------------------
 
-typedef void (CM_LANG_ABI *CmTaskFn)(void* arg);
 // 在当前任务的隐式组(或 defer 保护组)中启动新任务 fn(arg)。
 void* CM_LANG_ABI cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt = nullptr);
 // 为单次 await call() 启动子任务(随父任务取消传播，不进入隐式组)。
@@ -305,6 +389,9 @@ void* CM_LANG_ABI cm_go_awaited(CmTaskFn fn, void* arg, const CmSrcLoc* createdA
 // 在语言任务中挂起，直到 task 完成。返回 0 表示成功；返回 1 表示任务失败或取消，
 // 此时异常或取消状态已写入调用者的待处理槽，生成代码应当展开。
 int CM_LANG_ABI cm_await(void* task);
+uint64_t CM_LANG_ABI cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
+                                          uint64_t resultOffset, uint64_t resultSize,
+                                          const CmSrcLoc* loc);
 // 请求取消任务：它在下一个挂起点(sleep、IO 等待、await、安全点)展开。
 void CM_LANG_ABI cm_task_cancel(void* task);
 void CM_LANG_ABI cm_task_release(void* task);
@@ -317,6 +404,12 @@ void* CM_LANG_ABI cm_group_begin(void* canceller, const CmSrcLoc* loc);
 // 组是否已停止(兄弟失败、取消或超时)：返回 1 表示后续分支不再求值与派发。
 int CM_LANG_ABI cm_group_check(void* group);
 void CM_LANG_ABI cm_group_go(void* group, CmTaskFn fn, void* arg, const CmSrcLoc* createdAt = nullptr);
+// 纯标量参数的任务：参数记录在调用者栈上，派发时复制到任务控制块内联区。
+// 返回的子任务令牌只在 group_wait 成功后、group_commit 前读取结果时有效。
+void* CM_LANG_ABI cm_group_go_scalar(void* group, CmTaskFn fn, void* argRecord,
+                                     uint64_t argBytes, const CmSrcLoc* createdAt = nullptr);
+uint64_t CM_LANG_ABI cm_group_result_scalar(void* token, uint64_t resultOffset,
+                                           uint64_t resultSize);
 // 等待组内全部已启动任务结束；若存在子任务异常则写入待处理槽并关闭组。
 void CM_LANG_ABI cm_group_wait(void* group);
 // 写回接收变量前的提交点：若提交前已取消或超时，留下 CancelledError/TimeoutError 并关闭组。
@@ -372,6 +465,15 @@ enum {
     CM_STR_PIECE_WCHAR = 5,
 };
 void CM_LANG_ABI cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* loc);
+// 把片段追加到已有字符串后面。baseLen 可带 ASCII 标记。
+// 若 base 是堆缓冲起点且尾部容量足够，只写新字节；否则按几何容量分配新缓冲。
+// 已发布快照仍按各自的旧长度读取，前缀字节不被改写。
+void CM_LANG_ABI cm_str_append(CmStr* out, const uint8_t* base, int64_t baseLen,
+                               const uint64_t* words, int64_t n, const CmSrcLoc* loc);
+// 独占缓冲且容量足够时，把 add 直接写到已发布长度后面并更新 out。
+// 成功返回 1；字面量、切片、快照、容量不足或需要分配时返回 0，由调用方走 cm_str_append。
+int CM_LANG_ABI cm_str_try_append(CmStr* out, const uint8_t* base, int64_t baseLen,
+                                  const uint8_t* add, int64_t addLen);
 int CM_LANG_ABI cm_str_eq(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen);
 void CM_LANG_ABI cm_str_from_i64(CmStr* out, int64_t value);
 void CM_LANG_ABI cm_str_from_u64(CmStr* out, uint64_t value);
@@ -465,7 +567,7 @@ int64_t CM_LANG_ABI cm_net_tcp_close_write(int64_t handle);
 int64_t CM_LANG_ABI cm_net_close(int64_t handle);                          // 幂等；唤醒该套接字上的等待者
 int64_t CM_LANG_ABI cm_net_local_port(int64_t handle);
 void CM_LANG_ABI cm_net_remote_address(CmStr* out, int64_t handle);        // "IP:端口"，IPv6 为 "[IP]:端口"
-int64_t CM_LANG_ABI cm_net_set_deadline(int64_t handle, int64_t which, int64_t milliseconds);   // which: 0 读，1 写
+int64_t CM_LANG_ABI cm_net_set_deadline(int64_t handle, int64_t which, int64_t milliseconds);   // which: 0 读，1 写；极大值按远期饱和
 
 int64_t CM_LANG_ABI cm_net_udp_listen(const uint8_t* host, int64_t hostLength, int64_t port);
 int64_t CM_LANG_ABI cm_net_udp_connect(const uint8_t* host, int64_t hostLength, int64_t port);

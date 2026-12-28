@@ -26,6 +26,19 @@ SDBlock& SelectionDAG::addBlock(const std::string& label) {
 
 namespace {
 
+bool containsVarType(const cminus::ir::Type* type) {
+    if (!type) return false;
+    if (type->isVar()) return true;
+    if (type->isStruct()) {
+        for (const cminus::ir::Type* field : type->fields())
+            if (containsVarType(field)) return true;
+    }
+    if ((type->isArray() || type->isVector()) &&
+        containsVarType(type->element()))
+        return true;
+    return false;
+}
+
 NodeKind mapOpcode(cminus::ir::Opcode op) {
     using cminus::ir::Opcode;
     switch (op) {
@@ -77,13 +90,16 @@ NodeKind mapOpcode(cminus::ir::Opcode op) {
         case Opcode::Freeze: return NodeKind::Copy;
         case Opcode::ExtractValue: return NodeKind::ExtractValue;
         case Opcode::InsertValue: return NodeKind::InsertValue;
+        case Opcode::InsertElement: return NodeKind::InsertElement;
+        case Opcode::ExtractElement: return NodeKind::ExtractElement;
+        case Opcode::ShuffleVector: return NodeKind::ShuffleVector;
     }
     return NodeKind::Trap;
 }
 
 unsigned widthOf(const cminus::ir::Type* type) {
     if (!type) return 64;
-    if (type->isVar()) return 128;
+    if (type->isVar() || type->isVector()) return 128;
     if (type->isInt() || type->isFloat()) return type->bits();
     return 64;
 }
@@ -142,6 +158,19 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
     }
     const auto& layout = fn->parent()->layout();
     dag.setName(fn->name());
+    auto isGcAggregateType = [](const cminus::ir::Type* type) {
+        return type && (type->isVar() || type->isStruct() || type->isArray());
+    };
+    if (const cminus::ir::Type* signature = fn->signature()) {
+        if (isGcAggregateType(signature->returnType()))
+            dag.setHasGcAggregateValues();
+        for (const cminus::ir::Type* param : signature->params()) {
+            if (isGcAggregateType(param)) {
+                dag.setHasGcAggregateValues();
+                break;
+            }
+        }
+    }
 
     // 基本块编号先建好：终结指令要用它记录后继。
     // DAG 块顺序与 IR 声明顺序一致；指令降级则按 RPO，保证跨块 SSA
@@ -200,6 +229,9 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
     auto aggregate = [](const Type* type) {
         return type->isStruct() || type->isArray() || type->kind() == cminus::ir::TypeKind::Var;
     };
+    auto isGcPointerType = [](const Type* type) {
+        return type && type->isPtr() && type->addrSpace() == 1;
+    };
     auto countFields = [](const Type* type) -> uint64_t {
         if (type->isArray()) return type->count();
         if (type->isStruct()) return type->fields().size();
@@ -250,6 +282,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                 SDNode arg(NodeKind::Argument, widthOf(fieldType));
                 arg.name = irArg->name() + "." + std::to_string(f);
                 arg.isFloat = fieldType->isFloat();
+                arg.isGcPointer = isGcPointerType(fieldType);
                 agg.operands.push_back(dag.add(arg));
             }
             values[irArg] = dag.add(agg);
@@ -259,6 +292,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
         arg.name = irArg->name();
         arg.isFloat = argType->isFloat();
         arg.isVar = argType->isVar();
+        arg.isGcPointer = isGcPointerType(argType);
         values[irArg] = dag.add(arg);
     }
 
@@ -272,6 +306,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
         if (auto* constant = dynamic_cast<cminus::ir::ConstantInt*>(value)) {
             SDNode c(NodeKind::Constant, widthOf(constant->type()));
             c.imm = static_cast<int64_t>(constant->value());
+            c.isGcPointer = isGcPointerType(constant->type());
             values[value] = dag.add(c);
             return static_cast<int>(values[value]);
         }
@@ -300,6 +335,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
             g.name = global->name();
             g.isFloat = value->type()->isFloat();
             g.isFunction = dynamic_cast<cminus::ir::Function*>(global) != nullptr;
+            g.isGcPointer = isGcPointerType(value->type());
             values[value] = dag.add(g);
             return static_cast<int>(values[value]);
         }
@@ -313,6 +349,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                 const int id = mapAggregate(value->type(), [&](const Type* type, uint64_t) {
                     SDNode c(NodeKind::Constant, widthOf(type));
                     c.isFloat = type->isFloat();
+                    c.isGcPointer = isGcPointerType(type);
                     return static_cast<int>(dag.add(c));
                 });
                 if (id >= 0) values[value] = static_cast<unsigned>(id);
@@ -320,6 +357,8 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
             }
             SDNode c(NodeKind::Constant, widthOf(value->type()));
             c.isFloat = value->type()->isFloat();
+            c.isVector = value->type()->isVector();
+            c.isGcPointer = isGcPointerType(value->type());
             c.imm = 0;
             values[value] = dag.add(c);
             return static_cast<int>(values[value]);
@@ -329,9 +368,23 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
         return -1;
     };
 
-    std::vector<std::pair<unsigned, cminus::ir::Instruction*>> pendingPhis;
+    struct PendingPhi {
+        unsigned node = 0;
+        cminus::ir::Instruction* inst = nullptr;
+        std::vector<unsigned> path;
+    };
+    std::vector<PendingPhi> pendingPhis;
     for (cminus::ir::BasicBlock* bb : blockOrder) {
         for (cminus::ir::Instruction* inst : bb->instructions()) {
+            if (isGcAggregateType(inst->type())) dag.setHasGcAggregateValues();
+            for (unsigned oi = 0; oi < inst->numOperands(); ++oi) {
+                if (isGcAggregateType(inst->operand(oi)->type())) {
+                    dag.setHasGcAggregateValues();
+                    break;
+                }
+            }
+            if (containsVarType(inst->sourceElementType()))
+                dag.setHasGcAggregateValues();
             using cminus::ir::Opcode;
             auto& block = dag.block(blockIndex.at(bb));
             auto addressAt = [&](unsigned base, uint64_t offset) {
@@ -343,12 +396,49 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                 block.nodes.push_back(id);
                 return id;
             };
+            // 聚合 Phi 和 Load 一样拆成按字段的标量 Phi。整颗 var 留在
+            // 128 位节点上时，后续 extractvalue 无法折到字段，指令选择会失败。
+            if (inst->opcode() == Opcode::Phi && aggregate(inst->type())) {
+                unsigned budget = 4096;
+                std::function<int(const Type*, std::vector<unsigned>)> visit =
+                    [&](const Type* type, std::vector<unsigned> path) -> int {
+                        if (!budget) {
+                            error = "SelectionDAG: 聚合拆分超过支持的元素数量";
+                            return -1;
+                        }
+                        --budget;
+                        if (!aggregate(type)) {
+                            SDNode phi(NodeKind::Phi, widthOf(type));
+                            phi.valueWidth = widthOf(type);
+                            phi.isFloat = type->isFloat();
+                            phi.isGcPointer = isGcPointerType(type);
+                            const unsigned id = dag.add(phi);
+                            block.nodes.push_back(id);
+                            pendingPhis.push_back({id, inst, std::move(path)});
+                            return static_cast<int>(id);
+                        }
+                        SDNode result(NodeKind::ConstantAggregate);
+                        for (uint64_t i = 0; i < countFields(type); ++i) {
+                            auto childPath = path;
+                            childPath.push_back(static_cast<unsigned>(i));
+                            const int child = visit(field(type, i), std::move(childPath));
+                            if (child < 0) return -1;
+                            result.operands.push_back(static_cast<unsigned>(child));
+                        }
+                        return static_cast<int>(dag.add(result));
+                    };
+                const int id = visit(inst->type(), {});
+                if (id < 0) return false;
+                values[inst] = static_cast<unsigned>(id);
+                continue;
+            }
             if (inst->opcode() == Opcode::Load && aggregate(inst->type())) {
                 const int base = materialize(inst->operand(0));
                 if (base < 0) return false;
                 const int id = mapAggregate(inst->type(), [&](const Type* type, uint64_t offset) {
                     SDNode load(NodeKind::Load, widthOf(type));
                     load.isFloat = type->isFloat();
+                    load.memAlign = inst->align();
                     load.operands = {addressAt(base, offset)};
                     const unsigned child = dag.add(load);
                     block.nodes.push_back(child);
@@ -368,6 +458,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                             if (!aggregate(type)) {
                                 SDNode node(NodeKind::Store, widthOf(type));
                                 node.isFloat = type->isFloat();
+                                node.memAlign = inst->align();
                                 node.operands = {value, addressAt(base, offset)};
                                 block.nodes.push_back(dag.add(node));
                                 return true;
@@ -456,6 +547,7 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
                     SDNode agg(NodeKind::ConstantAggregate);
                     for (size_t f = 0; f < retType->fields().size(); ++f) {
                         SDNode copy(NodeKind::Copy, widthOf(retType->fields()[f]));
+                        copy.isGcPointer = isGcPointerType(retType->fields()[f]);
                         copy.imm = returns_[f] ? returns_[f] : kReturnRegs[f];
                         const unsigned copyId = dag.add(copy);
                         block.nodes.push_back(copyId);
@@ -515,6 +607,14 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
             node.isVar = inst->type()->isVar() ||
                 (inst->opcode() == cminus::ir::Opcode::Ret && inst->numOperands() > 0 &&
                  inst->operand(0)->type()->isVar());
+            node.isVector = (inst->type() && inst->type()->isVector()) ||
+                (inst->opcode() == Opcode::Store && inst->numOperands() > 0 &&
+                 inst->operand(0)->type() && inst->operand(0)->type()->isVector());
+            if (inst->opcode() == Opcode::Load || inst->opcode() == Opcode::Store)
+                node.memAlign = inst->align();
+            if (node.kind == NodeKind::ExtractElement)
+                node.isVector = false;
+            node.isGcPointer = isGcPointerType(inst->type());
 
             for (unsigned i = 0; node.kind != NodeKind::Phi && i < inst->numOperands(); ++i) {
                 int id = materialize(inst->operand(i));
@@ -626,6 +726,24 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
             if (inst->opcode() == cminus::ir::Opcode::ExtractValue ||
                 inst->opcode() == cminus::ir::Opcode::InsertValue)
                 node.imm = inst->imm();
+            if (node.kind == NodeKind::ShuffleVector && inst->numOperands() == 3) {
+                if (auto* mask = dynamic_cast<cminus::ir::ConstantAggregate*>(inst->operand(2))) {
+                    for (cminus::ir::Constant* elem : mask->elements()) {
+                        auto* lane = dynamic_cast<cminus::ir::ConstantInt*>(elem);
+                        node.caseValues.push_back(lane ? static_cast<int64_t>(lane->value()) : 0);
+                    }
+                } else if (dynamic_cast<cminus::ir::ConstantAggregateZero*>(inst->operand(2))) {
+                    node.caseValues.assign(4, 0);
+                }
+            }
+            if ((node.kind == NodeKind::InsertElement || node.kind == NodeKind::ExtractElement) &&
+                inst->numOperands() >= 2) {
+                cminus::ir::Value* index = inst->operand(inst->numOperands() - 1);
+                if (auto* c = dynamic_cast<cminus::ir::ConstantInt*>(index))
+                    node.imm = static_cast<int64_t>(c->value());
+                else
+                    node.imm = -1;
+            }
 
             if (isTerminatorKind(node.kind)) {
                 for (cminus::ir::BasicBlock* succ : inst->successors())
@@ -634,14 +752,14 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
 
             unsigned id = dag.add(node);
             dag.block(blockIndex.at(bb)).nodes.push_back(id);
-            if (node.kind == NodeKind::Phi) pendingPhis.emplace_back(id, inst);
+            if (node.kind == NodeKind::Phi) pendingPhis.push_back({id, inst, {}});
             if (cminus::ir::hasResultValue(*inst)) values[inst] = id;
         }
     }
 
     // Backedge definitions are available only after translating every block.
     for (const auto& pending : pendingPhis) {
-        auto* phi = pending.second;
+        auto* phi = pending.inst;
         if (phi->numOperands() != phi->incomingBlocks().size()) {
             error = "SelectionDAG: Phi 入边数量不匹配";
             return false;
@@ -649,18 +767,27 @@ bool SelectionDAGBuilder::build(cminus::ir::Function& function, SelectionDAG& da
         for (unsigned i = 0; i < phi->numOperands(); ++i) {
             int value = materialize(phi->operand(i));
             if (value < 0) return false;
+            unsigned fieldValue = static_cast<unsigned>(value);
+            for (unsigned index : pending.path) {
+                const SDNode& agg = dag.nodes()[fieldValue];
+                if (agg.kind != NodeKind::ConstantAggregate || index >= agg.operands.size()) {
+                    error = "SelectionDAG: 聚合 Phi 入边缺少字段";
+                    return false;
+                }
+                fieldValue = agg.operands[index];
+            }
             // Materializing a constant can grow the DAG; acquire the node afterwards.
-            dag.node(pending.first).operands.push_back(static_cast<unsigned>(value));
-            dag.node(pending.first).incomingBlocks.push_back(blockIndex.at(phi->incomingBlocks()[i]));
+            dag.node(pending.node).operands.push_back(fieldValue);
+            dag.node(pending.node).incomingBlocks.push_back(blockIndex.at(phi->incomingBlocks()[i]));
         }
     }
 
-    if (deepOptimize_) combineBitIdioms(dag);
+    combineBitIdioms(dag);
     return true;
 }
 
 void SelectionDAGBuilder::combineBitIdioms(SelectionDAG& dag) const {
-    // 深度档位运算惯用法（对齐 LLVM InstCombine / DAGCombiner 子集）：
+    // 标量位运算惯用法（对齐 LLVM InstCombine / DAGCombiner 子集）：
     //   已落地：rotate → Rotr/Rotl
     //   后续：bswap、a&~b→andn（需 BMI/VEX）、位域 ubfx/bfi
     //   明确不做（见 optimize.md）：popcnt / ctlz / movbe 等，除非文档改口

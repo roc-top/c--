@@ -3,6 +3,7 @@
 #include "MachineFunction.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <unordered_set>
 
 namespace backend {
@@ -56,10 +57,32 @@ bool LoopInfo::isLoopHeader(size_t block) const {
     return false;
 }
 
+bool LoopInfo::dominates(size_t a, size_t b) const {
+    if (a >= dominators_.size() || b >= dominators_.size()) return false;
+    if (dominators_[a].empty() || dominators_[b].empty()) return false;
+    return ((dominators_[b][a / 64] >> (a % 64)) & 1ull) != 0;
+}
+
+size_t LoopInfo::immediateDominator(size_t block) const {
+    return block < idom_.size() ? idom_[block] : SIZE_MAX;
+}
+
+size_t LoopInfo::headerAtDepth(size_t block, unsigned depth) const {
+    if (!depth) return SIZE_MAX;
+    for (const Loop& loop : loops_) {
+        if (loop.header >= depths_.size() || depths_[loop.header] != depth) continue;
+        for (size_t member : loop.blocks)
+            if (member == block) return loop.header;
+    }
+    return SIZE_MAX;
+}
+
 bool LoopInfo::run(MachineFunction& function) {
     depths_.clear();
     frequencies_.clear();
     loops_.clear();
+    dominators_.clear();
+    idom_.clear();
 
     const size_t n = function.blocks().size();
     if (n == 0) return true;
@@ -67,57 +90,80 @@ bool LoopInfo::run(MachineFunction& function) {
     std::vector<size_t> rpo, rpoNumber;
     computeRpo(function, rpo, rpoNumber);
 
-    // 支配集合用位图表示。块数大时用 vector<bool>（每块 n 位），
-    // 迭代到不动点。复杂度 O(n^2 / 64) per iteration，对单函数足够。
-    // 只对可达块计算。
-    std::vector<std::vector<uint64_t>> dominators(n);
+    // 只对可达块计算。直接支配者用 Cooper-Harvey-Kennedy：按逆后序
+    // 对已处理前驱求交，再沿 idom 链展开支配位图。旧实现先迭代位图、
+    // 再用三重循环找 idom，单函数块数到几千时会到立方级。
     const size_t words = (n + 63) / 64;
-    for (size_t block = 0; block < n; ++block) {
-        if (rpoNumber[block] == SIZE_MAX) continue;
-        dominators[block].assign(words, 0);
+    std::vector<char> reachable(n, 0);
+    {
+        std::vector<size_t> work{0};
+        reachable[0] = 1;
+        while (!work.empty()) {
+            const size_t block = work.back();
+            work.pop_back();
+            for (size_t succ : function.blocks()[block].successors()) {
+                if (succ >= n || reachable[succ]) continue;
+                reachable[succ] = 1;
+                work.push_back(succ);
+            }
+        }
     }
-    // 入口块只被自己支配。
-    if (!dominators[0].empty()) dominators[0][0 / 64] |= (1ull << (0 % 64));
+
+    idom_.assign(n, SIZE_MAX);
+    auto intersect = [&](size_t a, size_t b) {
+        while (a != b) {
+            while (a != SIZE_MAX && b != SIZE_MAX && rpoNumber[a] > rpoNumber[b])
+                a = (a == 0) ? SIZE_MAX : idom_[a];
+            while (a != SIZE_MAX && b != SIZE_MAX && rpoNumber[b] > rpoNumber[a])
+                b = (b == 0) ? SIZE_MAX : idom_[b];
+            if (a == SIZE_MAX || b == SIZE_MAX) return SIZE_MAX;
+        }
+        return a;
+    };
 
     bool changed = true;
     while (changed) {
         changed = false;
         for (size_t index = 1; index < rpo.size(); ++index) {
             const size_t block = rpo[index];
-            if (dominators[block].empty()) continue;
-            bool first = true;
-            std::vector<uint64_t> merged(words, 0);
+            if (!reachable[block]) continue;
+            size_t newIdom = SIZE_MAX;
             for (size_t pred : function.blocks()[block].predecessors()) {
-                if (pred >= n || dominators[pred].empty()) continue;
-                if (first) {
-                    merged = dominators[pred];
-                    first = false;
-                    continue;
-                }
-                for (size_t w = 0; w < words; ++w) merged[w] &= dominators[pred][w];
+                if (pred >= n || !reachable[pred]) continue;
+                if (pred != 0 && idom_[pred] == SIZE_MAX) continue;
+                if (newIdom == SIZE_MAX) newIdom = pred;
+                else newIdom = intersect(pred, newIdom);
             }
-            if (first) {
-                // 没有可达前驱：只有本身就不可达的块会这样，保持空集。
-                continue;
-            }
-            merged[block / 64] |= (1ull << (block % 64));
-            if (merged != dominators[block]) {
-                dominators[block] = std::move(merged);
+            if (newIdom != SIZE_MAX && idom_[block] != newIdom) {
+                idom_[block] = newIdom;
                 changed = true;
             }
         }
     }
 
-    auto dominates = [&](size_t a, size_t b) -> bool {
-        if (a >= n || b >= n || dominators[a].empty()) return false;
-        return ((dominators[b][a / 64] >> (a % 64)) & 1ull) != 0;
+    dominators_.assign(n, {});
+    for (size_t block = 0; block < n; ++block) {
+        if (!reachable[block]) continue;
+        if (block != 0 && idom_[block] == SIZE_MAX) continue;
+        dominators_[block].assign(words, 0);
+        size_t walk = block;
+        while (walk != SIZE_MAX) {
+            dominators_[block][walk / 64] |= 1ull << (walk % 64);
+            if (walk == 0) break;
+            walk = idom_[walk];
+        }
+    }
+
+    auto dominatesBit = [&](size_t a, size_t b) -> bool {
+        if (a >= n || b >= n || dominators_[a].empty() || dominators_[b].empty()) return false;
+        return ((dominators_[b][a / 64] >> (a % 64)) & 1ull) != 0;
     };
 
     // 回边 t -> h：h 支配 t。每条回边定义一条自然循环。
     for (size_t block = 0; block < n; ++block) {
-        if (dominators[block].empty()) continue;
+        if (dominators_[block].empty()) continue;
         for (size_t succ : function.blocks()[block].successors()) {
-            if (succ >= n || !dominates(succ, block)) continue;
+            if (succ >= n || !dominatesBit(succ, block)) continue;
 
             Loop loop;
             loop.header = succ;
@@ -148,10 +194,10 @@ bool LoopInfo::run(MachineFunction& function) {
     std::vector<std::vector<bool>> backEdge(n);
     for (size_t block = 0; block < n; ++block) backEdge[block].assign(function.blocks()[block].successors().size(), false);
     for (size_t block = 0; block < n; ++block) {
-        if (dominators[block].empty()) continue;
+        if (dominators_[block].empty()) continue;
         const auto& successors = function.blocks()[block].successors();
         for (size_t i = 0; i < successors.size(); ++i)
-            if (successors[i] < n && dominates(successors[i], block)) backEdge[block][i] = true;
+            if (successors[i] < n && dominatesBit(successors[i], block)) backEdge[block][i] = true;
     }
     for (size_t block : rpo) {
         if (block >= n || frequencies_[block] <= 0.0) continue;

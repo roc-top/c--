@@ -77,7 +77,7 @@ def main():
             with open(src, "w", encoding="utf-8") as f:
                 f.write(source)
 
-            proc = run([args.compiler, "--emit-llvm", src, "-o", ll])
+            proc = run([args.compiler, "--emit-ir", src, "-o", ll])
             if proc.returncode != 0:
                 failures.append("%s: 生成 IR 失败: %s" %
                                 (name, proc.stderr.decode("utf-8", "replace").strip()[-300:]))

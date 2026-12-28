@@ -1,0 +1,17 @@
+import @std.io;
+
+int N = 50000000;
+
+uint mixLoop(int n) {
+    uint s = 1;
+    for (int i = 0; i < n; i++) {
+        s = s * 1664525 + 1013904223;
+        s = s ^ (s >> 13);
+    }
+    return s;
+}
+
+int main() {
+    println("loop_mix " ~ mixLoop(N));
+    return 0;
+}

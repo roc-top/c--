@@ -353,6 +353,103 @@ bool X86MCCodeEmitter::encode(const MCInst& inst, MCEncodedInst& out, std::strin
             return true;
         }
 
+        case MCOpcode::SUBSSrm:
+        case MCOpcode::SUBSDrm:
+        case MCOpcode::DIVSSrm:
+        case MCOpcode::DIVSDrm: {
+            if (inst.operands.size() != 2 || !inst.operands[0].isReg() || !inst.operands[1].isMem())
+                return fail(error, "SSE 内存算术需要 XMM 和内存操作数");
+            const bool single = inst.opcode == MCOpcode::SUBSSrm || inst.opcode == MCOpcode::DIVSSrm;
+            const bool divide = inst.opcode == MCOpcode::DIVSSrm || inst.opcode == MCOpcode::DIVSDrm;
+            const unsigned xmm = x86RegisterEncoding(inst.operands[0].regValue);
+            const MCOperand& mem = inst.operands[1];
+            out.bytes.push_back(single ? 0xF3 : 0xF2);
+            const unsigned base = mem.mem.ripRelative ? 0 : x86RegisterEncoding(mem.mem.base);
+            emitRex(out, false, xmm, base);
+            out.bytes.push_back(0x0F);
+            out.bytes.push_back(divide ? 0x5E : 0x5C);
+            if (mem.mem.ripRelative) emitRipRelative(out, xmm, mem.mem.symbol);
+            else emitModRMSIB(out, xmm, mem.mem.base, mem.mem.displacement);
+            return true;
+        }
+
+        case MCOpcode::MOVDQArr:
+        case MCOpcode::PADDDrr:
+        case MCOpcode::PSUBDrr:
+        case MCOpcode::PANDrr:
+        case MCOpcode::PORrr:
+        case MCOpcode::PXORrr: {
+            if (inst.operands.size() != 2 || !inst.operands[0].isReg() || !inst.operands[1].isReg())
+                return fail(error, "整数 SIMD 寄存器指令需要两个 XMM 寄存器");
+            const X86Reg dst = inst.operands[0].regValue;
+            const X86Reg src = inst.operands[1].regValue;
+            if (!x86IsXMMRegister(dst) || !x86IsXMMRegister(src))
+                return fail(error, "整数 SIMD 指令操作数必须是 XMM 寄存器");
+            const unsigned d = x86RegisterEncoding(dst);
+            const unsigned s = x86RegisterEncoding(src);
+            out.bytes.push_back(0x66);
+            emitRex(out, false, d, s);
+            out.bytes.push_back(0x0F);
+            uint8_t op = 0x6F;
+            switch (inst.opcode) {
+                case MCOpcode::MOVDQArr: op = 0x6F; break;
+                case MCOpcode::PADDDrr: op = 0xFE; break;
+                case MCOpcode::PSUBDrr: op = 0xFA; break;
+                case MCOpcode::PANDrr: op = 0xDB; break;
+                case MCOpcode::PORrr: op = 0xEB; break;
+                case MCOpcode::PXORrr: op = 0xEF; break;
+                default: break;
+            }
+            out.bytes.push_back(op);
+            emitModRM(out, kMod11, d, s);
+            return true;
+        }
+
+        case MCOpcode::PSHUFDri: {
+            if (inst.operands.size() != 3 || !inst.operands[0].isReg() ||
+                !inst.operands[1].isReg() || !inst.operands[2].isImm())
+                return fail(error, "pshufd 需要 (目的 XMM, 源 XMM, 立即数)");
+            const X86Reg dst = inst.operands[0].regValue;
+            const X86Reg src = inst.operands[1].regValue;
+            if (!x86IsXMMRegister(dst) || !x86IsXMMRegister(src))
+                return fail(error, "pshufd 操作数必须是 XMM 寄存器");
+            const unsigned d = x86RegisterEncoding(dst);
+            const unsigned s = x86RegisterEncoding(src);
+            out.bytes.push_back(0x66);
+            emitRex(out, false, d, s);
+            out.bytes.push_back(0x0F);
+            out.bytes.push_back(0x70);
+            emitModRM(out, kMod11, d, s);
+            out.bytes.push_back(static_cast<uint8_t>(inst.operands[2].immValue & 0xFF));
+            return true;
+        }
+
+        case MCOpcode::MOVDQUrm:
+        case MCOpcode::MOVDQUmr:
+        case MCOpcode::MOVDQArm:
+        case MCOpcode::MOVDQAmr: {
+            const bool load = inst.opcode == MCOpcode::MOVDQUrm || inst.opcode == MCOpcode::MOVDQArm;
+            const bool aligned = inst.opcode == MCOpcode::MOVDQArm || inst.opcode == MCOpcode::MOVDQAmr;
+            if (inst.operands.size() != 2 || !inst.operands[load ? 0 : 1].isReg() ||
+                !inst.operands[load ? 1 : 0].isMem())
+                return fail(error, aligned ? "movdqa 需要 XMM 和内存操作数"
+                                           : "movdqu 需要 XMM 和内存操作数");
+            const MCOperand& xmmOp = inst.operands[load ? 0 : 1];
+            const MCOperand& mem = inst.operands[load ? 1 : 0];
+            if (!x86IsXMMRegister(xmmOp.regValue))
+                return fail(error, aligned ? "movdqa 的寄存器必须是 XMM"
+                                           : "movdqu 的寄存器必须是 XMM");
+            const unsigned xmm = x86RegisterEncoding(xmmOp.regValue);
+            out.bytes.push_back(aligned ? 0x66 : 0xF3);
+            const unsigned base = mem.mem.ripRelative ? 0 : x86RegisterEncoding(mem.mem.base);
+            emitRex(out, false, xmm, base);
+            out.bytes.push_back(0x0F);
+            out.bytes.push_back(load ? 0x6F : 0x7F);
+            if (mem.mem.ripRelative) emitRipRelative(out, xmm, mem.mem.symbol);
+            else emitModRMSIB(out, xmm, mem.mem.base, mem.mem.displacement);
+            return true;
+        }
+
         case MCOpcode::MOVSSrm:
         case MCOpcode::MOVSDrm:
         case MCOpcode::MOVSSmr:
@@ -374,7 +471,8 @@ bool X86MCCodeEmitter::encode(const MCInst& inst, MCEncodedInst& out, std::strin
             return true;
         }
 
-        case MCOpcode::LEA64scaled: {
+        case MCOpcode::LEA64scaled:
+        case MCOpcode::LEA32scaled: {
             if (inst.operands.size() != 4 || !inst.operands[0].isReg() ||
                 !inst.operands[1].isReg() || !inst.operands[2].isReg() ||
                 !inst.operands[3].isImm()) return fail(error, "无效的缩放地址");
@@ -385,8 +483,14 @@ bool X86MCCodeEmitter::encode(const MCInst& inst, MCEncodedInst& out, std::strin
             if (index == 4 || (scale != 1 && scale != 2 && scale != 4 && scale != 8))
                 return fail(error, "不支持的缩放索引寄存器或倍率");
             const unsigned ss = scale == 1 ? 0 : scale == 2 ? 1 : scale == 4 ? 2 : 3;
-            out.bytes.push_back(static_cast<uint8_t>(0x48 | ((dst >> 3) << 2) |
-                                                    ((index >> 3) << 1) | (base >> 3)));
+            const bool wideLea = inst.opcode == MCOpcode::LEA64scaled;
+            if (wideLea) {
+                out.bytes.push_back(static_cast<uint8_t>(0x48 | ((dst >> 3) << 2) |
+                                                        ((index >> 3) << 1) | (base >> 3)));
+            } else if ((dst >> 3) || (index >> 3) || (base >> 3)) {
+                out.bytes.push_back(static_cast<uint8_t>(0x40 | ((dst >> 3) << 2) |
+                                                        ((index >> 3) << 1) | (base >> 3)));
+            }
             out.bytes.push_back(0x8D);
             const bool needsDisp = (base & 7) == 5;
             emitModRM(out, needsDisp ? kMod01 : kMod00, dst, 4);
@@ -395,20 +499,22 @@ bool X86MCCodeEmitter::encode(const MCInst& inst, MCEncodedInst& out, std::strin
             return true;
         }
 
-        case MCOpcode::LEA64rm: {
-            // lea r64, [base+disp]：8D /r
+        case MCOpcode::LEA64rm:
+        case MCOpcode::LEA32rm: {
+            // lea r64/r32, [base+disp]：8D /r
             if (inst.operands.size() != 2 || !inst.operands[0].isReg() ||
                 !inst.operands[1].isMem())
                 return fail(error, "lea 需要 (寄存器, 内存)");
             const MCOperand& mem = inst.operands[1];
             const unsigned dstField = x86RegisterEncoding(inst.operands[0].regValue);
+            const bool wideLea = inst.opcode == MCOpcode::LEA64rm;
             if (mem.mem.ripRelative) {
-                emitRex(out, true, dstField, 0);
+                emitRex(out, wideLea, dstField, 0);
                 out.bytes.push_back(0x8D);
                 emitRipRelative(out, dstField, mem.mem.symbol);
                 return true;
             }
-            emitRex(out, true, dstField, x86RegisterEncoding(mem.mem.base));
+            emitRex(out, wideLea, dstField, x86RegisterEncoding(mem.mem.base));
             out.bytes.push_back(0x8D);
             emitModRMSIB(out, dstField, mem.mem.base, mem.mem.displacement);
             return true;
@@ -441,6 +547,24 @@ bool X86MCCodeEmitter::encode(const MCInst& inst, MCEncodedInst& out, std::strin
             out.bytes.push_back(0x0F);
             out.bytes.push_back(fromFpToInt ? 0x2C : 0x2A);
             emitModRM(out, kMod11, d, s);
+            return true;
+        }
+
+        case MCOpcode::SUB32rm:
+        case MCOpcode::SUB64rm: {
+            if (inst.operands.size() != 2 || !inst.operands[0].isReg() || !inst.operands[1].isMem())
+                return fail(error, "sub rm 需要寄存器和内存操作数");
+            const bool wide = inst.opcode == MCOpcode::SUB64rm;
+            const X86Reg dst = inst.operands[0].regValue;
+            const MCOperand& mem = inst.operands[1];
+            if (wide != x86Is64BitRegister(dst))
+                return fail(error, "sub rm 寄存器宽度与操作码不一致");
+            const unsigned reg = x86RegisterEncoding(dst);
+            const unsigned base = mem.mem.ripRelative ? 0 : x86RegisterEncoding(mem.mem.base);
+            emitRex(out, wide, reg, base);
+            out.bytes.push_back(0x2B);
+            if (mem.mem.ripRelative) emitRipRelative(out, reg, mem.mem.symbol);
+            else emitModRMSIB(out, reg, mem.mem.base, mem.mem.displacement);
             return true;
         }
 

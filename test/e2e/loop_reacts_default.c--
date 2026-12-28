@@ -1,0 +1,32 @@
+import @std.task;
+
+int gStarted = 0;
+int gFlag = 0;
+int gSpins = 0;
+
+void spinUntilSet() {
+    gStarted = 1;
+    gSpins++;
+    while (gFlag == 0) {
+        gSpins++;
+    }
+}
+
+void setLater() {
+    while (gStarted == 0) {
+    }
+    gFlag = 1;
+}
+
+int main() {
+    await {
+        go spinUntilSet();
+        go setLater();
+    }
+    if (gSpins > 0) {
+        println("released");
+    } else {
+        println("never spun");
+    }
+    return 0;
+}

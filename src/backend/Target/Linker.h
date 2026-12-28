@@ -19,10 +19,16 @@ public:
         std::string runtimeLib;    // libcminus_rt.a 的路径
         std::string outputPath;    // 最终可执行文件（临时路径，成功后改名）
         std::string arch = "x86_64";
+        // 空或 macos/linux/windows 走宿主链接。android、ios、ios-simulator 走交叉链接。
+        std::string platform;
         // macOS：最低部署版本与 SDK。空则由 xcrun 查询。
         std::string minVersion;
         std::string sdkVersion;
         std::string sdkPath;
+        // 宿主运行时库用 sanitizer 构建时，生成程序的链接命令必须带同一组
+        // -fsanitize 参数，否则运行时里的 __asan_* 引用会链接失败。
+        // 生成 C-- 源码本身不经过 clang 插桩；这里只负责链接 sanitizer 运行时。
+        std::string sanitize;
     };
 
     // 链接成功返回 0。失败时 stderr 已输出诊断并返回非 0。

@@ -4,6 +4,36 @@
 #include "Stack.h"
 
 namespace runtime {
+#if defined(__aarch64__) && \
+    ((defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__))
+// Has its own x29-based CFI so a native unwind can cross the system-stack
+// switch. The inline path below cannot: GCC emits SP-relative CFA for the C++
+// frame around the switch, which becomes invalid once SP moves to the system
+// stack. macOS AArch64 also needs the explicit x29 CFI for lldb to cross the
+// FFI system-stack boundary.
+extern "C" void cm_call_on_system_aarch64(void (*fn)(void*), void* arg,
+                                          StackThread* thread,
+                                          StackThread* (*getter)());
+#endif
+// 栈切换内联汇编改变 rsp 并手写固定寄存器约束；ASan/TSan 插桩会额外占用寄存器
+// 或插入栈检查，导致内联汇编无法编码。只关闭这两个汇编封装自身的插桩，被调用的
+// fn 仍在各自定义处插桩。
+#if defined(__clang__)
+#define CM_NO_STACK_SWITCH_SANITIZE     __attribute__((no_sanitize("address"), no_sanitize("thread")))
+#elif defined(__GNUC__)
+#define CM_NO_STACK_SWITCH_SANITIZE     __attribute__((no_sanitize_address, no_sanitize_thread))
+#else
+#define CM_NO_STACK_SWITCH_SANITIZE
+#endif
+// 合成语言栈帧和扫描语言栈会直接访问 ASan 无法识别的自定义栈内存；这些函数
+// 由运行时自己维护边界，关闭 ASan 地址检查以避免把合法栈访问误判为 redzone。
+#if defined(__clang__)
+#define CM_NO_RAW_STACK_ASAN            __attribute__((no_sanitize("address")))
+#elif defined(__GNUC__)
+#define CM_NO_RAW_STACK_ASAN            __attribute__((no_sanitize_address))
+#else
+#define CM_NO_RAW_STACK_ASAN
+#endif
 #if defined(_WIN32) && defined(__x86_64__)
 // Win64：GS 基址即 TEB。切栈后写 StackBase/Limit；DeallocationStack 仍走
 // setTibDeallocationStack（C++），避免在 asm 里写错 TEB 尾部偏移。
@@ -20,8 +50,9 @@ namespace runtime {
     "movq %%rax, %%gs:0x1478\n"
 #endif
 
-inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
-    StackThread* thread = &stackThread();
+CM_NO_STACK_SWITCH_SANITIZE inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
+    // 可能在一个挂起点之后被调用；任务可能已换到另一个 OS 线程。
+    StackThread* thread = &stackThreadAfterSwitch();
 #if defined(_WIN32)
     // 宿主栈边界以 HostBlock 为准（useHostStackBounds 已写入 systemStack*）。
     // 若此处再从 TEB 抓一次，可能把语言栈的 StackLimit 误存进去（hostActive 期间
@@ -155,8 +186,8 @@ inline void callOnStack(void* sp, void (*fn)(void*), void* arg) {
 // 在系统栈上运行 fn。语言帧保持已发布状态，因此回收
 // 在 fn 内部仍能看到其指针字。保存的语言 SP 位于 heldSp 中，
 // 即使嵌套复制覆盖了普通的 sp 槽，扩容时也会调整它。
-inline void callOnSystem(void (*fn)(void*), void* arg) {
-    StackThread* thread = &stackThread();
+CM_NO_STACK_SWITCH_SANITIZE inline void callOnSystem(void (*fn)(void*), void* arg) {
+    StackThread* thread = &stackThreadAfterSwitch();
     StackThread* (*getter)() = &runtime_current_stack_thread;
     if (!thread->onLanguage) {
         fn(arg);
@@ -231,7 +262,11 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
         :
         : [thread] "m"(thread), [fn] "m"(fn), [arg] "m"(arg), [getter] "m"(getter)
         : "rax", "rcx", "rdx", "rsi", "rdi", "rbx", "r8", "r9", "r10", "r11",
-          "r12", "r13", "r14", "r15", "memory", "cc");
+          "r13", "memory", "cc");
+#elif defined(__aarch64__) && \
+    ((defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__))
+    useSystemStackBounds(*thread);
+    cm_call_on_system_aarch64(fn, arg, thread, getter);
 #elif defined(__aarch64__)
     useSystemStackBounds(*thread);
     asm volatile(
@@ -259,7 +294,9 @@ inline void callOnSystem(void (*fn)(void*), void* arg) {
     std::fputs("fatal runtime error: unsupported stack architecture\n", stderr);
     std::abort();
 #endif
-    StackThread* resumed = runtime_current_stack_thread();
+    // 返回语言栈后同样不能复用切换前的 TLS 地址：任务可能已经换 OS 线程。
+    StackThread* resumed = &stackThreadAfterSwitch();
+    captureSystemStackLimit(*resumed);
     resumed->onLanguage = 1;
     useLanguageStackBounds(*resumed);
 }
@@ -423,6 +460,46 @@ __attribute__((naked, noinline)) inline void stackSwap(uintptr_t* save, uintptr_
         "ret\n\t"
     );
 }
+#if !defined(_WIN32)
+// New task entry: clear LR before jumping so a native DWARF walk terminates
+// at the fabricated frame instead of treating the trampoline as its own caller.
+__attribute__((naked, noinline)) inline void stackSwapEnter(uintptr_t* save, uintptr_t dest) {
+    __asm__ __volatile__(
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "mov x16, x30\n\t"
+        "mov x30, #0\n\t"
+        "br x16\n\t"
+    );
+}
+#endif
 #else
 // GCC AArch64 ignores naked and may inline basic asm with hard-coded x0/x1.
 // A real assembly entry keeps the ABI independent of compiler prologues and
@@ -477,8 +554,85 @@ asm(".text\n.p2align 2\n" CM_STACK_SWAP_HEADER CM_STACK_SWAP_SYMBOL ":\n"
 #undef CM_STACK_SWAP_HEADER
 #undef CM_STACK_SWAP_FOOTER
 inline void stackSwap(uintptr_t* save, uintptr_t dest) { cm_stack_swap_arm64(save, dest); }
+#if !defined(_WIN32)
+extern "C" void cm_stack_swap_enter_arm64(uintptr_t* save, uintptr_t dest);
+#if defined(__APPLE__)
+#define CM_STACK_SWAP_ENTER_SYMBOL "_cm_stack_swap_enter_arm64"
+#define CM_STACK_SWAP_ENTER_HEADER ".globl " CM_STACK_SWAP_ENTER_SYMBOL "\n.weak_definition " CM_STACK_SWAP_ENTER_SYMBOL "\n"
+#define CM_STACK_SWAP_ENTER_FOOTER ""
+#else
+#define CM_STACK_SWAP_ENTER_SYMBOL "cm_stack_swap_enter_arm64"
+#define CM_STACK_SWAP_ENTER_HEADER ".weak " CM_STACK_SWAP_ENTER_SYMBOL "\n.type " CM_STACK_SWAP_ENTER_SYMBOL ", %function\n"
+#define CM_STACK_SWAP_ENTER_FOOTER ".size " CM_STACK_SWAP_ENTER_SYMBOL ", .-" CM_STACK_SWAP_ENTER_SYMBOL "\n"
+#endif
+asm(".text\n.p2align 2\n" CM_STACK_SWAP_ENTER_HEADER CM_STACK_SWAP_ENTER_SYMBOL ":\n"
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "stp x27, x28, [sp, #-16]!\n\t"
+        "stp x25, x26, [sp, #-16]!\n\t"
+        "stp x23, x24, [sp, #-16]!\n\t"
+        "stp x21, x22, [sp, #-16]!\n\t"
+        "stp x19, x20, [sp, #-16]!\n\t"
+        "stp d15, d14, [sp, #-16]!\n\t"
+        "stp d13, d12, [sp, #-16]!\n\t"
+        "stp d11, d10, [sp, #-16]!\n\t"
+        "stp d9, d8, [sp, #-16]!\n\t"
+        "mrs x2, fpcr\n\t"
+        "mrs x3, fpsr\n\t"
+        "stp x2, x3, [sp, #-16]!\n\t"
+        "mov x2, sp\n\t"
+        "str x2, [x0]\n\t"
+        "mov sp, x1\n\t"
+        "ldp x2, x3, [sp], #16\n\t"
+        "msr fpcr, x2\n\t"
+        "msr fpsr, x3\n\t"
+        "ldp d9, d8, [sp], #16\n\t"
+        "ldp d11, d10, [sp], #16\n\t"
+        "ldp d13, d12, [sp], #16\n\t"
+        "ldp d15, d14, [sp], #16\n\t"
+        "ldp x19, x20, [sp], #16\n\t"
+        "ldp x21, x22, [sp], #16\n\t"
+        "ldp x23, x24, [sp], #16\n\t"
+        "ldp x25, x26, [sp], #16\n\t"
+        "ldp x27, x28, [sp], #16\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "mov x16, x30\n\t"
+        "mov x30, #0\n\t"
+        "br x16\n\t"
+    CM_STACK_SWAP_ENTER_FOOTER);
+#undef CM_STACK_SWAP_ENTER_SYMBOL
+#undef CM_STACK_SWAP_ENTER_HEADER
+#undef CM_STACK_SWAP_ENTER_FOOTER
+inline void stackSwapEnter(uintptr_t* save, uintptr_t dest) {
+    cm_stack_swap_enter_arm64(save, dest);
+}
+#endif // !_WIN32
 
 #endif
 
+#endif
+
+// TSan 要求 __tsan_switch_to_fiber 紧挨着真正的换栈，中间不能再执行被插桩
+// 的代码。这两个封装自身关闭 thread sanitizer，只负责先切 fiber 再换栈。
+#if defined(__x86_64__) || defined(__aarch64__)
+CM_NO_STACK_SWITCH_SANITIZE
+inline void stackSwapFiber(void* fiber, uintptr_t* save, uintptr_t dest) {
+#if CM_THREAD_SANITIZER
+    if (fiber) __tsan_switch_to_fiber(fiber, 0);
+#else
+    (void)fiber;
+#endif
+    stackSwap(save, dest);
+}
+#if defined(__aarch64__) && !defined(_WIN32)
+CM_NO_STACK_SWITCH_SANITIZE
+inline void stackSwapEnterFiber(void* fiber, uintptr_t* save, uintptr_t dest) {
+#if CM_THREAD_SANITIZER
+    if (fiber) __tsan_switch_to_fiber(fiber, 0);
+#else
+    (void)fiber;
+#endif
+    stackSwapEnter(save, dest);
+}
+#endif
 #endif
 }  // namespace runtime

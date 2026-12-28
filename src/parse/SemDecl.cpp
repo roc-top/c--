@@ -45,14 +45,17 @@ static void checkOverrides(Parser* p, ObjectDeclaration* cls) {
                 requireFail(p, base->extends(), "循环继承");
             base = p->classTable.get(base->extends().text, base->extends().length);
             if (!base) break;
-            FunctionDeclaration* overridden = nullptr;
+            bool foundName = false;
+            bool matched = false;
             for (Node* candidate : base->body) {
                 auto f = as<FunctionDeclaration>(candidate);
-                if (f && !f->isStatic && f->name().spell() == m->name().spell()) { overridden = f; break; }
+                if (!f || f->isStatic || f->name().spell() != m->name().spell()) continue;
+                foundName = true;
+                if (sameSignature(m, f)) { matched = true; break; }
             }
-            if (!overridden) continue;
+            if (!foundName) continue;
             // 报错消息只在签名不一致时拼，签名一致的成功路径不产生字符串。
-            if (!sameSignature(m, overridden)) {
+            if (!matched) {
                 require(p, m->name(), false,
                         "方法 " + cls->name().spell() + "." + m->name().spell() + " 重写了 " + base->name().spell() + "." +
                         m->name().spell() + "，但参数或返回类型不一致");
@@ -137,6 +140,11 @@ static bool usesUnreadyMember(Parser* p, BlockExprNode* scope, ObjectDeclaration
         return usesUnreadyMember(p, scope, cls, x->condition) || usesUnreadyMember(p, scope, cls, x->thenExpr) || usesUnreadyMember(p, scope, cls, x->elseExpr);
     if (auto x = as<ArrayLiteralExpr>(e)) {
         for (ExprNode* a : x->elements()) if (usesUnreadyMember(p, scope, cls, a)) return true;
+        return false;
+    }
+    if (auto x = as<ObjectLiteralExpr>(e)) {
+        for (uint32_t i = 0; i < x->n; ++i)
+            if (usesUnreadyMember(p, scope, cls, x->fields()[i].value)) return true;
         return false;
     }
     if (auto x = as<NewExpr>(e)) {
@@ -313,7 +321,7 @@ Type VarDeclarator::inferType(Parser* p, BlockExprNode* b) const {
 }
 // 变量声明。类里是字段或静态字段，函数外是全局，函数里是局部。
 // 有初始值就按声明类型检查。数组字面量按声明的数组类型检查，不按元素自己统一类型。
-//   int a[4] = [1, 2];    类型是 int[]，长度从 0 开始，4 是容量
+//   int a[4] = [1, 2];    类型是 int[]，长度固定为 4，未写出的元素为 0
 bool VarDeclarator::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     Type dst = declaredType(p, type(), static_cast<int>(dims().size()));
     remember(dst);
@@ -329,11 +337,11 @@ bool VarDeclarator::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         link.decl = const_cast<VarDeclarator*>(this);
         sem::pushBind(internName(name().spell().str()), link);
     }
-    // 容量维可以是运行期整数表达式（char buf[n]）；非字面量必须是整数类型。
+    // 长度维可以是运行期整数表达式（char buf[n]）；非字面量必须是整数类型。
     for (ExprNode* dim : dims()) {
         if (!dim || as<LiteralExpr>(dim)) continue;
         Type dt = dim->keepType(p, b);
-        require(p, dim->loc(), dt.isInteger(), "数组容量必须是整数表达式");
+        require(p, dim->loc(), dt.isInteger(), "数组长度必须是整数表达式");
     }
     if (initExpr) {
         if (auto list = as<ArrayLiteralExpr>(initExpr)) {
@@ -343,6 +351,7 @@ bool VarDeclarator::semanticAnalysis(Parser* p, BlockExprNode* b) const {
             } else {
                 checkLiteralInit(p, b, list, dst, name());
             }
+            checkFixedLiteralLength(p, const_cast<VarDeclarator*>(this), list, name());
         } else {
             Type src = initExpr->keepType(p, b);
             checkAssignable(p, name(), dst, src, "初始化");

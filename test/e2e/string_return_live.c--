@@ -1,0 +1,31 @@
+import @std.io;
+
+class Shape {
+    public string describe(string prefix) { return prefix ~ "shape"; }
+}
+class Square : Shape {
+    public string describe(string prefix) { return prefix ~ "square"; }
+}
+class Cube : Square {
+    public string describe(string prefix) { return prefix ~ "cube"; }
+}
+class Triangle : Shape {
+    public string describe(string prefix) { return prefix ~ "tri"; }
+}
+
+int main() {
+    Shape a = new Shape();
+    Shape b = new Square();
+    Shape c = new Cube();
+    Shape d = new Triangle();
+    println(a.describe("a:"));
+    println(b.describe("b:"));
+    println(c.describe("c:"));
+    println(d.describe("d:"));
+    string sa = a.describe("a:");
+    string sb = b.describe("b:");
+    string sc = c.describe("c:");
+    string sd = d.describe("d:");
+    println(sa ~ " " ~ sb ~ " " ~ sc ~ " " ~ sd);
+    return 0;
+}

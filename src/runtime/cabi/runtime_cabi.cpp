@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,8 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -38,7 +41,11 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <unistd.h>
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+// iOS SDK 没有 sys/random.h。真机和模拟器用 arc4random_buf。
+#if (defined(__APPLE__) && !TARGET_OS_IPHONE) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
 #include <sys/random.h>
 #endif
 #endif
@@ -60,7 +67,351 @@ static size_t languageEntryBudget() {
     return static_cast<size_t>(cm_entry_stack_budget);
 }
 
+// ---------------------------------------------------------------------------
+// 生成代码上下文桥
+//
+// x86-64 上生成代码把 LanguageFastContext 的地址放在 R15。C++ 编译器可以把
+// R15 当普通被调用者保存寄存器使用，所以必须在真正进入生成函数那一刻设置它，
+// 不能在更外层的入口 lambda 上设置一次就假设它一直到生成代码还成立。
+// 下面两个桥分别包住任务体入口和 cm_main 的调用；R15 由生成代码和它调用的
+// C ABI 函数按被调用者保存规则原样带回。AArch64（非 Windows/Android）在桥中
+// 把 x28 安装为当前任务的 LanguageFastContext，生成代码的入口快路径直接读它，
+// 避免每次入口都调用运行时或访问 TLS；Windows/Android AArch64 仍走普通调用/TLS。
+// ---------------------------------------------------------------------------
+static void* languageContextForCurrentTask() {
+    auto* task = static_cast<Scheduler::Task*>(runtime::stackThread().task);
+    return task ? static_cast<void*>(&task->fastContext) : nullptr;
+}
+
+#if defined(__aarch64__) && !defined(_WIN32) && CM_ASYNC_PREEMPT
+// AArch64 的异步落地区/桥帧在 M 之间迁移不安全。只有真正进入生成代码的
+// 任务才需要固定；纯 C++ 的语言回调不设置这个绑定，因而仍可搬迁。
+static void pinGeneratedTask() {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!thread.machine) return;
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    if (task) task->boundMachine.store(thread.machine, std::memory_order_release);
+}
+#else
+static void pinGeneratedTask() {}
+#endif
+
+#if defined(__x86_64__)
+// Win64 上生成代码及其入口使用 SysV 调用约定，因此桥本身也标成 CM_LANG_ABI；
+// 这样 Win64 调用方会按 SysV 规则保存可能被破坏的寄存器。
+static CM_LANG_ABI __attribute__((naked, noinline, used))
+void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+    __asm__ __volatile__(
+        "pushq %r15\n\t"
+        "movq %rdi, %r10\n\t"
+        "movq %rsi, %rdi\n\t"
+        "movq %rdx, %r15\n\t"
+        "callq *%r10\n\t"
+        "popq %r15\n\t"
+        "retq\n\t");
+}
+
+static CM_LANG_ABI __attribute__((naked, noinline, used))
+int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+    __asm__ __volatile__(
+        "pushq %r15\n\t"
+        "movq %rdi, %r10\n\t"
+        "movq %rsi, %r15\n\t"
+        "callq *%r10\n\t"
+        "popq %r15\n\t"
+        "retq\n\t");
+}
+#elif defined(__aarch64__) && !defined(_WIN32) && !defined(__ANDROID__)
+// x28 是 AArch64 的被调用者保存寄存器，生成代码在这些目标上不再分配它。
+// 桥负责保存调用者的 x28，安装当前任务的上下文指针；返回时恢复。GCC 的
+// AArch64 后端不支持 naked 属性，而 macOS AArch64 的 lldb 需要显式 x29 CFI
+// 才能从生成的 FFI thunk 走回运行时帧，所以这些目标统一使用顶层汇编桥
+// （见 stack_switch_arm64.cpp）。
+extern "C" void cm_call_generated_task_aarch64(CmTaskFn fn, void* arg, void* context);
+extern "C" int cm_call_generated_main_aarch64(int (CM_LANG_ABI *fn)(void), void* context);
+extern "C" void cm_call_generated_ffi_aarch64(CmFfiThunk thunk, uint64_t* slots,
+                                              void* context);
+
+static CM_LANG_ABI void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+    pinGeneratedTask();
+    cm_call_generated_task_aarch64(fn, arg, context);
+}
+
+static CM_LANG_ABI int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+    pinGeneratedTask();
+    return cm_call_generated_main_aarch64(fn, context);
+}
+
+static CM_LANG_ABI void callGeneratedFfiThunkRaw(CmFfiThunk thunk, uint64_t* slots,
+                                                void* context) {
+    cm_call_generated_ffi_aarch64(thunk, slots, context);
+}
+#else
+static CM_LANG_ABI void callGeneratedTask(CmTaskFn fn, void* arg, void* context) {
+    (void)context;
+    pinGeneratedTask();
+    fn(arg);
+}
+
+static CM_LANG_ABI int callGeneratedMain(int (CM_LANG_ABI *fn)(void), void* context) {
+    (void)context;
+    pinGeneratedTask();
+    return fn();
+}
+#endif
+
+static void invokeGeneratedFfiThunk(CmFfiThunk thunk, uint64_t* slots) {
+#if defined(__aarch64__) && !defined(_WIN32) && !defined(__ANDROID__)
+    pinGeneratedTask();
+    callGeneratedFfiThunkRaw(thunk, slots, languageContextForCurrentTask());
+#else
+    pinGeneratedTask();
+    thunk(slots);
+#endif
+}
+
+static void invokeGeneratedTask(CmTaskFn fn, void* arg) {
+    callGeneratedTask(fn, arg, languageContextForCurrentTask());
+}
+
+extern "C" int cm_call_language_entry(int (CM_LANG_ABI *entry)(void)) {
+    return callGeneratedMain(entry, languageContextForCurrentTask());
+}
+
 namespace {
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define CMINUS_USE_FAST_TASK_POOL 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define CMINUS_USE_FAST_TASK_POOL 0
+#else
+#define CMINUS_USE_FAST_TASK_POOL 1
+#endif
+#else
+#define CMINUS_USE_FAST_TASK_POOL 1
+#endif
+
+// fast 任务控制块的线程本地空闲链：任务与其控制块通常在同一 worker 上归还，
+// 避免每任务一次 malloc/free（以及堆扩展时的 mprotect）。线程本地缓存满/空时
+// 经有界全局池跨线程复用；线程退出时归还全部块。sanitizer 构建回退默认分配器。
+template <typename T>
+struct FastTaskAllocator {
+    using value_type = T;
+    FastTaskAllocator() noexcept = default;
+    template <typename U>
+    FastTaskAllocator(const FastTaskAllocator<U>&) noexcept {}
+    template <typename U>
+    struct rebind { using other = FastTaskAllocator<U>; };
+
+    // allocate_shared 会把 T 换成内部 control block；在 Apple/Windows ARM64 上
+    // 它的对齐可能大于 max_align_t（例如 16 > 8），因此不能假设默认分配对齐。
+    static bool overAligned() noexcept {
+        return alignof(T) > alignof(std::max_align_t);
+    }
+    static T* allocateOverAligned(std::size_t n) {
+        // C++14：没有 aligned new。多申请空间，手工对齐，并在块首保存
+        // 原始指针供 deallocate 释放；n > 1 的 over-aligned 数组也会走到这里。
+        const std::size_t bytes = n * sizeof(T);
+        char* raw = static_cast<char*>(
+            ::operator new(bytes + alignof(T) + sizeof(void*)));
+        uintptr_t start = reinterpret_cast<uintptr_t>(raw) + sizeof(void*);
+        start = (start + alignof(T) - 1) & ~(static_cast<uintptr_t>(alignof(T)) - 1);
+        void* aligned = reinterpret_cast<void*>(start);
+        reinterpret_cast<void**>(aligned)[-1] = raw;
+        return static_cast<T*>(aligned);
+    }
+    static void deallocateOverAligned(T* p) noexcept {
+        ::operator delete(reinterpret_cast<void**>(p)[-1]);
+    }
+
+    T* allocate(std::size_t n) {
+        if (n == 1) {
+            if (hasFree().load(std::memory_order_acquire)) {
+                if (void* p = cache().pop()) return static_cast<T*>(p);
+                if (void* p = global().pop()) return static_cast<T*>(p);
+                if (void* p = overflow().pop()) return static_cast<T*>(p);
+            }
+            return bump().get();
+        }
+        if (overAligned()) return allocateOverAligned(n);
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+    }
+    void deallocate(T* p, std::size_t n) noexcept {
+        if (n == 1) {
+            hasFree().store(true, std::memory_order_release);
+            if (cache().push(p)) return;
+            if (global().push(p)) return;
+            overflow().push(p);
+            return;
+        }
+        if (overAligned()) {
+            deallocateOverAligned(p);
+            return;
+        }
+        ::operator delete(static_cast<void*>(p));
+    }
+
+    struct Cache {
+        struct Node { void* next; };
+        static constexpr size_t kMax = 64;
+        void* head = nullptr;
+        size_t count = 0;
+        void* pop() noexcept {
+            if (!head) return nullptr;
+            void* p = head;
+            head = static_cast<Node*>(head)->next;
+            --count;
+            return p;
+        }
+        bool push(void* p) noexcept {
+            if (count >= kMax) return false;
+            static_cast<Node*>(p)->next = head;
+            head = p;
+            ++count;
+            return true;
+        }
+        ~Cache() {
+            // 块由 Bump 的 chunk 持有；线程退出时直接放弃这些引用，
+            // 避免在退场路径构造全局队列或逐块释放 chunk 内存。
+            head = nullptr;
+            count = 0;
+        }
+    };
+    // fanout 会在短时间同时存活大量任务。池为空时按 chunk 批量切块，
+    // 避免每个任务一次 malloc 及随之而来的堆扩展 mprotect。
+    struct Bump {
+        static constexpr size_t kBatch = 64;
+        char* next = nullptr;
+        char* end = nullptr;
+        T* get() {
+            if (next == end) {
+                const std::size_t bytes = sizeof(T) * kBatch;
+                char* memory = static_cast<char*>(
+                    ::operator new(bytes + alignof(T) - 1));
+                uintptr_t start = reinterpret_cast<uintptr_t>(memory);
+                start = (start + alignof(T) - 1) &
+                        ~(static_cast<uintptr_t>(alignof(T)) - 1);
+                next = reinterpret_cast<char*>(start);
+                end = next + bytes;
+            }
+            T* p = reinterpret_cast<T*>(next);
+            next += sizeof(T);
+            return p;
+        }
+        ~Bump() {
+            // 未拆分的尾部与已分配块同在 chunk 中；保持到进程结束。
+            next = end;
+        }
+    };
+    static Bump& bump() noexcept {
+        static thread_local Bump bump;
+        return bump;
+    }
+    static Cache& cache() noexcept {
+        static thread_local Cache cache;
+        return cache;
+    }
+    struct GlobalQueue {
+        static constexpr size_t kMax = 131072;
+        static constexpr size_t kMask = kMax - 1;
+        struct Cell {
+            std::atomic<size_t> sequence{0};
+            void* data = nullptr;
+        };
+        std::array<Cell, kMax> cells{};
+        alignas(64) std::atomic<size_t> enqueue{0};
+        alignas(64) std::atomic<size_t> dequeue{0};
+        GlobalQueue() {
+            for (size_t i = 0; i < kMax; ++i)
+                cells[i].sequence.store(i, std::memory_order_relaxed);
+        }
+        void* pop() noexcept {
+            size_t pos = dequeue.load(std::memory_order_relaxed);
+            for (;;) {
+                Cell& cell = cells[pos & kMask];
+                size_t seq = cell.sequence.load(std::memory_order_acquire);
+                ptrdiff_t dif = static_cast<ptrdiff_t>(seq) -
+                                static_cast<ptrdiff_t>(pos + 1);
+                if (dif == 0) {
+                    if (dequeue.compare_exchange_weak(pos, pos + 1,
+                            std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        void* data = cell.data;
+                        cell.sequence.store(pos + kMax, std::memory_order_release);
+                        return data;
+                    }
+                } else if (dif < 0) {
+                    return nullptr;
+                } else {
+                    pos = dequeue.load(std::memory_order_relaxed);
+                }
+            }
+        }
+        bool push(void* p) noexcept {
+            size_t pos = enqueue.load(std::memory_order_relaxed);
+            for (;;) {
+                Cell& cell = cells[pos & kMask];
+                size_t seq = cell.sequence.load(std::memory_order_acquire);
+                ptrdiff_t dif = static_cast<ptrdiff_t>(seq) -
+                                static_cast<ptrdiff_t>(pos);
+                if (dif == 0) {
+                    if (enqueue.compare_exchange_weak(pos, pos + 1,
+                            std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        cell.data = p;
+                        cell.sequence.store(pos + 1, std::memory_order_release);
+                        return true;
+                    }
+                } else if (dif < 0) {
+                    return false;
+                } else {
+                    pos = enqueue.load(std::memory_order_relaxed);
+                }
+            }
+        }
+        ~GlobalQueue() {
+            // chunk 由 Bump 持有；逐块 delete 会与批量申请不匹配。
+        }
+    };
+    struct OverflowQueue {
+        std::mutex mutex;
+        std::vector<void*> blocks;
+        std::atomic<size_t> count{0};
+        void* pop() noexcept {
+            if (count.load(std::memory_order_acquire) == 0) return nullptr;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (blocks.empty()) return nullptr;
+            void* p = blocks.back();
+            blocks.pop_back();
+            count.fetch_sub(1, std::memory_order_release);
+            return p;
+        }
+        void push(void* p) noexcept {
+            try {
+                std::lock_guard<std::mutex> lock(mutex);
+                blocks.push_back(p);
+                count.fetch_add(1, std::memory_order_release);
+            } catch (...) {
+                // 极端的分配失败下保留在 chunk 中，不能单独释放。
+            }
+        }
+    };
+    static std::atomic<bool>& hasFree() noexcept {
+        static std::atomic<bool> flag{false};
+        return flag;
+    }
+    static OverflowQueue& overflow() noexcept {
+        static OverflowQueue* pool = new OverflowQueue();
+        return *pool;
+    }
+    static GlobalQueue& global() noexcept {
+        static GlobalQueue* pool = new GlobalQueue();
+        return *pool;
+    }
+};
+template <typename T, typename U>
+bool operator==(const FastTaskAllocator<T>&, const FastTaskAllocator<U>&) noexcept { return true; }
+template <typename T, typename U>
+bool operator!=(const FastTaskAllocator<T>&, const FastTaskAllocator<U>&) noexcept { return false; }
 
 #ifdef CMINUS_RUNTIME_TESTING
 // 测试挂钩：旧异步抢占探测位；生产路径不再置位。
@@ -70,6 +421,104 @@ std::atomic<bool> g_asyncPreempted{false};
 Heap* g_heap = nullptr;
 Scheduler* g_sched = nullptr;
 std::mutex g_runtimeGcMutex;
+
+// 可选的生产诊断 watchdog：环境变量 CMINUS_WATCHDOG_MS>0 时在独立线程计时。
+// 超时后输出调度器无阻塞快照，并按 CMINUS_WATCHDOG_MODE=abort|exit 结束进程。
+// 默认 abort，让 CI 的 core/LocalDumps 收集到全部线程；exit 模式用于测试。
+std::atomic<bool> g_watchdogStop{false};
+std::atomic<Scheduler*> g_watchdogScheduler{nullptr};
+std::mutex g_watchdogMutex;
+std::condition_variable g_watchdogCv;
+std::thread g_watchdogThread;
+
+void startRuntimeWatchdog(Scheduler* scheduler) {
+    const char* setting = std::getenv("CMINUS_WATCHDOG_MS");
+    if (!setting || !*setting) return;
+    char* end = nullptr;
+    const long long milliseconds = std::strtoll(setting, &end, 10);
+    if (!end || *end || milliseconds <= 0) {
+        std::fprintf(stderr, "warning: invalid CMINUS_WATCHDOG_MS=%s\n", setting);
+        return;
+    }
+    bool exitMode = false;
+    int exitCode = 124;
+    if (const char* mode = std::getenv("CMINUS_WATCHDOG_MODE")) {
+        if (std::strcmp(mode, "exit") == 0) {
+            exitMode = true;
+            if (const char* code = std::getenv("CMINUS_WATCHDOG_EXIT_CODE")) {
+                char* codeEnd = nullptr;
+                const long parsed = std::strtol(code, &codeEnd, 10);
+                if (codeEnd && !*codeEnd && parsed > 0 && parsed <= 255)
+                    exitCode = static_cast<int>(parsed);
+            }
+        } else if (*mode && std::strcmp(mode, "abort") != 0) {
+            std::fprintf(stderr,
+                         "warning: unknown CMINUS_WATCHDOG_MODE=%s, using abort\n", mode);
+        }
+    }
+    std::string file;
+    if (const char* path = std::getenv("CMINUS_WATCHDOG_FILE")) file = path;
+    std::lock_guard<std::mutex> lock(g_watchdogMutex);
+    if (g_watchdogThread.joinable()) return;
+    g_watchdogStop.store(false, std::memory_order_release);
+    g_watchdogScheduler.store(scheduler, std::memory_order_release);
+    g_watchdogThread = std::thread([milliseconds, exitMode, exitCode, file] {
+        std::unique_lock<std::mutex> lock(g_watchdogMutex);
+        const bool stopped = g_watchdogCv.wait_for(
+            lock, std::chrono::milliseconds(milliseconds),
+            [] { return g_watchdogStop.load(std::memory_order_acquire); });
+        if (stopped) return;
+        if (g_watchdogStop.load(std::memory_order_acquire)) return;
+        lock.unlock();
+        std::string report;
+        report.reserve(2048);
+        report += "=== CMINUS WATCHDOG TIMEOUT after ";
+        report += std::to_string(milliseconds);
+        report += " ms ===\n";
+        Scheduler* sched = g_watchdogScheduler.load(std::memory_order_acquire);
+        if (sched) {
+            report += sched->diagnosticSnapshot();
+        } else {
+            report += "scheduler=unavailable\n";
+        }
+        std::fputs(report.c_str(), stderr);
+        std::fflush(stderr);
+        if (!file.empty()) {
+            FILE* out = std::fopen(file.c_str(), "w");
+            if (out) {
+                std::fputs(report.c_str(), out);
+                std::fclose(out);
+            } else {
+                std::fprintf(stderr, "warning: cannot write CMINUS_WATCHDOG_FILE=%s\n",
+                             file.c_str());
+            }
+        }
+        if (exitMode) std::_Exit(exitCode);
+        std::abort();
+    });
+}
+
+void stopRuntimeWatchdog() {
+    {
+        std::lock_guard<std::mutex> lock(g_watchdogMutex);
+        g_watchdogStop.store(true, std::memory_order_release);
+    }
+    g_watchdogCv.notify_all();
+    if (g_watchdogThread.joinable()) g_watchdogThread.join();
+    g_watchdogScheduler.store(nullptr, std::memory_order_release);
+}
+
+// C ABI 的 out 参数约定是语言栈/原生临时槽（编译器总是传 alloca 缓冲）。
+// 若调试模式发现 out 指向堆对象内部，说明有人把“堆字段写”误当成 out 参数
+// 传进了只做直接赋值的输出函数，绕过写屏障；立即中止，避免静默漏根。
+void assertNativeOutput(const void* out, const char* what) {
+    if (!out || !g_heap || !g_heap->verifyRequested()) return;
+    if (g_heap->isHeapAddress(const_cast<void*>(out))) {
+        std::fprintf(stderr, "CMINUS_GC_VERIFY: %s received a heap output slot %p\n",
+                     what, out);
+        std::abort();
+    }
+}
 
 const CmClassInfo* g_clsRuntimeError = nullptr;
 const CmClassInfo* g_clsCancelledError = nullptr;
@@ -100,7 +549,8 @@ inline bool testFault(const char*) { return false; }
 
 bool suspendLanguage(Scheduler::Action action) {
     if ((action.kind == Scheduler::Action::Sleep && testFault("wait")) ||
-        (action.kind == Scheduler::Action::Await && testFault("await"))) {
+        ((action.kind == Scheduler::Action::Await ||
+          action.kind == Scheduler::Action::AwaitRaw) && testFault("await"))) {
         Scheduler::recordResumeStatus(Scheduler::ResumeStatus::WaitFailed);
         return false;
     }
@@ -128,33 +578,89 @@ void onSystem(F&& fn) {
     if (error) Scheduler::systemCall([] { fatal("cannot report native runtime error"); });
 }
 
+// 打印和短数字格式化只用很少的原生栈。语言栈余量足够时直接执行，
+// 省掉一次切到系统栈；余量不够时仍走 onSystem。
+static bool languageNativeHeadroom(size_t extra) {
+    runtime::StackThread& thread = runtime::stackThreadAfterSwitch();
+    if (!thread.onLanguage || !thread.stack) return false;
+    const uintptr_t sp = Scheduler::currentSp();
+    const uintptr_t floor = thread.stack->lo + runtime::kStackGuard +
+                            runtime::kGrowReserve + extra;
+    return sp >= floor;
+}
+
+template <class F>
+void onCheapNative(F&& fn) {
+    if (!languageNativeHeadroom(8 * 1024)) {
+        onSystem(std::forward<F>(fn));
+        return;
+    }
+    try {
+        fn();
+    } catch (const std::exception& e) {
+        reportCurrentRuntimeFailure(e.what());
+    } catch (...) {
+        reportCurrentRuntimeFailure("native runtime operation failed");
+    }
+}
+
+static size_t defaultProcessorCount() {
+#if defined(_WIN32)
+    const unsigned n = std::thread::hardware_concurrency();
+    return n ? static_cast<size_t>(n) : 1;
+#else
+    const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) return static_cast<size_t>(n);
+    const unsigned fallback = std::thread::hardware_concurrency();
+    return fallback ? static_cast<size_t>(fallback) : 1;
+#endif
+}
+
 // ---- 位图扫描器 -----------------------------------------------------------
 
 inline bool bitSet(const uint8_t* bits, uint32_t i) { return (bits[i >> 3] >> (i & 7)) & 1; }
 
-void visitWords(void* payload, const CmTypeDesc* desc, const std::function<void(void*)>& visit) {
+void visitWordsRaw(void* payload, const CmTypeDesc* desc, void* visitCtx,
+                   Heap::RawVisitor visit) {
     auto* words = static_cast<void**>(payload);
     const uint8_t* values = (desc->reserved & 1) ? desc->bits + (desc->nbits+7)/8 : nullptr;
     for (uint32_t i = 0; i < desc->nbits; ++i) {
         if (values && bitSet(values,i)) {
             auto v = runtime::value::SlotAccess::load(reinterpret_cast<runtime::value::Value*>(words+i));
-            if (void* ref = v.reference()) visit(ref);
+            if (void* ref = v.reference()) visit(visitCtx, ref);
             ++i; continue;
         }
         if (!bitSet(desc->bits, i)) continue;
         void* value = __atomic_load_n(&words[i], __ATOMIC_RELAXED);
-        if (value) visit(value);
+        if (value) visit(visitCtx, value);
     }
 }
 
-Heap::Scanner objectScanner(const CmTypeDesc* desc) {
-    if (!desc || desc->nbits == 0) return {};
-    return [desc](void* payload, const std::function<void(void*)>& visit) {
-        visitWords(payload, desc, visit);
-    };
+void visitWords(void* payload, const CmTypeDesc* desc, const std::function<void(void*)>& visit) {
+    struct Context {
+        const std::function<void(void*)>* visit;
+    } context{&visit};
+    visitWordsRaw(payload, desc, &context, [](void* raw, void* p) {
+        (*static_cast<Context*>(raw)->visit)(p);
+    });
 }
 
-Heap::Scanner arrayScanner(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
+void scanTypedObject(void* payload, void* ctx, uint32_t, uint32_t, uint32_t,
+                     void* visitCtx, Heap::RawVisitor visit) {
+    visitWordsRaw(payload, static_cast<const CmTypeDesc*>(ctx), visitCtx, visit);
+}
+
+void scanTypedArray(void* payload, void* ctx, uint32_t, uint32_t count, uint32_t elemSize,
+                    void* visitCtx, Heap::RawVisitor visit) {
+    auto* desc = static_cast<const CmTypeDesc*>(ctx);
+    auto* base = static_cast<char*>(payload);
+    for (uint32_t i = 0; i < count; ++i)
+        visitWordsRaw(base + static_cast<uint64_t>(i) * elemSize, desc, visitCtx, visit);
+}
+
+// 只有理论上的超长/超大数组元素才会走这条通用扫描路径；正常对象头
+// 只保存 32 位元素数和元素大小。
+Heap::Scanner arrayScannerFallback(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
     if (!elem || elem->nbits == 0 || count == 0) return {};
     return [=](void* payload, const std::function<void(void*)>& visit) {
         auto* base = static_cast<char*>(payload);
@@ -162,12 +668,52 @@ Heap::Scanner arrayScanner(uint64_t elemSize, uint64_t count, const CmTypeDesc* 
     };
 }
 
+void* heapAllocateObject(size_t size, const CmTypeDesc* desc) {
+    if (!desc || desc->nbits == 0)
+        return g_heap->allocateLean(size, nullptr);
+    return g_heap->allocateLean(size, &scanTypedObject, const_cast<CmTypeDesc*>(desc));
+}
+
+void* heapAllocateArray(size_t total, uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
+    size_t bytes = total ? total : 1;
+    if (!elem || elem->nbits == 0 || count == 0)
+        return g_heap->allocateLean(bytes, nullptr);
+    if (elemSize == 0 || count > UINT32_MAX || elemSize > UINT32_MAX)
+        return g_heap->allocate(bytes, arrayScannerFallback(elemSize, count, elem));
+    return g_heap->allocateLean(bytes, &scanTypedArray, const_cast<CmTypeDesc*>(elem),
+                                static_cast<uint32_t>(count), static_cast<uint32_t>(elemSize));
+}
+// 直接分配到调用者根槽的版本：对象在分配时即发布为根，消除“返回裸指针
+// 后再登记根”之间可能插入并发 GC 的窗口。
+void heapAllocateObjectInto(void*& slot, size_t size, const CmTypeDesc* desc) {
+    if (!desc || desc->nbits == 0)
+        g_heap->allocateIntoSpec(slot, size, nullptr);
+    else
+        g_heap->allocateIntoSpec(slot, size, &scanTypedObject,
+                                 const_cast<CmTypeDesc*>(desc));
+}
+
+void heapAllocateArrayInto(void*& slot, size_t total, uint64_t elemSize, uint64_t count,
+                           const CmTypeDesc* elem) {
+    size_t bytes = total ? total : 1;
+    if (!elem || elem->nbits == 0 || count == 0) {
+        g_heap->allocateIntoSpec(slot, bytes, nullptr);
+        return;
+    }
+    if (elemSize == 0 || count > UINT32_MAX || elemSize > UINT32_MAX) {
+        g_heap->allocateInto(slot, bytes, arrayScannerFallback(elemSize, count, elem));
+        return;
+    }
+    g_heap->allocateIntoSpec(slot, bytes, &scanTypedArray, const_cast<CmTypeDesc*>(elem),
+                             static_cast<uint32_t>(count), static_cast<uint32_t>(elemSize));
+}
+
 void* makeLanguageError(const CmClassInfo* info, const char* message) {
     if (!g_heap || !info) fatal("language exception machinery unavailable");
     size_t len = message ? std::strlen(message) : 0;
-    void* obj = g_heap->allocate(24, objectScanner(&info->layout));
+    void* obj = heapAllocateObject(24, &info->layout);
     Heap::Root guard(*g_heap, obj);
-    void* buf = len ? g_heap->allocate(len, {}) : nullptr;
+    void* buf = len ? g_heap->allocateLean(len, nullptr) : nullptr;
     if (len) std::memcpy(buf, message, len);
     auto* words = static_cast<void**>(obj);
     words[0] = const_cast<CmClassInfo*>(info);
@@ -178,46 +724,67 @@ void* makeLanguageError(const CmClassInfo* info, const char* message) {
 
 // ---- 异常记录与任务上下文 -------------------------------------------------
 
-struct SingleError {
-    void* exception = nullptr;
+struct ErrorDetail {
     const CmSrcLoc* origin = nullptr;
     const CmSrcLoc* created = nullptr;   // 协程创建来源(go 或 await 语句位置)
     std::vector<const CmSrcLoc*> trace;
     std::unique_ptr<Heap::Root> root;
+};
+
+struct SingleError {
+    void* exception = nullptr;
+    std::unique_ptr<ErrorDetail> detail;
 
     SingleError() = default;
     SingleError(const SingleError&) = delete;
     SingleError& operator=(const SingleError&) = delete;
 
+    ErrorDetail& ensureDetail() {
+        if (!detail) detail = std::make_unique<ErrorDetail>();
+        return *detail;
+    }
+    const CmSrcLoc* origin() const { return detail ? detail->origin : nullptr; }
+    const CmSrcLoc* created() const { return detail ? detail->created : nullptr; }
+    const std::vector<const CmSrcLoc*>& trace() const {
+        static const std::vector<const CmSrcLoc*> empty;
+        return detail ? detail->trace : empty;
+    }
+    std::vector<const CmSrcLoc*>& traceMutable() { return ensureDetail().trace; }
+    void setCreated(const CmSrcLoc* value) {
+        if (value) ensureDetail().created = value;
+        else if (detail) detail->created = nullptr;
+    }
+
     void ensureRoot() {
         if (exception && exception != g_cancelSentinel) {
-            if (!root && g_heap) root.reset(new Heap::Root(*g_heap, exception));
+            ErrorDetail& d = ensureDetail();
+            if (!d.root && g_heap) d.root.reset(new Heap::Root(*g_heap, exception));
         }
     }
     void set(void* exc, const CmSrcLoc* loc = nullptr, std::vector<const CmSrcLoc*> tr = {}) {
         exception = exc;
-        origin = loc;
-        trace = std::move(tr);
+        if (detail) {
+            detail->origin = loc;
+            detail->trace = std::move(tr);
+        } else if (loc || !tr.empty()) {
+            ErrorDetail& d = ensureDetail();
+            d.origin = loc;
+            d.trace = std::move(tr);
+        }
         ensureRoot();
     }
     void copyFrom(const SingleError& other) {
-        set(other.exception, other.origin, other.trace);
-        created = other.created;
+        set(other.exception, other.origin(), other.trace());
+        setCreated(other.created());
     }
     // 真正的移动：连同已有的 Root 一起搬走，不重新分配。
     // copyFrom 每次都 ensureRoot，会为一个短暂转移付一次 new；defer 与
     // catch 都在热路径上，不能这样。
     void moveFrom(SingleError& other) {
         exception = other.exception;
-        origin = other.origin;
-        created = other.created;
-        trace = std::move(other.trace);
-        root = std::move(other.root);
+        detail = std::move(other.detail);
         other.exception = nullptr;
-        other.origin = nullptr;
-        other.created = nullptr;
-        other.trace.clear();
-        other.root.reset();
+        other.detail.reset();
     }
     std::unique_ptr<SingleError> clone() const {
         std::unique_ptr<SingleError> out(new SingleError());
@@ -226,34 +793,39 @@ struct SingleError {
     }
     void clear() {
         exception = nullptr;
-        origin = nullptr;
-        created = nullptr;
-        trace.clear();
-        root.reset();
+        detail.reset();
     }
 };
 
 struct PendingState {
     SingleError primary;
-    std::vector<std::unique_ptr<SingleError>> secondary;
+    std::unique_ptr<std::vector<std::unique_ptr<SingleError>>> secondary;
 
     bool hasRealError() const {
         return primary.exception && primary.exception != g_cancelSentinel;
     }
+    bool empty() const {
+        return !primary.exception && (!secondary || secondary->empty());
+    }
+    void clearSecondary() { secondary.reset(); }
+    std::vector<std::unique_ptr<SingleError>>& ensureSecondary() {
+        if (!secondary) secondary = std::make_unique<std::vector<std::unique_ptr<SingleError>>>();
+        return *secondary;
+    }
     void clearAll() {
         primary.clear();
-        secondary.clear();
+        secondary.reset();
     }
     void moveFrom(PendingState& other) {
         primary.moveFrom(other.primary);
         secondary = std::move(other.secondary);
-        other.secondary.clear();
     }
     void addSecondaryFrom(const PendingState& other) {
-        if (other.hasRealError()) secondary.push_back(other.primary.clone());
-        for (const auto& s : other.secondary) {
-            if (s && s->exception && s->exception != g_cancelSentinel) secondary.push_back(s->clone());
-        }
+        if (other.hasRealError()) ensureSecondary().push_back(other.primary.clone());
+        if (other.secondary)
+            for (const auto& s : *other.secondary)
+                if (s && s->exception && s->exception != g_cancelSentinel)
+                    ensureSecondary().push_back(s->clone());
     }
     void mergeIncoming(const PendingState& incoming) {
         if (!incoming.primary.exception) return;
@@ -261,9 +833,10 @@ struct PendingState {
             // 当前无真实异常(为空或仅为取消哨兵)：传入的真实异常升格为主异常。
             if (incoming.hasRealError()) {
                 primary.copyFrom(incoming.primary);
-                for (const auto& s : incoming.secondary) {
-                    if (s && s->exception && s->exception != g_cancelSentinel) secondary.push_back(s->clone());
-                }
+                if (incoming.secondary)
+                    for (const auto& s : *incoming.secondary)
+                        if (s && s->exception && s->exception != g_cancelSentinel)
+                            ensureSecondary().push_back(s->clone());
             } else if (!primary.exception) {
                 primary.copyFrom(incoming.primary);
             }
@@ -273,8 +846,160 @@ struct PendingState {
     }
 };
 
+// Most tasks have no unhandled child error. Keep even the remaining compact
+// error state off the per-task allocation until an error crosses the group.
+class LazyPendingState {
+public:
+    PendingState& ensure() {
+        if (!state_) state_ = std::make_unique<PendingState>();
+        return *state_;
+    }
+    bool hasRealError() const { return state_ && state_->hasRealError(); }
+    void clearAll() {
+        if (state_) state_->clearAll();
+    }
+    void moveFrom(PendingState& other) {
+        if (other.empty()) return;
+        ensure().moveFrom(other);
+    }
+    void mergeIncoming(const PendingState& other) {
+        if (!other.primary.exception) return;
+        ensure().mergeIncoming(other);
+    }
+
+private:
+    std::unique_ptr<PendingState> state_;
+};
+
 struct TaskCtx;
 struct GroupCtx;
+
+// 每个 await 组通常只有少数几个子任务；把前 4 个引用直接放进 GroupCtx，
+// 避免 GroupCtx 构造时固定 reserve 4 而每个组都多一次 64 字节堆分配。
+struct GroupChildren {
+    using Child = std::shared_ptr<TaskCtx>;
+    static constexpr size_t kInline = 4;
+    std::array<Child, kInline> inline_{};
+    std::vector<Child> overflow_;
+    size_t inlineCount_ = 0;
+
+    size_t size() const {
+        return overflow_.empty() ? inlineCount_ : overflow_.size();
+    }
+    const Child& at(size_t i) const {
+        return overflow_.empty() ? inline_[i] : overflow_[i];
+    }
+    struct ConstIterator {
+        const GroupChildren* owner = nullptr;
+        size_t index = 0;
+        const Child& operator*() const { return owner->at(index); }
+        ConstIterator& operator++() {
+            ++index;
+            return *this;
+        }
+        bool operator!=(const ConstIterator& other) const {
+            return index != other.index;
+        }
+    };
+    ConstIterator begin() const { return ConstIterator{this, 0}; }
+    ConstIterator end() const { return ConstIterator{this, size()}; }
+
+    void push_back(Child child) {
+        if (!overflow_.empty()) {
+            overflow_.push_back(std::move(child));
+            return;
+        }
+        if (inlineCount_ < kInline) {
+            inline_[inlineCount_++] = std::move(child);
+            return;
+        }
+        overflow_.reserve(kInline * 2);
+        for (size_t i = 0; i < inlineCount_; ++i)
+            overflow_.push_back(std::move(inline_[i]));
+        inlineCount_ = 0;
+        overflow_.push_back(std::move(child));
+    }
+    void clear() {
+        for (size_t i = 0; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = 0;
+        overflow_.clear();
+    }
+    void remove(const Child& child) {
+        if (!overflow_.empty()) {
+            overflow_.erase(std::remove(overflow_.begin(), overflow_.end(), child),
+                            overflow_.end());
+            return;
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < inlineCount_; ++i) {
+            if (inline_[i] == child) continue;
+            if (out != i) inline_[out] = std::move(inline_[i]);
+            ++out;
+        }
+        for (size_t i = out; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = out;
+    }
+};
+
+struct ActiveGroupList {
+    using Item = std::shared_ptr<GroupCtx>;
+    static constexpr size_t kInline = 2;
+    std::array<Item, kInline> inline_{};
+    std::vector<Item> overflow_;
+    size_t inlineCount_ = 0;
+
+    size_t size() const {
+        return overflow_.empty() ? inlineCount_ : overflow_.size();
+    }
+    const Item& at(size_t i) const {
+        return overflow_.empty() ? inline_[i] : overflow_[i];
+    }
+    struct ConstIterator {
+        const ActiveGroupList* owner = nullptr;
+        size_t index = 0;
+        const Item& operator*() const { return owner->at(index); }
+        ConstIterator& operator++() {
+            ++index;
+            return *this;
+        }
+        bool operator!=(const ConstIterator& other) const {
+            return index != other.index;
+        }
+    };
+    ConstIterator begin() const { return ConstIterator{this, 0}; }
+    ConstIterator end() const { return ConstIterator{this, size()}; }
+
+    void push_back(Item item) {
+        if (!overflow_.empty()) {
+            overflow_.push_back(std::move(item));
+            return;
+        }
+        if (inlineCount_ < kInline) {
+            inline_[inlineCount_++] = std::move(item);
+            return;
+        }
+        overflow_.reserve(kInline * 2);
+        for (size_t i = 0; i < inlineCount_; ++i)
+            overflow_.push_back(std::move(inline_[i]));
+        inlineCount_ = 0;
+        overflow_.push_back(std::move(item));
+    }
+    void eraseValue(const Item& item) {
+        if (!overflow_.empty()) {
+            overflow_.erase(std::remove(overflow_.begin(), overflow_.end(), item),
+                            overflow_.end());
+            return;
+        }
+        size_t out = 0;
+        for (size_t i = 0; i < inlineCount_; ++i) {
+            if (inline_[i] == item) continue;
+            if (out != i) inline_[out] = std::move(inline_[i]);
+            ++out;
+        }
+        for (size_t i = out; i < inlineCount_; ++i) inline_[i].reset();
+        inlineCount_ = out;
+    }
+};
 
 struct AtomicPathStep {
     void** slotAddr = nullptr;
@@ -318,52 +1043,174 @@ struct DeferFrame {
     std::shared_ptr<GroupCtx> shieldGroup;
 };
 
+// 只有使用 defer 或显式结构化组的任务才需要这三条链；把 72 字节的向量
+// 头从每个 TaskCtx 里挪到按需分配的附属块。
+struct TaskAux {
+    ActiveGroupList activeGroups;
+    std::vector<std::unique_ptr<DeferFrame>> deferStack;
+    // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
+    // 稳态不能碰堆。
+    std::vector<std::unique_ptr<DeferFrame>> deferFree;
+    // 仅非标量参数或 catch 接管需要；不占每个 fast TaskCtx 的空间。
+    Heap::Root argRoot;
+    std::unique_ptr<SingleError> held;
+    // 单 await 的父任务才需要；叶任务不必为它保留 shared_ptr 空间。
+    runtime::sync::SpinLock singleAwaitedLock;
+    std::shared_ptr<TaskCtx> singleAwaited;
+    static void* operator new(std::size_t size) {
+        if (size != sizeof(TaskAux)) return ::operator new(size);
+#if CMINUS_USE_FAST_TASK_POOL
+        return FastTaskAllocator<TaskAux>().allocate(1);
+#else
+        return ::operator new(size);
+#endif
+    }
+    static void operator delete(void* p) noexcept {
+        if (!p) return;
+#if CMINUS_USE_FAST_TASK_POOL
+        FastTaskAllocator<TaskAux>().deallocate(static_cast<TaskAux*>(p), 1);
+#else
+        ::operator delete(p);
+#endif
+    }
+};
+
 struct GroupCtx {
     TaskCtx* owner = nullptr;
     bool shielded = false;
-    bool stopped = false;
+    std::atomic<bool> stopped{false};
     bool timedOut = false;
     bool closed = false;
     bool committed = false;
     void* canceller = nullptr;
     std::unique_ptr<Heap::Root> cancellerRoot;
-    bool hasDeadline = false;
+    std::atomic<bool> hasDeadline{false};
     std::chrono::steady_clock::time_point deadline{};
     Scheduler::Handle timerHandle;
-    std::vector<std::shared_ptr<TaskCtx>> children;
+    runtime::sync::SpinLock childrenLock;
+    GroupChildren children;
     PendingState failure;
 };
+
+static std::shared_ptr<GroupCtx> makeGroupCtx() {
+#if CMINUS_USE_FAST_TASK_POOL
+    return std::allocate_shared<GroupCtx>(FastTaskAllocator<GroupCtx>());
+#else
+    return std::make_shared<GroupCtx>();
+#endif
+}
 
 struct TaskCtx {
     int ffiErrno = 0;
     CmTaskFn fn = nullptr;
     void* arg = nullptr;
     const CmSrcLoc* createdAt = nullptr;
-    std::unique_ptr<Heap::Root> argRoot;
     Scheduler::Handle handle;
-    std::weak_ptr<GroupCtx> parentGroup;
+    // 标量 fast path 的 TaskCtx 与 Scheduler::Task 共用控制块；这里只存
+    // 裸 Task 指针，等待/取消需要 Handle 时从同一个 TaskCtx 控制块做
+    // aliasing。避免“包含 TaskCtx 的控制块被 TaskCtx 自己强引用”成环，
+    // 也省掉第二份弱引用。
+    Scheduler::Task* fastTask = nullptr;
+    // 由父组持有到调度器标记任务完成；失败/取消路径在完成回调内访问，
+    // 不在任务结束后继续使用，因此无需 weak_ptr 的原子计数。
+    GroupCtx* parentGroup = nullptr;
     bool atEntry = true;
     bool implicitJoined = false;
     bool joinShield = false;
-    bool done = false;
+    std::atomic<bool> done{false};
     bool observed = false;
-    bool cancelledEnded = false;
+    std::atomic<bool> cancelledEnded{false};
     PendingState pendingState;
-    PendingState unhandled;
+    LazyPendingState unhandled;
     std::shared_ptr<GroupCtx> implicitGroup;
-    std::vector<std::shared_ptr<GroupCtx>> activeGroups;
-    std::shared_ptr<TaskCtx> singleAwaited;
-    std::vector<std::unique_ptr<DeferFrame>> deferStack;
-    // 复用的 DeferFrame 空闲链：循环体里的 defer 每轮 enter/leave 一次，
-    // 稳态不能碰堆。
-    std::vector<std::unique_ptr<DeferFrame>> deferFree;
-    // catch 接管期间的异常对象的根。catch 体里可能分配并触发 GC，
-    // 而语言栈帧尚未参与扫描，所以由运行时持根。
-    SingleError held;
+    // 常见的单个活动组直接放在 TaskCtx；只有嵌套组或 defer 需要第二条链时
+    // 才分配 TaskAux。activeGroup 始终位于 aux->activeGroups 之前。
+    std::shared_ptr<GroupCtx> activeGroup;
+    std::unique_ptr<TaskAux> aux;
+    // catch 接管期间的异常根放在按需分配的 TaskAux::held 中。
     std::unique_ptr<AtomicRegion> atomicRegion;
 };
 
-std::mutex g_groupMutex;
+__attribute__((noinline)) static void releaseSingleAwaitedSlow(TaskCtx* task) {
+    std::shared_ptr<TaskCtx> released;
+    {
+        std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+        if (task->aux->singleAwaited &&
+            task->aux->singleAwaited->done.load(std::memory_order_acquire))
+            released = std::move(task->aux->singleAwaited);
+    }
+}
+
+static inline void releaseSingleAwaited(TaskCtx* task) {
+    if (task && task->aux && task->aux->singleAwaited)
+        releaseSingleAwaitedSlow(task);
+}
+
+static constexpr size_t kScalarTaskInlineBytes = 64;
+// 标量单 await/await 组的参数记录：复制到任务控制块内联区后，子任务不需要
+// GC 参数对象或 argRoot；单 await 路径也省掉单独的任务句柄包装。
+struct ScalarTaskCtx : TaskCtx {
+    alignas(16) unsigned char inlineArg[kScalarTaskInlineBytes];
+};
+
+// fast path 原型：标量任务把 TaskCtx 和 Scheduler::Task 放在同一个受控
+// 分配块里。TaskCtx 只存 Task 的弱句柄，父 group/await 的 TaskCtx 别名和
+// 调度器的 live_ 共同保活整个块。
+struct FastTaskBundle {
+    ScalarTaskCtx ctx;
+    Scheduler::Task task;
+};
+
+static Scheduler::Handle taskHandleOf(const std::shared_ptr<TaskCtx>& task) {
+    if (!task) return {};
+    if (task->handle) return task->handle;
+    if (task->fastTask) return Scheduler::Handle(task, task->fastTask);
+    return {};
+}
+
+static Scheduler::Task* taskRawOf(const std::shared_ptr<TaskCtx>& task) {
+    if (!task) return nullptr;
+    if (task->handle) return task->handle.get();
+    return task->fastTask;
+}
+
+static TaskAux& taskAux(TaskCtx* task) {
+    if (!task->aux) task->aux = std::make_unique<TaskAux>();
+    return *task->aux;
+}
+
+static void addActiveGroup(TaskCtx* task, const std::shared_ptr<GroupCtx>& group) {
+    if (!task || !group) return;
+    if (!task->activeGroup &&
+        (!task->aux || task->aux->activeGroups.size() == 0)) {
+        task->activeGroup = group;
+        return;
+    }
+    taskAux(task).activeGroups.push_back(group);
+}
+
+static void removeActiveGroup(TaskCtx* task, const std::shared_ptr<GroupCtx>& group) {
+    if (!task) return;
+    if (task->activeGroup == group) {
+        task->activeGroup.reset();
+        return;
+    }
+    if (task->aux) task->aux->activeGroups.eraseValue(group);
+}
+
+// Group/task graphs are independent per parent; cancellation and error paths
+// need exclusive traversal, while normal spawn/wait paths scale with shared
+// access. Keep the lock writer-preferring and use shared_lock on the hot path.
+using GroupMutex = std::shared_timed_mutex;
+GroupMutex g_groupMutex;
+
+static TaskAux& taskAuxReady(TaskCtx* task) {
+    if (!task->aux) {
+        std::lock_guard<GroupMutex> lock(g_groupMutex);
+        taskAux(task);
+    }
+    return *task->aux;
+}
 std::unordered_map<void*, std::weak_ptr<GroupCtx>> g_cancellers;
 
 inline TaskCtx* currentTask() {
@@ -404,7 +1251,7 @@ void raiseCancelledOrTimeout(bool timedOut, const CmSrcLoc* loc) {
     const char* msg = timedOut ? "await timed out" : "task cancelled";
     void* exc = makeLanguageError(cls, msg);
     state.primary.set(exc, loc);
-    state.secondary.clear();
+    state.clearSecondary();
 }
 
 // Canceller 布局：word 0 = CmClassInfo*, word 1 = int64 _state, word 2 = uint64 _timeout。
@@ -467,16 +1314,16 @@ void reportSingleError(const SingleError& err, const char* prefix = "uncaught ")
     }
     describeException(stderr, err.exception, prefix);
     std::fprintf(stderr, "\n    thrown at ");
-    printLocation(stderr, err.origin);
+    printLocation(stderr, err.origin());
     std::fprintf(stderr, "\n");
-    for (const CmSrcLoc* frame : err.trace) {
+    for (const CmSrcLoc* frame : err.trace()) {
         std::fprintf(stderr, "    at ");
         printLocation(stderr, frame);
         std::fprintf(stderr, "\n");
     }
-    if (err.created) {
+    if (err.created()) {
         std::fprintf(stderr, "    created at ");
-        printLocation(stderr, err.created);
+        printLocation(stderr, err.created());
         std::fprintf(stderr, "\n");
     }
 }
@@ -485,9 +1332,9 @@ void reportPendingBundle(const PendingState& bundle) {
     if (!bundle.primary.exception) return;
     std::fflush(stdout);
     reportSingleError(bundle.primary, "uncaught ");
-    for (const auto& sec : bundle.secondary) {
-        if (sec && sec->exception) reportSingleError(*sec, "suppressed ");
-    }
+    if (bundle.secondary)
+        for (const auto& sec : *bundle.secondary)
+            if (sec && sec->exception) reportSingleError(*sec, "suppressed ");
     std::fflush(stderr);
 }
 
@@ -500,24 +1347,47 @@ bool reportUncaught() {
 }
 
 void cancelGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Scheduler::Handle>& toCancel);
+void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel);
 
 void cancelTaskTreeLocked(const std::shared_ptr<TaskCtx>& task, std::vector<Scheduler::Handle>& toCancel) {
     if (!task || task->done) return;
-    if (task->handle) toCancel.push_back(task->handle);
-    if (task->singleAwaited && !task->singleAwaited->done)
-        cancelTaskTreeLocked(task->singleAwaited, toCancel);
+    if (Scheduler::Handle handle = taskHandleOf(task))
+        toCancel.push_back(std::move(handle));
+    if (task->aux) {
+        std::shared_ptr<TaskCtx> single;
+        {
+            std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+            single = task->aux->singleAwaited;
+        }
+        if (single && !single->done) cancelTaskTreeLocked(single, toCancel);
+    }
     if (task->implicitGroup && !task->implicitGroup->closed)
         cancelGroupLocked(task->implicitGroup, toCancel);
-    for (const auto& g : task->activeGroups) {
-        if (!g || g->closed) continue;
-        if (g->shielded) break; // defer 清理保护区不承接外层取消
-        cancelGroupLocked(g, toCancel);
+    bool shieldStopsCancel = false;
+    if (task->activeGroup) {
+        const auto& g = task->activeGroup;
+        if (g && !g->closed) {
+            if (g->shielded) shieldStopsCancel = true;
+            else cancelGroupLocked(g, toCancel);
+        }
+    }
+    if (!shieldStopsCancel && task->aux) {
+        for (const auto& g : task->aux->activeGroups) {
+            if (!g || g->closed) continue;
+            if (g->shielded) break; // defer 清理保护区不承接外层取消
+            cancelGroupLocked(g, toCancel);
+        }
     }
 }
 
 void cancelGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Scheduler::Handle>& toCancel) {
+    cancelGroupLocked(group.get(), toCancel);
+}
+
+void cancelGroupLocked(GroupCtx* group, std::vector<Scheduler::Handle>& toCancel) {
     if (!group || group->closed) return;
     group->stopped = true;
+    std::lock_guard<runtime::sync::SpinLock> lock(group->childrenLock);
     for (const auto& child : group->children) {
         if (child && !child->done) cancelTaskTreeLocked(child, toCancel);
     }
@@ -555,50 +1425,61 @@ void closeGroupLocked(const std::shared_ptr<GroupCtx>& group, std::vector<Schedu
         group->canceller = nullptr;
         group->cancellerRoot.reset();
     }
-    if (group->owner) {
-        auto& vec = group->owner->activeGroups;
-        vec.erase(std::remove(vec.begin(), vec.end(), group), vec.end());
+    if (group->owner) removeActiveGroup(group->owner, group);
+    {
+        std::lock_guard<runtime::sync::SpinLock> lock(group->childrenLock);
+        group->children.clear();
     }
-    group->children.clear();
 }
 
 // 在语言栈上等待单个子任务完成；若调用方被取消，则先向子任务传播取消并屏蔽等待直到子任务清理完毕。
 __attribute__((noinline))
 bool taskFinished(const std::shared_ptr<TaskCtx>& child) {
     if (!child || !g_sched) return true;
-    return child->handle ? g_sched->done(child->handle) : child->done;
+    return child->handle ? g_sched->done(child->handle)
+                         : child->done.load(std::memory_order_acquire);
 }
 
-void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel) {
+void waitChildComplete(const std::shared_ptr<TaskCtx>& child, bool propagateCallerCancel,
+                       bool firstCheckDone = false, bool callerCancellingFirst = false) {
     if (!child || !g_sched) return;
+    bool skipFirstCheck = firstCheckDone;
+    bool callerCancelling = callerCancellingFirst;
     for (;;) {
+        // fast 子任务的 done 已是等待者可见的完成点；已完成后无需再切到
+        // system 栈读取一次同一个状态。
+        if (!child->handle && child->done.load(std::memory_order_acquire)) break;
         bool finished = false;
-        bool callerCancelling = false;
-        onSystem([&] {
-            finished = taskFinished(child);
-            if (!finished && propagateCallerCancel) {
-                PendingState& st = pending();
-                callerCancelling = (st.primary.exception != nullptr) || Scheduler::currentTaskCancelledNow();
-                if (callerCancelling) {
-                    std::vector<Scheduler::Handle> toCancel;
-                    {
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
-                        cancelTaskTreeLocked(child, toCancel);
+        if (skipFirstCheck) {
+            skipFirstCheck = false;
+        } else {
+            callerCancelling = false;
+            onSystem([&] {
+                finished = taskFinished(child);
+                if (!finished && propagateCallerCancel) {
+                    PendingState& st = pending();
+                    callerCancelling = (st.primary.exception != nullptr) || Scheduler::currentTaskCancelledNow();
+                    if (callerCancelling) {
+                        std::vector<Scheduler::Handle> toCancel;
+                        {
+                            std::lock_guard<GroupMutex> lock(g_groupMutex);
+                            cancelTaskTreeLocked(child, toCancel);
+                        }
+                        applyCancels(toCancel);
                     }
-                    applyCancels(toCancel);
                 }
-            }
-        });
-        if (finished) break;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = child->handle;
+            });
+            if (finished) break;
+        }
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(child);
         if (callerCancelling || !propagateCallerCancel) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) {
+            if (!suspendLanguage(std::move(action))) {
                 resumeFailure();
                 continue;
             }
@@ -611,39 +1492,89 @@ __attribute__((noinline))
 void waitGroupChildren(const std::shared_ptr<GroupCtx>& group) {
     if (!group || !g_sched) return;
     for (;;) {
-        std::shared_ptr<TaskCtx> nextChild;
+        const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
         bool shieldedWait = group->shielded;
+        const bool needsExclusiveNow =
+            group->hasDeadline.load(std::memory_order_acquire) ||
+            group->stopped.load(std::memory_order_acquire) ||
+            (!group->shielded &&
+             (pending().primary.exception != nullptr ||
+              Scheduler::currentTaskCancelledNow()));
+        if (!needsExclusiveNow) {
+            // 常见路径：没有取消或 deadline 时，组子任务列表只有当前 owner
+            // 写入；直接扫描后挂起，省掉一次只读检查的 system 栈切换。
+            for (const auto& c : group->children) {
+                if (c && !taskFinished(c)) nextChildPtr = &c;
+            }
+            if (!nextChildPtr) break;
+            std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
+            Scheduler::Action action{Scheduler::Action::AwaitRaw};
+            action.delayOrRaw.raw = taskRawOf(nextChild);
+            if (shieldedWait) {
+                Scheduler::pushCancelShield();
+                bool resumed = suspendLanguage(std::move(action));
+                Scheduler::popCancelShield();
+                if (!resumed) resumeFailure();
+            } else if (!suspendLanguage(std::move(action))) {
+                resumeFailure();
+            }
+            continue;
+        }
         onSystem([&] {
-            std::vector<Scheduler::Handle> toCancel;
-            {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
-                checkGroupDeadlineLocked(group, toCancel);
-                if (!group->shielded) {
-                    PendingState& st = pending();
-                    if (st.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
-                        cancelGroupLocked(group, toCancel);
-                    }
-                }
-                if (group->stopped) shieldedWait = true;
+            const auto needsExclusive = [&] {
+                return group->hasDeadline.load(std::memory_order_acquire) ||
+                       group->stopped.load(std::memory_order_acquire) ||
+                       (!group->shielded &&
+                        (pending().primary.exception != nullptr ||
+                         Scheduler::currentTaskCancelledNow()));
+            };
+            bool exclusive = needsExclusive();
+            if (!exclusive) {
+                // The owner task is the only producer of group children and it
+                // has finished launching before entering this wait; external
+                // cancellation only reads the list. The item handles are
+                // published before the owner can get here, so the common
+                // non-cancelling path can scan without taking g_groupMutex.
+                // The exclusive path below still takes the lock before it
+                // changes group state or starts cancellation.
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
-                        nextChild = c;
-                        break;
+                        nextChildPtr = &c;
                     }
                 }
             }
-            applyCancels(toCancel);
+            if (exclusive) {
+                std::vector<Scheduler::Handle> toCancel;
+                {
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
+                    checkGroupDeadlineLocked(group, toCancel);
+                    if (!group->shielded) {
+                        PendingState& st = pending();
+                        if (st.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
+                            cancelGroupLocked(group, toCancel);
+                        }
+                    }
+                    if (group->stopped) shieldedWait = true;
+                    for (const auto& c : group->children) {
+                        if (c && !taskFinished(c)) {
+                            nextChildPtr = &c;
+                        }
+                    }
+                }
+                applyCancels(toCancel);
+            }
         });
-        if (!nextChild) break;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        if (!nextChildPtr) break;
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (shieldedWait) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) resumeFailure();
+            if (!suspendLanguage(std::move(action))) resumeFailure();
         }
     }
 }
@@ -659,33 +1590,33 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
     if (!group) return false;
 
     for (;;) {
-        std::shared_ptr<TaskCtx> nextChild;
+        const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
         onSystem([&] {
             std::vector<Scheduler::Handle> toCancel;
             {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
                     cancelGroupLocked(group, toCancel);
                 }
                 for (const auto& c : group->children) {
                     if (c && !taskFinished(c)) {
-                        nextChild = c;
-                        break;
+                        nextChildPtr = &c;
                     }
                 }
             }
             applyCancels(toCancel);
         });
-        if (!nextChild) break;
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        if (!nextChildPtr) break;
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow()) {
             Scheduler::pushCancelShield();
-            bool resumed = suspendLanguage(action);
+            bool resumed = suspendLanguage(std::move(action));
             Scheduler::popCancelShield();
             if (!resumed) resumeFailure();
         } else {
-            if (!suspendLanguage(action)) resumeFailure();
+            if (!suspendLanguage(std::move(action))) resumeFailure();
         }
     }
 
@@ -694,22 +1625,22 @@ bool joinTaskImplicitGroup(TaskCtx* task, bool isRootMain) {
         std::vector<Scheduler::Handle> toCancel;
         PendingState collected;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             for (const auto& c : group->children) {
                 if (!c || c->observed) continue;
                 c->observed = true;
                 if (c->unhandled.hasRealError()) {
                     if (isRootMain) {
-                        reportPendingBundle(c->unhandled);
+                        reportPendingBundle(c->unhandled.ensure());
                         reportedAny = true;
                     } else {
-                        collected.mergeIncoming(c->unhandled);
+                        collected.mergeIncoming(c->unhandled.ensure());
                     }
                 }
             }
             closeGroupLocked(group, toCancel);
         }
-        applyCancels(toCancel);
+        if (!toCancel.empty()) applyCancels(toCancel);
         if (!isRootMain && collected.hasRealError()) {
             task->pendingState.mergeIncoming(collected);
         } else if (!isRootMain && !task->pendingState.primary.exception && Scheduler::currentTaskCancelledNow()) {
@@ -730,27 +1661,27 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     if (task->implicitJoined || !task->implicitGroup || !g_sched)
         return Scheduler::Action{Scheduler::Action::Done};
     std::shared_ptr<GroupCtx> group = task->implicitGroup;
-    std::shared_ptr<TaskCtx> nextChild;
+    const std::shared_ptr<TaskCtx>* nextChildPtr = nullptr;
     bool shield = false;
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
                 cancelGroupLocked(group, toCancel);
             for (const auto& c : group->children) {
                 if (c && !taskFinished(c)) {
-                    nextChild = c;
-                    break;
+                    nextChildPtr = &c;
                 }
             }
         }
         applyCancels(toCancel);
     });
-    if (nextChild) {
+    if (nextChildPtr) {
+        std::shared_ptr<TaskCtx> nextChild = *nextChildPtr;
         shield = group->stopped || task->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow();
-        Scheduler::Action action{Scheduler::Action::Await};
-        action.dependency = nextChild->handle;
+        Scheduler::Action action{Scheduler::Action::AwaitRaw};
+        action.delayOrRaw.raw = taskRawOf(nextChild);
         if (shield) {
             Scheduler::pushCancelShield();
             task->joinShield = true;
@@ -763,16 +1694,16 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
         std::vector<Scheduler::Handle> toCancel;
         PendingState collected;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             for (const auto& c : group->children) {
                 if (!c || c->observed) continue;
                 c->observed = true;
                 if (c->unhandled.hasRealError()) {
                     if (isRootMain) {
-                        reportPendingBundle(c->unhandled);
+                        reportPendingBundle(c->unhandled.ensure());
                         reported = true;
                     } else {
-                        collected.mergeIncoming(c->unhandled);
+                        collected.mergeIncoming(c->unhandled.ensure());
                     }
                 }
             }
@@ -789,126 +1720,328 @@ Scheduler::Action pollImplicitJoin(TaskCtx* task, bool isRootMain, bool* reporte
     return Scheduler::Action{Scheduler::Action::Done};
 }
 
-std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group, bool singleAwait,
-                                          const CmSrcLoc* createdAt) {
-    auto child = std::make_shared<TaskCtx>();
+static Scheduler::Action runSpawnedTask(TaskCtx* self) {
+    Scheduler::setCurrentTaskContext(self);
+    Scheduler::setCurrentPendingSlot(&self->pendingState.primary.exception);
+    if (testFault("entry")) {
+        Scheduler::Action failed{Scheduler::Action::Failed};
+        failed.error = std::make_exception_ptr(std::runtime_error("native task entry failed"));
+        return failed;
+    }
+    if (!Scheduler::languageReturned()) {
+        self->atEntry = true;
+        if (!Scheduler::currentTaskCancelledNow()) {
+            // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
+            return Scheduler::callGenerated([self] {
+                invokeGeneratedTask(self->fn, self->arg);
+            }, languageEntryBudget());
+        } else {
+            self->pendingState.primary.set(g_cancelSentinel);
+            Scheduler::markLanguageDone();
+        }
+    }
+    Scheduler::Action wait = pollImplicitJoin(self, false, nullptr);
+    if (wait.kind != Scheduler::Action::Done) return wait;
+    onSystem([&] {
+        releaseSingleAwaited(self);
+        std::vector<Scheduler::Handle> toCancel;
+        const bool failed = self->pendingState.hasRealError();
+        const bool cancelled = !failed &&
+            (self->pendingState.primary.exception == g_cancelSentinel ||
+             Scheduler::currentTaskCancelledNow());
+        // Normal completion only publishes local done/cancel flags.
+        // The group mutex is needed for error propagation and group
+        // cancellation, not for the common successful path.
+        if (failed || cancelled) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            if (failed) {
+                self->unhandled.moveFrom(self->pendingState);
+                if (!self->unhandled.ensure().primary.created())
+                    self->unhandled.ensure().primary.setCreated(self->createdAt);
+                if (GroupCtx* pg = self->parentGroup) {
+                    pg->failure.mergeIncoming(self->unhandled.ensure());
+                    cancelGroupLocked(pg, toCancel);
+                }
+            } else {
+                self->cancelledEnded.store(true, std::memory_order_release);
+                self->pendingState.clearAll();
+            }
+            self->done.store(true, std::memory_order_release);
+        } else {
+            self->done.store(true, std::memory_order_release);
+        }
+        if (!toCancel.empty()) applyCancels(toCancel);
+    });
+    Scheduler::setCurrentTaskContext(nullptr);
+    Scheduler::setCurrentPendingSlot(nullptr);
+    return Scheduler::Action{Scheduler::Action::Done};
+}
+
+static void completeSpawnedTask(TaskCtx* self,
+                                std::exception_ptr nativeError, bool cancelled) {
+    releaseSingleAwaited(self);
+    if (self->aux) self->aux->argRoot.detach();
+    std::vector<Scheduler::Handle> toCancel;
+    if (nativeError) {
+        reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
+        std::lock_guard<GroupMutex> lock(g_groupMutex);
+        self->unhandled.mergeIncoming(self->pendingState);
+        self->pendingState.clearAll();
+        self->unhandled.ensure().primary.setCreated(self->createdAt);
+        if (GroupCtx* pg = self->parentGroup) {
+            pg->failure.mergeIncoming(self->unhandled.ensure());
+            cancelGroupLocked(pg, toCancel);
+        }
+        if (!self->done.load(std::memory_order_acquire))
+            self->cancelledEnded.store(false, std::memory_order_release);
+        self->done.store(true, std::memory_order_release);
+    } else {
+        if (!self->done.load(std::memory_order_acquire))
+            self->cancelledEnded.store(cancelled, std::memory_order_release);
+        self->done.store(true, std::memory_order_release);
+    }
+    if (!toCancel.empty()) applyCancels(toCancel);
+}
+
+static Scheduler::Action fastTaskResume(void* ctx) {
+    return runSpawnedTask(static_cast<TaskCtx*>(ctx));
+}
+
+static void fastTaskCompleted(void* ctx, std::exception_ptr nativeError, bool cancelled) {
+    completeSpawnedTask(static_cast<TaskCtx*>(ctx), std::move(nativeError), cancelled);
+}
+
+std::shared_ptr<TaskCtx> spawnTaskInternal(CmTaskFn fn, void* arg, const std::shared_ptr<GroupCtx>& group,
+                                          bool singleAwait, const CmSrcLoc* createdAt, bool detached = false,
+                                          const void* inlineArg = nullptr, uint64_t inlineArgBytes = 0,
+                                          TaskCtx** ownedRaw = nullptr,
+                                          TaskCtx* knownParent = nullptr) {
+    if (ownedRaw) *ownedRaw = nullptr;
+    std::shared_ptr<TaskCtx> child;
+    std::shared_ptr<ScalarTaskCtx> scalarChild;
+    std::shared_ptr<FastTaskBundle> fastBundle;
+    Scheduler::Handle fastTaskHandle;
+    const bool useFastBundle = inlineArg && !detached;
+    if (useFastBundle) {
+        if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
+            throw std::invalid_argument("invalid scalar task argument");
+#if CMINUS_USE_FAST_TASK_POOL
+        fastBundle = std::allocate_shared<FastTaskBundle>(FastTaskAllocator<FastTaskBundle>());
+#else
+        fastBundle = std::make_shared<FastTaskBundle>();
+#endif
+        fastTaskHandle = Scheduler::Handle(fastBundle, &fastBundle->task);
+        child = std::shared_ptr<TaskCtx>(fastBundle, &fastBundle->ctx);
+        std::memcpy(fastBundle->ctx.inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
+        child->arg = fastBundle->ctx.inlineArg;
+    } else if (inlineArg) {
+        if (inlineArgBytes == 0 || inlineArgBytes > kScalarTaskInlineBytes)
+            throw std::invalid_argument("invalid scalar task argument");
+        scalarChild = std::make_shared<ScalarTaskCtx>();
+        child = scalarChild;
+        std::memcpy(scalarChild->inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
+        child->arg = scalarChild->inlineArg;
+    } else {
+        child = std::make_shared<TaskCtx>();
+        child->arg = arg;
+        taskAux(child.get()).argRoot.attach(*g_heap, child->arg);
+    }
     child->fn = fn;
-    child->arg = arg;
     child->createdAt = createdAt;
-    child->argRoot.reset(new Heap::Root(*g_heap, child->arg));
-    child->implicitGroup = std::make_shared<GroupCtx>();
-    child->implicitGroup->owner = child.get();
-    if (group) child->parentGroup = group;
+    if (group) child->parentGroup = group.get();
 
     bool preCancelled = false;
-    std::weak_ptr<TaskCtx> weak = child;
-    {
-        std::lock_guard<std::mutex> lock(g_groupMutex);
-        if (group) {
-            group->children.push_back(child);
-            if (group->stopped) preCancelled = true;
-        }
-        if (singleAwait) {
-            if (TaskCtx* parent = currentTask()) {
-                parent->singleAwaited = child;
-                if (parent->pendingState.primary.exception != nullptr || Scheduler::currentTaskCancelledNow())
-                    preCancelled = true;
-            }
-        }
-        std::exception_ptr submitError;
-        try {
+    TaskCtx* raw = child.get();
+    // 分离任务没有外部 handle；由调度闭包自己持有 TaskCtx，并在提交后
+    // 清掉 TaskCtx::handle 以避免「TaskCtx -> Scheduler::Task -> 闭包 -> TaskCtx」环。
+    std::shared_ptr<TaskCtx> keep = detached ? child : std::shared_ptr<TaskCtx>();
+    bool groupListed = false;
+    if (group && group->children.size() >= GroupChildren::kInline) {
+        // 超过内联容量的组可能需要分配 overflow 向量；把它放在提交前，
+        // 保证提交成功后发布阶段只做不抛异常的指针/内联槽写入。
+        std::shared_lock<GroupMutex> groupLock(g_groupMutex);
+        std::lock_guard<runtime::sync::SpinLock> lock(group->childrenLock);
+        group->children.push_back(child);
+        groupListed = true;
+        if (group->stopped) preCancelled = true;
+    }
+    TaskCtx* parentTask = singleAwait ? (knownParent ? knownParent : currentTask()) : nullptr;
+    std::unique_ptr<TaskAux> pendingAux;
+    if (parentTask && !parentTask->aux)
+        pendingAux = std::make_unique<TaskAux>();
+    std::exception_ptr submitError;
+    Scheduler::Handle submitted;
+    bool fastSubmitted = false;
+    try {
 #ifdef CMINUS_RUNTIME_TESTING
         if (testFault("spawn_alloc")) throw std::bad_alloc();
 #endif
-        if (!testFault("spawn")) child->handle = g_sched->submit(
-            [weak]() -> Scheduler::Action {
-                std::shared_ptr<TaskCtx> self = weak.lock();
-                if (!self) return Scheduler::Action{Scheduler::Action::Done};
-                Scheduler::setCurrentTaskContext(self.get());
-                if (testFault("entry")) {
-                    Scheduler::Action failed{Scheduler::Action::Failed};
-                    failed.error = std::make_exception_ptr(std::runtime_error("native task entry failed"));
-                    return failed;
+        if (!testFault("spawn")) {
+            if (detached) {
+                // 分离任务没有外部强引用，由回调自己持有 TaskCtx。
+                submitted = g_sched->submit(
+                    [keep]() -> Scheduler::Action { return runSpawnedTask(keep.get()); },
+                    {},
+                    [keep](std::exception_ptr nativeError, bool cancelled) {
+                        completeSpawnedTask(keep.get(), std::move(nativeError), cancelled);
+                    });
+            } else {
+                // 普通任务由父 group/await 持强引用，且父方只在该 Task 完成回调
+                // 之后才释放 TaskCtx；回调直接用裸指针，避免每次 resume 都做
+                // weak_ptr 原子计数。TaskCtx -> handle -> Task 的环不会被闭包
+                // 反向强引用，因此不构成引用环。
+                if (useFastBundle) {
+                    fastTaskHandle->fastResume = &fastTaskResume;
+                    fastTaskHandle->fastCompleted = &fastTaskCompleted;
+                    fastTaskHandle->fastCtx = raw;
+                    fastSubmitted = g_sched->submitFast(std::move(fastTaskHandle), singleAwait);
+                } else {
+                    submitted = g_sched->submit(
+                        [raw]() -> Scheduler::Action { return runSpawnedTask(raw); },
+                        {},
+                        [raw](std::exception_ptr nativeError, bool cancelled) {
+                            completeSpawnedTask(raw, std::move(nativeError), cancelled);
+                        },
+                        false, false, singleAwait);
                 }
-                if (!Scheduler::languageReturned()) {
-                    self->atEntry = true;
-                    if (!Scheduler::currentTaskCancelledNow()) {
-                        // 生成代码在语言栈上。这个续体留在 g0，返回后再收尾。
-                        return Scheduler::callGenerated([self] { self->fn(self->arg); }, languageEntryBudget());
-                    } else {
-                        self->pendingState.primary.set(g_cancelSentinel);
-                        Scheduler::markLanguageDone();
-                    }
-                }
-                Scheduler::Action wait = pollImplicitJoin(self.get(), false, nullptr);
-                if (wait.kind != Scheduler::Action::Done) return wait;
-                onSystem([&] {
-                    std::vector<Scheduler::Handle> toCancel;
-                    {
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
-                        if (self->pendingState.hasRealError()) {
-                            self->unhandled.moveFrom(self->pendingState);
-                            if (!self->unhandled.primary.created) self->unhandled.primary.created = self->createdAt;
-                            if (auto pg = self->parentGroup.lock()) {
-                                pg->failure.mergeIncoming(self->unhandled);
-                                cancelGroupLocked(pg, toCancel);
-                            }
-                        } else if (self->pendingState.primary.exception == g_cancelSentinel ||
-                                   Scheduler::currentTaskCancelledNow()) {
-                            self->cancelledEnded = true;
-                            self->pendingState.clearAll();
-                        }
-                        self->done = true;
-                    }
-                    applyCancels(toCancel);
-                });
-                Scheduler::setCurrentTaskContext(nullptr);
-                return Scheduler::Action{Scheduler::Action::Done};
-            },
-            [weak] {
-                if (auto self = weak.lock()) self->argRoot.reset();
-            },
-            [weak](std::exception_ptr nativeError, bool cancelled) {
-                if (auto self = weak.lock()) {
-                    std::vector<Scheduler::Handle> toCancel;
-                    if (nativeError) {
-                        reportRuntimeFailure(self->pendingState, "native coroutine operation failed", self->createdAt);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lock(g_groupMutex);
-                        if (nativeError) {
-                            self->unhandled.mergeIncoming(self->pendingState);
-                            self->pendingState.clearAll();
-                            self->unhandled.primary.created = self->createdAt;
-                            if (auto pg = self->parentGroup.lock()) {
-                                pg->failure.mergeIncoming(self->unhandled);
-                                cancelGroupLocked(pg, toCancel);
-                            }
-                        }
-                        if (!self->done) self->cancelledEnded = !nativeError && cancelled;
-                        self->done = true;
-                    }
-                    applyCancels(toCancel);
-                }
-            });
-        } catch (...) { submitError = std::current_exception(); }
-        if (!child->handle) {
-            child->done = true;
-            child->argRoot.reset();
-            if (group) {
-                auto& children = group->children;
-                children.erase(std::remove(children.begin(), children.end(), child), children.end());
             }
-            if (auto* parent = currentTask()) {
-                if (parent->singleAwaited == child) parent->singleAwaited.reset();
-            }
-            reportRuntimeFailure(pending(), submitError ? "coroutine creation failed" : "coroutine submission failed", createdAt);
-            return {};
         }
+    } catch (...) { submitError = std::current_exception(); }
+    if (!submitted && !fastSubmitted) {
+        child->done.store(true, std::memory_order_release);
+        if (child->aux) child->aux->argRoot.detach();
+        if (group) {
+            std::lock_guard<runtime::sync::SpinLock> lock(group->childrenLock);
+            group->children.remove(child);
+        }
+        if (auto* parent = currentTask()) {
+            if (parent->aux) {
+                std::lock_guard<runtime::sync::SpinLock> lock(parent->aux->singleAwaitedLock);
+                if (parent->aux->singleAwaited == child)
+                    parent->aux->singleAwaited.reset();
+            }
+        }
+        reportRuntimeFailure(pending(), submitError ? "coroutine creation failed" : "coroutine submission failed", createdAt);
+        return {};
     }
 
-    if (preCancelled) g_sched->cancel(child->handle);
+    // Publish the scheduler handle and finish group/parent registration.
+    // 组登记由组内 childrenLock 保护；单 await 的父登记由 TaskAux 的小锁保护。
+    auto publish = [&] {
+        std::shared_ptr<TaskCtx> previousChild;
+        if (useFastBundle)
+            child->fastTask = &fastBundle->task;
+        else
+            child->handle = std::move(submitted);
+        if (group && !groupListed) {
+            std::lock_guard<runtime::sync::SpinLock> lock(group->childrenLock);
+            if (ownedRaw) {
+                group->children.push_back(std::move(child));
+                *ownedRaw = group->children.at(group->children.size() - 1).get();
+            } else {
+                group->children.push_back(child);
+            }
+        }
+        if (parentTask) {
+            if (!parentTask->aux) parentTask->aux = std::move(pendingAux);
+            std::lock_guard<runtime::sync::SpinLock> lock(parentTask->aux->singleAwaitedLock);
+            previousChild = std::move(parentTask->aux->singleAwaited);
+            if (ownedRaw) {
+                parentTask->aux->singleAwaited = std::move(child);
+                *ownedRaw = parentTask->aux->singleAwaited.get();
+            } else {
+                parentTask->aux->singleAwaited = child;
+            }
+        }
+    };
+    if ((parentTask && !parentTask->aux) || groupListed) {
+        std::shared_lock<GroupMutex> lock(g_groupMutex);
+        publish();
+    } else {
+        publish();
+    }
+
+    // Submission may have taken long enough for the group or the parent task to
+    // be cancelled after the group list was updated but before the handle was
+    // published. Make the final decision after publication.
+    if (group && group->stopped.load(std::memory_order_acquire)) preCancelled = true;
+    if (singleAwait) {
+        if (TaskCtx* parent = parentTask) {
+            if (parent->pendingState.primary.exception != nullptr ||
+                Scheduler::currentTaskCancelledNow())
+                preCancelled = true;
+        }
+    }
+    TaskCtx* publishedChild = child ? child.get()
+                                    : (ownedRaw ? *ownedRaw : nullptr);
+    if (preCancelled) {
+        if (useFastBundle) {
+            const std::shared_ptr<TaskCtx>& owner =
+                child ? child
+                      : (parentTask ? parentTask->aux->singleAwaited
+                                    : group->children.at(group->children.size() - 1));
+            g_sched->cancel(Scheduler::Handle(owner, &fastBundle->task));
+        } else {
+            g_sched->cancel(publishedChild->handle);
+        }
+    }
+    if (detached) publishedChild->handle.reset();
     return child;
+}
+
+// 单标量 await 的专用快速 spawn：父 aux 已由调用方准备好，不需要组/分离/
+// 通用提交分支。所有失败路径仍保持与原 spawnTaskInternal 相同的 done/上报语义。
+static TaskCtx* spawnScalarAwait(CmTaskFn fn, const CmSrcLoc* createdAt,
+                                 const void* inlineArg, uint64_t inlineArgBytes,
+                                 TaskCtx* parent) {
+    std::shared_ptr<TaskCtx> child;
+    std::shared_ptr<FastTaskBundle> fastBundle;
+    Scheduler::Handle fastTaskHandle;
+#if CMINUS_USE_FAST_TASK_POOL
+    fastBundle = std::allocate_shared<FastTaskBundle>(FastTaskAllocator<FastTaskBundle>());
+#else
+    fastBundle = std::make_shared<FastTaskBundle>();
+#endif
+    fastTaskHandle = Scheduler::Handle(fastBundle, &fastBundle->task);
+    child = std::shared_ptr<TaskCtx>(fastBundle, &fastBundle->ctx);
+    std::memcpy(fastBundle->ctx.inlineArg, inlineArg, static_cast<size_t>(inlineArgBytes));
+    TaskCtx* raw = child.get();
+    child->arg = fastBundle->ctx.inlineArg;
+    child->fn = fn;
+    child->createdAt = createdAt;
+
+    std::exception_ptr submitError;
+    bool submitted = false;
+    try {
+#ifdef CMINUS_RUNTIME_TESTING
+        if (testFault("spawn_alloc")) throw std::bad_alloc();
+#endif
+        if (!testFault("spawn")) {
+            fastTaskHandle->fastResume = &fastTaskResume;
+            fastTaskHandle->fastCompleted = &fastTaskCompleted;
+            fastTaskHandle->fastCtx = raw;
+            submitted = g_sched->submitFast(std::move(fastTaskHandle), true);
+        }
+    } catch (...) {
+        submitError = std::current_exception();
+    }
+    if (!submitted) {
+        child->done.store(true, std::memory_order_release);
+        reportRuntimeFailure(pending(),
+                             submitError ? "coroutine creation failed"
+                                         : "coroutine submission failed",
+                             createdAt);
+        return nullptr;
+    }
+
+    child->fastTask = &fastBundle->task;
+    std::shared_ptr<TaskCtx> previousChild;
+    {
+        std::lock_guard<runtime::sync::SpinLock> lock(parent->aux->singleAwaitedLock);
+        previousChild = std::move(parent->aux->singleAwaited);
+        parent->aux->singleAwaited = std::move(child);
+    }
+    return parent->aux->singleAwaited.get();
 }
 
 // ---- Atomic 协调域与分片门锁 ----------------------------------------------
@@ -1029,14 +2162,36 @@ bool runCoordinated(uintptr_t target, OpFn&& op) {
     }
 }
 
+// 快速普通访问的“试一次”版本：在目标分片锁内重新检查活跃 atomic 区，只有确认
+// 不冲突才执行 op；冲突时立即返回 false，由调用方走带根和可挂起的慢路径。
+// 它修复了“先读全局 active 计数、再完成写入”的 0→1 窗口：分片锁保证 atomic
+// 入口排空时一定能等到这次短操作结束。
+template <class OpFn>
+bool tryCoordinated(uintptr_t target, OpFn&& op) {
+    AtomicDomain::Owner me = currentAtomicOwner();
+    const size_t shard = atomicShardOf(target);
+    bool ran = false;
+    onSystem([&] {
+        std::lock_guard<runtime::sync::SpinLock> guard(g_atomicShards[shard].lock);
+        if (g_activeAtomicCount.load(std::memory_order_relaxed) > 0 &&
+            g_atomicDomain.conflictsWithHeld(me, target))
+            return;
+        op();
+        ran = true;
+    });
+    return ran;
+}
+
 struct ArrayObject {
     void* data;
     int64_t length;
     int64_t capacity;
-    uintptr_t identity; // 堆分配时清零。最低位为固定视图标志，其余位为共享的 atomic 资源号。
+    uintptr_t identity; // 堆分配时清零。低 2 位为视图/定长标志，其余位为共享的 atomic 资源号。
 };
 static_assert(sizeof(ArrayObject) == 32, "array header layout");
 constexpr uintptr_t kArrayView = 1;
+constexpr uintptr_t kArrayFixed = 2;
+constexpr uintptr_t kArrayFlags = kArrayView | kArrayFixed;
 
 // 数组与所有子视图共用稳定的协调身份，扩容也不改变已持有的锁。
 // 使用非地址编号，避免为了锁而保留原数组头及其扩容后的新缓冲。
@@ -1044,14 +2199,15 @@ uintptr_t arrayTarget(void* array) {
     if (!array) return 0;
     auto* a = static_cast<ArrayObject*>(array);
     uintptr_t id = __atomic_load_n(&a->identity, __ATOMIC_ACQUIRE);
-    if (!id) {
+    const uintptr_t flags = id & kArrayFlags;
+    if ((id & ~kArrayFlags) == 0) {
         // 最高位区分用户空间的标量槽地址，步长 8 与 atomicShardOf 对齐。
         static std::atomic<uintptr_t> next{uintptr_t{1} << 63};
-        uintptr_t fresh = next.fetch_add(8, std::memory_order_relaxed);
+        uintptr_t fresh = next.fetch_add(8, std::memory_order_relaxed) | flags;
         if (__atomic_compare_exchange_n(&a->identity, &id, fresh, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             id = fresh;
     }
-    return id & ~kArrayView;
+    return id & ~kArrayFlags;
 }
 
 void copyElements(char* dst, const char* src, uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
@@ -1167,6 +2323,9 @@ public:
     void* get(unsigned i) const {
         return __atomic_load_n(&refs_[i].chunk->slot[refs_[i].index], __ATOMIC_ACQUIRE);
     }
+    void*& slot(unsigned i) {
+        return refs_[i].chunk->slot[refs_[i].index];
+    }
     void set(unsigned i, void* value) {
         g_heap->store(refs_[i].chunk->slot[refs_[i].index], value);
     }
@@ -1184,8 +2343,6 @@ void* buildArray(void* left, void* right, uint64_t elemSize, const CmTypeDesc* e
     RootSet rs;   // 0: 左 1: 右 2: 新对象头 3: 新数据
     uint64_t na = 0;
     uint64_t nb = 0;
-    void* fastOut = nullptr;
-    bool fastDone = false;
     onSystem([&] {
         rs.add(left);
         rs.add(right);
@@ -1196,25 +2353,37 @@ void* buildArray(void* left, void* right, uint64_t elemSize, const CmTypeDesc* e
         if (na > UINT64_MAX - nb) cm_panic(CM_ERR_OVERFLOW, nullptr);
         uint64_t count = na + nb;
         if (elemSize != 0 && count > UINT64_MAX / elemSize) cm_panic(CM_ERR_OVERFLOW, nullptr);
-        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(arr));
+        void* hdr = heapAllocateObject(sizeof(ArrayObject), arr);
         rs.add(hdr);
         uint64_t total = elemSize * count;
-        void* data = g_heap->allocate(static_cast<size_t>(total ? total : 1), arrayScanner(elemSize, count, elem));
+        void* data = heapAllocateArray(static_cast<size_t>(total), elemSize, count, elem);
         auto* out = static_cast<ArrayObject*>(hdr);
         g_heap->store(out->data, data);
         out->length = static_cast<int64_t>(count);
         out->capacity = static_cast<int64_t>(count);
-        if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
-            if (left && na > 0) copyElements(static_cast<char*>(data), static_cast<char*>(la->data), elemSize, na, elem);
-            if (right && nb > 0) copyElements(static_cast<char*>(data) + na * elemSize, static_cast<char*>(lb->data), elemSize, nb, elem);
-            fastOut = hdr;
-            rs.release();
-            fastDone = true;
-            return;
-        }
         rs.add(data);
     });
-    if (fastDone) return fastOut;
+    // 先尝试在分片锁内完成常见路径；任一源发生 atomic 冲突就回退到带根、
+    // 可挂起的协调路径。输出缓冲始终由 rs 根住。
+    bool copied = true;
+    if (left && na > 0) {
+        copied = tryCoordinated(arrayTarget(left), [&] {
+            auto* la = static_cast<ArrayObject*>(rs.get(0));
+            copyElements(static_cast<char*>(rs.get(3)), static_cast<char*>(la->data), elemSize, na, elem);
+        });
+    }
+    if (copied && right && nb > 0) {
+        copied = tryCoordinated(arrayTarget(right), [&] {
+            auto* lb = static_cast<ArrayObject*>(rs.get(1));
+            copyElements(static_cast<char*>(rs.get(3)) + na * elemSize,
+                         static_cast<char*>(lb->data), elemSize, nb, elem);
+        });
+    }
+    if (copied) {
+        void* result = rs.get(2);
+        onSystem([&] { rs.release(); });
+        return result;
+    }
     if (left && na > 0) {
         if (!runCoordinated(arrayTarget(left), [&] {
                 auto* la = static_cast<ArrayObject*>(rs.get(0));
@@ -1289,22 +2458,24 @@ bool appendIfRoom(void* arr, const unsigned char* value, uint32_t elemSize, int 
 void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, const CmTypeDesc* elem,
                  const CmSrcLoc* loc) {
     if (!g_heap) fatal("allocation outside a running program");
-    if (__atomic_load_n(&static_cast<ArrayObject*>(arr)->identity, __ATOMIC_RELAXED) & kArrayView) {
+    const uintptr_t flags = __atomic_load_n(&static_cast<ArrayObject*>(arr)->identity, __ATOMIC_RELAXED);
+    if (flags & kArrayView) {
         onSystem([&] { raiseRuntimeError("cannot append to an array slice", loc); });
+        return;
+    }
+    if (flags & kArrayFixed) {
+        onSystem([&] { raiseRuntimeError("cannot append to a fixed-length array", loc); });
         return;
     }
     alignas(8) unsigned char value[16] = {0};
     std::memcpy(value, inBuf, elemSize > sizeof(value) ? sizeof(value) : elemSize);
-    // 快路径：没有原子域活动且容量足够；标量直接在语言栈写入，引用经一次写屏障写入。
-    if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
-        if (isRef == 0) {
-            if (appendIfRoom(arr, value, elemSize, 0)) return;
-        } else {
-            bool done = false;
-            onSystem([&] { done = appendIfRoom(arr, value, elemSize, isRef); });
-            if (done) return;
-        }
-    }
+    // 快路径：在目标分片锁内重新检查 atomic 冲突，并同时完成容量检查与写入；
+    // 只读全局 active 计数的旧路径会在 0→1 切换时绕过分片锁协议。
+    bool done = false;
+    tryCoordinated(arrayTarget(arr), [&] {
+        done = appendIfRoom(arr, value, elemSize, isRef);
+    });
+    if (done) return;
     // 慢路径：需要扩容，或存在原子域活动。根：0 数组 1 待写入的引用 2 新数据。
     RootSet rs;
     onSystem([&] {
@@ -1348,8 +2519,7 @@ void arrayAppend(void* arr, const void* inBuf, uint32_t elemSize, int isRef, con
             auto* a = static_cast<ArrayObject*>(rs.get(0));
             freshCap = grownCapacity(static_cast<uint64_t>(a->capacity), static_cast<uint64_t>(a->length) + 1, elemSize);
             if (freshCap == 0) { overflow = true; return; }
-            rs.set(2, g_heap->allocate(static_cast<size_t>(freshCap * elemSize ? freshCap * elemSize : 1),
-                                       arrayScanner(elemSize, freshCap, elem)));
+            rs.set(2, heapAllocateArray(static_cast<size_t>(freshCap * elemSize), elemSize, freshCap, elem));
         });
         if (overflow) {
             onSystem([&] { raiseRuntimeError("array capacity overflow", loc); });
@@ -1365,7 +2535,7 @@ void* arraySlice(void* arr, int64_t lo, int64_t hi, uint64_t elemSize, const CmT
     RootSet roots;
     onSystem([&] {
         roots.add(arr);
-        roots.add(g_heap->allocate(sizeof(ArrayObject), objectScanner(arrDesc)));
+        roots.add(heapAllocateObject(sizeof(ArrayObject), arrDesc));
     });
     const uintptr_t target = arrayTarget(arr);
     bool ok = runCoordinated(target, [&] {
@@ -1400,8 +2570,7 @@ void arraySliceAssign(void* dst, int64_t lo, int64_t hi, void* srcArr, uint64_t 
         clampSlice(d->length, lo, hi);
         count = static_cast<uint64_t>(hi - lo);
         if (static_cast<uint64_t>(s->length) != count) { mismatch = true; return; }
-        rs.set(2, g_heap->allocate(static_cast<size_t>(elemSize * count ? elemSize * count : 1),
-                                   arrayScanner(elemSize, count, elem)));
+        rs.set(2, heapAllocateArray(static_cast<size_t>(elemSize * count), elemSize, count, elem));
     });
     if (mismatch) {
         onSystem([&] { raiseRuntimeError("slice assignment length mismatch", nullptr); rs.release(); });
@@ -1453,6 +2622,42 @@ void fillRuntimeStats(CmRuntimeStats& out) {
         out.epoch = heap.epoch;
         out.phase = static_cast<uint64_t>(heap.phase);
         out.growthPercent = heap.growthPercent;
+        out.gcCycles = heap.gcCycles;
+        out.markStartStws = heap.markStartStws;
+        out.markStartStwFallbacks = heap.markStartStwFallbacks;
+        out.markFinishStws = heap.markFinishStws;
+        out.markFinishStwFallbacks = heap.markFinishStwFallbacks;
+        out.markNanos = heap.markNanos;
+        out.sweepNanos = heap.sweepNanos;
+        out.minorCycles = heap.minorCycles;
+        out.majorCycles = heap.majorCycles;
+        out.rememberedRecorded = heap.rememberedRecorded;
+        out.rememberedDrained = heap.rememberedDrained;
+        out.rememberedOverflowEvents = heap.rememberedOverflowEvents;
+        out.rememberedForcedMajors = heap.rememberedForcedMajors;
+        out.rememberedCurrent = heap.rememberedCurrent;
+        out.majorFirstCycles = heap.majorFirstCycles;
+        out.majorExplicitCycles = heap.majorExplicitCycles;
+        out.majorMinorLimitCycles = heap.majorMinorLimitCycles;
+        out.majorMemoryLimitCycles = heap.majorMemoryLimitCycles;
+        out.majorRememberedOverflowCycles = heap.majorRememberedOverflowCycles;
+        out.lastMinorPromotedObjects = heap.lastMinorPromotedObjects;
+        out.lastMinorCollectedObjects = heap.lastMinorCollectedObjects;
+        out.youngPromotedTotal = heap.youngPromotedTotal;
+        out.youngCollectedTotal = heap.youngCollectedTotal;
+        out.gcCpuNanos = heap.gcCpuNanos;
+        out.gcWorkerCpuNanos = heap.gcWorkerCpuNanos;
+        out.gcAssistCpuNanos = heap.gcAssistCpuNanos;
+        out.gcParallelCpuNanos = heap.gcParallelCpuNanos;
+        out.gcMonitorCpuNanos = heap.gcMonitorCpuNanos;
+        out.gcOtherCpuNanos = heap.gcOtherCpuNanos;
+        out.processCpuNanos = heap.processCpuNanos;
+        out.markStartStwWaitNanos = heap.markStartStwWaitNanos;
+        out.markStartStwPauseNanos = heap.markStartStwPauseNanos;
+        out.markStartStwMaxPauseNanos = heap.markStartStwMaxPauseNanos;
+        out.markFinishStwWaitNanos = heap.markFinishStwWaitNanos;
+        out.markFinishStwPauseNanos = heap.markFinishStwPauseNanos;
+        out.markFinishStwMaxPauseNanos = heap.markFinishStwMaxPauseNanos;
     }
     if (g_sched) {
         Scheduler::MemoryPools pools = g_sched->memoryPools();
@@ -1489,13 +2694,27 @@ void dumpRuntimeMemTrace(const char* tag) {
 }
 
 void maybeDumpMemTrace(const char* tag) {
+    // 普通分配路径没有诊断请求。先做一次普通装载，避免每次分配都执行
+    // 一个全序的原子交换；请求由信号或其它线程写入，下一次分配再处理。
+    if (!g_memTraceWanted.load(std::memory_order_acquire)) return;
     if (!g_memTraceWanted.exchange(false, std::memory_order_acq_rel)) return;
     dumpRuntimeMemTrace(tag);
 }
 
+void rememberLanguageFp() {
+    runtime::StackThread& thread = runtime::stackThread();
+    thread.gcWalkFp = 0;
+    if (!thread.onLanguage || !thread.stack) return;
+    const uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (fp >= thread.stack->lo && fp + 16 <= thread.stack->hi)
+        thread.gcWalkFp = fp;
+}
+
 void maybeRunRequestedCollect() {
+    if (!g_gcCollectWanted.load(std::memory_order_acquire)) return;
     if (!g_gcCollectWanted.exchange(false, std::memory_order_acq_rel)) return;
     if (!g_heap) return;
+    rememberLanguageFp();
     onSystem([&] {
         if (g_sched) g_sched->collect();
         else g_heap->collect();
@@ -1531,7 +2750,7 @@ int cm_rt_run_with_async_sites(int (*entry)(void), const CmAsyncPreemptSite* sit
 int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, uint64_t asyncRequired) {
     int result = 0;
     try {
-        size_t procs = std::thread::hardware_concurrency();
+        size_t procs = defaultProcessorCount();
         const char* env = std::getenv("CMINUS_WORKERS");
         if (env && *env) {
             char* end = nullptr;
@@ -1544,7 +2763,21 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
                              env, procs);
             }
         }
+        bool mainExclusive = false;
+        if (const char* flag = std::getenv("CMINUS_MAIN_EXCLUSIVE")) {
+            if (flag[0] == '\0' || (flag[0] == '0' && flag[1] == '\0')) mainExclusive = false;
+            else if (flag[0] == '1' && flag[1] == '\0') mainExclusive = true;
+            else {
+                std::fprintf(stderr,
+                             "warning: CMINUS_MAIN_EXCLUSIVE=%s 无效（要求 0 或 1），main 不独占线程\n",
+                             flag);
+            }
+        }
         runtime::platform::setStdioBinary();
+        if (const char* lineBuffered = std::getenv("CMINUS_STDIO_LINE_BUFFERED")) {
+            if (lineBuffered[0] == '1' && lineBuffered[1] == '\0')
+                std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        }
         Heap heap;
         {
             std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
@@ -1556,15 +2789,30 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         cooperativePreemption = std::getenv("CMINUS_TEST_ASYNC_ONLY") == nullptr;
         g_asyncPreempted.store(false, std::memory_order_relaxed);
 #endif
-        Scheduler scheduler(procs ? procs : 1, cooperativePreemption);
-        // 异步信号抢占已移除；sites / asyncRequired 仅保留旧 ABI。
+#if CM_ASYNC_PREEMPT
+        // 生成代码若带异步安全区间，就不能在 SIGURG 被宿主占用时静默运行：
+        // 入口/分配/循环探针已经移除，缺少信号抢占会让纯计算循环无法交帧或让出。
+        if (runtime::cm_async_func_count && !runtime::installAsyncPreemptSignal()) {
+            std::fprintf(stderr,
+                         "错误: 该程序依赖异步抢占，但宿主已占用 SIGURG 信号；"
+                         "请释放该信号或改用不支持异步抢占的目标构建。\n");
+            return 1;
+        }
+#endif
+        // 非独占 main 把第一台 M 放在进程线程上，短程序不必先付一次工人线程创建。
+        // TSan 构建由调度器改在工人线程上跑第一台 M，避免在进程主线程上切换语言栈。
+        Scheduler scheduler(procs ? procs : 1, cooperativePreemption, mainExclusive);
+        // sites / asyncRequired 仅保留旧 ABI；当前异步抢占使用 cm$async$funcs
+        // 区间表和运行时 SIGURG 落地区。
         (void)sites;
         (void)asyncRequired;
         {
             std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
             g_sched = &scheduler;
+            scheduler.setCancelSentinel(g_cancelSentinel);
             scheduler.attach(heap);
         }
+        startRuntimeWatchdog(&scheduler);
 #if !defined(_WIN32)
         // 临时诊断钩子：USR1=MEMTRACE，USR2=强制 GC
         std::signal(SIGUSR1, onMemTraceSignal);
@@ -1574,23 +2822,35 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
         g_activeAtomicCount.store(0, std::memory_order_relaxed);
 
         auto mainCtx = std::make_shared<TaskCtx>();
-        mainCtx->implicitGroup = std::make_shared<GroupCtx>();
+        mainCtx->implicitGroup = makeGroupCtx();
         mainCtx->implicitGroup->owner = mainCtx.get();
 
-        // main 钉在调用 cm_rt_run 的线程上。这条线程自己进入调度循环，
-        // 挂起、时间片和 await 之后也不会把 main 交到别的工人上。
-        auto task = scheduler.submitPinned([&]() -> Scheduler::Action {
-            mainCtx->handle = Scheduler::Handle{};
+        auto submitMain = [&](auto resume) {
+            return mainExclusive ? scheduler.submitExclusive(std::move(resume))
+                                 : scheduler.submit(std::move(resume));
+        };
+        auto task = submitMain([&]() -> Scheduler::Action {
             Scheduler::setCurrentTaskContext(mainCtx.get());
+            Scheduler::setCurrentPendingSlot(&mainCtx->pendingState.primary.exception);
             if (!Scheduler::languageReturned()) {
                 mainCtx->atEntry = true;
-                return Scheduler::callGenerated([entry, &result] { result = entry(); }, languageEntryBudget());
+                return Scheduler::callGenerated([entry, &result] {
+#if defined(__aarch64__) && !defined(_WIN32)
+                    // AArch64 POSIX 的生成入口桥同时安装上下文/固定生成任务；
+                    // Windows 由执行器固定，x86-64 的上下文寄存器原本就在
+                    // 语言入口处建立，直接调用保持原有 ABI/栈形状。
+                    result = callGeneratedMain(entry, languageContextForCurrentTask());
+#else
+                    result = entry();
+#endif
+                }, languageEntryBudget());
             }
             if (testFault("main")) return Scheduler::Action{Scheduler::Action::Failed};
             // main 返回即结束程序：不等待未 await 的 go 任务，也不执行它们的 defer(见 program-exit.md)。
             // 退出码是 main 的返回值；未处理异常时为 1。
             bool uncaught = false;
             onSystem([&] {
+                releaseSingleAwaited(mainCtx.get());
                 uncaught = reportUncaught();
 #ifdef CMINUS_RUNTIME_TESTING
                 (void)cooperativePreemption;
@@ -1602,14 +2862,11 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
                 std::_Exit(uncaught ? 1 : result);
             });
             Scheduler::setCurrentTaskContext(nullptr);
+            Scheduler::setCurrentPendingSlot(nullptr);
             return Scheduler::Action{Scheduler::Action::Done};
         });
-        mainCtx->handle = task;
-        if (!task) {
-            std::fprintf(stderr, "uncaught RuntimeError: main coroutine creation failed\n");
-            std::_Exit(1);
-        }
-        scheduler.runOnCaller(task);
+        if (mainExclusive) scheduler.runExclusive(task);
+        else scheduler.runCaller(task);
         auto outcome = scheduler.join(task);
         if (outcome.status == Scheduler::ResumeStatus::Failed ||
             outcome.status == Scheduler::ResumeStatus::InvalidContext)
@@ -1630,6 +2887,7 @@ int cm_rt_run_with_policy(int (*entry)(void), const CmAsyncPreemptSite* sites, u
             detachRootPool(heap);
             g_heap = nullptr;
         }
+        stopRuntimeWatchdog();
         g_clsRuntimeError = nullptr;
         g_clsCancelledError = nullptr;
         g_clsTimeoutError = nullptr;
@@ -1671,9 +2929,10 @@ void cm_exit(int status) {
 // 汇编才知道的量：调用处的语言栈 sp（返回地址就在那里）和生成帧的帧指针。
 // 因此真正的入口是下面这个裸函数。
 //
-// 常见路径先问 cm_enter_probe：栈还够、pollEpoch 没变、交帧/让出预算还在，就直接返回，
-// 不保存寄存器，也不进 C++ 实现。探针返回 1 时才压被调用者保存寄存器并调用实现
-// （见 CM_ENTER_SAVE）。
+// x86-64 的常见路径在跳板自身里完成：直接从 R15 上下文读取栈块、pollEpoch
+// 指针和入口预算，三项都满足就直接返回，不保存寄存器，也不调用 C++。慢路径
+// 才压被调用者保存寄存器并调用实现（见 CM_ENTER_SAVE）。AArch64 仍调用
+// cm_enter_probe；x86-64 的 C++ 探针保留给其他调用者与栈检查路径。
 // 搬迁发生在实现内部：它的 C++ 帧分配在 sp 之下，随旧栈整块丢弃，
 // cm_stack_relocated_return 只恢复 rsp/rbp。生成代码跨调用依赖 rbx/r12-r15
 // 被子调用者保存（ABI），若不在跳板里保存，搬迁后它们就是运行时的残留值，
@@ -1695,8 +2954,69 @@ extern "C" void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t
                                     uintptr_t entry);
 // 返回 nullptr：这次入口什么都不用做。返回 (void*)1：栈可能不够，或该交帧/让出/响应取消，
 // 调用方必须保存被调用者寄存器再进 cm_function_enter_impl。探针本身不扩栈、不挂起。
-extern "C" void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry);
+extern "C" void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, void* context, uintptr_t entry);
+extern "C" void* cm_stack_probe(uint64_t frameBytes, uintptr_t sp, void* context, uintptr_t entry);
 extern "C" void* cm_function_enter(uint64_t frameBytes);
+
+#if defined(__x86_64__)
+#if CM_ASYNC_PREEMPT
+static_assert(runtime::kStackGuard + runtime::kGrowReserve == 0x23a0,
+              "entry stack reserve changed; update cm_function_enter fast path");
+#else
+static_assert(runtime::kStackGuard + runtime::kGrowReserve == 0xba0,
+              "fallback entry stack reserve changed; update fast path");
+#endif
+#if CM_ASYNC_PREEMPT
+// 异步模式下入口只留下一次栈余量比较。取消/GC/时间片不再在这里轮询：
+// 取消通过把 entryLimit 改成 UINTPTR_MAX 强制落到慢路径，其余由监控信号处理。
+#define CM_ENTER_FAST_X86 \
+    "testq %r15, %r15\n\t" \
+    "je .Lcm_enter_slow\n\t" \
+    "movq 48(%r15), %rdx\n\t" \
+    "movq %rsp, %rsi\n\t" \
+    "subq %rdx, %rsi\n\t" \
+    "jb .Lcm_enter_slow\n\t" \
+    "cmpq %rdi, %rsi\n\t" \
+    "jb .Lcm_enter_slow\n\t" \
+    "xorl %eax, %eax\n\t" \
+    "ret\n\t" \
+    ".Lcm_enter_slow:\n\t"
+#else
+// 从 R15 的 LanguageFastContext 读取 Task::stack、pollEpoch、seenPollEpoch
+// 和 enterBudget。字段偏移由 Stack.h 的 static_assert 固定；slow 标签后面接
+// 现有保存区与 C++ 慢路径。
+#define CM_ENTER_FAST_X86 \
+    "testq %r15, %r15\n\t" \
+    "je .Lcm_enter_slow\n\t" \
+    "movq 16(%r15), %rax\n\t" \
+    "testq %rax, %rax\n\t" \
+    "je .Lcm_enter_slow\n\t" \
+    "movq (%rax), %rcx\n\t" \
+    "testq %rcx, %rcx\n\t" \
+    "je .Lcm_enter_slow\n\t" \
+    "movq (%rcx), %rdx\n\t" \
+    "addq $0xba0, %rdx\n\t" \
+    "movq %rsp, %rsi\n\t" \
+    "subq %rdx, %rsi\n\t" \
+    "jb .Lcm_enter_slow\n\t" \
+    "cmpq %rdi, %rsi\n\t" \
+    "jb .Lcm_enter_slow\n\t" \
+    "movq 24(%r15), %rax\n\t" \
+    "movq (%rax), %rcx\n\t" \
+    "movq 32(%r15), %rax\n\t" \
+    "cmpq (%rax), %rcx\n\t" \
+    "jne .Lcm_enter_slow\n\t" \
+    "movq 40(%r15), %rax\n\t" \
+    "movl (%rax), %edx\n\t" \
+    "testl %edx, %edx\n\t" \
+    "je .Lcm_enter_slow\n\t" \
+    "subl $1, %edx\n\t" \
+    "movl %edx, (%rax)\n\t" \
+    "xorl %eax, %eax\n\t" \
+    "ret\n\t" \
+    ".Lcm_enter_slow:\n\t"
+#endif
+#endif
 
 #if defined(__x86_64__) && defined(_WIN32)
 // SysV 入口的 rdi 转为 Win64 实现的 rcx，并为实现预留影子空间。
@@ -1705,13 +3025,14 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH "addq $32, %rsp\n\t"
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
-// 探针走 Win64。先留住 frameBytes，栈对齐后再把入口 sp / 返回地址传进去。
-#define CM_ENTER_FAST \
+#define CM_ENTER_FAST CM_ENTER_FAST_X86
+#define CM_ENTER_FAST_RET ""
+#define CM_CHECK_FAST \
     "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
-    "movq 8(%rsp), %rcx\n\t" "leaq 16(%rsp), %rdx\n\t" "movq %rbp, %r8\n\t" "movq 16(%rsp), %r9\n\t" \
-    "subq $40, %rsp\n\t" "call " CM_ASM_SYM("cm_enter_probe") "\n\t" "addq $40, %rsp\n\t" \
-    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
-#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
+    "movq 8(%rsp), %rcx\n\t" "leaq 16(%rsp), %rdx\n\t" "movq %r15, %r8\n\t" "movq 16(%rsp), %r9\n\t" \
+    "subq $40, %rsp\n\t" "call " CM_ASM_SYM("cm_stack_probe") "\n\t" "addq $40, %rsp\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_check_fast_ret\n\t"
+#define CM_CHECK_FAST_RET ".Lcm_check_fast_ret:\n\t" "ret\n\t"
 #elif defined(__x86_64__)
 // SysV：rdi=frameBytes 已在位；保存区 40 字节紧贴返回地址下方。
 #define CM_ENTER_SAVE "pushq %rbx\n\t" "pushq %r12\n\t" "pushq %r13\n\t" "pushq %r14\n\t" "pushq %r15\n\t"
@@ -1719,12 +3040,14 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_FINISH ""
 #define CM_ENTER_RESTORE "popq %r15\n\t" "popq %r14\n\t" "popq %r13\n\t" "popq %r12\n\t" "popq %rbx\n\t"
 #define CM_ENTER_CALL(target) "call " target "\n\t"
-#define CM_ENTER_FAST \
+#define CM_ENTER_FAST CM_ENTER_FAST_X86
+#define CM_ENTER_FAST_RET ""
+#define CM_CHECK_FAST \
     "pushq %rdi\n\t" "subq $8, %rsp\n\t" \
-    "movq 16(%rsp), %rcx\n\t" "leaq 16(%rsp), %rsi\n\t" "movq %rbp, %rdx\n\t" "movq 8(%rsp), %rdi\n\t" \
-    "call " CM_ASM_SYM("cm_enter_probe") "\n\t" \
-    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_enter_fast_ret\n\t"
-#define CM_ENTER_FAST_RET ".Lcm_enter_fast_ret:\n\t" "ret\n\t"
+    "movq 16(%rsp), %rcx\n\t" "leaq 16(%rsp), %rsi\n\t" "movq %r15, %rdx\n\t" "movq 8(%rsp), %rdi\n\t" \
+    "call " CM_ASM_SYM("cm_stack_probe") "\n\t" \
+    "addq $8, %rsp\n\t" "popq %rdi\n\t" "cmpq $1, %rax\n\t" "jne .Lcm_check_fast_ret\n\t"
+#define CM_CHECK_FAST_RET ".Lcm_check_fast_ret:\n\t" "ret\n\t"
 #elif defined(__aarch64__)
 // AAPCS64：x0=frameBytes 已在位；保存 x19-x28 与 x30（96 字节，保持 16 对齐）。
 #define CM_ENTER_SAVE \
@@ -1741,17 +3064,24 @@ extern "C" void* cm_function_enter(uint64_t frameBytes);
 #define CM_ENTER_CALL(target) "bl " target "\n\t"
 #define CM_ENTER_FAST \
     "stp x0, x30, [sp, #-16]!\n\t" \
-    "add x1, sp, #16\n\t" "mov x2, x29\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
+    "add x1, sp, #16\n\t" "mov x2, xzr\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
     "bl " CM_ASM_SYM("cm_enter_probe") "\n\t" \
     "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne 9f\n\t"
 #define CM_ENTER_FAST_RET "9:\n\t" "mov x0, x1\n\t" "ret\n\t"
+#define CM_CHECK_FAST \
+    "stp x0, x30, [sp, #-16]!\n\t" \
+    "add x1, sp, #16\n\t" "mov x2, xzr\n\t" "ldr x3, [sp, #8]\n\t" "ldr x0, [sp]\n\t" \
+    "bl " CM_ASM_SYM("cm_stack_probe") "\n\t" \
+    "mov x1, x0\n\t" "ldp x0, x30, [sp], #16\n\t" "cmp x1, #1\n\t" "b.ne 9f\n\t"
+#define CM_CHECK_FAST_RET "9:\n\t" "ret\n\t"
 #endif
 #if defined(CM_ENTER_SAVE)
 #define CM_ENTER_SHIM_BODY CM_ENTER_FAST CM_ENTER_SAVE CM_ENTER_ARGS \
     CM_ENTER_CALL(CM_ASM_SYM("cm_function_enter_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE \
     "ret\n\t" CM_ENTER_FAST_RET
-#define CM_CHECK_SHIM_BODY CM_ENTER_SAVE CM_ENTER_ARGS \
-    CM_ENTER_CALL(CM_ASM_SYM("cm_stack_check_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE "ret\n\t"
+#define CM_CHECK_SHIM_BODY CM_CHECK_FAST CM_ENTER_SAVE CM_ENTER_ARGS \
+    CM_ENTER_CALL(CM_ASM_SYM("cm_stack_check_impl")) CM_ENTER_FINISH CM_ENTER_RESTORE \
+    "ret\n\t" CM_CHECK_FAST_RET
 #endif
 
 #if defined(CM_ENTER_SHIM_BODY)
@@ -1789,16 +3119,15 @@ extern "C" __attribute__((naked, noinline, used)) void cm_stack_check(uint64_t) 
 constexpr uint32_t kEnterBudget = 32;
 constexpr uintptr_t kEnterSlow = 1;
 
-static bool entryHasRoom(uint64_t frameBytes, uintptr_t sp) {
-    runtime::StackThread& thread = runtime::stackThread();
+static bool entryHasRoom(runtime::StackThread& thread, uint64_t frameBytes, uintptr_t sp) {
     if (!thread.stack || !thread.onLanguage) return true;
-    const uintptr_t limit = thread.stack->lo + runtime::kStackGuard;
+    const uintptr_t limit = thread.stackLimit ? thread.stackLimit
+                                              : thread.stack->lo + runtime::kStackGuard;
     return sp >= limit && frameBytes + runtime::kGrowReserve <= sp - limit;
 }
 
 // 栈够、pollEpoch 没变、预算还在：这次入口直接返回。预算只在这里减。
-static bool enterFastSkip() {
-    runtime::StackThread& thread = runtime::stackThread();
+static bool enterFastSkip(runtime::StackThread& thread) {
     if (!thread.onLanguage) return false;
     auto* task = static_cast<Scheduler::Task*>(thread.task);
     if (!task) return false;
@@ -1821,7 +3150,8 @@ static void enterAck() {
 static void ensureEntryRoom(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintptr_t entry) {
     runtime::StackThread& thread = runtime::stackThread();
     if (!thread.stack || !thread.onLanguage) return;
-    const uintptr_t limit = thread.stack->lo + runtime::kStackGuard;
+    const uintptr_t limit = thread.stackLimit ? thread.stackLimit
+                                              : thread.stack->lo + runtime::kStackGuard;
     if (sp >= limit && frameBytes + runtime::kGrowReserve <= sp - limit) return;
     if (!Scheduler::growAtEntry(static_cast<size_t>(frameBytes), sp, fp, entry))
         onSystem([] { fatal("stack overflow"); });
@@ -1831,15 +3161,60 @@ void cm_stack_check_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, uintpt
     ensureEntryRoom(frameBytes, sp, fp, entry);
 }
 
-void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, uintptr_t /*fp*/, uintptr_t /*entry*/) {
-    if (!entryHasRoom(frameBytes, sp) || !enterFastSkip())
+void* cm_enter_probe(uint64_t frameBytes, uintptr_t sp, void* contextPtr, uintptr_t /*entry*/) {
+    if (contextPtr) {
+        auto* context = static_cast<runtime::LanguageFastContext*>(contextPtr);
+        auto* task = static_cast<Scheduler::Task*>(context->task);
+        if (task && task->stack) {
+            const uintptr_t limit = task->stack->lo + runtime::kStackGuard;
+            if (sp < limit || frameBytes + runtime::kGrowReserve > sp - limit)
+                return reinterpret_cast<void*>(kEnterSlow);
+            const uint64_t epoch = task->pollEpoch.load(std::memory_order_acquire);
+            if (epoch != task->seenPollEpoch || task->enterBudget == 0)
+                return reinterpret_cast<void*>(kEnterSlow);
+            --task->enterBudget;
+            return nullptr;
+        }
+    }
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!entryHasRoom(thread, frameBytes, sp) || !enterFastSkip(thread))
+        return reinterpret_cast<void*>(kEnterSlow);
+    return nullptr;
+}
+
+void* cm_stack_probe(uint64_t frameBytes, uintptr_t sp, void* contextPtr, uintptr_t /*entry*/) {
+    if (contextPtr) {
+        auto* context = static_cast<runtime::LanguageFastContext*>(contextPtr);
+        auto* task = static_cast<Scheduler::Task*>(context->task);
+        if (task && task->stack) {
+            const uintptr_t limit = task->stack->lo + runtime::kStackGuard;
+            if (sp < limit || frameBytes + runtime::kGrowReserve > sp - limit)
+                return reinterpret_cast<void*>(kEnterSlow);
+            return nullptr;
+        }
+    }
+    runtime::StackThread& thread = runtime::stackThread();
+    if (!entryHasRoom(thread, frameBytes, sp))
         return reinterpret_cast<void*>(kEnterSlow);
     return nullptr;
 }
 
 static void* finishEnter() {
+#if CM_ASYNC_PREEMPT
+    // 异步模式下入口不再做 GC 交帧、时间片让出和轮询代号检查。
+    // 取消仍必须在函数入口可见：requestCancel 通过 entryLimit 哨兵把入口送到这里。
+    if (!Scheduler::currentTaskCancelledNow()) return nullptr;
+    PendingState& state = pending();
+    if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
+    return cm_exc_pending();
+#else
     Scheduler::checkpointGateIfNeeded();
     Scheduler::cooperateGcAtCall();
+    {
+        runtime::StackThread& thread = runtime::stackThread();
+        if (thread.scheduler)
+            static_cast<Scheduler*>(thread.scheduler)->tryFinishMark();
+    }
     Scheduler::yieldIfSliceExpired();
     if (!Scheduler::currentTaskCancelledNow()) {
         enterAck();
@@ -1848,6 +3223,7 @@ static void* finishEnter() {
     PendingState& state = pending();
     if (!state.hasRealError()) state.primary.set(g_cancelSentinel);
     return cm_exc_pending();
+#endif
 }
 
 // 生成代码函数入口：检查语言栈余量，必要时扩窗或搬迁。
@@ -1857,14 +3233,51 @@ void* cm_function_enter_impl(uint64_t frameBytes, uintptr_t sp, uintptr_t fp, ui
 }
 
 void* cm_cancel_enter(void) {
-    if (enterFastSkip()) return nullptr;
+#if CM_ASYNC_PREEMPT
+    runtime::StackThread& thread = runtime::stackThread();
+    auto* task = static_cast<Scheduler::Task*>(thread.task);
+    // 无取消时入口只读一次任务字段；取消后 entryLimit 为 UINTPTR_MAX，走慢路径。
+    if (!task ||
+        __atomic_load_n(&task->fastContext.entryLimit, __ATOMIC_ACQUIRE) !=
+            ~uintptr_t(0))
+        return nullptr;
     return finishEnter();
+#else
+    runtime::StackThread& thread = runtime::stackThread();
+    if (enterFastSkip(thread)) return nullptr;
+    return finishEnter();
+#endif
 }
 
 void cm_stack_grow(uint64_t frameBytes, uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     if (!Scheduler::stackCheckLanguage(static_cast<size_t>(frameBytes), StackMap{base, nbits, bits}))
         onSystem([&] { fatal("stack growth failed"); });
 }
+
+// 没有编译器表时按空表。用户目标文件里的同名强符号会盖掉它。
+extern "C" __attribute__((weak)) const runtime::CmGcFrameInfo cm_gc_frames[1]
+    __asm__(CM_GC_FRAMES_ASM) = {};
+extern "C" __attribute__((weak)) const uint32_t cm_gc_frame_count
+    __asm__(CM_GC_FRAME_COUNT_ASM) = 0;
+// 编译器生成的异步安全函数区间表；没有生成代码的独立运行时测试用空表。
+extern "C" __attribute__((weak)) const CmAsyncRange cm_async_funcs[1]
+    __asm__(CM_ASYNC_RANGES_ASM) = {};
+extern "C" __attribute__((weak)) const uint32_t cm_async_func_count
+    __asm__(CM_ASYNC_RANGE_COUNT_ASM) = 0;
+// 没有编译器生成的逐 PC 根表时按空表，运行时回退全寄存器保守扫描。
+extern "C" __attribute__((weak)) const CmGcRootFunc cm_gc_rootfuncs[1]
+    __asm__(CM_GC_ROOTFUNCS_ASM) = {};
+extern "C" __attribute__((weak)) const uint32_t cm_gc_rootfunc_count
+    __asm__(CM_GC_ROOTFUNC_COUNT_ASM) = 0;
+// 没有编译器生成的逐 PC 指针溢出槽表时按空表。
+extern "C" __attribute__((weak)) const CmGcStackRootFunc cm_gc_stackroots[1]
+    __asm__(CM_GC_STACKROOTS_ASM) = {};
+extern "C" __attribute__((weak)) const uint32_t cm_gc_stackroot_count
+    __asm__(CM_GC_STACKROOT_COUNT_ASM) = 0;
+extern "C" __attribute__((weak)) const runtime::CmGcFrameInfo cm_gc_precise_frames[1]
+    __asm__(CM_GC_PRECISE_FRAMES_ASM) = {};
+extern "C" __attribute__((weak)) const uint32_t cm_gc_precise_frame_count
+    __asm__(CM_GC_PRECISE_FRAME_COUNT_ASM) = 0;
 
 void* cm_frame_push(uintptr_t base, uint32_t nbits, const uint8_t* bits) {
     auto* frame = Scheduler::publishFrameFast(base, nbits, bits);
@@ -1884,7 +3297,7 @@ void cm_frame_pop(void* frame) {
     Scheduler::unpublishFrameFast(static_cast<runtime::StackFrame*>(frame));
 }
 
-// 链接兼容空桩：异步抢占已移除。
+// 旧逐指令异步落地回调的链接兼容空桩；新异步路径不使用该回调。
 void* cm_async_preempt(int /*deliverCancellation*/) { return nullptr; }
 extern "C" void cm_async_note_spill(uintptr_t, uintptr_t) {}
 extern "C" void cm_async_clear_spill(void) {}
@@ -1919,33 +3332,82 @@ void cm_safepoint(void) {
 void* cm_alloc(uint64_t size, const CmTypeDesc* desc) {
     if (!g_heap) fatal("allocation outside a running program");
     if (size > UINT32_MAX) cm_panic(CM_ERR_OVERFLOW, nullptr);
+#if !CM_ASYNC_PREEMPT
     // safepoint.md：分配是 GC 点；调用前必须发布当前活跃根（阶段 1=整帧）。
     Scheduler::publishCurrentStatepoint();
+#endif
     maybeRunRequestedCollect();
     maybeDumpMemTrace("alloc");
     void* result = nullptr;
-    onSystem([&] {
-        if (desc && desc->nbits && static_cast<uint64_t>(desc->nbits) * sizeof(void*) > size)
-            throw std::logic_error("type descriptor larger than object");
-        result = g_heap->allocate(static_cast<size_t>(size ? size : 1), objectScanner(desc));
-    });
+#if CM_ASYNC_PREEMPT
+    // 常见的小对象在分配缓存命中时不切到 g0；未命中或描述符非法再走完整路径。
+    if (!desc || !desc->nbits ||
+        static_cast<uint64_t>(desc->nbits) * sizeof(void*) <= size) {
+        result = g_heap->tryAllocateCachedFast(
+            static_cast<size_t>(size),
+            (desc && desc->nbits) ? &scanTypedObject : nullptr,
+            (desc && desc->nbits) ? const_cast<CmTypeDesc*>(desc) : nullptr);
+    }
+#endif
+    if (!result) {
+        onSystem([&] {
+            if (desc && desc->nbits && static_cast<uint64_t>(desc->nbits) * sizeof(void*) > size)
+                throw std::logic_error("type descriptor larger than object");
+            result = heapAllocateObject(static_cast<size_t>(size), desc);
+        });
+    }
+    // 界面循环不回到调度器，标记收尾得在分配时做完，否则大数组会一直堆到内存耗尽。
+    if (g_sched) g_sched->tryFinishMark();
+    return result;
+}
+
+void* cm_alloc_array_loc(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem,
+                         const CmSrcLoc* loc) {
+    if (!g_heap) fatal("allocation outside a running program");
+    if (elemSize != 0 && count > UINT64_MAX / elemSize) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+    }
+    // 单个堆对象上限为 UINT32_MAX 字节（与 Heap::allocate 一致）。
+    if (elemSize != 0 && count > UINT32_MAX / elemSize) cm_panic(CM_ERR_OVERFLOW, loc);
+#if !CM_ASYNC_PREEMPT
+    Scheduler::publishCurrentStatepoint();
+#endif
+    void* result = nullptr;
+#if CM_ASYNC_PREEMPT
+    {
+        uint64_t total = elemSize * count;
+        size_t bytes = total ? static_cast<size_t>(total) : size_t(1);
+        bool fast = true;
+        Heap::ScanFn fn = nullptr;
+        void* ctx = nullptr;
+        uint32_t n = 0, es = 0;
+        if (elem && elem->nbits && count) {
+            if (elemSize == 0 || count > UINT32_MAX || elemSize > UINT32_MAX) {
+                fast = false;
+            } else {
+                fn = &scanTypedArray;
+                ctx = const_cast<CmTypeDesc*>(elem);
+                n = static_cast<uint32_t>(count);
+                es = static_cast<uint32_t>(elemSize);
+            }
+        }
+        if (fast) {
+            result = g_heap->tryAllocateCachedFast(bytes, fn, ctx, n, es);
+        }
+    }
+#endif
+    if (!result) {
+        onSystem([&] {
+            uint64_t total = elemSize * count;
+            result = heapAllocateArray(static_cast<size_t>(total), elemSize, count, elem);
+        });
+    }
+    if (g_sched) g_sched->tryFinishMark();
     return result;
 }
 
 void* cm_alloc_array(uint64_t elemSize, uint64_t count, const CmTypeDesc* elem) {
-    if (!g_heap) fatal("allocation outside a running program");
-    if (elemSize != 0 && count > UINT64_MAX / elemSize) {
-        cm_panic(CM_ERR_OVERFLOW, nullptr);
-    }
-    // 单个堆对象上限为 UINT32_MAX 字节（与 Heap::allocate 一致）。
-    if (elemSize != 0 && count > UINT32_MAX / elemSize) cm_panic(CM_ERR_OVERFLOW, nullptr);
-    Scheduler::publishCurrentStatepoint();
-    void* result = nullptr;
-    onSystem([&] {
-        uint64_t total = elemSize * count;
-        result = g_heap->allocate(static_cast<size_t>(total ? total : 1), arrayScanner(elemSize, count, elem));
-    });
-    return result;
+    return cm_alloc_array_loc(elemSize, count, elem, nullptr);
 }
 
 void* cm_array_dup(void* array, uint64_t elemSize, const CmTypeDesc* elem, const CmTypeDesc* arr) {
@@ -1989,10 +3451,107 @@ void cm_root_register(void** slot) {
     onSystem([&] { new Heap::Root(*g_heap, *slot); });
 }
 
+// 终结器 holder 的扫描器：第 0 个字持有目标对象。
+static void finalizerHolderScan(void* payload, const Heap::Visitor& visit) {
+    void* target = *static_cast<void**>(payload);
+    if (target) visit(target);
+}
+
+// holder 的终结器回调运行在 GC/监控线程，只负责把 finalize 任务派发出去；
+// 真正的方法调用在调度器任务和语言栈上完成。
+static void finalizerTaskSpawn(void* holder, void* ctx) {
+    if (!g_sched || !g_heap) return;
+    CmTaskFn fn = reinterpret_cast<CmTaskFn>(ctx);
+    if (!fn) return;
+    spawnTaskInternal(fn, holder, std::shared_ptr<GroupCtx>(), false, nullptr, true);
+}
+
+void cm_finalizer_attach(void* target, CmTaskFn fn) {
+    if (!g_heap || !g_sched || !target || !fn) return;
+    onSystem([&] {
+        void* targetSlot = target;
+        Heap::Root targetRoot(*g_heap, targetSlot);
+        void* holderSlot = nullptr;
+        Heap::Root holderRoot(*g_heap, holderSlot);
+        g_heap->allocateInto(holderSlot, sizeof(void*), finalizerHolderScan);
+        if (!holderSlot) return;
+        void** field = static_cast<void**>(holderSlot);
+        g_heap->store(*field, targetSlot);
+        if (!g_heap->bindFinalizerHolder(holderSlot, targetSlot)) return;
+        g_heap->addFinalizer(holderSlot, finalizerTaskSpawn,
+                             reinterpret_cast<void*>(fn));
+    });
+}
+
+uint64_t cm_weak_create(void* target) {
+    if (!g_heap) return 0;
+    uint64_t handle = 0;
+    onSystem([&] { handle = g_heap->addWeak(target); });
+    return handle;
+}
+
+void* cm_weak_get(uint64_t handle) {
+    if (!g_heap) return nullptr;
+    void* target = nullptr;
+    onSystem([&] { target = g_heap->getWeak(handle); });
+    return target;
+}
+
+uint64_t cm_weak_create_var(const CmVar* source) {
+    if (!source || !g_heap) return 0;
+    runtime::value::Value value;
+    value.meta = source->tag;
+    value.payload = source->payload;
+    const uint8_t kind = static_cast<uint8_t>(value.meta & 0xff);
+    const uint8_t rep = static_cast<uint8_t>((value.meta >> 8) & 0xf);
+    void* target = nullptr;
+    if (kind == static_cast<uint8_t>(runtime::value::Kind::Object) ||
+        kind == static_cast<uint8_t>(runtime::value::Kind::Array)) {
+        // 生成代码的 var 类/数组标签现在与 runtime::value::Representation::Reference
+        // 一致（2）；这里仍对非零表示位按载荷接受，以兼容旧目标产物。
+        if (rep == 0 || !value.payload) return 0;
+        target = reinterpret_cast<void*>(static_cast<uintptr_t>(value.payload));
+    } else if (kind == static_cast<uint8_t>(runtime::value::Kind::String)) {
+        if (!value.hasReference() || !value.payload) return 0;
+        target = reinterpret_cast<void*>(static_cast<uintptr_t>(value.payload));
+    } else {
+        return 0;
+    }
+    uint64_t handle = 0;
+    onSystem([&] { handle = g_heap->addWeakValue(target, source->tag); });
+    return handle;
+}
+
+void cm_weak_get_var(CmVar* out, uint64_t handle) {
+    assertNativeOutput(out, "cm_weak_get_var");
+    if (!out) return;
+    CmVar zero{0, 0};
+    std::memcpy(out, &zero, sizeof(zero));
+    uint64_t tag = 0;
+    void* target = nullptr;
+    if (g_heap) onSystem([&] { target = g_heap->acquireWeak(handle, tag); });
+    CmVar value{0, 0};
+    if (target) {
+        value.tag = tag;
+        value.payload = reinterpret_cast<uint64_t>(target);
+    }
+    // 与 cm_var_box_string 的输出协议一致：直接写调用方的 var 根槽，
+    // 目标在写入期间由 acquireWeak 临时钉住；调用方随后标记根槽脏。
+    std::memcpy(out, &value, sizeof(value));
+    if (target && g_heap) onSystem([&] { g_heap->releaseWeakPin(target); });
+}
+
+void cm_weak_remove(uint64_t handle) {
+    if (!g_heap) return;
+    onSystem([&] { g_heap->removeWeak(handle); });
+}
+
 void cm_gc_collect(void) {
     std::lock_guard<std::mutex> runtimeGc(g_runtimeGcMutex);
     if (!g_heap) return;
     // 请求推进一次协作回收；shutdown 必须等待本次请求退出后才清除全局对象。
+    // 先在语言栈上记下帧指针。collect 在系统栈上开标，不能用那边的帧指针。
+    rememberLanguageFp();
     onSystem([&] {
         if (g_sched) g_sched->collect();
         else g_heap->collect();
@@ -2037,6 +3596,42 @@ int64_t cm_runtime_stat(int64_t which) {
         case CM_STAT_POOL_RESERVED_BYTES: return static_cast<int64_t>(s.poolReservedBytes);
         case CM_STAT_POOL_FREE_BYTES: return static_cast<int64_t>(s.poolFreeBytes);
         case CM_STAT_TASKS_LIVE: return static_cast<int64_t>(s.tasksLive);
+        case CM_STAT_GC_CYCLES: return static_cast<int64_t>(s.gcCycles);
+        case CM_STAT_MARK_START_STWS: return static_cast<int64_t>(s.markStartStws);
+        case CM_STAT_MARK_START_STW_FALLBACKS: return static_cast<int64_t>(s.markStartStwFallbacks);
+        case CM_STAT_MARK_FINISH_STWS: return static_cast<int64_t>(s.markFinishStws);
+        case CM_STAT_MARK_FINISH_STW_FALLBACKS: return static_cast<int64_t>(s.markFinishStwFallbacks);
+        case CM_STAT_MARK_NANOS: return static_cast<int64_t>(s.markNanos);
+        case CM_STAT_SWEEP_NANOS: return static_cast<int64_t>(s.sweepNanos);
+        case CM_STAT_MINOR_CYCLES: return static_cast<int64_t>(s.minorCycles);
+        case CM_STAT_MAJOR_CYCLES: return static_cast<int64_t>(s.majorCycles);
+        case CM_STAT_REMEMBERED_RECORDED: return static_cast<int64_t>(s.rememberedRecorded);
+        case CM_STAT_REMEMBERED_DRAINED: return static_cast<int64_t>(s.rememberedDrained);
+        case CM_STAT_REMEMBERED_OVERFLOW_EVENTS: return static_cast<int64_t>(s.rememberedOverflowEvents);
+        case CM_STAT_REMEMBERED_FORCED_MAJORS: return static_cast<int64_t>(s.rememberedForcedMajors);
+        case CM_STAT_REMEMBERED_CURRENT: return static_cast<int64_t>(s.rememberedCurrent);
+        case CM_STAT_MAJOR_FIRST_CYCLES: return static_cast<int64_t>(s.majorFirstCycles);
+        case CM_STAT_MAJOR_EXPLICIT_CYCLES: return static_cast<int64_t>(s.majorExplicitCycles);
+        case CM_STAT_MAJOR_MINOR_LIMIT_CYCLES: return static_cast<int64_t>(s.majorMinorLimitCycles);
+        case CM_STAT_MAJOR_MEMORY_LIMIT_CYCLES: return static_cast<int64_t>(s.majorMemoryLimitCycles);
+        case CM_STAT_MAJOR_REMEMBERED_OVERFLOW_CYCLES: return static_cast<int64_t>(s.majorRememberedOverflowCycles);
+        case CM_STAT_LAST_MINOR_PROMOTED_OBJECTS: return static_cast<int64_t>(s.lastMinorPromotedObjects);
+        case CM_STAT_LAST_MINOR_COLLECTED_OBJECTS: return static_cast<int64_t>(s.lastMinorCollectedObjects);
+        case CM_STAT_YOUNG_PROMOTED_TOTAL: return static_cast<int64_t>(s.youngPromotedTotal);
+        case CM_STAT_YOUNG_COLLECTED_TOTAL: return static_cast<int64_t>(s.youngCollectedTotal);
+        case CM_STAT_GC_CPU_NANOS: return static_cast<int64_t>(s.gcCpuNanos);
+        case CM_STAT_GC_WORKER_CPU_NANOS: return static_cast<int64_t>(s.gcWorkerCpuNanos);
+        case CM_STAT_GC_ASSIST_CPU_NANOS: return static_cast<int64_t>(s.gcAssistCpuNanos);
+        case CM_STAT_GC_PARALLEL_CPU_NANOS: return static_cast<int64_t>(s.gcParallelCpuNanos);
+        case CM_STAT_GC_MONITOR_CPU_NANOS: return static_cast<int64_t>(s.gcMonitorCpuNanos);
+        case CM_STAT_GC_OTHER_CPU_NANOS: return static_cast<int64_t>(s.gcOtherCpuNanos);
+        case CM_STAT_PROCESS_CPU_NANOS: return static_cast<int64_t>(s.processCpuNanos);
+        case CM_STAT_MARK_START_STW_WAIT_NANOS: return static_cast<int64_t>(s.markStartStwWaitNanos);
+        case CM_STAT_MARK_START_STW_PAUSE_NANOS: return static_cast<int64_t>(s.markStartStwPauseNanos);
+        case CM_STAT_MARK_START_STW_MAX_PAUSE_NANOS: return static_cast<int64_t>(s.markStartStwMaxPauseNanos);
+        case CM_STAT_MARK_FINISH_STW_WAIT_NANOS: return static_cast<int64_t>(s.markFinishStwWaitNanos);
+        case CM_STAT_MARK_FINISH_STW_PAUSE_NANOS: return static_cast<int64_t>(s.markFinishStwPauseNanos);
+        case CM_STAT_MARK_FINISH_STW_MAX_PAUSE_NANOS: return static_cast<int64_t>(s.markFinishStwMaxPauseNanos);
         default: return -1;
     }
 }
@@ -2070,11 +3665,35 @@ void cm_throw(void* exception, const CmSrcLoc* loc) {
         } else {
             state.primary.set(exception, loc);
         }
-        state.secondary.clear();
+        state.clearSecondary();
     });
 }
 
-void* cm_exc_pending(void) { return pending().primary.exception; }
+void* cm_exc_pending(void) {
+    runtime::StackThread& thread = runtime::stackThread();
+    if (thread.pendingSlot) return *thread.pendingSlot;
+    if (thread.task) {
+        auto* task = static_cast<Scheduler::Task*>(thread.task);
+        if (task->pendingSlot) return *task->pendingSlot;
+    }
+    return pending().primary.exception;
+}
+
+#if defined(__x86_64__)
+// 生成代码调用点检查。入口上下文桥保证了 R15 指向 LanguageFastContext，
+// pendingSlot 固定放在首字段；这里只做两次装载，不查 TLS。
+extern "C" CM_LANG_ABI __attribute__((naked, noinline, used))
+void* cm_exc_pending_fast(void) {
+    __asm__ __volatile__(
+        "movq (%r15), %rax\n\t"
+        "movq (%rax), %rax\n\t"
+        "retq\n\t");
+}
+#else
+extern "C" void* cm_exc_pending_fast(void) {
+    return cm_exc_pending();
+}
+#endif
 
 void* cm_exc_take(void) {
     PendingState& state = pending();
@@ -2093,11 +3712,11 @@ void cm_exc_restore(void* exception) {
 }
 
 void cm_exc_trace(const CmSrcLoc* loc) {
-    onSystem([&] { pending().primary.trace.push_back(loc); });
+    onSystem([&] { pending().primary.traceMutable().push_back(loc); });
 }
 
 void cm_exc_caught(void) {
-    onSystem([&] { pending().secondary.clear(); });
+    onSystem([&] { pending().clearSecondary(); });
 }
 
 // catch 接管：把待处理槽里的主异常连同它的 Root 一起移到任务的 held 槽，
@@ -2108,8 +3727,10 @@ void* cm_exc_hold(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
-        task->held.moveFrom(task->pendingState.primary);
-        held = task->held.exception;
+        TaskAux& aux = taskAuxReady(task);
+        if (!aux.held) aux.held = std::make_unique<SingleError>();
+        aux.held->moveFrom(task->pendingState.primary);
+        held = aux.held->exception;
     });
     return held;
 }
@@ -2118,7 +3739,10 @@ void* cm_exc_hold(void) {
 void cm_exc_release(void) {
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (task) task->held.clear();
+        if (task && task->aux && task->aux->held) {
+            task->aux->held->clear();
+            task->aux->held.reset();
+        }
     });
 }
 
@@ -2139,30 +3763,35 @@ int cm_catch_match(void* exception, const CmClassInfo* type) {
 //     收集 defer 期间启动的子任务（见 cm_go），没有子任务时毫无意义。
 void cm_defer_enter(void) {
     Scheduler::pushCancelShield();
+    bool entered = false;
     onSystem([&] {
         TaskCtx* task = currentTask();
         if (!task) return;
+        TaskAux& aux = taskAuxReady(task);
         std::unique_ptr<DeferFrame> frame;
-        if (!task->deferFree.empty()) {
-            frame = std::move(task->deferFree.back());
-            task->deferFree.pop_back();
+        if (!aux.deferFree.empty()) {
+            frame = std::move(aux.deferFree.back());
+            aux.deferFree.pop_back();
         } else {
             frame.reset(new DeferFrame());
         }
         frame->saved.moveFrom(task->pendingState);
-        task->deferStack.push_back(std::move(frame));
+        aux.deferStack.push_back(std::move(frame));
+        entered = true;
     });
+    if (!entered) Scheduler::popCancelShield();
 }
 
 // defer 期间启动的子任务归入该 defer 的保护组。组长在第一次需要时才建。
 static std::shared_ptr<GroupCtx> deferShieldGroupLocked(TaskCtx* task) {
-    if (task->deferStack.empty()) return nullptr;
-    DeferFrame* frame = task->deferStack.back().get();
+    if (!task->aux || task->aux->deferStack.empty()) return nullptr;
+    TaskAux& aux = *task->aux;
+    DeferFrame* frame = aux.deferStack.back().get();
     if (!frame->shieldGroup) {
-        frame->shieldGroup = std::make_shared<GroupCtx>();
+        frame->shieldGroup = makeGroupCtx();
         frame->shieldGroup->owner = task;
         frame->shieldGroup->shielded = true;
-        task->activeGroups.push_back(frame->shieldGroup);
+        addActiveGroup(task, frame->shieldGroup);
     }
     return frame->shieldGroup;
 }
@@ -2171,16 +3800,17 @@ void cm_defer_leave(void) {
     std::shared_ptr<GroupCtx> shieldGroup;
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (task && !task->deferStack.empty()) {
-            shieldGroup = task->deferStack.back()->shieldGroup;
+        if (task && task->aux && !task->aux->deferStack.empty()) {
+            shieldGroup = task->aux->deferStack.back()->shieldGroup;
         }
     });
     if (shieldGroup) waitGroupChildren(shieldGroup);
     onSystem([&] {
         TaskCtx* task = currentTask();
-        if (!task || task->deferStack.empty()) return;
-        std::unique_ptr<DeferFrame> frame = std::move(task->deferStack.back());
-        task->deferStack.pop_back();
+        if (!task || !task->aux || task->aux->deferStack.empty()) return;
+        TaskAux& aux = *task->aux;
+        std::unique_ptr<DeferFrame> frame = std::move(aux.deferStack.back());
+        aux.deferStack.pop_back();
 
         PendingState cleanupErr;
         cleanupErr.moveFrom(task->pendingState);
@@ -2188,11 +3818,12 @@ void cm_defer_leave(void) {
         if (frame->shieldGroup) {
             std::vector<Scheduler::Handle> toCancel;
             {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 for (const auto& c : frame->shieldGroup->children) {
                     if (!c || c->observed) continue;
                     c->observed = true;
-                    if (c->unhandled.hasRealError()) cleanupErr.mergeIncoming(c->unhandled);
+                    if (c->unhandled.hasRealError())
+                        cleanupErr.mergeIncoming(c->unhandled.ensure());
                 }
                 closeGroupLocked(frame->shieldGroup, toCancel);
             }
@@ -2207,7 +3838,7 @@ void cm_defer_leave(void) {
         // 还回空闲链，供下一轮（循环体里的 defer）复用。
         frame->saved.clearAll();
         frame->shieldGroup.reset();
-        if (task->deferFree.size() < 32) task->deferFree.push_back(std::move(frame));
+        if (aux.deferFree.size() < 32) aux.deferFree.push_back(std::move(frame));
     });
     Scheduler::popCancelShield();
 }
@@ -2231,7 +3862,7 @@ void cm_task_join_implicit(void) {
     if (isRootMain && childFailed && !task->pendingState.hasRealError()) {
         // 根任务：隐式组已有未处理子任务错误报告，退出码须置非零。
         // 用取消哨兵标记? 不：cm_rt_run 里 joinTaskImplicitGroup 幂等跳过，所以把标志记在 unhandled 上！
-        onSystem([&] { task->unhandled.primary.set(g_cancelSentinel); });
+        onSystem([&] { task->unhandled.ensure().primary.set(g_cancelSentinel); });
     }
 }
 
@@ -2244,11 +3875,26 @@ void* cm_go(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
         std::shared_ptr<GroupCtx> targetGroup;
         if (parent) {
             // 若当前处于 defer 清理保护区，go 出的子任务归入该 defer 的保护组；否则归入本任务的隐式组。
-            if (!parent->deferStack.empty()) {
-                std::lock_guard<std::mutex> lock(g_groupMutex);
+            if (parent->aux && !parent->aux->deferStack.empty()) {
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
                 targetGroup = deferShieldGroupLocked(parent);
             } else {
                 targetGroup = parent->implicitGroup;
+                if (!targetGroup) {
+                    // Leaf tasks never need an implicit group. Create it only
+                    // when the task actually starts children; the owner task is
+                    // the only writer, so the optimistic read above is safe.
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
+                    if (!parent->implicitGroup) {
+                        auto created = makeGroupCtx();
+                        created->owner = parent;
+                        if (Scheduler::currentTaskCancelledNow() ||
+                            parent->pendingState.primary.exception != nullptr)
+                            created->stopped = true;
+                        parent->implicitGroup = std::move(created);
+                    }
+                    targetGroup = parent->implicitGroup;
+                }
             }
         }
         std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
@@ -2265,7 +3911,8 @@ void* cm_go_awaited(CmTaskFn fn, void* arg, const CmSrcLoc* createdAt) {
         TaskCtx* parent = currentTask();
         if (parent) parent->atEntry = false;
         std::unique_ptr<std::shared_ptr<TaskCtx>> holder(new std::shared_ptr<TaskCtx>());
-        *holder = spawnTaskInternal(fn, arg, nullptr, true, createdAt);
+        *holder = spawnTaskInternal(fn, arg, nullptr, true, createdAt,
+                                    false, nullptr, 0, nullptr, parent);
         if (*holder) handle = holder.release();
     });
     return handle;
@@ -2277,15 +3924,19 @@ int cm_await(void* task) {
             onSystem([] { raiseRuntimeError("await on invalid task", nullptr); });
         return 1;
     }
-    std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
+    const std::shared_ptr<TaskCtx>& child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
     waitChildComplete(child, true);
     int failed = 0;
     onSystem([&] {
         TaskCtx* parent = currentTask();
-        if (parent && parent->singleAwaited == child) parent->singleAwaited.reset();
+        if (parent && parent->aux) {
+            std::lock_guard<runtime::sync::SpinLock> lock(parent->aux->singleAwaitedLock);
+            if (parent->aux->singleAwaited == child)
+                parent->aux->singleAwaited.reset();
+        }
         child->observed = true;
         if (child->unhandled.hasRealError()) {
-            pending().mergeIncoming(child->unhandled);
+            pending().mergeIncoming(child->unhandled.ensure());
             failed = 1;
         } else if (child->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
                    pending().primary.exception != nullptr) {
@@ -2296,13 +3947,113 @@ int cm_await(void* task) {
     return failed;
 }
 
+uint64_t cm_await_call_scalar(CmTaskFn fn, void* argRecord, uint64_t argBytes,
+                              uint64_t resultOffset, uint64_t resultSize,
+                              const CmSrcLoc* loc) {
+    if (!g_sched || !g_heap) fatal("await outside a running program");
+    if (!argRecord || argBytes == 0 || argBytes > kScalarTaskInlineBytes ||
+        (resultSize && (resultSize > sizeof(uint64_t) || resultOffset > argBytes ||
+                        resultSize > argBytes - resultOffset)))
+        fatal("invalid scalar await argument layout");
+    if (resultSize)
+        std::memset(static_cast<unsigned char*>(argRecord) + resultOffset, 0,
+                    static_cast<size_t>(resultSize));
+
+    std::shared_ptr<TaskCtx> child;
+    TaskCtx* parent = currentTask();
+    TaskCtx* rawChild = nullptr;
+    bool waitPrechecked = false;
+    bool waitCallerCancelling = false;
+    onSystem([&] {
+        TaskCtx* task = parent ? parent : currentTask();
+        if (task) task->atEntry = false;
+        if (parent) {
+            taskAuxReady(parent);
+            rawChild = spawnScalarAwait(fn, loc, argRecord, argBytes, parent);
+        } else {
+            child = spawnTaskInternal(fn, nullptr, nullptr, true, loc, false,
+                                      argRecord, argBytes, nullptr, nullptr);
+        }
+        if (parent && rawChild) {
+            PendingState& st = pending();
+            waitCallerCancelling =
+                (st.primary.exception != nullptr) ||
+                Scheduler::currentTaskCancelledNow();
+            if (waitCallerCancelling) {
+                std::vector<Scheduler::Handle> toCancel;
+                {
+                    std::lock_guard<GroupMutex> lock(g_groupMutex);
+                    cancelTaskTreeLocked(parent->aux->singleAwaited, toCancel);
+                }
+                applyCancels(toCancel);
+            }
+            waitPrechecked = true;
+        }
+    });
+    if (parent) {
+        if (!rawChild || !parent->aux) return 0;
+    } else if (!child) {
+        return 0;
+    }
+    std::shared_ptr<TaskCtx>* childSlot =
+        parent ? &parent->aux->singleAwaited : &child;
+
+    waitChildComplete(*childSlot, true, waitPrechecked, waitCallerCancelling);
+    uint64_t bits = 0;
+    if (parent) {
+        TaskCtx* childPtr = childSlot->get();
+        if (childPtr) {
+            const bool failed = childPtr->unhandled.hasRealError() ||
+                                childPtr->cancelledEnded ||
+                                Scheduler::currentTaskCancelledNow() ||
+                                pending().primary.exception != nullptr;
+            if (!failed) {
+                childPtr->observed = true;
+                if (resultSize)
+                    std::memcpy(&bits,
+                                static_cast<unsigned char*>(childPtr->arg) + resultOffset,
+                                static_cast<size_t>(resultSize));
+                // 正常路径的读取和 observed 标记可在语言栈完成；已完成的子任务
+                // 留在父 aux 中，由下一次 spawn 或任务完成的 onSystem 释放。
+                return bits;
+            }
+        }
+    }
+    onSystem([&] {
+        TaskCtx* childPtr = childSlot->get();
+        TaskCtx* task = currentTask();
+        if (!childPtr) return;
+        childPtr->observed = true;
+        if (resultSize)
+            std::memcpy(&bits, static_cast<unsigned char*>(childPtr->arg) + resultOffset,
+                        static_cast<size_t>(resultSize));
+        if (childPtr->unhandled.hasRealError()) {
+            pending().mergeIncoming(childPtr->unhandled.ensure());
+        } else if (childPtr->cancelledEnded || Scheduler::currentTaskCancelledNow() ||
+                   pending().primary.exception != nullptr) {
+            if (!pending().primary.exception) pending().primary.set(g_cancelSentinel);
+        }
+        if (task && task->aux) {
+            std::shared_ptr<TaskCtx> released;
+            {
+                std::lock_guard<runtime::sync::SpinLock> lock(task->aux->singleAwaitedLock);
+                if (task->aux->singleAwaited.get() == childPtr)
+                    released = std::move(task->aux->singleAwaited);
+            }
+        } else if (childSlot == &child) {
+            child.reset();
+        }
+    });
+    return bits;
+}
+
 void cm_task_cancel(void* task) {
     if (!task || !g_sched) return;
     std::shared_ptr<TaskCtx> child = *static_cast<std::shared_ptr<TaskCtx>*>(task);
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             cancelTaskTreeLocked(child, toCancel);
         }
         applyCancels(toCancel);
@@ -2320,6 +4071,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
     onSystem([&] {
         TaskCtx* owner = currentTask();
         if (owner) owner->atEntry = false;
+        releaseSingleAwaited(owner);
 
         // 若没有传 canceller，但源代码显式写了 await (c) 且 c 为空?
         // 注意：无取消器语法 await { ... } 传入特殊的哨兵指针 (void*)1 区分“未提供取消器”与“取消器表达式求值为 null”！
@@ -2330,12 +4082,12 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
             return;
         }
 
-        auto group = std::make_shared<GroupCtx>();
+        auto group = makeGroupCtx();
         group->owner = owner;
-        if (owner && !owner->deferStack.empty()) group->shielded = true;
+        if (owner && owner->aux && !owner->aux->deferStack.empty()) group->shielded = true;
 
         if (cancObj) {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             int64_t& st = cancellerState(cancObj);
             if (st & (kCancelBound | kCancelClosed)) {
                 raiseRuntimeError("canceller already bound", loc);
@@ -2371,7 +4123,7 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
                     }
                     std::vector<Scheduler::Handle> toCancel;
                     {
-                        std::lock_guard<std::mutex> gLock(g_groupMutex);
+                        std::lock_guard<GroupMutex> gLock(g_groupMutex);
                         if (auto g = weakGroup.lock()) {
                             if (!g->closed && !g->stopped) {
                                 g->stopped = true;
@@ -2397,9 +4149,9 @@ void* cm_group_begin(void* canceller, const CmSrcLoc* loc) {
         }
 
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
             if (owner) {
-                owner->activeGroups.push_back(group);
+                addActiveGroup(owner, group);
                 if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
                     group->stopped = true;
                 }
@@ -2415,9 +4167,18 @@ int cm_group_check(void* groupHandle) {
     int stopped = 0;
     onSystem([&] {
         auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+        if (group->closed) {
+            stopped = 0;
+            return;
+        }
+        if (!group->hasDeadline.load(std::memory_order_acquire) &&
+            !(!group->shielded && Scheduler::currentTaskCancelledNow())) {
+            stopped = group->stopped.load(std::memory_order_acquire) ? 1 : 0;
+            return;
+        }
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (!group->shielded && Scheduler::currentTaskCancelledNow()) {
                 cancelGroupLocked(group, toCancel);
             }
@@ -2432,32 +4193,83 @@ void cm_group_go(void* groupHandle, CmTaskFn fn, void* arg, const CmSrcLoc* crea
     if (!groupHandle) return;
     onSystem([&] {
         auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
-        std::vector<Scheduler::Handle> toCancel;
-        bool skip = false;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
-            skip = checkGroupDeadlineLocked(group, toCancel);
+        if (group->hasDeadline.load(std::memory_order_acquire)) {
+            std::vector<Scheduler::Handle> toCancel;
+            bool skip = false;
+            {
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
+                skip = checkGroupDeadlineLocked(group, toCancel);
+            }
+            applyCancels(toCancel);
+            if (skip) return;
+        } else if (group->stopped.load(std::memory_order_acquire)) {
+            return;
         }
-        applyCancels(toCancel);
-        if (skip) return;
         spawnTaskInternal(fn, arg, group, false, createdAt);
     });
 }
 
+void* cm_group_go_scalar(void* groupHandle, CmTaskFn fn, void* argRecord,
+                         uint64_t argBytes, const CmSrcLoc* createdAt) {
+    if (!groupHandle) return nullptr;
+    if (!argRecord || argBytes == 0 || argBytes > kScalarTaskInlineBytes)
+        fatal("invalid scalar group task argument");
+    void* token = nullptr;
+    onSystem([&] {
+        auto& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+        if (group->hasDeadline.load(std::memory_order_acquire)) {
+            std::vector<Scheduler::Handle> toCancel;
+            bool skip = false;
+            {
+                std::lock_guard<GroupMutex> lock(g_groupMutex);
+                skip = checkGroupDeadlineLocked(group, toCancel);
+            }
+            applyCancels(toCancel);
+            if (skip) return;
+        } else if (group->stopped.load(std::memory_order_acquire)) {
+            return;
+        }
+        TaskCtx* rawChild = nullptr;
+        auto child = spawnTaskInternal(fn, nullptr, group, false, createdAt, false,
+                                       argRecord, argBytes, &rawChild);
+        token = rawChild ? rawChild : child.get();
+    });
+    return token;
+}
+
+uint64_t cm_group_result_scalar(void* token, uint64_t resultOffset, uint64_t resultSize) {
+    if (!token || resultSize == 0) return 0;
+    if (resultSize > sizeof(uint64_t)) fatal("invalid scalar group result size");
+    TaskCtx* child = static_cast<TaskCtx*>(token);
+    uint64_t bits = 0;
+    std::memcpy(&bits, static_cast<unsigned char*>(child->arg) + resultOffset,
+                static_cast<size_t>(resultSize));
+    return bits;
+}
+
 void cm_group_wait(void* groupHandle) {
     if (!groupHandle) return;
-    std::shared_ptr<GroupCtx> group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
+    const std::shared_ptr<GroupCtx>& group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
     waitGroupChildren(group);
+    if (group->failure.empty() && !group->hasDeadline.load(std::memory_order_acquire) &&
+        !group->canceller)
+        return;
     onSystem([&] {
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto finish = [&] {
             checkGroupDeadlineLocked(group, toCancel);
             groupFailure.moveFrom(group->failure);
             if (groupFailure.hasRealError()) {
                 closeGroupLocked(group, toCancel);
             }
+        };
+        if (group->hasDeadline.load(std::memory_order_acquire) || group->canceller) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            finish();
+        } else {
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
+            finish();
         }
         applyCancels(toCancel);
         if (groupFailure.hasRealError()) {
@@ -2469,15 +4281,15 @@ void cm_group_wait(void* groupHandle) {
 void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
     if (!groupHandle) return;
     onSystem([&] {
-        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
+        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(
+            static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
         std::shared_ptr<GroupCtx>& group = *holder;
         std::vector<Scheduler::Handle> toCancel;
         bool stopped = false;
         bool timedOut = false;
         bool outerCancelled = (!group->shielded && Scheduler::currentTaskCancelledNow());
         PendingState groupFailure;
-        {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+        const auto finish = [&] {
             checkGroupDeadlineLocked(group, toCancel);
             groupFailure.moveFrom(group->failure);
             stopped = group->stopped;
@@ -2486,6 +4298,13 @@ void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
                 group->committed = true;
             }
             closeGroupLocked(group, toCancel);
+        };
+        if (group->hasDeadline.load(std::memory_order_acquire) || group->canceller) {
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
+            finish();
+        } else {
+            std::shared_lock<GroupMutex> lock(g_groupMutex);
+            finish();
         }
         applyCancels(toCancel);
 
@@ -2502,13 +4321,14 @@ void cm_group_commit(void* groupHandle, const CmSrcLoc* loc) {
 
 void cm_group_abort(void* groupHandle) {
     if (!groupHandle) return;
-    std::shared_ptr<GroupCtx> group;
+    std::unique_ptr<std::shared_ptr<GroupCtx>> holder(
+        static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
+    std::shared_ptr<GroupCtx>& group = *holder;
     bool alreadyClosed = false;
     onSystem([&] {
-        group = *static_cast<std::shared_ptr<GroupCtx>*>(groupHandle);
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             alreadyClosed = group->closed;
             if (!alreadyClosed) cancelGroupLocked(group, toCancel);
         }
@@ -2518,11 +4338,10 @@ void cm_group_abort(void* groupHandle) {
         waitGroupChildren(group);
     }
     onSystem([&] {
-        std::unique_ptr<std::shared_ptr<GroupCtx>> holder(static_cast<std::shared_ptr<GroupCtx>*>(groupHandle));
         std::vector<Scheduler::Handle> toCancel;
         PendingState groupFailure;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             if (!group->closed) {
                 groupFailure.moveFrom(group->failure);
                 closeGroupLocked(group, toCancel);
@@ -2543,7 +4362,7 @@ void cm_canceller_cancel(void* canceller, const CmSrcLoc* loc) {
         }
         std::vector<Scheduler::Handle> toCancel;
         {
-            std::lock_guard<std::mutex> lock(g_groupMutex);
+            std::lock_guard<GroupMutex> lock(g_groupMutex);
             int64_t& st = cancellerState(canceller);
             if (st & kCancelClosed) return; // 所绑定的 await 已结束：无操作
             st |= kCancelRequested;
@@ -2852,15 +4671,11 @@ int64_t cm_shared_array_len(void* arr, int isCap, const CmSrcLoc* loc) {
     return out;
 }
 
-// 越界读(下标不小于长度)得到元素类型的零值。
+// 下标读直接取 data[index]，不按 length 合成零值。
 void cm_shared_array_read(void* arr, int64_t index, void* outBuf, uint32_t elemSize, int isRef, const CmSrcLoc* loc) {
     if (!arr) { cm_panic(CM_ERR_NULL_REF, loc); return; }
     runCoordinated(arrayTarget(arr), [&] {
         auto* a = static_cast<ArrayObject*>(arr);
-        if (index < 0 || index >= a->length) {
-            std::memset(outBuf, 0, elemSize);
-            return;
-        }
         const char* elemPtr = static_cast<const char*>(a->data) + static_cast<uint64_t>(index) * elemSize;
         rawReadSlot(elemPtr, outBuf, elemSize, isRef);
     });
@@ -2873,9 +4688,11 @@ void cm_shared_array_write(void* arr, int64_t index, const void* inBuf, uint32_t
     bool ok = runCoordinated(arrayTarget(arr), [&] {
         auto* a = static_cast<ArrayObject*>(arr);
         if (index < 0 || index >= a->capacity) { oob = true; return; }
+        const bool fixed = (__atomic_load_n(&a->identity, __ATOMIC_RELAXED) & kArrayFixed) != 0;
+        if (fixed && index >= a->length) { oob = true; return; }
         char* elemPtr = static_cast<char*>(a->data) + static_cast<uint64_t>(index) * elemSize;
         rawWriteSlot(elemPtr, inBuf, elemSize, isRef);
-        if (index >= a->length) a->length = index + 1;
+        if (!fixed && index >= a->length) a->length = index + 1;
     });
     if (ok && oob) cm_panic(CM_ERR_BOUNDS, loc);
 }
@@ -2956,7 +4773,7 @@ void cm_ffi_call(CmFfiThunk thunk, uint64_t* packed,
             if (length) std::memcpy(buffer, arr->data, length);
             state->slots[i + 1] = reinterpret_cast<uintptr_t>(buffer);
         }
-        thunk(state->slots.data());
+        invokeGeneratedFfiThunk(thunk, state->slots.data());
         state->savedErrno = errno; // before copy-back, allocation or scheduling
         currentTask()->ffiErrno = state->savedErrno;
         for (size_t i = 0; i < state->arrays.size(); ++i) {
@@ -2972,11 +4789,23 @@ void cm_var_root_register(CmVar* slot) {
     onSystem([&] { g_heap->registerValueRoot(reinterpret_cast<runtime::value::Value*>(slot)); });
 }
 void cm_var_load(CmVar* out, const CmVar* slot) {
+    assertNativeOutput(out, "cm_var_load");
     runCoordinated(reinterpret_cast<uintptr_t>(slot),[&] { rawReadSlot(slot,out,sizeof(CmVar),3); });
 }
 void cm_var_store(CmVar* slot, uint64_t tag, uint64_t payload) {
     CmVar value{tag,payload};
     cm_shared_write(slot,&value,sizeof(CmVar),3,nullptr);
+}
+// 整程序没有 atomic/extern 时，var 槽不可能参与 atomic 目标协调；仍保留 GC
+// 写屏障和 16 字节槽的 SlotAccess 一致性，只跳过 shared_write 的分片锁和
+// atomic 域检查。
+void cm_var_store_noatomic(CmVar* slot, uint64_t tag, uint64_t payload) {
+    runtime::value::Value next{tag,payload};
+    if (runtime::value::SlotAccess::exchangeIfNoReferences(
+            reinterpret_cast<runtime::value::Value*>(slot), next))
+        return;
+    CmVar value{tag,payload};
+    onSystem([&] { rawWriteSlot(slot,&value,sizeof(CmVar),3); });
 }
 // 长度词的符号位表示「整段都是 ASCII」。空串保持 0。调用方传来的长度是去掉标记后的字节数。
 static int64_t tagStringLen(const uint8_t* data, int64_t n) {
@@ -2986,6 +4815,7 @@ static int64_t tagStringLen(const uint8_t* data, int64_t n) {
 }
 
 void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
+    assertNativeOutput(out, "cm_var_box_string");
     onSystem([&] {
         runtime::value::Value value;
         if (length <= 14) value = runtime::value::Value::shortString(data,static_cast<size_t>(length));
@@ -3003,6 +4833,7 @@ void cm_var_box_string(CmVar* out, const uint8_t* data, int64_t length) {
     });
 }
 void cm_var_unbox_string(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_var_unbox_string");
     onSystem([&] {
     runtime::value::Value value{tag,payload};
     if (value.kind() != runtime::value::Kind::String) { cm_panic(CM_ERR_VAR_TYPE,loc); return; }
@@ -3036,18 +4867,17 @@ bool dynKeyEq(const DynEntry& e, const uint8_t* key, int64_t keyLen) {
            (keyLen == 0 || std::memcmp(e.key, key, static_cast<size_t>(keyLen)) == 0);
 }
 
-Heap::Scanner dynObjectScanner() {
-    return [](void* obj, const std::function<void(void*)>& visit) {
-        auto* d = static_cast<DynObject*>(obj);
-        if (!d || !d->entries) return;
-        visit(d->entries);
-        for (int64_t i = 0; i < d->length; ++i) {
-            DynEntry& e = d->entries[i];
-            if (e.key) visit(e.key);
-            runtime::value::Value v{e.value.tag, e.value.payload};
-            if (v.hasReference() && v.reference()) visit(v.reference());
-        }
-    };
+void scanDynObject(void* obj, void*, uint32_t, uint32_t, uint32_t,
+                   void* visitCtx, Heap::RawVisitor visit) {
+    auto* d = static_cast<DynObject*>(obj);
+    if (!d || !d->entries) return;
+    visit(visitCtx, d->entries);
+    for (int64_t i = 0; i < d->length; ++i) {
+        DynEntry& e = d->entries[i];
+        if (e.key) visit(visitCtx, e.key);
+        runtime::value::Value v{e.value.tag, e.value.payload};
+        if (v.hasReference() && v.reference()) visit(visitCtx, v.reference());
+    }
 }
 
 int64_t dynFind(DynObject* d, const uint8_t* key, int64_t keyLen) {
@@ -3060,12 +4890,17 @@ void dynEnsure(DynObject* d, int64_t need) {
     if (d->capacity >= need) return;
     int64_t cap = d->capacity ? d->capacity * 2 : 4;
     while (cap < need) cap *= 2;
-    auto* fresh = static_cast<DynEntry*>(
-        g_heap->allocate(static_cast<size_t>(cap) * sizeof(DynEntry), {}));
+    RootSet freshRoot;
+    freshRoot.add(nullptr);
+    g_heap->allocateIntoSpec(freshRoot.slot(0),
+                             static_cast<size_t>(cap) * sizeof(DynEntry), nullptr);
+    auto* fresh = static_cast<DynEntry*>(freshRoot.get(0));
     if (d->entries && d->length)
         std::memcpy(fresh, d->entries, static_cast<size_t>(d->length) * sizeof(DynEntry));
-    d->entries = fresh;
+    // entries 是堆引用槽；新块可能替代旧块，必须经过写屏障。
+    g_heap->store(reinterpret_cast<void*&>(d->entries), fresh);
     d->capacity = cap;
+    freshRoot.release();
 }
 
 // 整数标签的载荷已经是位型，直接取，不经 double。
@@ -3113,30 +4948,45 @@ double varAsNumber(const runtime::value::Value& v, bool& ok) {
 void* cm_dyn_new(void) {
     void* out = nullptr;
     onSystem([&] {
-        out = g_heap->allocate(sizeof(DynObject), dynObjectScanner());
+        out = g_heap->allocateLean(sizeof(DynObject), &scanDynObject, nullptr);
     });
     return out;
 }
 
 void cm_dyn_set(void* obj, const uint8_t* key, int64_t keyLen, uint64_t tag, uint64_t payload) {
+    RootSet roots;
     onSystem([&] {
         auto* d = static_cast<DynObject*>(obj);
         if (!d || !key || keyLen < 0) return;
+        runtime::value::Value incoming;
+        incoming.meta = tag;
+        incoming.payload = payload;
+        roots.add(obj);
+        roots.add(incoming.hasReference() ? incoming.reference() : nullptr);
+        roots.add(nullptr); // 新 key 内存
         int64_t at = dynFind(d, key, keyLen);
         if (at >= 0) {
-            d->entries[at].value = CmVar{tag, payload};
+            g_heap->storeValue(reinterpret_cast<runtime::value::Value*>(&d->entries[at].value),
+                               incoming);
             return;
         }
         dynEnsure(d, d->length + 1);
-        DynEntry& e = d->entries[d->length++];
-        e.key = static_cast<uint8_t*>(g_heap->allocate(static_cast<size_t>(keyLen ? keyLen : 1), {}));
-        if (keyLen) std::memcpy(e.key, key, static_cast<size_t>(keyLen));
+        g_heap->allocateIntoSpec(roots.slot(2),
+                                 static_cast<size_t>(keyLen ? keyLen : 1), nullptr);
+        void* keyMemory = roots.get(2);
+        if (keyLen) std::memcpy(keyMemory, key, static_cast<size_t>(keyLen));
+        // 长度最后才增加，避免并发 GC 把半初始化的 entry 当成完整字段扫描。
+        DynEntry& e = d->entries[d->length];
+        g_heap->store(reinterpret_cast<void*&>(e.key), keyMemory);
         e.keyLen = keyLen;
-        e.value = CmVar{tag, payload};
+        g_heap->storeValue(reinterpret_cast<runtime::value::Value*>(&e.value), incoming);
+        ++d->length;
     });
+    onSystem([&] { roots.release(); });
 }
 
 void cm_dyn_get(CmVar* out, void* obj, const uint8_t* key, int64_t keyLen, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_dyn_get");
     onSystem([&] {
         auto* d = static_cast<DynObject*>(obj);
         if (!d || !out) { cm_panic(CM_ERR_NULL_REF, loc); return; }
@@ -3152,7 +5002,14 @@ void cm_dyn_remove(void* obj, const uint8_t* key, int64_t keyLen) {
         if (!d) return;
         int64_t at = dynFind(d, key, keyLen);
         if (at < 0) return;
-        for (int64_t i = at + 1; i < d->length; ++i) d->entries[i - 1] = d->entries[i];
+        for (int64_t i = at + 1; i < d->length; ++i) {
+            DynEntry& src = d->entries[i];
+            DynEntry& dst = d->entries[i - 1];
+            g_heap->store(reinterpret_cast<void*&>(dst.key), src.key);
+            dst.keyLen = src.keyLen;
+            runtime::value::Value v{src.value.tag, src.value.payload};
+            g_heap->storeValue(reinterpret_cast<runtime::value::Value*>(&dst.value), v);
+        }
         --d->length;
     });
 }
@@ -3166,18 +5023,30 @@ void* cm_dyn_keys(void* obj) {
         static const uint8_t arrBits[] = {1};
         static const CmTypeDesc arrDesc{4, 0, arrBits};
         const int64_t n = d ? d->length : 0;
-        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
-        void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmStr)),
-                                      arrayScanner(sizeof(CmStr), static_cast<uint64_t>(n ? n : 1), &strElem));
-        auto* a = static_cast<ArrayObject*>(hdr);
-        a->data = data;
+        const uint64_t count = static_cast<uint64_t>(n > 0 ? n : 1);
+        RootSet roots;
+        roots.add(d);
+        roots.add(nullptr); // 新 ArrayObject 头
+        roots.add(nullptr); // 新 CmStr 数组数据
+        heapAllocateObjectInto(roots.slot(1), sizeof(ArrayObject), &arrDesc);
+        heapAllocateArrayInto(roots.slot(2), static_cast<size_t>(count * sizeof(CmStr)),
+                              sizeof(CmStr), count, &strElem);
+        auto* a = static_cast<ArrayObject*>(roots.get(1));
+        void* hdr = roots.get(1);
+        void* data = roots.get(2);
+        g_heap->store(reinterpret_cast<void*&>(a->data), data);
         a->length = n;
         a->capacity = n;
         auto* slots = static_cast<CmStr*>(data);
         for (int64_t i = 0; i < n; ++i) {
-            cm_str_dup(&slots[i], d->entries[i].key, d->entries[i].keyLen);
+            CmStr tmp{};
+            cm_str_dup(&tmp, d->entries[i].key, d->entries[i].keyLen);
+            g_heap->storeRaw(const_cast<void*>(static_cast<const void*>(&slots[i].data)),
+                             const_cast<uint8_t*>(tmp.data));
+            slots[i].length = tmp.length;
         }
         result = hdr;
+        roots.release();
     });
     return result;
 }
@@ -3193,22 +5062,34 @@ void* cm_dyn_values(void* obj) {
         static const uint8_t arrBits[] = {1};
         static const CmTypeDesc arrDesc{4, 0, arrBits};
         const int64_t n = d ? d->length : 0;
-        void* hdr = g_heap->allocate(sizeof(ArrayObject), objectScanner(&arrDesc));
-        void* data = g_heap->allocate(static_cast<size_t>((n ? n : 1) * sizeof(CmVar)),
-                                      arrayScanner(sizeof(CmVar), static_cast<uint64_t>(n ? n : 1), &varElem));
-        auto* a = static_cast<ArrayObject*>(hdr);
-        a->data = data;
+        const uint64_t count = static_cast<uint64_t>(n > 0 ? n : 1);
+        RootSet roots;
+        roots.add(d);
+        roots.add(nullptr); // 新 ArrayObject 头
+        roots.add(nullptr); // 新 CmVar 数组数据
+        heapAllocateObjectInto(roots.slot(1), sizeof(ArrayObject), &arrDesc);
+        heapAllocateArrayInto(roots.slot(2), static_cast<size_t>(count * sizeof(CmVar)),
+                              sizeof(CmVar), count, &varElem);
+        auto* a = static_cast<ArrayObject*>(roots.get(1));
+        void* hdr = roots.get(1);
+        void* data = roots.get(2);
+        g_heap->store(reinterpret_cast<void*&>(a->data), data);
         a->length = n;
         a->capacity = n;
         auto* slots = static_cast<CmVar*>(data);
-        for (int64_t i = 0; i < n; ++i) slots[i] = d->entries[i].value;
+        for (int64_t i = 0; i < n; ++i) {
+            runtime::value::Value v{d->entries[i].value.tag, d->entries[i].value.payload};
+            g_heap->storeValue(reinterpret_cast<runtime::value::Value*>(&slots[i]), v);
+        }
         result = hdr;
+        roots.release();
     });
     return result;
 }
 
 void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint64_t rpay,
                   int32_t op, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_var_binop");
     // 不切系统栈：这里只有标签判断、数值运算和字符串比较，没有分配、锁或 stdio。
     // 类型错误仍由 cm_panic 自己切到系统栈再报告。
     if (!out) return;
@@ -3584,25 +5465,148 @@ void cm_var_binop(CmVar* out, uint64_t ltag, uint64_t lpay, uint64_t rtag, uint6
 // 输出与字符串
 // ---------------------------------------------------------------------------
 
-void cm_print_i64(int64_t value) { onSystem([&] { std::printf("%" PRId64, value); }); }
-void cm_print_u64(uint64_t value) { onSystem([&] { std::printf("%" PRIu64, value); }); }
-void cm_print_f64(double value) { onSystem([&] { std::printf("%.17g", value); }); }
-void cm_print_bool(int value) { onSystem([&] { std::fputs(value ? "true" : "false", stdout); }); }
+void cm_print_i64(int64_t value) { onCheapNative([&] { std::printf("%" PRId64, value); }); }
+void cm_print_u64(uint64_t value) { onCheapNative([&] { std::printf("%" PRIu64, value); }); }
+void cm_print_f64(double value) { onCheapNative([&] { std::printf("%.17g", value); }); }
+void cm_print_bool(int value) { onCheapNative([&] { std::fputs(value ? "true" : "false", stdout); }); }
 void cm_print_str(const uint8_t* data, int64_t length) {
     if (length <= 0) return;
-    onSystem([&] { std::fwrite(data, 1, static_cast<size_t>(length), stdout); });
+    onCheapNative([&] { std::fwrite(data, 1, static_cast<size_t>(length), stdout); });
 }
-void cm_print_nl(void) { onSystem([&] { std::fputc('\n', stdout); }); }
+void cm_print_nl(void) { onCheapNative([&] { std::fputc('\n', stdout); }); }
+
+static uint64_t reservedStringBytes(uint64_t need) {
+    uint64_t cap = 32;
+    while (cap < need) {
+        if (cap > UINT64_MAX / 2) return 0;
+        cap *= 2;
+    }
+    if (cap > UINT32_MAX) return 0;
+    return cap;
+}
+
+static void publishStringUsed(uint8_t* buffer, uint32_t used) {
+    if (g_heap && buffer) g_heap->setStringUsed(buffer, used);
+}
+
+// 短字符串反复构造时，相同字节共用一份不可变缓冲，避免热循环里反复分配。
+constexpr uint32_t kInternMaxLen = 32;
+constexpr size_t kInternMaxEntries = 4096;
+
+struct InternEntry {
+    void* ptr = nullptr;
+    uint32_t len = 0;
+    std::unique_ptr<Heap::Root> root;
+};
+
+std::mutex g_internMutex;
+std::vector<InternEntry> g_internTable;
+
+const uint8_t* findInternLocked(const uint8_t* data, uint32_t len) {
+    for (const InternEntry& entry : g_internTable) {
+        if (entry.len == len && entry.ptr &&
+            std::memcmp(entry.ptr, data, len) == 0)
+            return static_cast<const uint8_t*>(entry.ptr);
+    }
+    return nullptr;
+}
+
+const uint8_t* internShortString(const uint8_t* data, uint32_t len) {
+    if (!data || len == 0 || len > kInternMaxLen || !g_heap) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_internMutex);
+        if (g_internTable.capacity() < kInternMaxEntries)
+            g_internTable.reserve(kInternMaxEntries);
+        if (const uint8_t* hit = findInternLocked(data, len)) return hit;
+        if (g_internTable.size() >= kInternMaxEntries) return nullptr;
+    }
+    auto* buffer = static_cast<uint8_t*>(cm_alloc(len, nullptr));
+    if (!buffer) return nullptr;
+    const uint8_t* published = nullptr;
+    onSystem([&] {
+        void* slot = buffer;
+        Heap::Root guard(*g_heap, slot);
+        std::memcpy(buffer, data, len);
+        publishStringUsed(buffer, len);
+        std::lock_guard<std::mutex> lock(g_internMutex);
+        if (const uint8_t* hit = findInternLocked(data, len)) {
+            published = hit;
+            return;
+        }
+        if (g_internTable.size() >= kInternMaxEntries) return;
+        InternEntry entry;
+        entry.ptr = buffer;
+        entry.len = len;
+        g_internTable.push_back(std::move(entry));
+        InternEntry& stored = g_internTable.back();
+        stored.root.reset(new Heap::Root(*g_heap, stored.ptr));
+        published = buffer;
+    });
+    return published;
+}
+
+bool tryInternOut(CmStr* out, const uint8_t* data, int64_t len) {
+    if (!out || len <= 0 || len > static_cast<int64_t>(kInternMaxLen)) return false;
+    const uint8_t* interned = internShortString(data, static_cast<uint32_t>(len));
+    if (!interned) return false;
+    out->data = interned;
+    out->length = tagStringLen(interned, len);
+    return true;
+}
+
+struct ShortStringCache {
+    const uint8_t* p0 = nullptr;
+    const uint8_t* p1 = nullptr;
+    int64_t n0 = 0;
+    int64_t n1 = 0;
+    const uint8_t* out = nullptr;
+    int64_t outLen = 0;
+};
+
+thread_local ShortStringCache g_shortConcatCache;
+thread_local ShortStringCache g_shortAppendCache;
+
+bool hitShortCache(const ShortStringCache& cache, const uint8_t* p0, int64_t n0,
+                   const uint8_t* p1, int64_t n1, CmStr* out) {
+    if (!out || !cache.out || cache.p0 != p0 || cache.p1 != p1 || cache.n0 != n0 || cache.n1 != n1)
+        return false;
+    out->data = cache.out;
+    out->length = cache.outLen;
+    return true;
+}
+
+void storeShortCache(ShortStringCache& cache, const uint8_t* p0, int64_t n0,
+                     const uint8_t* p1, int64_t n1, const CmStr& out) {
+    cache.p0 = p0;
+    cache.p1 = p1;
+    cache.n0 = n0;
+    cache.n1 = n1;
+    cache.out = out.data;
+    cache.outLen = out.length;
+}
 
 void cm_str_concat(CmStr* out, const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
+    assertNativeOutput(out, "cm_str_concat");
     if (alen <= 0) { out->data = b; out->length = tagStringLen(b, blen); return; }
     if (blen <= 0) { out->data = a; out->length = tagStringLen(a, alen); return; }
     if (alen > INT64_MAX - blen) cm_panic(CM_ERR_OVERFLOW, nullptr);
-    auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(alen + blen), nullptr));
-    onSystem([&] {
-        std::memcpy(buffer, a, static_cast<size_t>(alen));
-        std::memcpy(buffer + alen, b, static_cast<size_t>(blen));
-    });
+    if (hitShortCache(g_shortConcatCache, a, alen, b, blen, out)) return;
+    const uint64_t total = static_cast<uint64_t>(alen + blen);
+    if (total <= kInternMaxLen) {
+        uint8_t tmp[kInternMaxLen];
+        std::memcpy(tmp, a, static_cast<size_t>(alen));
+        std::memcpy(tmp + alen, b, static_cast<size_t>(blen));
+        if (tryInternOut(out, tmp, static_cast<int64_t>(total))) {
+            storeShortCache(g_shortConcatCache, a, alen, b, blen, *out);
+            return;
+        }
+    }
+    const uint64_t want = reservedStringBytes(total);
+    if (want == 0) cm_panic(CM_ERR_OVERFLOW, nullptr);
+    auto* buffer = static_cast<uint8_t*>(cm_alloc(want, nullptr));
+    std::memcpy(buffer, a, static_cast<size_t>(alen));
+    std::memcpy(buffer + alen, b, static_cast<size_t>(blen));
+    publishStringUsed(buffer, static_cast<uint32_t>(total));
     out->data = buffer;
     out->length = tagStringLen(buffer, alen + blen);
 }
@@ -3614,9 +5618,10 @@ int cm_str_eq(const uint8_t* a, int64_t alen, const uint8_t* b, int64_t blen) {
 }
 
 void cm_str_from_i64(CmStr* out, int64_t value) {
+    assertNativeOutput(out, "cm_str_from_i64");
     char text[32];
     int length = 0;
-    onSystem([&] { length = std::snprintf(text, sizeof(text), "%" PRId64, value); });
+    onCheapNative([&] { length = std::snprintf(text, sizeof(text), "%" PRId64, value); });
     if (length <= 0) { out->data = nullptr; out->length = 0; return; }
     auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(length), nullptr));
     std::memcpy(buffer, text, static_cast<size_t>(length));
@@ -3630,6 +5635,7 @@ void cm_str_from_i64(CmStr* out, int64_t value) {
 
 namespace {
 void makeText(CmStr* out, const char* text, size_t length) {
+    assertNativeOutput(out, "makeText");
     if (length == 0) { out->data = nullptr; out->length = 0; return; }
     auto* buffer = static_cast<uint8_t*>(cm_alloc(length, nullptr));
     std::memcpy(buffer, text, length);
@@ -3688,31 +5694,36 @@ int formatScalar(int64_t kind, uint64_t bits, char* tmp, size_t cap) {
 } // 结束匿名命名空间
 
 void cm_str_from_u64(CmStr* out, uint64_t value) {
+    assertNativeOutput(out, "cm_str_from_u64");
     char text[32];
     int length = 0;
-    onSystem([&] { length = std::snprintf(text, sizeof(text), "%" PRIu64, value); });
+    onCheapNative([&] { length = std::snprintf(text, sizeof(text), "%" PRIu64, value); });
     makeText(out, text, static_cast<size_t>(length));
 }
 
 void cm_str_from_f64(CmStr* out, double value) {
+    assertNativeOutput(out, "cm_str_from_f64");
     char text[64];
     int length = 0;
-    onSystem([&] { length = std::snprintf(text, sizeof(text), "%.17g", value); });
+    onCheapNative([&] { length = std::snprintf(text, sizeof(text), "%.17g", value); });
     makeText(out, text, static_cast<size_t>(length));
 }
 
 void cm_str_from_bool(CmStr* out, int value) {
+    assertNativeOutput(out, "cm_str_from_bool");
     const char* word = value ? "true" : "false";
     out->data = reinterpret_cast<const uint8_t*>(word);
     out->length = tagStringLen(out->data, value ? 4 : 5);
 }
 
 void cm_str_from_wchar(CmStr* out, uint32_t cp) {
+    assertNativeOutput(out, "cm_str_from_wchar");
     char text[4];
     makeText(out, text, encodeWchar(cp, text));
 }
 
 void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_str_build");
     if (!out) return;
     if (n <= 0 || !words) { out->data = nullptr; out->length = 0; return; }
     int64_t total = 0;
@@ -3720,7 +5731,14 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
     int64_t only = -1;
     bool badKind = false;
     bool overflow = false;
-    onSystem([&] {
+    bool onlyStrings = true;
+    for (int64_t i = 0; i < n; ++i) {
+        if (static_cast<int64_t>(words[i * 4 + 2]) != CM_STR_PIECE_STR) {
+            onlyStrings = false;
+            break;
+        }
+    }
+    auto measure = [&] {
         for (int64_t i = 0; i < n; ++i) {
             const uint64_t* w = words + i * 4;
             const int64_t kind = static_cast<int64_t>(w[2]);
@@ -3741,7 +5759,9 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
             only = contributors == 0 ? i : -1;
             ++contributors;
         }
-    });
+    };
+    if (onlyStrings) measure();
+    else onCheapNative(measure);
     if (badKind) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
     if (overflow || total > static_cast<int64_t>(UINT32_MAX)) {
         cm_panic(CM_ERR_OVERFLOW, loc);
@@ -3761,8 +5781,38 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
             return;
         }
     }
-    auto* buffer = static_cast<uint8_t*>(cm_alloc(static_cast<uint64_t>(total), nullptr));
-    onSystem([&] {
+    if (onlyStrings && total > 0 && total <= static_cast<int64_t>(kInternMaxLen)) {
+        const uint8_t* p0 = nullptr;
+        const uint8_t* p1 = nullptr;
+        int64_t n0 = 0;
+        int64_t n1 = 0;
+        int seen = 0;
+        uint8_t tmp[kInternMaxLen];
+        int64_t at = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t* w = words + i * 4;
+            const int64_t len = static_cast<int64_t>(w[1]);
+            if (len <= 0 || w[0] == 0) continue;
+            const uint8_t* piece = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(w[0]));
+            if (seen == 0) { p0 = piece; n0 = len; }
+            else if (seen == 1) { p1 = piece; n1 = len; }
+            ++seen;
+            std::memcpy(tmp + at, piece, static_cast<size_t>(len));
+            at += len;
+        }
+        if (seen == 2 && hitShortCache(g_shortConcatCache, p0, n0, p1, n1, out)) return;
+        if (tryInternOut(out, tmp, total)) {
+            if (seen == 2) storeShortCache(g_shortConcatCache, p0, n0, p1, n1, *out);
+            return;
+        }
+    }
+    const uint64_t want = reservedStringBytes(static_cast<uint64_t>(total));
+    if (want == 0) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+        return;
+    }
+    auto* buffer = static_cast<uint8_t*>(cm_alloc(want, nullptr));
+    auto copy = [&] {
         int64_t at = 0;
         for (int64_t i = 0; i < n; ++i) {
             const uint64_t* w = words + i * 4;
@@ -3782,12 +5832,228 @@ void cm_str_build(CmStr* out, const uint64_t* words, int64_t n, const CmSrcLoc* 
                 }
             }
         }
-    });
+    };
+    if (onlyStrings) copy();
+    else onCheapNative(copy);
+    publishStringUsed(buffer, static_cast<uint32_t>(total));
     out->data = buffer;
     out->length = tagStringLen(buffer, total);
 }
 
+namespace {
+constexpr uint64_t kDefaultStringCapacity = 32;
+
+uint64_t grownStringCapacity(uint64_t cap, uint64_t need) {
+    if (cap < kDefaultStringCapacity) cap = kDefaultStringCapacity;
+    while (cap < need) {
+        if (cap > UINT64_MAX / 2) return 0;
+        cap *= 2;
+    }
+    if (cap > UINT32_MAX) return 0;
+    return cap;
+}
+
+bool piecesAreStrings(const uint64_t* words, int64_t n) {
+    if (n <= 0 || !words) return true;
+    for (int64_t i = 0; i < n; ++i) {
+        if (static_cast<int64_t>(words[i * 4 + 2]) != CM_STR_PIECE_STR) return false;
+    }
+    return true;
+}
+
+bool measurePiecesBody(const uint64_t* words, int64_t n, int64_t& total, bool& badKind, bool& overflow) {
+    for (int64_t i = 0; i < n; ++i) {
+        const uint64_t* w = words + i * 4;
+        const int64_t kind = static_cast<int64_t>(w[2]);
+        int64_t add = 0;
+        if (kind == CM_STR_PIECE_STR) {
+            const int64_t len = static_cast<int64_t>(w[1]);
+            if (len <= 0 || w[0] == 0) continue;
+            add = len;
+        } else {
+            char tmp[64];
+            const int got = formatScalar(kind, w[3], tmp, sizeof(tmp));
+            if (got < 0) { badKind = true; return false; }
+            if (got == 0) continue;
+            add = got;
+        }
+        if (total > INT64_MAX - add) { overflow = true; return false; }
+        total += add;
+    }
+    return true;
+}
+
+void copyPiecesBody(uint8_t* buffer, int64_t at, const uint64_t* words, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) {
+        const uint64_t* w = words + i * 4;
+        const int64_t kind = static_cast<int64_t>(w[2]);
+        if (kind == CM_STR_PIECE_STR) {
+            const int64_t len = static_cast<int64_t>(w[1]);
+            if (len <= 0 || w[0] == 0) continue;
+            std::memcpy(buffer + at, reinterpret_cast<const void*>(static_cast<uintptr_t>(w[0])),
+                        static_cast<size_t>(len));
+            at += len;
+        } else {
+            char tmp[64];
+            const int got = formatScalar(kind, w[3], tmp, sizeof(tmp));
+            if (got > 0) {
+                std::memcpy(buffer + at, tmp, static_cast<size_t>(got));
+                at += got;
+            }
+        }
+    }
+}
+
+bool measurePieces(const uint64_t* words, int64_t n, int64_t& total, bool& badKind, bool& overflow) {
+    total = 0;
+    badKind = false;
+    overflow = false;
+    if (n <= 0 || !words) return true;
+    // 纯字符串片段只读长度词，语言栈上就能完成。
+    if (piecesAreStrings(words, n))
+        return measurePiecesBody(words, n, total, badKind, overflow);
+    onCheapNative([&] { measurePiecesBody(words, n, total, badKind, overflow); });
+    return !badKind && !overflow;
+}
+
+void copyPieces(uint8_t* buffer, int64_t at, const uint64_t* words, int64_t n) {
+    if (n <= 0 || !words) return;
+    if (piecesAreStrings(words, n)) {
+        copyPiecesBody(buffer, at, words, n);
+        return;
+    }
+    onCheapNative([&] { copyPiecesBody(buffer, at, words, n); });
+}
+
+int64_t tagAppendedLen(const uint8_t* data, int64_t oldLen, int64_t newLen, bool oldAscii,
+                       bool addAscii = false) {
+    if (newLen <= 0) return 0;
+    if (!oldAscii) return newLen;
+    if (addAscii) return newLen | (int64_t(1) << 63);
+    for (int64_t i = oldLen; i < newLen; ++i)
+        if (data[i] >= 0x80) return newLen;
+    return newLen | (int64_t(1) << 63);
+}
+} // 结束字符串追加辅助
+
+void cm_str_append(CmStr* out, const uint8_t* base, int64_t baseLen, const uint64_t* words,
+                   int64_t n, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_str_append");
+    if (!out) return;
+    const int64_t oldLen = untagStringLen(baseLen);
+    const bool baseAscii = oldLen == 0 || baseLen < 0;
+    if (oldLen <= 0) base = nullptr;
+    int64_t add = 0;
+    bool badKind = false;
+    bool overflow = false;
+    measurePieces(words, n, add, badKind, overflow);
+    if (badKind) { cm_panic(CM_ERR_VAR_TYPE, loc); return; }
+    if (overflow || oldLen > INT64_MAX - add) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+        return;
+    }
+    const int64_t total = oldLen + add;
+    if (total > static_cast<int64_t>(UINT32_MAX)) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+        return;
+    }
+    if (total <= 0) { out->data = nullptr; out->length = 0; return; }
+    if (add <= 0) {
+        out->data = base;
+        out->length = baseLen < 0 ? baseLen : tagStringLen(base, oldLen);
+        return;
+    }
+
+    uint64_t cap = 0;
+    if (base && g_heap) cap = g_heap->payloadBytes(const_cast<uint8_t*>(base));
+    // 只有当前缓冲的已发布最长长度等于本次前缀时，才能原地往后写。
+    // 更短的快照再追加必须另分配，否则会盖住别人已经写上的尾部。
+    if (base && g_heap &&
+        oldLen >= 0 && oldLen <= static_cast<int64_t>(UINT32_MAX) &&
+        total <= static_cast<int64_t>(UINT32_MAX) &&
+        g_heap->claimStringAppend(const_cast<uint8_t*>(base),
+                                  static_cast<uint32_t>(oldLen),
+                                  static_cast<uint32_t>(total))) {
+        copyPieces(const_cast<uint8_t*>(base), oldLen, words, n);
+        out->data = base;
+        out->length = tagAppendedLen(base, oldLen, total, baseAscii);
+        return;
+    }
+    if (total <= static_cast<int64_t>(kInternMaxLen) && piecesAreStrings(words, n)) {
+        uint8_t tmp[kInternMaxLen];
+        if (oldLen > 0 && base) std::memcpy(tmp, base, static_cast<size_t>(oldLen));
+        copyPieces(tmp, oldLen, words, n);
+        if (tryInternOut(out, tmp, total)) return;
+    }
+
+    const uint64_t want = grownStringCapacity(cap, static_cast<uint64_t>(total));
+    if (want == 0) {
+        cm_panic(CM_ERR_OVERFLOW, loc);
+        return;
+    }
+    auto* buffer = static_cast<uint8_t*>(cm_alloc(want, nullptr));
+    if (oldLen > 0 && base)
+        std::memcpy(buffer, base, static_cast<size_t>(oldLen));
+    copyPieces(buffer, oldLen, words, n);
+    if (g_heap) g_heap->setStringUsed(buffer, static_cast<uint32_t>(total));
+    out->data = buffer;
+    out->length = tagAppendedLen(buffer, oldLen, total, baseAscii);
+}
+
+int cm_str_try_append(CmStr* out, const uint8_t* base, int64_t baseLen,
+                      const uint8_t* add, int64_t addLen) {
+    assertNativeOutput(out, "cm_str_try_append");
+    if (!out) return 0;
+    const int64_t oldLen = untagStringLen(baseLen);
+    const int64_t extra = untagStringLen(addLen);
+    const bool baseAscii = oldLen == 0 || baseLen < 0;
+    const bool addAscii = extra == 0 || addLen < 0;
+    if (extra <= 0) {
+        out->data = oldLen <= 0 ? nullptr : base;
+        out->length = oldLen <= 0 ? 0 : (baseLen < 0 ? baseLen : tagStringLen(base, oldLen));
+        return 1;
+    }
+    if (!add || !g_heap) return 0;
+    if (oldLen <= 0 || !base) {
+        const uint64_t want = reservedStringBytes(static_cast<uint64_t>(extra));
+        if (want == 0) return 0;
+        auto* buffer = static_cast<uint8_t*>(cm_alloc(want, nullptr));
+        if (!buffer) return 0;
+        if (extra == 1) buffer[0] = add[0];
+        else std::memcpy(buffer, add, static_cast<size_t>(extra));
+        publishStringUsed(buffer, static_cast<uint32_t>(extra));
+        out->data = buffer;
+        out->length = addAscii ? (extra | (int64_t(1) << 63)) : tagStringLen(buffer, extra);
+        return 1;
+    }
+    if (hitShortCache(g_shortAppendCache, base, oldLen, add, extra, out)) return 1;
+    if (oldLen > INT64_MAX - extra) return 0;
+    const int64_t total = oldLen + extra;
+    if (total > static_cast<int64_t>(UINT32_MAX)) return 0;
+    if (!g_heap->claimStringAppend(const_cast<uint8_t*>(base),
+                                   static_cast<uint32_t>(oldLen),
+                                   static_cast<uint32_t>(total))) {
+        if (total <= static_cast<int64_t>(kInternMaxLen)) {
+            uint8_t tmp[kInternMaxLen];
+            std::memcpy(tmp, base, static_cast<size_t>(oldLen));
+            if (extra == 1) tmp[oldLen] = add[0];
+            else std::memcpy(tmp + oldLen, add, static_cast<size_t>(extra));
+            if (tryInternOut(out, tmp, total)) {
+                storeShortCache(g_shortAppendCache, base, oldLen, add, extra, *out);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (extra == 1) const_cast<uint8_t*>(base)[oldLen] = add[0];
+    else std::memcpy(const_cast<uint8_t*>(base) + oldLen, add, static_cast<size_t>(extra));
+    out->data = base;
+    out->length = tagAppendedLen(base, oldLen, total, baseAscii, addAscii);
+    return 1;
+}
+
 void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc* loc) {
+    assertNativeOutput(out, "cm_str_from_var");
     onSystem([&] {
         if (!out) return;
         runtime::value::Value value{tag, payload};
@@ -3853,11 +6119,13 @@ void cm_str_from_var(CmStr* out, uint64_t tag, uint64_t payload, const CmSrcLoc*
 }
 
 void cm_str_dup(CmStr* out, const uint8_t* data, int64_t length) {
+    assertNativeOutput(out, "cm_str_dup");
     if (length <= 0) { out->data = nullptr; out->length = 0; return; }
     makeText(out, reinterpret_cast<const char*>(data), static_cast<size_t>(length));
 }
 
 void cm_str_slice(CmStr* out, const uint8_t* data, int64_t length, int64_t lo, int64_t hi) {
+    assertNativeOutput(out, "cm_str_slice");
     out->data = nullptr;
     out->length = 0;
     if (length <= 0) return;
@@ -4049,6 +6317,7 @@ int64_t cm_text_check(void* array) {
 }
 
 void cm_text_slice_valid(CmStr* out, void* array, int64_t start, int64_t end) {
+    assertNativeOutput(out, "cm_text_slice_valid");
     out->data = nullptr;
     out->length = 0;
     if (!array) return;
@@ -4089,6 +6358,7 @@ int64_t cm_bytes_index_of(void* array, int64_t begin, int64_t byte) {
 
 // ignore 非零：跳过非法字节(逐字节)；否则假定已通过 cm_text_check，原样复制。
 void cm_text_decode(CmStr* out, void* array, int64_t ignore) {
+    assertNativeOutput(out, "cm_text_decode");
     out->data = nullptr;
     out->length = 0;
     int64_t n;
@@ -4140,11 +6410,16 @@ void cm_bytes_append(void* src, void* dst, int64_t at, int64_t start, int64_t co
         cm_panic(CM_ERR_BOUNDS, loc);
         return;
     }
+    const bool fixed = (__atomic_load_n(&to->identity, __ATOMIC_RELAXED) & kArrayFixed) != 0;
+    if (fixed && (at > to->length || count > to->length - at)) {
+        cm_panic(CM_ERR_BOUNDS, loc);
+        return;
+    }
     if (!count) return;
     // 调用方已持根。成功路径不分配、不挂起，不能在取出缓冲区后插入 GC 协作点。
     std::memmove(static_cast<uint8_t*>(to->data) + at,
                  static_cast<const uint8_t*>(from->data) + start, static_cast<size_t>(count));
-    if (at + count > to->length) to->length = at + count;
+    if (!fixed && at + count > to->length) to->length = at + count;
 }
 
 void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int64_t at, const CmSrcLoc* loc) {
@@ -4161,7 +6436,9 @@ void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int6
         array = rs.get(0);
     }
     auto* a = static_cast<ArrayObject*>(array);
-    const bool oob = !a || a->capacity < at || length > a->capacity - at || !a->data;
+    const bool fixed = a && (__atomic_load_n(&a->identity, __ATOMIC_RELAXED) & kArrayFixed) != 0;
+    const bool oob = !a || a->capacity < at || length > a->capacity - at || !a->data ||
+                     (fixed && (a->length < at || length > a->length - at));
     if (oob) {
         if (rooted) onSystem([&] { rs.release(); });
         cm_panic(CM_ERR_BOUNDS, loc);
@@ -4169,11 +6446,12 @@ void cm_text_append_bytes(const uint8_t* data, int64_t length, void* array, int6
     }
     std::memcpy(static_cast<uint8_t*>(a->data) + at, data, static_cast<size_t>(length));
     const int64_t end = at + length;
-    if (end > a->length) a->length = end;
+    if (!fixed && end > a->length) a->length = end;
     if (rooted) onSystem([&] { rs.release(); });
 }
 
 void cm_text_nfc(CmStr* out, const uint8_t* data, int64_t length) {
+    assertNativeOutput(out, "cm_text_nfc");
     out->data = data;
     out->length = length > 0 ? length : 0;
     if (length <= 0) { out->data = nullptr; return; }
@@ -4392,8 +6670,8 @@ int waitFor(int fd, short events) {
     action.kind = Scheduler::Action::Poll;
     action.fd = fd;
     action.events = events ? events : static_cast<short>(POLLIN);
-    action.delay = std::chrono::milliseconds(-1);
-    if (!suspendLanguage(action)) return resumeFailure();
+    action.delayOrRaw.delay = std::chrono::milliseconds(-1);
+    if (!suspendLanguage(std::move(action))) return resumeFailure();
     return 0;
 }
 
@@ -4546,12 +6824,17 @@ int64_t stepReadAll(Stream& s, bool& wait) {
         if (got < 0) return got;
         if (got == 0) s.eof = true;
     }
-    std::string text(s.buffer, s.pos);
-    s.buffer.clear();
+    if (s.pos > 0) s.buffer.erase(0, s.pos);
     s.pos = 0;
     s.scanned = 0;
-    int64_t rc = finishText(s, std::move(text));
-    return rc < 0 ? rc : static_cast<int64_t>(s.result.size());
+    // 校验成功后直接把缓冲移交给结果，避免读完整个文件后再复制一份。
+    if (!validUtf8(s.buffer.data(), s.buffer.size())) {
+        s.buffer.clear();
+        return -EILSEQ;
+    }
+    s.result = std::move(s.buffer);
+    s.buffer.clear();
+    return static_cast<int64_t>(s.result.size());
 }
 
 int64_t stepRead(Stream& s, size_t count, bool& wait) {
@@ -4659,6 +6942,9 @@ int64_t cm_io_read_all(int64_t handle) {
 
 int64_t cm_io_read(int64_t handle, int64_t count) {
     if (count <= 0) return -EINVAL;
+    // 一次读取按 count 扩缓冲；没有上限时，恶意或误用的超大 count 会直接耗尽内存。
+    constexpr int64_t kMaxRead = 64LL * 1024 * 1024;
+    if (count > kMaxRead) return -EINVAL;
     Use use(handle);
     if (use.error) return use.error;
     Stream& s = *use.stream;
@@ -4667,6 +6953,7 @@ int64_t cm_io_read(int64_t handle, int64_t count) {
 }
 
 void cm_io_take(CmStr* out, int64_t handle) {
+    assertNativeOutput(out, "cm_io_take");
     out->data = nullptr;
     out->length = 0;
     std::shared_ptr<Stream> stream = findStream(handle);
@@ -4797,6 +7084,7 @@ int64_t cm_io_sleep(int64_t milliseconds) {
 }
 
 void cm_io_strerror(CmStr* out, int64_t code) {
+    assertNativeOutput(out, "cm_io_strerror");
     std::string text;
     onSystem([&] {
         int number = static_cast<int>(code < 0 ? -code : code);
@@ -4831,6 +7119,16 @@ void cm_io_strerror(CmStr* out, int64_t code) {
 namespace {
 
 constexpr int64_t kNoDeadline = -1;          // 期限是 monotonicMilliseconds() 的值；-1 表示无期限
+
+// 毫秒绝对期限 → 纳秒绝对期限。用户可传接近 INT64_MAX 的毫秒值；
+// 饱和而不是做有符号乘法溢出，超过上限等价于“很远的未来”。
+int64_t deadlineMillisToNanos(int64_t deadline) {
+    if (deadline == kNoDeadline || deadline < 0) return 0;
+    constexpr int64_t kNsPerMs = 1000000LL;
+    constexpr int64_t kMaxMs = INT64_MAX / kNsPerMs;
+    if (deadline > kMaxMs) return INT64_MAX;
+    return deadline * kNsPerMs;
+}
 constexpr size_t kMaxReadChunk = 1u << 20;   // 单次 TCP 读取的上限，更大的请求由调用方循环读取
 constexpr size_t kMaxUdpPayload = 65507;     // IPv4 UDP 载荷上限，IPv6 也采用同一上限
 constexpr size_t kUdpBufferBytes = 65536;    // 接收缓冲，大于任何合法报文
@@ -4860,10 +7158,10 @@ const CmTypeDesc kByteArrayDesc = {4, 0, kByteArrayRefBits};
 
 // 由运行时数据构造新的 char[]。必须已在系统栈上。
 void* newByteArray(const char* data, size_t length) {
-    void* header = g_heap->allocate(sizeof(ArrayObject), objectScanner(&kByteArrayDesc));
+    void* header = heapAllocateObject(sizeof(ArrayObject), &kByteArrayDesc);
     RootSet rs;
     rs.add(header);
-    void* buffer = g_heap->allocate(length ? length : 1, {});
+    void* buffer = g_heap->allocateLean(length ? length : 1, nullptr);
     if (length) std::memcpy(buffer, data, length);
     auto* a = static_cast<ArrayObject*>(header);
     g_heap->store(a->data, buffer);
@@ -4898,6 +7196,14 @@ struct DirLock {
     std::vector<std::function<void()>> waiters;
 };
 
+// UDP 接收缓冲按套接字复用。读方向锁保证同一时刻只有一个接收者使用它；
+// 缓冲跨挂起和换线程都跟着 NetSocket 存活，不需要每包分配并清零 64 KiB。
+struct UdpReceiveState {
+    std::unique_ptr<char[]> buffer;
+    sockaddr_storage from{};
+    UdpReceiveState() : buffer(new char[kUdpBufferBytes]) {}
+};
+
 struct NetSocket {
     enum Kind { Stream, Listener, Datagram };
     std::atomic<uint32_t> refs{1};
@@ -4911,6 +7217,7 @@ struct NetSocket {
     std::atomic<int64_t> writeDeadline{kNoDeadline};
     DirLock readLock;
     DirLock writeLock;
+    std::unique_ptr<UdpReceiveState> udpReceive;
 
     NetSocket() = default;
     NetSocket(const NetSocket&) = delete;
@@ -5081,7 +7388,7 @@ int64_t failNet(bool timedOut, const char* what, const char* suffix = nullptr, i
         const CmClassInfo* cls = timedOut ? g_clsTimeoutError : g_clsRuntimeError;
         void* exc = makeLanguageError(cls, message.c_str());
         state.primary.set(exc, nullptr);
-        state.secondary.clear();
+        state.clearSecondary();
     });
     return -1;
 }
@@ -5237,21 +7544,30 @@ enum class Wait { Ready, Closed, Cancelled, Failed };
 
 // 宿主线程(测试)没有调度器：直接在系统栈上阻塞等待。
 Wait waitHost(NetSocket& s, short events, int64_t deadline) {
-    int64_t delay = -1;
-    if (deadline != kNoDeadline) {
-        int64_t left = deadline - monotonicNowMs();
-        delay = left > 0 ? left : 0;
-    }
     onSystem([&] {
-        struct pollfd pfd{};
+        for (;;) {
+            int timeout = -1;
+            if (deadline != kNoDeadline) {
+                const int64_t now = monotonicNowMs();
+                const int64_t left = deadline > now ? deadline - now : 0;
+                if (left > INT_MAX) timeout = INT_MAX;
+                else timeout = static_cast<int>(left);
+            }
+            struct pollfd pfd{};
 #if defined(_WIN32)
-        pfd.fd = static_cast<SOCKET>(s.fd);
+            pfd.fd = static_cast<SOCKET>(s.fd);
 #else
-        pfd.fd = s.fd;
+            pfd.fd = s.fd;
 #endif
-        pfd.events = events;
-        pfd.revents = 0;
-        runtime::platform::poll(&pfd, 1, static_cast<int>(delay));
+            pfd.events = events;
+            pfd.revents = 0;
+            const int rc = runtime::platform::poll(&pfd, 1, timeout);
+            if (rc > 0) break;
+            if (rc < 0 && errno == EINTR) continue;
+            // 超过宿主单次 poll 上限时分段等待，避免把极远期期限截成负数。
+            if (rc == 0 && deadline != kNoDeadline && monotonicNowMs() < deadline) continue;
+            break;
+        }
     });
     return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
 }
@@ -5261,7 +7577,7 @@ Wait waitHost(NetSocket& s, short events, int64_t deadline) {
 Wait waitParked(NetSocket& s, short events, int64_t deadline) {
     Scheduler::PollDesc* pd = s.pd.load(std::memory_order_acquire);
     if (!pd) return s.closed.load(std::memory_order_acquire) ? Wait::Closed : Wait::Ready;
-    int64_t deadlineNs = (deadline == kNoDeadline) ? 0 : deadline * 1000000LL;
+    int64_t deadlineNs = deadlineMillisToNanos(deadline);
     runtime::netMile(5, static_cast<uintptr_t>(events), static_cast<uintptr_t>(s.fd),
                      static_cast<uintptr_t>(deadlineNs));
     if (runtime::netTraceEnabled()) {
@@ -5567,12 +7883,6 @@ bool prepareSendTo(SendToOp& op, int family, int64_t port) {
     return true;
 }
 
-// UDP 接收的大缓冲与来源地址放在堆上，不占用语言栈。
-struct UdpReceive {
-    std::vector<char> buffer = std::vector<char>(kUdpBufferBytes);
-    sockaddr_storage from{};
-};
-
 // UDP 接收结果：由 cm_net_udp_receive 产生，经 cm_net_packet_* 取出，取出完毕后释放。
 struct PacketRec {
     std::string data;
@@ -5604,7 +7914,11 @@ bool fillOsRandom(unsigned char* buf, size_t len) {
     CryptReleaseContext(prov, 0);
     return ok == TRUE;
 #else
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    ::arc4random_buf(buf, len);
+    return true;
+#elif (defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux__)) && !defined(__ANDROID__)
+    // Android API 24 的 bionic 没有 getentropy，下面用 /dev/urandom。
     if (::getentropy(buf, len) == 0) return true;
 #endif
     int fd = ::open("/dev/urandom", O_RDONLY);
@@ -5841,9 +8155,9 @@ void* cm_net_tcp_read(int64_t handle, int64_t count) {
     void* result = nullptr;
     RootSet roots;
     onSystem([&] {
-        void* header = g_heap->allocate(sizeof(ArrayObject), objectScanner(&kByteArrayDesc));
+        void* header = heapAllocateObject(sizeof(ArrayObject), &kByteArrayDesc);
         roots.add(header);
-        void* data = g_heap->allocate(want, {});
+        void* data = g_heap->allocateLean(want, nullptr);
         auto* array = static_cast<ArrayObject*>(header);
         g_heap->store(array->data, data);
         array->length = 0;
@@ -5877,8 +8191,8 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
     if (!hold.acquire()) return -1;
 
     // 直接从数组缓冲尝试非阻塞 send。只有 EAGAIN 或短写才为剩余字节做堆快照。
-    // 没有 atomic 临界区时不拿分片锁：这块数组没有被 atomic 持有，发送不必串行。
-    // 有人进入 atomic 后仍在分片锁里发送，进入方排空这把锁就能等到这次发送结束。
+    // 发送读取数组总是经过目标分片锁：atomic 入口会排空该锁，因而不能在
+    // active 计数 0→1 的窗口里持有数组做普通发送。
     int64_t fastSent = 0;
     int fastErr = 0;
     bool fastTimedOut = false;
@@ -5913,15 +8227,7 @@ int64_t cm_net_tcp_write(int64_t handle, void* bytes) {
             return;
         }
     };
-    bool usedFast = false;
-    if (g_activeAtomicCount.load(std::memory_order_acquire) == 0) {
-        onSystem([&] {
-            if (g_activeAtomicCount.load(std::memory_order_acquire) != 0) return;
-            usedFast = true;
-            attemptSend();
-        });
-    }
-    if (!usedFast && !runCoordinated(arrayTarget(bytes), attemptSend)) return -1;
+    if (!runCoordinated(arrayTarget(bytes), attemptSend)) return -1;
     if (fastClosed) return failNet(false, "套接字已关闭");
     if (fastTimedOut) return failNet(true, "写入", "超时");
     if (fastErr != 0) return failNet(false, "写入", "失败", fastErr);
@@ -5999,6 +8305,7 @@ int64_t cm_net_local_port(int64_t handle) {
 }
 
 void cm_net_remote_address(CmStr* out, int64_t handle) {
+    assertNativeOutput(out, "cm_net_remote_address");
     out->data = nullptr;
     out->length = 0;
     Lease lease = findNet(handle);
@@ -6100,29 +8407,37 @@ int64_t cm_net_udp_receive(int64_t handle, int64_t maxBytes) {
         return failNet(false, "receive: maxBytes 超出 0 到 65535 的范围");
     DirHold hold(*lease, lease->readLock);
     if (!hold.acquire()) return -1;
-    SysBox<UdpReceive> rx;
-    onSystem([&] { rx.adopt(new UdpReceive()); });
+    // 读方向锁排除并发接收，后续包可以直接在语言栈上读缓存指针，
+    // 只有第一次接收才切到系统栈分配复用缓冲。
+    if (!lease->udpReceive) {
+        bool bufferReady = false;
+        onSystem([&] {
+            if (!lease->udpReceive) lease->udpReceive.reset(new UdpReceiveState());
+            bufferReady = lease->udpReceive && lease->udpReceive->buffer;
+        });
+        if (!bufferReady) return -1;
+    }
+    UdpReceiveState& rx = *lease->udpReceive;
     int64_t got = runNet(*lease, false, POLLIN, "接收", [&](bool& wouldBlock) -> int64_t {
         for (;;) {
-            socklen_t len = sizeof(rx->from);
-            std::memset(&rx->from, 0, sizeof(rx->from));
-            ssize_t n = runtime::platform::recvfromSocket(lease->fd, rx->buffer.data(), rx->buffer.size(), 0,
-                                                         reinterpret_cast<sockaddr*>(&rx->from), &len);
+            socklen_t len = sizeof(rx.from);
+            std::memset(&rx.from, 0, sizeof(rx.from));
+            ssize_t n = runtime::platform::recvfromSocket(lease->fd, rx.buffer.get(), kUdpBufferBytes, 0,
+                                                         reinterpret_cast<sockaddr*>(&rx.from), &len);
             if (n >= 0) return static_cast<int64_t>(n);
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) { wouldBlock = true; return 0; }
             return -errno;
         }
     });
-    hold.release();
     if (got < 0) return -1;
     if (got > maxBytes) return failNet(false, "接收的报文超过 maxBytes，已丢弃");
     int64_t token = 0;
     bool ok = false;
     onSystem([&] {
         PacketRec rec;
-        rec.data.assign(rx->buffer.data(), static_cast<size_t>(got));
-        ok = formatAddress(rx->from, rec.host, rec.port);
+        rec.data.assign(rx.buffer.get(), static_cast<size_t>(got));
+        ok = formatAddress(rx.from, rec.host, rec.port);
         if (!ok) return;
         std::lock_guard<std::mutex> lock(g_packetMutex);
         token = g_packetNext++;
@@ -6143,6 +8458,7 @@ void* cm_net_packet_data(int64_t packet) {
 }
 
 void cm_net_packet_host(CmStr* out, int64_t packet) {
+    assertNativeOutput(out, "cm_net_packet_host");
     std::string host;
     {
         std::lock_guard<std::mutex> lock(g_packetMutex);

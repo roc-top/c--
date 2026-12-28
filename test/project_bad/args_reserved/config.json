@@ -3,7 +3,7 @@
   "targets": {
     "app": {
       "entry": "app.c--",
-      "args": "--platform=android"
+      "args": "--platform=ipados"
     }
   }
 }

@@ -2,7 +2,7 @@
 
 [文档中心](../README.md) · [项目首页](../../README.md)
 
-本文说明构建编译器本身、验证编译结果及制作发行包。所有构建命令均在源码根目录（含 `CMakeLists.txt`）执行。Windows/Linux 原生编译器构建已由使用者实机确认成功；这不代表所有自动化测试或移动端功能均已通过实机验收。
+本文说明构建编译器本身、编译生成程序与制作发行包。所有构建命令均在源码根目录（含 `CMakeLists.txt`）执行。
 
 ## 通用要求
 
@@ -22,6 +22,8 @@ python3 --version
 ```
 
 每种宿主和工具链使用独立构建目录。更换系统或 GCC 后不要复用旧构建缓存。下面用 `-j 4` 限制并发；内存较少时可改为 `-j 2`。
+
+未显式指定时 `CMAKE_BUILD_TYPE` 默认为 `RelWithDebInfo`；`CMINUS_WARNINGS` 默认开启编译器警告。
 
 ## macOS
 
@@ -48,39 +50,18 @@ cmake --build build-macos -j 4
 
 Intel Mac 与 M 系列 Mac 均使用上述命令，默认架构跟随构建环境。Apple Silicon 上应使用原生 ARM64 终端和工具链；需要另一架构时应另建构建目录，不能只更换汇编文件。默认最低 macOS 版本为 14.0。
 
-运行回归测试、制作发行目录：
+制作发行目录：
 
 ```sh
-ctest --test-dir build-macos --output-on-failure
 cmake --install build-macos --prefix dist/cminus-macos
 ./dist/cminus-macos/c-- --help
 ```
-
-### 构建期质量门禁
-
-构建配置里还有几个只影响编译器自身、不改变发布产物的选项：
-
-| 选项 | 默认 | 作用 |
-| --- | --- | --- |
-| `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未显式指定时给出明确的优化 + 调试信息默认值，避免裸 `cmake -B build` 得到无优化且 `assert` 生效的构建 |
-| `CMINUS_WARNINGS` | `ON` | 给编译器源文件打开 `-Wall -Wextra`，构建期暴露未使用变量、字段初始化顺序等问题 |
-| `CMINUS_SANITIZE` | 空 | 为编译器（不含语言运行库）插桩，取值如 `address`、`undefined`、`thread` |
-
-```sh
-cmake -S test -B build-san -DCMINUS_SANITIZE=address,undefined
-cmake --build build-san -j 4
-ctest --test-dir build-san --output-on-failure -R '^(lexer_exception|ir_corpus_validate|types_)'
-```
-
-语言运行时静态库不会被插桩：它会被链接进生成的程序，插桩后会缺少 `__asan_*` 等符号。CI 中的 `sanitizers.yml` 用这两个选项对 `address`、`undefined`、`thread` 各跑一遍前端与 IR 回归。
-
-测试工程里直接进入/切换语言栈的几个二进制（`runtime_test`、`runtime_cases`、`runtime_bench`、`cabi_test`、`stack_large_regression`）在 `CMINUS_SANITIZE` 下不插桩：它们用 `mmap` 的自定义栈替换线程栈，缺少 fiber 切换钩子时 ASan 会把栈复制的 `memcpy` 误判为 `stack-buffer-underflow`。这些路径由 `test/stress/` 的独立压测覆盖。
 
 开发构建中的 SDK 路径可能是本机符号链接；分发时使用安装后的整个目录，不要直接复制开发构建目录。安装流程会收集链接器、动态库和 SDK 链接描述。
 
 ## Linux
 
-当前发行资源流程使用 GNU/glibc 工具链。以下 Fedora 命令对应已完成构建验证的 Fedora 42 环境：
+当前发行资源流程使用 GNU/glibc 工具链。以下 Fedora 命令适用于 Fedora 42 环境：
 
 ```sh
 sudo dnf install -y gcc gcc-c++ make binutils cmake python3 libstdc++-static
@@ -100,13 +81,12 @@ g++ --version
 g++ -print-file-name=libstdc++.a
 ```
 
-构建与验证：
+构建：
 
 ```sh
 cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
 cmake --build build-linux -j 4
 ./build-linux/c-- --help
-ctest --test-dir build-linux --output-on-failure
 ```
 
 构建会自动生成当前架构的 Linux 运行时和链接资源。制作发行目录并压缩：
@@ -132,7 +112,7 @@ cmake -S . -B build-gcc11 -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-gcc11 -j 4
 ```
 
-旧版 SCL 仓库可能需要配置归档镜像；不要通过降低 `cmake_minimum_required` 或关闭测试绕过编译器能力要求。
+旧版 SCL 仓库可能需要配置归档镜像；不要通过降低 `cmake_minimum_required` 或放宽编译器能力检查绕过构建要求。
 
 ## Windows 原生构建
 
@@ -160,14 +140,6 @@ cmake --build build-windows -j 4
 
 构建会自动准备 Windows 运行时、启动文件、静态库、Windows 原生 `ld.exe` 和链接器需要的工具链 DLL。编译器自身静态链接 GCC/C++ 运行库。
 
-运行已注册测试，确认发行目录、标准库和链接资源可用：
-
-```sh
-ctest --test-dir build-windows --output-on-failure
-```
-
-此测试是验证步骤，不应将“构建成功”直接视为测试已通过。Windows 上 `c-- build` 子命令尚未实现，项目构建相关测试只在 macOS/Linux 上运行；Windows 使用直接编译和 `--link`。
-
 制作发行目录：
 
 ```sh
@@ -182,6 +154,50 @@ Compress-Archive -Path .\dist\cminus-windows -DestinationPath .\dist\cminus-wind
 ```
 
 必须分发整个 `dist/cminus-windows`，保留 `std/` 与 `libcminus_rt.a`；仅复制 `c--.exe` 会丢失标准库和运行时。链接器使用系统自带的工具，发行包不附带链接器。发行后的普通源码编译无需安装 Python 或 GCC。
+
+## 发行归档、校验与签名
+
+`cmake --install build-<平台> --prefix dist/cminus-<平台>` 生成安装目录。常规压缩包可用 CPack 生成：
+
+```sh
+cpack --config build-macos/CPackConfig.cmake -B dist
+cpack --config build-windows/CPackConfig.cmake -B dist
+```
+
+CPack 归档使用打包时的文件时间戳，适合本地验证。需要逐字节可复现的发行物时，使用仓库脚本。它固定条目顺序、所有者、权限与时间（`SOURCE_DATE_EPOCH`，未设置时为 0），并写出标准 SHA-256 校验清单：
+
+```sh
+python3 scripts/make-release.py \
+  --input dist/cminus-windows \
+  --name cminus-windows-x64 \
+  --version 0.1.0 \
+  --platform windows \
+  --output dist/release
+```
+
+默认同时生成 `cminus-windows-x64.tar.gz` 与 `cminus-windows-x64.zip`，可用 `--formats zip` 或 `--formats tar.gz` 只生成一种；`--compression-level` 控制 deflate 级别。输出目录中的 `SHA256SUMS` 列出各归档的摘要，格式为 `<sha256>  <文件名>`。脚本拒绝符号链接，避免归档在解压后产生不同的目标路径。
+
+发行包会一并准备 Android 运行时（找到 NDK 时）和 macOS 包中的 iOS 运行时（找到 Xcode 时）；配置时加 `-DCMINUS_MOBILE_RT=OFF` 可跳过移动运行时的交叉构建。
+
+签名通过外部钩子接入选定工具，仓库不保存私钥或签名身份：
+
+```sh
+CMINUS_RELEASE_SIGN_HOOK=/path/to/sign.sh \
+python3 scripts/make-release.py --input dist/cminus-macos --name cminus-macos-arm64 \
+  --version 0.1.0 --platform macos --output dist/release --sign-manifest
+```
+
+钩子可以是可执行文件或 `.py` 脚本，接收归档（可加 `--sign-manifest`，再接收校验清单）作为命令行参数，并可从 `CMINUS_RELEASE_NAME`、`CMINUS_RELEASE_VERSION`、`CMINUS_RELEASE_PLATFORM` 读取本次发行信息。钩子把 `<归档>.sig`、`<清单>.asc` 等旁文件写在归档旁边；归档旁文件会自动加入 `SHA256SUMS`。例如使用环境变量指定 GPG 身份的钩子：
+
+```sh
+#!/bin/sh
+set -eu
+for artifact in "$@"; do
+  gpg --batch --yes --detach-sign --armor \
+    --local-user "${CMINUS_SIGN_KEY:?}" --output "${artifact}.asc" "${artifact}"
+done
+```
+
 
 ## 编译一个程序验证结果
 
@@ -232,7 +248,7 @@ cmake --build build-windows-cross -j 4
 
 macOS 上现有 Linux 资源准备脚本不能直接生成可用的 Linux 交叉链接资源；需要 Linux 目标时，可在相应架构的 Linux 主机、虚拟机或容器内构建。
 
-Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名工具，不属于上述桌面编译器的基础构建依赖。
+Android 可以用 `c-- --platform=android --type=app` 打成带控制台界面的 APK，见 [Android APK 打包](android-apk.md)；它需要 Android SDK、JDK 和已经准备好的 Android 运行时。iOS 的 `--type=app` 产出 IPA，并可改包信息、使用调用者提供的签名身份/provisioning profile 重签名或做 ad-hoc 签名，见 [iOS IPA 打包](ios-ipa.md)。构建桌面编译器时默认会尝试准备移动运行时，可用 `-DCMINUS_MOBILE_RT=OFF` 跳过。
 
 ## 常见配置与构建错误
 
@@ -243,10 +259,7 @@ Android/iOS 应用打包还需要对应 SDK、运行时、控制台桥和签名�
 | 缺少 `libstdc++.a` | Fedora 安装 `libstdc++-static`；其他系统安装所选工具链的静态库开发包 |
 | Windows 出现 `realpath` / `readlink` / `locale_t` 未声明 | 确认使用当前仓库源码并在 UCRT64 终端重新配置；Windows 适配分布在 `src/main.cpp`、`src/build/Project.cpp` 与 `src/runtime/Platform.h`，不要混用旧源码副本 |
 | 找不到系统链接器 | 按报错中的平台说明安装工具链（Linux 为 gcc/binutils 或 build-essential，macOS 为 `xcode-select --install`），确认 `cc`（Linux）或 `ld`（macOS）在 `PATH` 中 |
+| Windows 链接生成程序时出现大量 `std::__1` 未定义符号 | 生成程序使用的链接驱动与构建 c--/运行时的工具链不一致。若 c-- 用 CLANG64 构建，应使用 CLANG64 clang++ 链接；当前链接器会按构建编译器族选择，必要时设置 `CMINUS_WINDOWS_CXX`。 |
 | macOS 提示运行库最低系统版本高于链接目标 | 统一 `CMAKE_OSX_DEPLOYMENT_TARGET`，重新配置并重编译运行时 |
 
 `.cminus/native/` 是编译缓存，可删除后重新生成；不属于源码或编译器发行资源。项目的 `.cminus/packages/` 还可能保存依赖副本，删除后需重新准备相应依赖。
-
-## ARM64 回归
-
-完整回归与稳定性复跑由 [.github/workflows/arm64.yml](../../.github/workflows/arm64.yml) 在 GitHub Actions 原生 ARM64 运行器上完成（Linux、macOS、Windows 可分别选择）。本机请在对应架构主机或交叉工具链上构建并跑 e2e；仓库不再附带 Unicorn 模拟器脚本。

@@ -6,10 +6,15 @@ cmake_minimum_required(VERSION 3.29)
 #   cmake --build build-test -j
 #   ctest --test-dir build-test --output-on-failure
 #
-# 原生产物：macos/linux/windows x86-64（可执行文件需在对应宿主上链接）；e2e 用 --type=cli。
+# 原生产物：macos/linux/windows 的 x86-64 与 arm64（可执行文件需在对应宿主上链接）；e2e 用 --type=cli。
+
+# 与根工程一致：未指定时用 RelWithDebInfo，避免测试编译器落在无优化构建上。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "构建类型" FORCE)
+endif()
 
 if(NOT CMINUS_RUN_ONE AND NOT CMINUS_RUN_E2E AND NOT CMINUS_RUN_BUILD AND NOT CMINUS_RUN_DIRECT
-   AND NOT CMINUS_RUN_DEEP_IDIOM)
+   AND NOT CMINUS_RUN_DEEP_IDIOM AND NOT CMINUS_RUN_DEFAULT_CODEGEN)
     project(cminus_tests LANGUAGES CXX)
 endif()
 
@@ -77,6 +82,72 @@ if(CMINUS_RUN_DEEP_IDIOM)
     string(STRIP "${_out}" _out_strip)
     if(NOT _out_strip STREQUAL "ok")
         message(FATAL_ERROR "deep_bit_idiom 输出不符: '${_out_strip}'")
+    endif()
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
+# 默认路径代码质量：常量移位立即数、内联后热环不再每轮 cm_exc_pending、定长数组直接寻址。
+# ---------------------------------------------------------------------------
+if(CMINUS_RUN_DEFAULT_CODEGEN)
+    if(NOT CMINUS_COMPILER OR NOT CMINUS_SOURCE OR NOT CMINUS_WORKDIR)
+        message(FATAL_ERROR "CMINUS_RUN_DEFAULT_CODEGEN 需要 CMINUS_COMPILER、CMINUS_SOURCE、CMINUS_WORKDIR")
+    endif()
+    file(MAKE_DIRECTORY "${CMINUS_WORKDIR}")
+    set(_obj "${CMINUS_WORKDIR}/opt_codegen.o")
+    set(_exe "${CMINUS_WORKDIR}/opt_codegen")
+    execute_process(
+        COMMAND "${CMINUS_COMPILER}" --type=obj "${CMINUS_SOURCE}" -o "${_obj}"
+        RESULT_VARIABLE _crv OUTPUT_VARIABLE _cout ERROR_VARIABLE _cerr)
+    if(NOT _crv EQUAL 0)
+        message(FATAL_ERROR "默认目标文件编译失败 exit=${_crv}\n${_cout}${_cerr}")
+    endif()
+    execute_process(
+        COMMAND objdump -d "${_obj}"
+        RESULT_VARIABLE _drv OUTPUT_VARIABLE _disasm ERROR_VARIABLE _derr)
+    if(NOT _drv EQUAL 0)
+        message(FATAL_ERROR "objdump 失败\n${_derr}")
+    endif()
+    string(FIND "${_disasm}" "shll	$0x5" _shl_pos)
+    if(_shl_pos EQUAL -1)
+        string(FIND "${_disasm}" "shll $0x5" _shl_pos)
+    endif()
+    if(_shl_pos EQUAL -1)
+        message(FATAL_ERROR "默认路径未见立即数左移\n${_disasm}")
+    endif()
+    string(FIND "${_disasm}" "cm_exc_pending" _pending_pos)
+    # 热环在内联后不应再每轮探测；目标文件里仍可能有入口/分配后的探测。
+    string(REGEX MATCHALL "cm_exc_pending" _pending_hits "${_disasm}")
+    list(LENGTH _pending_hits _pending_count)
+    if(_pending_count GREATER 8)
+        message(FATAL_ERROR "默认路径异常探测过多: ${_pending_count}\n${_disasm}")
+    endif()
+    string(FIND "${_disasm}" "rorl" _ror_pos)
+    string(FIND "${_disasm}" "roll" _rol_pos)
+    if(_ror_pos EQUAL -1 AND _rol_pos EQUAL -1)
+        message(FATAL_ERROR "默认路径未见到 rorl/roll\n${_disasm}")
+    endif()
+    string(FIND "${_disasm}" "paddd" _paddd_pos)
+    if(_paddd_pos EQUAL -1)
+        message(FATAL_ERROR "默认路径未见到整数 SIMD paddd\n${_disasm}")
+    endif()
+    execute_process(
+        COMMAND "${CMINUS_COMPILER}" --type=cli "${CMINUS_SOURCE}" -o "${_exe}"
+        RESULT_VARIABLE _crv2 OUTPUT_VARIABLE _cout2 ERROR_VARIABLE _cerr2)
+    if(NOT _crv2 EQUAL 0)
+        message(FATAL_ERROR "默认可执行文件编译失败 exit=${_crv2}\n${_cout2}${_cerr2}")
+    endif()
+    execute_process(
+        COMMAND "${_exe}"
+        WORKING_DIRECTORY "${CMINUS_WORKDIR}"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err
+        ENCODING UTF-8)
+    if(NOT _rv EQUAL 0)
+        message(FATAL_ERROR "opt_codegen 运行失败 exit=${_rv}\n${_out}${_err}")
+    endif()
+    string(STRIP "${_out}" _out_strip)
+    if(NOT _out_strip STREQUAL "ok")
+        message(FATAL_ERROR "opt_codegen 输出不符: '${_out_strip}'")
     endif()
     return()
 endif()
@@ -233,7 +304,13 @@ if(CMINUS_RUN_BUILD)
     if(NOT EXISTS "${CMINUS_WORKDIR}/.cminus/packages/mathx")
         message(FATAL_ERROR "缺少依赖包快照 .cminus/packages/mathx")
     endif()
-    execute_process(COMMAND "${CMINUS_WORKDIR}/build/bin/app"
+    set(_app_exe "${CMINUS_WORKDIR}/build/bin/app")
+    set(_tool_exe "${CMINUS_WORKDIR}/build/bin/tool")
+    if(WIN32)
+        string(APPEND _app_exe ".exe")
+        string(APPEND _tool_exe ".exe")
+    endif()
+    execute_process(COMMAND "${_app_exe}"
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
     if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
@@ -252,8 +329,21 @@ if(CMINUS_RUN_BUILD)
     execute_process(COMMAND "${CMINUS_COMPILER}" build tool
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
-    if(NOT _rv EQUAL 0 OR EXISTS "${CMINUS_WORKDIR}/build/bin/tool")
+    if(NOT _rv EQUAL 0 OR EXISTS "${_tool_exe}")
         message(FATAL_ERROR "check 目标行为不正确 exit=${_rv}\n${_out}${_err}")
+    endif()
+    # 多目标构建：每个目标在独立进程中执行，父进程持锁并通过环境变量避免子进程重入锁。
+    execute_process(COMMAND "${CMINUS_COMPILER}" build app tool
+        WORKING_DIRECTORY "${CMINUS_WORKDIR}"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rv EQUAL 0)
+        message(FATAL_ERROR "多目标 c-- build 失败 exit=${_rv}\n${_out}${_err}")
+    endif()
+    execute_process(COMMAND "${_app_exe}"
+        WORKING_DIRECTORY "${CMINUS_WORKDIR}"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
+        message(FATAL_ERROR "多目标构建产物输出不一致 exit=${_rv}\n${_out}${_err}")
     endif()
     return()
 endif()
@@ -275,7 +365,11 @@ if(CMINUS_RUN_DIRECT)
             message(FATAL_ERROR "直接编译不应生成 ${_forbidden}")
         endif()
     endforeach()
-    execute_process(COMMAND "${CMINUS_WORKDIR}/direct_app"
+    set(_direct_exe "${CMINUS_WORKDIR}/direct_app")
+    if(WIN32)
+        string(APPEND _direct_exe ".exe")
+    endif()
+    execute_process(COMMAND "${_direct_exe}"
         WORKING_DIRECTORY "${CMINUS_WORKDIR}"
         RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
     if(NOT _rv EQUAL 0 OR NOT "${_out}" STREQUAL "v 42\n")
@@ -358,6 +452,39 @@ add_executable(c--
     ${PASSES_SRCS} ${X86_SRCS} ${ARM64_SRCS} ${MC_SRCS} ${BUILD_SRCS} ${IRGEN_SRCS} ${LIBIR_SRCS})
 target_compile_definitions(c-- PRIVATE CMINUS_STD_DIR="${CMINUS_ROOT}/std")
 target_include_directories(c-- PRIVATE "${CMINUS_ROOT}/src")
+# 测试工程也提供编译器本体 sanitizer（不插桩测试运行库/生成的程序）。
+set(CMINUS_SANITIZE "" CACHE STRING "编译器 sanitizer：address/thread/undefined，空表示关闭")
+if(WIN32 AND CMINUS_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR
+        "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+        "CMINUS_SANITIZE=thread。\n"
+        "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+        "MinGW GCC 也没有 libtsan。\n"
+        "  编译器 ASan、运行时 ASan 等 address 构建仍可用；TSan 门禁只在 "
+        "Linux/macOS 运行。")
+endif()
+if(CMINUS_SANITIZE)
+    target_compile_options(c-- PRIVATE -fsanitize=${CMINUS_SANITIZE} -fno-omit-frame-pointer)
+    target_link_options(c-- PRIVATE -fsanitize=${CMINUS_SANITIZE})
+endif()
+# 宿主运行时库与生成程序链接使用的 sanitizer。与 CMINUS_SANITIZE 独立：
+# 前者插桩 libcminus_rt.a 并让生成程序链接 sanitizer 运行时，后者只插桩编译器。
+set(CMINUS_RUNTIME_SANITIZE "" CACHE STRING
+    "宿主运行时库与生成程序链接的 sanitizer：address 等，空表示关闭")
+if(WIN32 AND CMINUS_RUNTIME_SANITIZE MATCHES "thread")
+    message(FATAL_ERROR
+        "Windows/MSYS2 工具链没有可用的 TSan 运行时，不能设置 "
+        "CMINUS_RUNTIME_SANITIZE=thread。\n"
+        "  MSYS2 Clang 对 Windows 目标不支持 -fsanitize=thread，"
+        "MinGW GCC 也没有 libtsan。\n"
+        "  Windows 仍可使用 address；TSan 门禁只在 Linux/macOS 运行。")
+endif()
+if(CMINUS_RUNTIME_SANITIZE)
+    target_compile_definitions(c-- PRIVATE
+        CMINUS_RUNTIME_SANITIZE="${CMINUS_RUNTIME_SANITIZE}")
+    message(STATUS "宿主运行时与生成程序 sanitizer: ${CMINUS_RUNTIME_SANITIZE}"
+                   "（生成的 C-- 源码仍不经过 clang 插桩）")
+endif()
 
 find_package(Threads REQUIRED)
 add_library(cminus_runtime INTERFACE)
@@ -368,36 +495,170 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 target_link_libraries(c-- PRIVATE cminus_runtime)
 
+enable_testing()
+
+function(cminus_add_watchdog_env test milliseconds)
+    get_test_property(${test} ENVIRONMENT _env)
+    if(_env)
+        set(_env "${_env};CMINUS_WATCHDOG_MS=${milliseconds}")
+    else()
+        set(_env "CMINUS_WATCHDOG_MS=${milliseconds}")
+    endif()
+    set_tests_properties(${test} PROPERTIES ENVIRONMENT "${_env}")
+endfunction()
+
+# The standalone C++ tests share the runtime headers but have no generated
+# frame map. Keep their support objects separate from production binaries.
+add_library(runtime_test_support OBJECT runtime_async_stubs.cpp
+    "${CMINUS_ROOT}/src/runtime/cabi/runtime_async_entry.cpp"
+    "${CMINUS_ROOT}/src/runtime/cabi/stack_switch_arm64.cpp"
+    "${CMINUS_ROOT}/src/runtime/HeapTls.cpp")
+target_link_libraries(runtime_test_support PUBLIC cminus_runtime)
+target_compile_features(runtime_test_support PUBLIC cxx_std_17)
+target_compile_options(runtime_test_support PUBLIC -UNDEBUG -fno-omit-frame-pointer)
+if(WIN32)
+    target_link_libraries(runtime_test_support PUBLIC ws2_32 winmm ntdll)
+endif()
+foreach(_bin runtime_test runtime_cases runtime_bench runtime_idle_bench)
+    add_executable(${_bin} ${_bin}.cpp)
+    target_link_libraries(${_bin} PRIVATE runtime_test_support)
+endforeach()
+add_test(NAME runtime_core COMMAND runtime_test)
+set_tests_properties(runtime_core PROPERTIES LABELS runtime TIMEOUT 120)
+foreach(_case gc_graph gc_barrier gc_burst_allocate sched_inbox_backlog stack_map_edges completed_frame_scan completed_frame_scan_lifetime sched_soak sched_cpp_soak sched_deterministic multi_await gc_minor_generation gc_minor_stress gc_finalizer_weak_stress)
+    add_test(NAME runtime_${_case} COMMAND runtime_cases ${_case})
+    set_tests_properties(runtime_${_case} PROPERTIES LABELS runtime TIMEOUT 60)
+endforeach()
+# 这些用例成本很低，默认开启 GC 校验性全追踪和堆输出槽调试断言，
+# 让写屏障/remembered set 的不变量进入常规回归。
+set_tests_properties(runtime_gc_minor_generation runtime_gc_minor_stress
+                     runtime_gc_finalizer_weak_stress
+                     PROPERTIES ENVIRONMENT "CMINUS_GC_VERIFY=1")
+cminus_add_watchdog_env(runtime_core 105000)
+foreach(_case gc_graph gc_barrier gc_burst_allocate sched_inbox_backlog stack_map_edges completed_frame_scan completed_frame_scan_lifetime sched_soak sched_cpp_soak sched_deterministic gc_minor_generation gc_minor_stress gc_finalizer_weak_stress)
+    cminus_add_watchdog_env(runtime_${_case} 45000)
+endforeach()
+
 include("${CMINUS_ROOT}/src/runtime/cabi/cabi.cmake")
 cminus_add_rt_library("${CMINUS_ROOT}")
 add_dependencies(c-- cminus_rt)
+# 故障注入只编译进测试版运行时；正式 libcminus_rt.a 中不包含这些钩子。
+# 产物放在独立目录，测试把编译器复制到那里后即可用这个运行时链接。
+cminus_add_rt_library("${CMINUS_ROOT}" cminus_rt_fault)
+target_compile_definitions(cminus_rt_fault PRIVATE CMINUS_RUNTIME_TESTING)
+set_target_properties(cminus_rt_fault PROPERTIES
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fault-runtime")
 # Driver 在编译器同目录查找 libcminus_rt.a
 add_custom_command(TARGET cminus_rt POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:cminus_rt> ${CMAKE_BINARY_DIR}/libcminus_rt.a
     COMMENT "放置 libcminus_rt.a 到构建目录")
 
-enable_testing()
+# C ABI 并发回归：任务与运行时栈协议来自手工生成的帧约定，保持帧指针。
+add_executable(runtime_cabi_atomic_stress runtime_cabi_atomic_stress.cpp)
+target_link_libraries(runtime_cabi_atomic_stress PRIVATE cminus_rt cminus_runtime)
+target_compile_options(runtime_cabi_atomic_stress PRIVATE -O0 -fno-omit-frame-pointer)
+add_test(NAME runtime_cabi_atomic_stress COMMAND runtime_cabi_atomic_stress)
+set_tests_properties(runtime_cabi_atomic_stress PROPERTIES LABELS runtime TIMEOUT 120)
+cminus_add_watchdog_env(runtime_cabi_atomic_stress 105000)
+
+add_executable(runtime_io_bench runtime_io_bench.cpp)
+target_link_libraries(runtime_io_bench PRIVATE cminus_rt cminus_runtime)
+
+# .eh_frame 元数据单测：不依赖 otool/lldb，直接校验 CIE/FDE 规则与槽位。
+add_executable(eh_frame_test eh_frame_test.cpp
+    "${CMINUS_ROOT}/src/backend/MC/MCObject.cpp"
+    "${CMINUS_ROOT}/src/backend/X86/X86MCCodeEmitter.cpp")
+target_include_directories(eh_frame_test PRIVATE "${CMINUS_ROOT}/src")
+add_test(NAME eh_frame_metadata COMMAND eh_frame_test)
+set_tests_properties(eh_frame_metadata PROPERTIES TIMEOUT 60 LABELS "backend;eh_frame")
+
+set(CMINUS_EXTRA_CHECK_DEPS "")
 if(UNIX OR WIN32)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    if(UNIX)
+        add_executable(signal_conflict_test signal_conflict_test.cpp)
+        list(APPEND CMINUS_EXTRA_CHECK_DEPS signal_conflict_test)
+        target_link_libraries(signal_conflict_test PRIVATE runtime_test_support)
+        foreach(_mode default ignored custom)
+            add_test(NAME runtime_sigurg_${_mode}
+                     COMMAND signal_conflict_test ${_mode})
+            set_tests_properties(runtime_sigurg_${_mode} PROPERTIES
+                TIMEOUT 30 LABELS "runtime;signal")
+            cminus_add_watchdog_env(runtime_sigurg_${_mode} 25000)
+        endforeach()
+    endif()
+    add_test(NAME fault_injection COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/fault/run.py
+        --compiler $<TARGET_FILE:c-->
+        --fault-library $<TARGET_FILE:cminus_rt_fault>
+        --workdir ${CMAKE_BINARY_DIR}/fault-runtime/fault-test)
+    set_tests_properties(fault_injection PROPERTIES
+        TIMEOUT 180 LABELS "runtime;fault")
+    add_test(NAME diagnostics_watchdog COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/diagnostics/run.py
+        --compiler $<TARGET_FILE:c-->
+        --workdir ${CMAKE_BINARY_DIR}/fault-runtime/diagnostics)
+    set_tests_properties(diagnostics_watchdog PROPERTIES
+        TIMEOUT 60 LABELS "runtime;diagnostics")
     find_program(CMINUS_FFI_CC NAMES cc clang gcc REQUIRED)
     add_test(NAME ffi_native COMMAND ${Python3_EXECUTABLE}
         ${CMINUS_ROOT}/test/ffi/run.py --compiler $<TARGET_FILE:c-->
         --cc ${CMINUS_FFI_CC})
     set_tests_properties(ffi_native PROPERTIES TIMEOUT 180 LABELS "ffi;e2e" DEPENDS c--)
+
+    find_program(CMINUS_OPENSSL openssl)
+    if(CMINUS_OPENSSL)
+        add_test(NAME package_hub_signature COMMAND ${Python3_EXECUTABLE}
+            ${CMINUS_ROOT}/test/package_hub_signature.py --compiler $<TARGET_FILE:c-->
+            --openssl ${CMINUS_OPENSSL})
+        set_tests_properties(package_hub_signature PROPERTIES
+            TIMEOUT 120 LABELS "build;package" DEPENDS c--)
+    endif()
+    add_test(NAME release_archive COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/release_archive.py
+        --script ${CMINUS_ROOT}/scripts/make-release.py)
+    set_tests_properties(release_archive PROPERTIES
+        TIMEOUT 120 LABELS "build;release")
+    add_test(NAME json_depth_limit COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/json_depth_test.py --compiler $<TARGET_FILE:c-->)
+    set_tests_properties(json_depth_limit PROPERTIES
+        TIMEOUT 60 LABELS "build;frontend" DEPENDS c--)
+    add_test(NAME eh_frame_unwind COMMAND ${Python3_EXECUTABLE}
+        ${CMINUS_ROOT}/test/eh_frame/run.py --compiler $<TARGET_FILE:c-->)
+    set_tests_properties(eh_frame_unwind PROPERTIES
+        TIMEOUT 180 LABELS "backend;eh_frame;e2e" DEPENDS c--)
 endif()
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure DEPENDS c--)
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+    DEPENDS c-- cminus_rt_fault runtime_test runtime_cases ${CMINUS_EXTRA_CHECK_DEPS})
 
 # ---- e2e ----
 function(cminus_add_e2e_test e2e_file)
     get_filename_component(_name "${e2e_file}" NAME_WE)
-    foreach(_variant default single)
+    set(_variants default single)
+    if(_name STREQUAL "field_alias")
+        list(APPEND _variants deep poll always)
+    endif()
+    if(_name STREQUAL "async_gc_deep")
+        list(APPEND _variants two)
+    endif()
+    foreach(_variant IN LISTS _variants)
         set(_test e2e_${_name})
         if(_variant STREQUAL "single")
             set(_test e2e_${_name}_1proc)
+        elseif(_variant STREQUAL "two")
+            set(_test e2e_${_name}_2proc)
         endif()
         set(_extra "")
         if(CMINUS_E2E_EXTRA_ARGS)
             set(_extra "${CMINUS_E2E_EXTRA_ARGS}")
+        endif()
+        if(_variant MATCHES "^(deep|poll|always)$")
+            string(APPEND _test "_${_variant}")
+            if(_variant STREQUAL "deep")
+                string(APPEND _extra " --deep-optimize")
+            else()
+                string(APPEND _extra " --safepoints=${_variant}")
+            endif()
         endif()
         add_test(NAME ${_test} COMMAND ${CMAKE_COMMAND}
             -DCMINUS_RUN_E2E=1
@@ -407,21 +668,79 @@ function(cminus_add_e2e_test e2e_file)
             -DCMINUS_EXTRA_ARGS=${_extra}
             -P "${CMINUS_ROOT}/test/CMakeLists.txt")
         set_tests_properties(${_test} PROPERTIES TIMEOUT 90 LABELS "e2e" DEPENDS c--)
+        if(_name MATCHES "^async_")
+            # ARM64 CI 运行器上 async GC 用例的调度/回收开销明显高于本地；
+            # 90 秒会把正常但较慢的运行误判为超时。
+            set_tests_properties(${_test} PROPERTIES TIMEOUT 300)
+            if(_name STREQUAL "async_gc_deep" AND NOT _variant STREQUAL "single")
+                # 该用例会同时启动多个生成任务、GC 标记和监控线程；与其它
+                # 重型 async 用例并行运行时，CI 的小规格 ARM64 机器会出现
+                # 远超本机开销的 GC/调度竞争。串行运行它不减少用例内部的
+                # 并发度，只避免 CTest 进程之间的过度订阅。
+                set_tests_properties(${_test} PROPERTIES RUN_SERIAL TRUE)
+            endif()
+        endif()
+        if(_variant STREQUAL "two")
+            # Regression coverage for the 2-worker P/GC race in async_gc_deep.
+            set_tests_properties(${_test} PROPERTIES ENVIRONMENT "CMINUS_WORKERS=2")
+        endif()
         if(_variant STREQUAL "single")
             set_tests_properties(${_test} PROPERTIES
                 ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_GC_GROWTH=0")
+            if(WIN32 AND (_name STREQUAL "atomic_var" OR _name STREQUAL "atomic_concurrent"))
+                # Windows 上单 worker 的 atomic 用例在真正的挂起线程异步抢占下
+                # 每秒都要经历多次原子等待/唤醒；该用例在本地 VM 约需 176 秒。
+                # Windows CI 的慢机器上单次实测可接近 15 分钟，因此给足余量；
+                # 不串行化，避免两个长用例相加把整轮回归拖到二十多分钟。
+                set_tests_properties(${_test} PROPERTIES TIMEOUT 1800)
+            endif()
         endif()
+        # 在 CTest 强杀之前给运行时 watchdog 留出时间输出快照并落 core/dump。
+        # 普通 e2e 90s→60s，async 300s→270s，atomic 1800s→1770s。
+        get_test_property(${_test} TIMEOUT _timeout)
+        if(NOT _timeout)
+            set(_timeout 90)
+        endif()
+        math(EXPR _watchdog_ms "(${_timeout} - 30) * 1000")
+        if(_watchdog_ms LESS 10000)
+            set(_watchdog_ms 10000)
+        endif()
+        cminus_add_watchdog_env(${_test} ${_watchdog_ms})
     endforeach()
 endfunction()
 
 file(GLOB CMINUS_E2E_SOURCES CONFIGURE_DEPENDS "${CMINUS_ROOT}/test/e2e/*.c--")
 list(SORT CMINUS_E2E_SOURCES)
+# 这几项直接验证真正异步抢占本身（默认循环无安全点、GC 只能靠异步停靠交帧）。
+# Windows x86-64 通过 SuspendThread/上下文注入，POSIX x86-64 和 AArch64 Linux 通过信号；
+# AArch64 POSIX 和 Windows ARM64 也已接入；其它未接入的目标不能加入默认套件。
+if((NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$") OR
+   (WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|ARM64|arm64)$") OR
+   ((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
+    set(CMINUS_ASYNC_PREEMPT_TESTS 1)
+else()
+    set(CMINUS_ASYNC_PREEMPT_TESTS 0)
+endif()
 foreach(_src ${CMINUS_E2E_SOURCES})
+    get_filename_component(_e2e_name "${_src}" NAME_WE)
+    if((_e2e_name STREQUAL "async_preempt_loop" OR _e2e_name STREQUAL "async_gc_loop"
+       OR _e2e_name STREQUAL "async_gc_deep")
+       AND NOT CMINUS_ASYNC_PREEMPT_TESTS)
+        continue()
+    endif()
     cminus_add_e2e_test("${_src}")
 endforeach()
 
 if(EXISTS "${CMINUS_ROOT}/test/project_root/app/project_root.c--")
     cminus_add_e2e_test("${CMINUS_ROOT}/test/project_root/app/project_root.c--")
+endif()
+
+# 弱引用/终结器/var 全局根用例覆盖编译器生成的屏障路径；常规回归也开调试校验。
+if(TEST e2e_gc_weak_finalizer)
+    set_tests_properties(e2e_gc_weak_finalizer
+                         PROPERTIES ENVIRONMENT "CMINUS_GC_VERIFY=1")
+    set_tests_properties(e2e_gc_weak_finalizer_1proc
+                         PROPERTIES ENVIRONMENT "CMINUS_WORKERS=1;CMINUS_GC_GROWTH=0;CMINUS_GC_VERIFY=1")
 endif()
 
 # ---- deep-optimize：内联 + 旋转惯用法 → ror/rol（macOS x86-64）----
@@ -434,6 +753,14 @@ if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
         -P "${CMINUS_ROOT}/test/CMakeLists.txt")
     set_tests_properties(deep_bit_idiom_ror_rol PROPERTIES
         TIMEOUT 90 LABELS "deep;e2e" DEPENDS c--)
+    add_test(NAME default_codegen_shape COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_RUN_DEFAULT_CODEGEN=1
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        -DCMINUS_SOURCE=${CMINUS_ROOT}/test/e2e/opt_codegen.c--
+        -DCMINUS_WORKDIR=${CMAKE_BINARY_DIR}/default/codegen
+        -P "${CMINUS_ROOT}/test/CMakeLists.txt")
+    set_tests_properties(default_codegen_shape PROPERTIES
+        TIMEOUT 90 LABELS "e2e" DEPENDS c--)
 endif()
 
 # ---- 前端源码用例：test/*.c--（--check）；名字含 _err_ 期望失败 ----
@@ -463,13 +790,23 @@ endforeach()
 if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
     set(_cli_cases
         "cli_bad_safepoints|--safepoints=invalid|仅支持 poll、always 或 off|-"
-        "cli_reserved_platform_android|--platform=android|尚未实现|-"
+        "cli_android_needs_arch|--platform=android|必须指定 --arch|-"
+        "cli_desktop_rejects_app|--type=app|只用于 android、ios 和 ios-simulator|-"
+        "cli_apk_unknown|--type=apk|未知的构建类型|-"
+        "cli_ipa_unknown|--type=ipa|未知的构建类型|-"
+        "cli_ios_rejects_cli|--platform=ios~--arch=arm64|没有命令行程序|-"
+        "cli_arch_all_needs_app|--platform=android~--arch=all|只用于 Android 应用包|-"
+        "cli_reserved_platform_ipados|--platform=ipados|尚未实现|-"
         "cli_reserved_arch_riscv64|--arch=riscv64|尚未实现|-"
         "cli_reserved_type_desktop|--type=desktop|尚未实现|-"
         "cli_reserved_type_web|--type=web|尚未实现|-"
         "cli_unknown_type_value|--type=exe|未知的构建类型|-"
         "cli_check_rejects_obj|--check~--type=obj|不能同时使用|-"
-        "cli_link_rejects_obj|--type=obj~--link=x.o|--link 只用于|-")
+        "cli_link_rejects_obj|--type=obj~--link=x.o|--link 只用于|-"
+        "cli_emit_ir_rejects_check|--emit-ir~--check|--emit-ir 不能与|-"
+        "cli_package_flag_removed|--package=org.example.hello|config.json 的 package|-"
+        "cli_identity_flag_removed|--identity=Apple Development|config.json 的 package|-"
+        "cli_keystore_flag_removed|--keystore=release.keystore|config.json 的 package|-")
     foreach(_case IN LISTS _cli_cases)
         string(REPLACE "|" ";" _parts "${_case}")
         list(GET _parts 0 _name)
@@ -497,6 +834,20 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
         -DCMINUS_CLI_SOURCE=${CMINUS_ROOT}/test/modules/imp_no_transitive.c--
         -P "${CMINUS_ROOT}/test/cli_expect.cmake")
     set_tests_properties(cli_require_explicit_std_import PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
+    add_test(NAME cli_import_alias_missing_member COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        -DCMINUS_CLI_OPT=--check
+        "-DCMINUS_CLI_EXPECT=模块 m 没有成员 nothing"
+        -DCMINUS_CLI_SOURCE=${CMINUS_ROOT}/test/types_err_import_module_alias_missing.c--
+        -P "${CMINUS_ROOT}/test/cli_expect.cmake")
+    set_tests_properties(cli_import_alias_missing_member PROPERTIES TIMEOUT 30 LABELS "cli" DEPENDS c--)
+
+    add_test(NAME cli_time_phases COMMAND ${CMAKE_COMMAND}
+        -DCMINUS_COMPILER=$<TARGET_FILE:c-->
+        "-DCMINUS_SOURCE=${CMINUS_ROOT}/test/e2e/boundary.c--"
+        "-DCMINUS_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/cli_time_phases.o"
+        -P "${CMINUS_ROOT}/test/phase_timing_expect.cmake")
+    set_tests_properties(cli_time_phases PROPERTIES TIMEOUT 120 LABELS "cli" DEPENDS c--)
 
     if(EXISTS "${CMINUS_ROOT}/test/lexer_err_column_cjk.c--")
         add_test(NAME diag_column_codepoint COMMAND ${CMAKE_COMMAND}
@@ -518,8 +869,8 @@ if(EXISTS "${CMINUS_ROOT}/test/cli_expect.cmake")
     endif()
 endif()
 
-# ---- 项目 build（非 Windows）----
-if(NOT WIN32 AND EXISTS "${CMINUS_ROOT}/test/project_build")
+# ---- 项目 build ----
+if(EXISTS "${CMINUS_ROOT}/test/project_build")
     add_test(NAME build_project COMMAND ${CMAKE_COMMAND}
         -DCMINUS_RUN_BUILD=1
         -DCMINUS_COMPILER=$<TARGET_FILE:c-->

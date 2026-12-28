@@ -13,7 +13,7 @@ extern "C" void cm_async_defaults_link(void);
 #endif
 
 // 宿主调度器通过本机 ABI 调用入口，cm_main 使用生成代码的 ABI。
-static int runLanguageMain() { return cm_main(); }
+static int runLanguageMain() { return cm_call_language_entry(&cm_main); }
 
 int main(int, char**) {
 #if (defined(__x86_64__) || defined(__aarch64__)) && \

@@ -1,0 +1,15 @@
+import @std.io;
+
+int pick(int i) {
+    uint k[4];
+    k[0] = 3;
+    k[1] = 5;
+    k[2] = 7;
+    k[3] = 9;
+    return (int)k[i];
+}
+
+int main() {
+    println("k " ~ pick(0) ~ " " ~ pick(2) ~ " " ~ pick(3));
+    return 0;
+}

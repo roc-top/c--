@@ -1,0 +1,18 @@
+import @std.io;
+
+int N = 20000000;
+
+uint varLocalLoop(int n) {
+    var v = 0;
+    uint s = 0;
+    for (int i = 0; i < n; i++) {
+        v = i;
+        s = s + (uint)v;
+    }
+    return s;
+}
+
+int main() {
+    println("var_local " ~ varLocalLoop(N));
+    return 0;
+}

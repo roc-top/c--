@@ -40,6 +40,8 @@ public:
 
     Value* value() const { return value_; }
     User* user() const { return user_; }
+    // 下一条使用边。优化器沿使用链找调用点、死值和常量实参时走这里。
+    Use* next() const { return next_; }
 
 private:
     friend class Value;
