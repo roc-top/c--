@@ -624,6 +624,96 @@ ExprNode* Parser::parseTypeCast(){
 }
 
 
+// 一条顶层声明。when 的分支也走这里，所以未选中分支能复用同一套语法。
+bool Parser::parseTopLevelDecl() {
+    if (match(TokEnum::RESERVED)) return false;
+    // 包引用。
+    if (match(TokEnum::IMPORT)) {
+        Token* at = current;
+        ImportExpr* import = parseImport();
+        if (!import) {
+            throw ParseException(lexer, at, "无效的 import 语句，需要 ';'、'{...}' 或 'as'");
+        }
+        if (!ghost()) {
+            this->body.push_back(import);
+            resolveImport(import);
+        }
+        return true;
+    }
+    if (match(TokEnum::WHEN)) {
+        parseWhen(nullptr, nullptr);
+        return true;
+    }
+    if (match(TokEnum::SEMICOLON)) {
+        advance();
+        return true;
+    }
+    // 修饰符：访问级别与 const 可以按任意顺序出现各一次(public const / const public)。
+    TokEnum SHOW = TokEnum::PRIVATE;
+    bool CONST = false;
+    bool EXTERNAL = false;
+    bool hasShow = false;
+    Token* firstModifier = current;
+    while (match(TokEnum::EXTERN) || match(TokEnum::CONST) || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
+                  current->tokenType <= TokEnum::ACCESS_MODIFIER_END)) {
+        if (match(TokEnum::EXTERN)) {
+            if (EXTERNAL) throw ParseException(lexer, current, "重复 extern 修饰符");
+            EXTERNAL = true;
+        } else if (match(TokEnum::CONST)) {
+            if (CONST) throw ParseException(lexer, current, "重复的 const 修饰符");
+            CONST = true;
+        } else {
+            if (hasShow) throw ParseException(lexer, current, "访问修饰符只能写一个");
+            hasShow = true;
+            SHOW = current->tokenType;
+        }
+        advance();
+    }
+    if (match(TokEnum::CLASS)) {
+        if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持顶层函数");
+        if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+        auto o = parseObjectDeclaration();
+        o->isPublic = SHOW == TokEnum::PUBLIC;
+        if (!ghost()) {
+            this->body.push_back(o);
+            this->pushObject(o->name(), o);
+        }
+        return true;
+    }
+    // 检测类型关键字（需要根据实际关键字调整）
+    if (isTypeToken(current->tokenType)) {
+        // 预读判断是函数还是变量声明
+        const int nameAt = skipTypeSuffixAt(1);
+        Token* lookahead = atLook(nameAt);
+        if (lookahead->tokenType != TokEnum::IDENTIFIER) {
+            throw ParseException(lexer, current, "请提供正确的变量(方法)名称");
+        }
+        lookahead = atLook(nameAt + 1);
+        if (lookahead->tokenType == TokEnum::L_PAREN) {
+            if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+            auto f = parseFunctionDeclaration(true, 0, false, EXTERNAL);
+            f->isPublic = SHOW == TokEnum::PUBLIC;
+            if (!ghost()) {
+                body.push_back(f);
+                this->pushMethods(f->name(), f, 0);
+            }
+        } else {
+            if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持函数");
+            auto v = parseVarDeclaration(CONST);
+            for (auto vv : v) {
+                vv->isPublic = SHOW == TokEnum::PUBLIC;
+                if (!ghost()) {
+                    this->pushVariable(vv->name(), vv);
+                    this->body.push_back(vv);
+                }
+            }
+        }
+        return true;
+    }
+
+    throw ParseException(lexer, current, "无法识别的记号 " + current->toString());
+}
+
 // 按包的形式解析整个文件
 int Parser::parsePackages() {
     while (!match(TokEnum::RESERVED)) {
@@ -635,80 +725,7 @@ int Parser::parsePackages() {
         // CommitGuard 在 try 之外，异常展开时仍会提交已消费的记号。
         const uint32_t startOffset = lexer->offsetOf(current);
         try {
-        // 包引用。
-        if(match(TokEnum::IMPORT)){
-            // 当前包
-            Token* at = current;
-            ImportExpr* import = parseImport();
-            if (!import) {
-                throw ParseException(lexer, at, "无效的 import 语句，需要 ';'、'{...}' 或 'as'");
-            }
-            this->body.push_back(import);
-            resolveImport(import);
-            continue;
-        }
-        if (match(TokEnum::SEMICOLON)) {
-            advance();
-            continue;
-        }
-        // 修饰符：访问级别与 const 可以按任意顺序出现各一次(public const / const public)。
-        TokEnum SHOW = TokEnum::PRIVATE;
-        bool CONST = false;
-        bool EXTERNAL = false;
-        bool hasShow = false;
-        Token* firstModifier = current;
-        while (match(TokEnum::EXTERN) || match(TokEnum::CONST) || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
-                      current->tokenType <= TokEnum::ACCESS_MODIFIER_END)) {
-            if (match(TokEnum::EXTERN)) {
-                if (EXTERNAL) throw ParseException(lexer, current, "重复 extern 修饰符");
-                EXTERNAL = true;
-            } else if (match(TokEnum::CONST)) {
-                if (CONST) throw ParseException(lexer, current, "重复的 const 修饰符");
-                CONST = true;
-            } else {
-                if (hasShow) throw ParseException(lexer, current, "访问修饰符只能写一个");
-                hasShow = true;
-                SHOW = current->tokenType;
-            }
-            advance();
-        }
-        if (match(TokEnum::CLASS)) {
-            if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持顶层函数");
-            if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
-            auto o = parseObjectDeclaration();
-            o->isPublic = SHOW == TokEnum::PUBLIC;
-            this->body.push_back(o);
-            this->pushObject(o->name(), o);
-            continue;
-        }
-        // 检测类型关键字（需要根据实际关键字调整）
-        if (isTypeToken(current->tokenType)) {
-            // 预读判断是函数还是变量声明
-            const int nameAt = skipTypeSuffixAt(1);
-            Token* lookahead = atLook(nameAt);
-            if(lookahead->tokenType != TokEnum::IDENTIFIER) {
-                throw ParseException(lexer, current, "请提供正确的变量(方法)名称");
-            }
-            lookahead = atLook(nameAt + 1);
-            if (lookahead->tokenType == TokEnum::L_PAREN) {
-                if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
-                auto f = parseFunctionDeclaration(true, 0, false, EXTERNAL);
-                f->isPublic = SHOW == TokEnum::PUBLIC;
-                body.push_back(f);
-                this->pushMethods(f->name(), f, 0);
-            } else {
-                if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持函数");
-                auto v = parseVarDeclaration(CONST);
-                for (auto vv : v) {
-                    vv->isPublic = SHOW == TokEnum::PUBLIC;
-                    this->pushVariable(vv->name(), vv);
-                    this->body.push_back(vv);
-                }
-            }
-            continue;
-        }
-
-        throw ParseException(lexer, current, "无法识别的记号 " + current->toString());
+            parseTopLevelDecl();
         } catch (const ParseException& e) {
             sem::emitError(this, e);
             // 跳过当前声明的剩余部分。synchronize 停在 ';' / '}' / 文件尾，
@@ -725,6 +742,252 @@ int Parser::parsePackages() {
     }
 
     return 0;
+}
+
+void Parser::parseClassMember(ObjectDeclaration* o) {
+    if (match(TokEnum::WHEN)) {
+        parseWhen(o, nullptr);
+        return;
+    }
+    if (match(TokEnum::IMPORT)) {
+        throw ParseException(lexer, current, "import 只能写在模块顶层");
+    }
+    // 只有函数和变量声明。
+    // 成员修饰符：访问级别、static、const 各至多一个，顺序任意。
+    TokEnum SHOW = TokEnum::PRIVATE;
+    bool STATIC = false;
+    bool CONST = false;
+    bool hasShow = false;
+    Token* firstModifier = current;
+    while (match(TokEnum::STATIC) || match(TokEnum::CONST)
+           || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
+                  current->tokenType <= TokEnum::ACCESS_MODIFIER_END)) {
+        if (match(TokEnum::STATIC)) {
+            if (STATIC) throw ParseException(lexer, current, "重复的 static 修饰符");
+            STATIC = true;
+        } else if (match(TokEnum::CONST)) {
+            if (CONST) throw ParseException(lexer, current, "重复的 const 修饰符");
+            CONST = true;
+        } else {
+            if (hasShow) throw ParseException(lexer, current, "访问修饰符只能写一个");
+            hasShow = true;
+            SHOW = current->tokenType;
+        }
+        advance();
+    }
+    const Access access = SHOW == TokEnum::PUBLIC ? Access::Public
+                        : SHOW == TokEnum::PROTECTED ? Access::Protected : Access::Private;
+    // 构造函数与类同名，不写返回类型：public T(args) [: Base(args)] { }
+    if (current->tokenType == TokEnum::IDENTIFIER && current->spell() == o->name().spell() &&
+        atLook(1) && atLook(1)->tokenType == TokEnum::L_PAREN) {
+        if (STATIC) throw ParseException(lexer, current, "构造函数不能声明为 static");
+        if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+        auto f = parseFunctionDeclaration(false, o, true);
+        f->access = access;
+        if (!ghost()) {
+            o->body.push(f, pool);
+            pushMethods(f->name(), f, o);
+        }
+        return;
+    }
+    if (!isTypeToken(current->tokenType)) {
+        throw ParseException(lexer, current, "类成员仅支持方法声明或变量声明");
+    }
+    // 预读判断是函数还是变量声明
+    const int nameAt = skipTypeSuffixAt(1);
+    Token* lookahead = atLook(nameAt);
+    if (lookahead->tokenType != TokEnum::IDENTIFIER) {
+        throw ParseException(lexer, current, "无效的方法或变量名称");
+    }
+    lookahead = atLook(nameAt + 1);
+    if (lookahead->tokenType == TokEnum::L_PAREN) {
+        if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+        auto f = parseFunctionDeclaration(STATIC, o);
+        f->access = access;
+        if (!ghost()) {
+            o->body.push(f, pool);
+            pushMethods(f->name(), f, o);
+        }
+    } else {
+        auto v = parseVarDeclaration(CONST);
+        for (auto vv : v) {
+            vv->isStatic = STATIC;
+            vv->access = access;
+            if (!ghost()) o->pushVariable(vv->name(), vv, lexer, pool);
+        }
+    }
+}
+
+static bool knownOs(const std::string& name) {
+    return name == "macos" || name == "linux" || name == "windows" || name == "android" ||
+           name == "ios" || name == "ios_simulator";
+}
+
+static bool knownArch(const std::string& name) {
+    return name == "x86_64" || name == "arm64";
+}
+
+bool Parser::parseWhenPrimary() {
+    NestingScope nesting(this);
+    if (match(TokEnum::L_PAREN)) {
+        advance();
+        const bool value = parseWhenOr();
+        consume(TokEnum::R_PAREN, "when 条件需要 ')'");
+        return value;
+    }
+    Token* group = consume(TokEnum::IDENTIFIER, "when 条件只能使用 os、arch 或 feature 谓词");
+    const std::string groupName = group->spell().str();
+    if (groupName != "os" && groupName != "arch" && groupName != "feature") {
+        throw ParseException(lexer, group, "when 条件只能使用 os、arch 或 feature 谓词");
+    }
+    consume(TokEnum::DOT, "when 谓词需要写成 os.名字、arch.名字 或 feature.名字");
+    Token* nameTok = consume(TokEnum::IDENTIFIER, "when 谓词缺少名字");
+    const std::string name = nameTok->spell().str();
+    if (groupName == "os") {
+        if (!knownOs(name)) {
+            throw ParseException(lexer, nameTok, "未知的系统谓词 os." + name);
+        }
+        const std::string platform = Helper::compilePlatform.empty() ? std::string() : Helper::compilePlatform;
+        if (name == "ios_simulator") return platform == "ios-simulator";
+        return platform == name;
+    }
+    if (groupName == "arch") {
+        if (!knownArch(name)) {
+            throw ParseException(lexer, nameTok, "未知的架构谓词 arch." + name);
+        }
+        return Helper::compileArch == name;
+    }
+    return Helper::compileFeatures.count(name) != 0;
+}
+
+bool Parser::parseWhenUnary() {
+    if (match(TokEnum::NOT)) {
+        advance();
+        return !parseWhenUnary();
+    }
+    return parseWhenPrimary();
+}
+
+bool Parser::parseWhenAnd() {
+    bool value = parseWhenUnary();
+    while (match(TokEnum::AND_AND)) {
+        advance();
+        // 两侧都求值，未知谓词不会因为短路被漏掉。
+        const bool right = parseWhenUnary();
+        value = value && right;
+    }
+    return value;
+}
+
+bool Parser::parseWhenOr() {
+    bool value = parseWhenAnd();
+    while (match(TokEnum::OR_OR)) {
+        advance();
+        const bool right = parseWhenAnd();
+        value = value || right;
+    }
+    return value;
+}
+
+bool Parser::parseWhenCondition() {
+    consume(TokEnum::L_PAREN, "when 条件需要 '('");
+    const bool value = parseWhenOr();
+    consume(TokEnum::R_PAREN, "when 条件需要 ')'");
+    return value;
+}
+
+void Parser::parseWhen(ObjectDeclaration* cls, BlockExprNode* block) {
+    NestingScope nesting(this);
+    Token* kw = consume(TokEnum::WHEN, "需要 'when'");
+    bool taken = false;
+    bool needCond = true;
+    bool sawElse = false;
+    while (true) {
+        bool value = true;
+        if (needCond) {
+            try {
+                value = parseWhenCondition();
+            } catch (const ParseException& e) {
+                sem::emitError(this, e);
+                // 条件写坏时仍要把后面的分支解析完，避免 else 落到顶层。
+                while (!match(TokEnum::L_CURLY) && !match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) {
+                    advance();
+                }
+                value = false;
+            }
+        }
+        consume(TokEnum::L_CURLY, "when 分支需要 '{'");
+        const bool selected = value && !taken;
+        if (selected) taken = true;
+        const bool keep = selected && !ghost();
+
+        auto parseStatements = [&](BlockExprNode* into) {
+            while (!match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) {
+                try {
+                    parseStatement(into);
+                } catch (const ParseException& e) {
+                    sem::emitError(this, e);
+                    synchronize();
+                    continue;
+                }
+                if (current->tokenType == TokEnum::SEMICOLON) advance();
+            }
+        };
+        auto parseDecls = [&]() {
+            if (cls) {
+                while (!match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) parseClassMember(cls);
+            } else {
+                while (!match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) {
+                    try {
+                        if (!parseTopLevelDecl()) break;
+                    } catch (const ParseException& e) {
+                        sem::emitError(this, e);
+                        synchronize();
+                        if (match(TokEnum::R_CURLY)) break;
+                        continue;
+                    }
+                }
+            }
+        };
+
+        if (block) {
+            // 语句分支单独成块，局部变量不漏到外面。未选中的块解析后丢弃。
+            BlockStatement* body = pool.make<BlockStatement>(block);
+            if (keep) {
+                parseStatements(body);
+                body->seal(pool);
+                block->body.push(body, pool);
+            } else {
+                GhostScope ghostScope(this);
+                parseStatements(body);
+                body->seal(pool);
+            }
+        } else if (keep) {
+            parseDecls();
+        } else {
+            GhostScope ghostScope(this);
+            parseDecls();
+        }
+
+        consume(TokEnum::R_CURLY, "when 分支需要 '}'");
+        if (!match(TokEnum::ELSE)) break;
+        if (sawElse) throw ParseException(lexer, current, "else 只能出现在 when 链的最后");
+        advance();
+        if (match(TokEnum::WHEN)) {
+            advance();
+            needCond = true;
+            continue;
+        }
+        if (match(TokEnum::L_CURLY)) {
+            sawElse = true;
+            needCond = false;
+            continue;
+        }
+        throw ParseException(lexer, current, "else 后面需要 when 或 '{'");
+    }
+    if (!taken) {
+        throw ParseException(lexer, kw, "when 没有选中任何分支，请补上 else { }");
+    }
 }
 
 
@@ -871,6 +1134,13 @@ bool Parser::parseStatement(BlockExprNode* b) {
         b->body.push(parseIfStatement(b), pool);
         return true;
     }
+    if (match(TokEnum::WHEN)) {
+        parseWhen(nullptr, b);
+        return true;
+    }
+    if (match(TokEnum::IMPORT)) {
+        throw ParseException(lexer, current, "import 只能写在模块顶层");
+    }
     if (match(TokEnum::SWITCH)) {
         b->body.push(parseSwitchStatement(b), pool);
         return true;
@@ -961,68 +1231,7 @@ ObjectDeclaration* Parser::parseObjectDeclaration() {
     consume(TokEnum::L_CURLY, "需要 '{' 声明类");
 
     while (!match(TokEnum::R_CURLY)) {
-        // 只有函数和变量声明。
-        // 成员修饰符：访问级别、static、const 各至多一个，顺序任意。
-        TokEnum SHOW = TokEnum::PRIVATE;
-        bool STATIC = false;
-        bool CONST = false;
-        bool hasShow = false;
-        Token* firstModifier = current;
-        while (match(TokEnum::STATIC) || match(TokEnum::CONST)
-               || (current->tokenType >= TokEnum::ACCESS_MODIFIER_BEGIN &&
-                      current->tokenType <= TokEnum::ACCESS_MODIFIER_END)) {
-            if (match(TokEnum::STATIC)) {
-                if (STATIC) throw ParseException(lexer, current, "重复的 static 修饰符");
-                STATIC = true;
-            } else if (match(TokEnum::CONST)) {
-                if (CONST) throw ParseException(lexer, current, "重复的 const 修饰符");
-                CONST = true;
-            } else {
-                if (hasShow) throw ParseException(lexer, current, "访问修饰符只能写一个");
-                hasShow = true;
-                SHOW = current->tokenType;
-            }
-            advance();
-        }
-        const Access access = SHOW == TokEnum::PUBLIC ? Access::Public
-                            : SHOW == TokEnum::PROTECTED ? Access::Protected : Access::Private;
-        // 构造函数与类同名，不写返回类型：public T(args) [: Base(args)] { }
-        if (current->tokenType == TokEnum::IDENTIFIER && current->spell() == o->name().spell() &&
-            atLook(1) && atLook(1)->tokenType == TokEnum::L_PAREN) {
-            if (STATIC) throw ParseException(lexer, current, "构造函数不能声明为 static");
-            if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
-            auto f = parseFunctionDeclaration(false, o, true);
-            f->access = access;
-            o->body.push(f, pool);
-            pushMethods(f->name(), f, o);
-            continue;
-        }
-        if(!isTypeToken(current->tokenType)){
-            throw ParseException(lexer, current, "类成员仅支持方法声明或变量声明");
-        }
-        // 预读判断是函数还是变量声明
-        const int nameAt = skipTypeSuffixAt(1);
-        Token* lookahead = atLook(nameAt);
-        if(lookahead->tokenType != TokEnum::IDENTIFIER) {
-            throw ParseException(lexer, current, "无效的方法或变量名称");
-        }
-        lookahead = atLook(nameAt + 1);
-        if (lookahead->tokenType == TokEnum::L_PAREN) {
-            if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
-            auto f = parseFunctionDeclaration(STATIC, o);
-            f->access = access;
-            o->body.push(f, pool);
-            pushMethods(f->name(), f, o);
-            continue;
-        } else {
-            auto v = parseVarDeclaration(CONST);
-            for (auto vv : v) {
-                vv->isStatic = STATIC;
-                vv->access = access;
-                o->pushVariable(vv->name(), vv, lexer, pool);
-            }
-            continue;
-        }
+        parseClassMember(o);
     }
     consume(TokEnum::R_CURLY, "需要 '}' 结束声明类");
     o->seal(pool);

@@ -123,6 +123,7 @@ x86-64 POSIX 与 AArch64 POSIX 默认由监控线程异步抢占，不依赖循�
 - 标识符允许 CJK / 希腊等（`Unicode.h`）。
 - 关键字在枚举里连续排布，便于范围判断；访问修饰符 `PUBLIC`…`PROTECTED` 同样连续。
 - `module` 是关键字，但解析器**没有**模块声明语法；模块边界由文件路径 + `import` 决定。
+- `when` 是关键字。条件编译在解析期按当前 `--platform`、`--arch` 和 `--feature` 选中分支：各分支都做语法检查，只有选中分支登记符号并加载 `import`。
 
 ### AST（`parse/ExprNode.h`）
 

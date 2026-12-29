@@ -1,0 +1,7 @@
+int main() {
+    when (os.macos || os.linux || os.windows) {
+        import @std.io;
+    } else {
+    }
+    return 0;
+}

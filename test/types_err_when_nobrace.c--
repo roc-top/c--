@@ -1,0 +1,4 @@
+int main() {
+    when (os.macos || os.linux || os.windows) return 1;
+    else return 0;
+}

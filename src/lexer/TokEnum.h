@@ -98,6 +98,7 @@ enum class TokEnum : uint16_t {
     GO,                              // go 关键字
     AWAIT,                           // await 关键字
     ATOMIC,                          // atomic 关键字
+    WHEN,                            // when 关键字（条件编译）
 
     KEYWORDS_END,
 

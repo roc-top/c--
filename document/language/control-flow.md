@@ -39,6 +39,8 @@ for (string key : table.keys()) { }  // 动态对象：先 keys()，不能直接
 
 `break` 退出最近一层循环或 `switch`。`continue` 跳过本轮剩余语句，作用于最近的外层循环（在 `switch` 内仍指向外层循环）。不支持带标签的跳转。
 
+按编译目标保留代码用 [`when`](when.md)，不要用运行时的 `if` 代替。
+
 | 循环 | `continue` 之后 |
 | --- | --- |
 | 三段式 `for` | 先执行更新，再检查条件 |

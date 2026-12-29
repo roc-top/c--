@@ -74,7 +74,7 @@ import common.math; 引入公开成员；as math 建立限定别名；{add,squar
 
 `package.icon` 是相对项目根的 PNG。Android 发行密码用环境变量 `CMINUS_ANDROID_KS_PASS` / `CMINUS_ANDROID_KEY_PASS`。直接编译 `--type=app` 时，也会读取入口向上找到的 `config.json` 里的 `package`。
 
-`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj|app`、`--check`、`--safepoints=poll|always`、`-o 路径`、`--platform=windows|linux|macos|android|ios|ios-simulator`、`--arch=x86_64|arm64`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。`--type=app` 用于 Android 和 iOS：Android 打 APK，iOS 打 IPA。Android 命令行程序用 `--type=cli`。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
+`args` 按空白切分，每个词必须是选项。选项含义与 `c--` 直接编译相同：`--type=cli|obj|app`、`--check`、`--safepoints=poll|always`、`-o 路径`、`--platform=windows|linux|macos|android|ios|ios-simulator`、`--arch=x86_64|arm64`、`--feature=名字`、`--link=文件`。`-o` 与 `--link` 的路径相对项目根。`--type=app` 用于 Android 和 iOS：Android 打 APK，iOS 打 IPA。Android 命令行程序用 `--type=cli`。预留选项（如 `--type=desktop`）加载或构建时报“尚未实现”。
 
 ```sh
 c-- build app

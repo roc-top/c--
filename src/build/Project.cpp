@@ -1502,6 +1502,7 @@ struct OptionSet {
     bool hasOutput = false;
     std::string output;
     std::vector<std::string> links;
+    std::vector<std::string> features;
     // -w / -Wall / -Werror / -W<类别>。原样保留，编译该目标时再生效，
     // 这样不同目标可以用不同的警告策略。
     std::vector<std::string> warningFlags;
@@ -1546,6 +1547,16 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
             o.platform = valueOf("--platform=");
         } else if (a.rfind("--arch=", 0) == 0) {
             o.arch = valueOf("--arch=");
+        } else if (a.rfind("--feature=", 0) == 0) {
+            const std::string feature = valueOf("--feature=");
+            bool ok = !feature.empty() && (feature[0] == '_' || (feature[0] >= 'A' && feature[0] <= 'Z') ||
+                                           (feature[0] >= 'a' && feature[0] <= 'z'));
+            for (size_t i = 1; ok && i < feature.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(feature[i]);
+                ok = c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            }
+            if (!ok) fail(where + " 的 --feature 名字必须是标识符: " + feature);
+            o.features.push_back(feature);
         } else if (a.rfind("--package", 0) == 0 || a.rfind("--label", 0) == 0 || a.rfind("--app-version", 0) == 0 ||
                    a.rfind("--build-number", 0) == 0 || a.rfind("--min-sdk", 0) == 0 || a.rfind("--target-sdk", 0) == 0 ||
                    a.rfind("--keystore", 0) == 0 || a.rfind("--key-alias", 0) == 0 || a.rfind("--ks-pass", 0) == 0 ||
@@ -1579,7 +1590,7 @@ OptionSet parseOptionTokens(const std::vector<std::string>& tokens, const std::s
         } else if (backend::isReservedOption(a)) {
             fail(where + " 中的 " + a.substr(0, a.find('=')) + " 尚未实现" + note("该选项已预留，当前版本不能使用", "从 args 中去掉该选项"));
         } else {
-            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--link、--safepoints、--deep-optimize、--time-phases、-g、--no-debug-info、-w、-W<类别>", "检查拼写，或删除该选项"));
+            fail(where + " 中有无法识别的选项: " + a + note("args 支持 --type、--check、-o、--platform、--arch、--feature、--link、--safepoints、--deep-optimize、--time-phases、-g、--no-debug-info、-w、-W<类别>", "检查拼写，或删除该选项"));
         }
     }
     return o;
@@ -1599,6 +1610,7 @@ struct ResolvedTarget {
     bool check = false;               // 只做前端检查，不写产物
     std::string output;               // 绝对路径；check 时为空
     std::vector<std::string> links;   // 绝对路径
+    std::vector<std::string> features;
     std::vector<std::string> warningFlags;   // -w / -Wall / -Werror / -W<类别>
 };
 
@@ -1650,6 +1662,7 @@ ResolvedTarget resolveTarget(const ProjectConfig& project, const TargetSpec& t) 
     r.deepOptimize = o.deepOptimize;
     r.timePhases = o.timePhases;
     r.debugInfo = o.debugInfo;
+    r.features = o.features;
     if (r.check) return r;
 
     for (const std::string& l : o.links) r.links.push_back(absolutePath(project.root, l));
@@ -1896,7 +1909,7 @@ BuildArgs parseBuildArgs(const std::vector<std::string>& args) {
         } else if (a == "--config") {
             fail("--config 需写成 --config=路径" + note("路径必须写在等号后面", "改写为 --config=路径"));
         } else if (a == "-o" || a == "--check" || a.rfind("--type", 0) == 0 || a.rfind("--platform", 0) == 0 ||
-                   a.rfind("--arch", 0) == 0 || a.rfind("--link", 0) == 0 || a.rfind("--safepoints", 0) == 0 ||
+                   a.rfind("--arch", 0) == 0 || a.rfind("--feature", 0) == 0 || a.rfind("--link", 0) == 0 || a.rfind("--safepoints", 0) == 0 ||
                    a == "-w" || a.rfind("-W", 0) == 0) {
             fail("c-- build 不接受 " + a + note("build 只接受 --all、目标名与 --config=路径；编译选项写在目标的 args 中", "把该选项写到 config.json 中对应目标的 args 里"));
         } else {
@@ -1936,6 +1949,7 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
     opts.loopSafepoints = r.loopSafepoints;
     opts.loopBackedgePoll = r.loopBackedgePoll;
     opts.deepOptimize = r.deepOptimize;
+    opts.features = r.features;
     opts.timePhases = r.timePhases;
     opts.debugInfo = r.debugInfo < 0 ? irgen::DebugInfo::Default
                    : (r.debugInfo == 0 ? irgen::DebugInfo::Off : irgen::DebugInfo::On);
@@ -1964,6 +1978,17 @@ int buildTarget(const ProjectConfig& project, const TargetSpec& t, const Closure
                                     : (opts.loopBackedgePoll ? "\ncall\n" : "\noff\n"));
         h.update("default-opt-o2-v2\n");
         if (opts.deepOptimize) h.update("deep-inline+bit-idiom-ror-rol\n");
+        if (!opts.features.empty()) {
+            std::vector<std::string> features = opts.features;
+            std::sort(features.begin(), features.end());
+            features.erase(std::unique(features.begin(), features.end()), features.end());
+            h.update("features");
+            for (const std::string& feature : features) {
+                h.update(" ");
+                h.update(feature);
+            }
+            h.update("\n");
+        }
         h.update(opts.debugInfo == irgen::DebugInfo::Off ? "\nnodebug\n"
                : opts.debugInfo == irgen::DebugInfo::On ? "\ndebug\n" : "\ndefault\n");
         h.update(t.entry);

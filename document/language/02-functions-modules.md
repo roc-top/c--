@@ -100,6 +100,7 @@ int main() {
 规则要点：
 
 - 路径 + 文件名即模块名（例如 `utils/math.c--` → `utils.math`）；不要求单独的 `package` 声明。
+- `import` 可以写在顶层的 [`when`](when.md) 里。只有该分支被当前目标选中时才加载模块。
 - 只有标记为 `public` 的顶层声明才能被其他模块导入。
 - 不能通过 `import` 再导出别人的名字。
 - **不能** `import utils` 导入整个目录；普通依赖写 `import @pkg.concrete_mod;`。如果 `dependencies` 声明了完整包名 `cminus.json`，则 `import @cminus.json;` 优先加载这个包根目录的 `index.c--`。入口文件可以继续导入包内模块。

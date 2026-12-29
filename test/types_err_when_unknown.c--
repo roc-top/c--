@@ -1,0 +1,4 @@
+when (os.plan9) {
+} else {
+}
+int main() { return 0; }

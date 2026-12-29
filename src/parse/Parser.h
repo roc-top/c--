@@ -55,6 +55,22 @@ private:
     std::vector<ImportedModule> modules;
     int suspendFold = 0;
     void foldModuleAlias();
+    // 未选中的 when 分支只做语法检查：不登记符号、不加载 import。
+    int ghost_ = 0;
+    bool ghost() const { return ghost_ > 0; }
+    struct GhostScope {
+        Parser* parser;
+        explicit GhostScope(Parser* p) : parser(p) {
+            ++parser->ghost_;
+            ++parser->suspendFold;
+        }
+        ~GhostScope() {
+            --parser->suspendFold;
+            --parser->ghost_;
+        }
+        GhostScope(const GhostScope&) = delete;
+        GhostScope& operator=(const GhostScope&) = delete;
+    };
 public:
     // 本文件的语法树节点都从这里分配。
     Pool pool;
@@ -137,6 +153,17 @@ private:
     };
     // 按包的形式解析整个文件
     int parsePackages();
+    // 一条顶层声明。文件结束时返回 false。
+    bool parseTopLevelDecl();
+    // 类体里的一条成员。
+    void parseClassMember(ObjectDeclaration* o);
+    // when / else when / else。条件在解析期求值，未选中的分支进入 ghost。
+    void parseWhen(ObjectDeclaration* cls, BlockExprNode* block);
+    bool parseWhenCondition();
+    bool parseWhenOr();
+    bool parseWhenAnd();
+    bool parseWhenUnary();
+    bool parseWhenPrimary();
     // 语句。
     bool parseStatement(BlockExprNode* b = 0);
     ImportExpr* parseImport();

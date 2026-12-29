@@ -45,6 +45,7 @@ struct Options {
     std::string exeDir;            // 编译器自身所在目录
     std::string target;            // 目标平台，如 macos-x64；为空时用宿主平台
     std::vector<std::string> links;  // 额外的链接输入(目标文件或静态库)，按顺序传给链接器
+    std::vector<std::string> features; // --feature=名字，供 when (feature.名字) 判断
     // 整程序目标文件缓存：非空时写入该路径；objectCacheHit 为真且文件可读时直接使用缓存，跳过降级与代码生成。
     std::string objectCache;
     bool objectCacheHit = false;

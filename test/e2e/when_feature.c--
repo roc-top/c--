@@ -1,0 +1,10 @@
+int main() {
+    int n = 1;
+    when (feature.demo) {
+        n = 2;
+    } else {
+        n = 3;
+    }
+    println(n ~ "");
+    return n == 2 ? 0 : 1;
+}

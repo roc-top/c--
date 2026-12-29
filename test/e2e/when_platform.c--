@@ -1,0 +1,14 @@
+int main() {
+    string name = "";
+    when (os.macos) {
+        name = "macos";
+    } else when (os.linux) {
+        name = "linux";
+    } else when (os.windows) {
+        name = "windows";
+    } else {
+        name = "other";
+    }
+    println(name);
+    return 0;
+}

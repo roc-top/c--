@@ -4,6 +4,7 @@
 #include <map>
 #include <vector>
 #include <string>
+#include <unordered_set>
 
 class Parser;
 
@@ -31,6 +32,13 @@ public:
     static std::string projectRoot;
     // 当前构建可用的依赖包：包名 -> 源码快照根目录。`import @包名.模块` 从这里查找。
     static std::map<std::string, std::string> packageRoots;
+    // 当前编译目标，供 when 条件使用。platform 为 macos/linux/windows/android/ios/ios-simulator，
+    // arch 为 x86_64/arm64。未设置时按宿主。
+    static std::string compilePlatform;
+    static std::string compileArch;
+    static std::unordered_set<std::string> compileFeatures;
+    // 从编译选项填好上面三个字段。target 为空或含 host 时取宿主系统与架构。
+    static void setCompileContext(const backend::Options& options);
     // 加载(或取回已加载的)模块文件。module 是模块名("std.io"、"utils.math"、依赖包内为 "json$parse")，
     // 决定其中函数与全局变量的符号前缀。root 与 packageName 对依赖包内的文件有效。
     // 出现循环导入时返回空指针。

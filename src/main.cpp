@@ -110,6 +110,7 @@ static int compileEntry(const std::string& entry, const std::string& projectRoot
     // reset() 会清掉这两个字段（它们随源码集合一起失效），重新装上本目标的值。
     if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
     Helper::packageRoots = packageRoots;
+    Helper::setCompileContext(options);
 
     try {
         if (options.packageApk || options.packageIosApp) {
@@ -117,6 +118,7 @@ static int compileEntry(const std::string& entry, const std::string& projectRoot
                 Helper::reset();
                 if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
                 Helper::packageRoots = packageRoots;
+                Helper::setCompileContext(compileOpts);
                 Helper::drive(entry);
                 Helper::semanticAnalysis();
                 return backend::compile(compileOpts);
@@ -209,6 +211,7 @@ static int runMain(int argc, char* argv[]){
             Helper::reset();
             if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
             Helper::packageRoots = packageRoots;
+            Helper::setCompileContext(compileOpts);
             for (const std::string& file : files) {
                 if (!projectRoot.empty()) Helper::projectRoot = projectRoot;
                 Helper::packageRoots = packageRoots;

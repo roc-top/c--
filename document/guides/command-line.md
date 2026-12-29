@@ -81,6 +81,7 @@ c-- app.c-- --platform=macos --arch=x86_64 -o app
 | --- | --- |
 | `--platform=macos\|linux\|windows\|android\|ios\|ios-simulator` | 目标系统，默认宿主系统。移动平台必须同时写 `--arch` |
 | `--arch=x86_64\|arm64` | 目标架构，默认宿主架构。`ios` 真机只支持 `arm64` |
+| `--feature=名字` | 打开 `when (feature.名字)`，可重复指定。名字必须是标识符 |
 
 默认编译会跑对照 LLVM `-O2` 的标量中端：SimplifyCFG、未逃逸整数/浮点局部提升、IPSCCP、常量折叠、再结合、跳转线程、GVN、SCCP、死代码与死存储消除、按 `-O2` 门槛内联、循环化简与 LICM、归纳变量、死环删除、小计数环四倍展开与两块环展开、自尾递归成环和 GlobalDCE。引用局部仍留在帧槽上，保证 GC 能扫到。常量移位走立即数，常量旋转收成 `ror`/`rol`。归纳变量化简之后、小环展开之前，默认路径会对可证明独立或已规约的最内层 `i32` 循环做向量化，并保留标量尾。计数循环里把 `i32` 归纳变量转成 `double` 的用法会改成浮点归纳。`--deep-optimize` 在这条默认管线之后加重内联。SLP 向量化、PGO 和 LTO 仍未实现。
 
@@ -197,7 +198,7 @@ c-- build --config=ci.json      # 使用 ci.json 作为配置文件
 
 `build` 只接受三类参数：`--all`、目标名，以及 `--config=路径`。项目根仍由当前目录向上查找 `config.json` 确定，`--config` 只改变读取的配置文件。
 
-编译选项（`-o`、`--check`、`--type`、`--platform`、`--arch`、`--link`、`--safepoints`）不能直接传给 `build`，应写在目标的 `args` 中：
+编译选项（`-o`、`--check`、`--type`、`--platform`、`--arch`、`--feature`、`--link`、`--safepoints`）不能直接传给 `build`，应写在目标的 `args` 中：
 
 ```json
 "client": {

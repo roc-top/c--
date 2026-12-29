@@ -15,6 +15,7 @@
 | 1 | [入门与基础语法](01-basics.md) | 程序结构、类型、变量、null / 数值约定 |
 | 1b | [流程控制](control-flow.md) | `if` / 循环 / 范围 `for` / `break` / `continue` |
 | 1c | [switch 分支匹配](switch.md) | `switch` 全规则；Unicode 集合名单 |
+| 1d | [条件编译 when](when.md) | 按目标保留代码；`os` / `arch` / `feature` |
 | 2 | [函数与模块](02-functions-modules.md) | 函数、重载、UFCS、`import` |
 | 3 | [类与对象](03-classes.md) | 字段、构造、继承、虚方法、向下转换 |
 | 4 | [数组与字符串](04-arrays-strings.md) | 定长优先、可增长数组、切片、UTF-8 |

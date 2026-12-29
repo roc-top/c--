@@ -17,6 +17,47 @@ std::string Helper::stdRoot;
 std::string Helper::entry;
 std::string Helper::projectRoot;
 std::map<std::string, std::string> Helper::packageRoots;
+std::string Helper::compilePlatform;
+std::string Helper::compileArch;
+std::unordered_set<std::string> Helper::compileFeatures;
+
+static std::string hostPlatformName() {
+#if defined(__APPLE__)
+    return "macos";
+#elif defined(_WIN32)
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+
+static std::string hostArchName() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#else
+    return "x86_64";
+#endif
+}
+
+void Helper::setCompileContext(const backend::Options& options) {
+    compileFeatures.clear();
+    for (const std::string& feature : options.features) compileFeatures.insert(feature);
+
+    std::string platform = hostPlatformName();
+    std::string arch = hostArchName();
+    const std::string& target = options.target;
+    if (!target.empty()) {
+        const size_t dash = target.find_last_of('-');
+        std::string os = dash == std::string::npos ? target : target.substr(0, dash);
+        std::string cpu = dash == std::string::npos ? std::string() : target.substr(dash + 1);
+        if (!os.empty() && os != "host") platform = os;
+        if (cpu == "arm64" || cpu == "aarch64") arch = "arm64";
+        else if (cpu == "x86_64" || cpu == "x64" || cpu == "x86") arch = "x86_64";
+        else if (cpu.empty() || cpu == "host") arch = hostArchName();
+    }
+    compilePlatform = platform;
+    compileArch = arch;
+}
 
 // 已预留但尚未实现的选项：明确报错，不静默忽略。
 static int reservedOption(const std::string& name) {
@@ -31,6 +72,7 @@ static std::string usageHint(const std::string& arg) {
     if (arg == "--platform") return "--platform 需写成 --platform=平台";
     if (arg == "--safepoints") return "--safepoints 需写成 --safepoints=poll|always";
     if (arg == "--arch") return "--arch 需写成 --arch=架构";
+    if (arg == "--feature") return "--feature 需写成 --feature=名字";
     return "";
 }
 
@@ -63,6 +105,7 @@ static void printUsage(std::ostream& out) {
         << "  -o 路径                指定输出路径，默认按输出类型选用扩展名\n"
         << "  --platform=平台        目标系统：macos、linux、windows、android、ios、ios-simulator；默认宿主系统\n"
         << "  --arch=架构            目标架构：x86_64、arm64；默认宿主架构。Android APK 还可用 all\n"
+        << "  --feature=名字         打开 when (feature.名字)，可重复指定\n"
         << "  --link=文件            添加目标文件或静态库，可重复指定\n"
         << "  --deep-optimize        深度优化（默认 -O2 管线之后加重内联 + DAG 惯用法→ror/rol 等）\n"
         << "  --time-phases          打印后端阶段耗时（mid-end、IR 翻译、机器 Pass、寄存器分配、指令选择、MC 编码、对象写出）\n"
@@ -190,6 +233,21 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
             platform = arg.substr(sizeof("--platform=") - 1);
         } else if (arg.rfind("--arch=", 0) == 0) {
             arch = arg.substr(sizeof("--arch=") - 1);
+        } else if (arg.rfind("--feature=", 0) == 0) {
+            const std::string feature = arg.substr(sizeof("--feature=") - 1);
+            bool ok = !feature.empty() && (feature[0] == '_' || (feature[0] >= 'A' && feature[0] <= 'Z') ||
+                                           (feature[0] >= 'a' && feature[0] <= 'z'));
+            for (size_t i = 1; ok && i < feature.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(feature[i]);
+                ok = c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+            }
+            if (!ok) {
+                std::cerr << "错误: --feature 的名字必须是标识符: " << feature << "\n"
+                          << "  处理: 写成 --feature=名字，名字以字母或下划线开头\n";
+                exitCode = 1;
+                return false;
+            }
+            options.features.push_back(feature);
         } else if (isPackagingOption(arg)) {
             std::cerr << "错误: 打包信息写在 config.json 的 package 中，不使用 " << arg << "\n"
                       << "  处理: 在项目 config.json 里配置 package.id、package.label、package.icon、package.android、package.ios 等字段\n";
@@ -238,6 +296,7 @@ bool Helper::parseArguments(int argc, char* argv[], backend::Options& options,
         return false;
     }
     options.target = target;
+    Helper::setCompileContext(options);
 
     if (checkOnly && type == "obj") {
         std::cerr << "错误: --check 与 --type=obj 不能同时使用\n"
@@ -352,6 +411,10 @@ static std::string findProjectRoot(const std::string& entry) {
 }
 
 int Helper::drive(std::string file) {
+    if (compilePlatform.empty() || compileArch.empty()) {
+        backend::Options fallback;
+        setCompileContext(fallback);
+    }
     // 同一个文件可能以相对路径、绝对路径或带 ./ 的写法出现，统一按规范路径去重，
     // 与 load() 使用同一套键；否则会解析出两个 Parser，导致符号重复。
     std::string key = canonical(file);
@@ -394,6 +457,9 @@ void Helper::reset() {
     entry.clear();
     projectRoot.clear();
     packageRoots.clear();
+    compilePlatform.clear();
+    compileArch.clear();
+    compileFeatures.clear();
     // stdRoot 由命令行入口设置，跨目标复用，这里不动。
 }
 

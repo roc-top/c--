@@ -175,6 +175,7 @@ const char* tokenName(TokEnum t) {
         case TokEnum::GO:           return "GO";
         case TokEnum::AWAIT:        return "AWAIT";
         case TokEnum::ATOMIC:       return "ATOMIC";
+        case TokEnum::WHEN:         return "WHEN";
         case TokEnum::KEYWORDS_END: return "KEYWORDS_END";
         case TokEnum::NOTES:        return "NOTES";
         case TokEnum::CHAR:         return "CHAR";

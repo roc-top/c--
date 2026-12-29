@@ -1,0 +1,29 @@
+when (os.macos || os.linux || os.windows || os.android || os.ios || os.ios_simulator) {
+    public int side = 1;
+} else {
+    public int side = 0;
+}
+
+when (feature.off) {
+    int hidden() { return missing; }
+} else {
+}
+
+class Box {
+    when (arch.x86_64 || arch.arm64) {
+        public int bits() { return 64; }
+    } else {
+        public int bits() { return 0; }
+    }
+}
+
+int main() {
+    Box box = new Box();
+    int n = side + box.bits();
+    when (feature.off) {
+        n = missing;
+    } else {
+        n = n + 1;
+    }
+    return n > 0 ? 0 : 1;
+}

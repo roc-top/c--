@@ -119,6 +119,7 @@ void initPack() {
     addTok(TokEnum::CONTINUE, 8); addTok(TokEnum::BREAK, 5);
     addTok(TokEnum::TRY, 3); addTok(TokEnum::CATCH, 5); addTok(TokEnum::THROW, 5); addTok(TokEnum::DEFER, 5);
     addTok(TokEnum::GO, 2); addTok(TokEnum::AWAIT, 5); addTok(TokEnum::ATOMIC, 6);
+    addTok(TokEnum::WHEN, 4);
     addTok(TokEnum::KEYWORDS_END, 0); addTok(TokEnum::NOTES, 0);
     addTok(TokEnum::CHAR, 0); addTok(TokEnum::WCHAR, 0);
     addTok(TokEnum::NUM_DECIMAL, 0); addTok(TokEnum::NUM_BINARY, 0);
@@ -1510,6 +1511,7 @@ static TokEnum keywordKind(const char* s, uint32_t n) {
             if (sameWord(s, "this", 4)) return TokEnum::THIS;
             if (sameWord(s, "uint", 4)) return TokEnum::type_uint;
             if (sameWord(s, "void", 4)) return TokEnum::type_void;
+            if (sameWord(s, "when", 4)) return TokEnum::WHEN;
             break;
         case 5:
             if (sameWord(s, "await", 5)) return TokEnum::AWAIT;
