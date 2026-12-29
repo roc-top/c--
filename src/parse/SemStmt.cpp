@@ -55,8 +55,15 @@ bool ReturnStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     FunctionDeclaration* fn = enclosingFunction(b);
     require(p, value ? exprToken(value) : (fn ? fn->name() : Loc()), fn != nullptr, "return 必须写在函数中");
     Type ret = fn->resultType();
-    if (ret.isVoid()) {
+    if (ret.isVoid() && !fn->isLambda) {
         require(p, fn->name(), value == nullptr, "void 函数不能返回值");
+        return true;
+    }
+    if (fn->isLambda && ret.isVoid()) {
+        if (!value) return true;
+        applyExpected(value, Type::voidType());
+        Type got = value->keepType(p, b);
+        if (got.isVoid() || got.isNone()) return true;
         return true;
     }
     require(p, fn->name(), value != nullptr, "非 void 函数需要返回值");
@@ -66,6 +73,7 @@ bool ReturnStatement::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         checkLiteralInit(p, b, lit, ret, exprToken(value));
         got = ret;
     } else {
+        applyExpected(value, ret);
         got = value->keepType(p, b);
     }
     checkAssignable(p, exprToken(value), ret, got, "返回值");

@@ -6,6 +6,7 @@
 #include "Names.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "../lexer/Token.h"
 
 class Token;
@@ -37,6 +38,7 @@ struct Type {
     static Type str();
     static Type primitive(TokEnum kind, int dimensions = 0);
     static Type object(const std::string& className, int dimensions = 0);
+    static Type function(const Type& ret, const std::vector<Type>& params);
     static Type fromToken(Loc token, int dimensions = 0);
     static Type fromLiteral(Loc token);
 
@@ -57,7 +59,10 @@ struct Type {
     bool isNumeric() const;
     bool isClass() const;
     bool isArray() const;
+    bool isFunction() const;
     bool isPrimitive() const;
+    Type fnReturn() const;
+    std::vector<Type> fnParams() const;
     int integerBits() const;
     Type element() const;
 

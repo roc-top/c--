@@ -1,0 +1,4 @@
+int main() {
+    (int)=>int f = (int a, int b) => a + b;
+    return f(1);
+}

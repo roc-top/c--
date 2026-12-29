@@ -122,7 +122,7 @@ enum {
 
 bool isStr(const Type& t) { return t.isString(); }
 bool isArr(const Type& t) { return t.isArray(); }
-bool isRef(const Type& t) { return t.isClass() || t.isArray(); }
+bool isRef(const Type& t) { return t.isClass() || t.isArray() || t.isFunction(); }
 
 bool unsignedCompare(const Type& t) { return t.isUnsigned() || t.isWchar(); }
 
@@ -130,7 +130,7 @@ bool unsignedCompare(const Type& t) { return t.isUnsigned() || t.isWchar(); }
 uint32_t elementSize(const Type& t) {
     if (t.isVar()) return 16;
     if (isStr(t)) return 16;
-    if (isRef(t) || t.isCptr()) return 8;
+    if (isRef(t) || t.isCptr() || t.isFunction()) return 8;
     if (t.isWchar()) return 4;
     if (t.isFloat()) return t.kind == TokEnum::type_double ? 8 : 4;
     switch (t.kind) {
@@ -433,6 +433,12 @@ private:
     std::unordered_map<FunctionDeclaration*, lir::Argument*> thisArg_;
     // 当前函数里 this 的栈槽（没有实例方法时为 nullptr）。
     lir::Value* thisSlot_ = nullptr;
+    lir::Value* capturedThis_ = nullptr;
+    lir::Value* closureSlot_ = nullptr;
+    std::unordered_map<VarDeclarator*, lir::Value*> captureLocal_;
+    std::unordered_map<FunctionDeclaration*, std::unordered_map<int, lir::Value*>> captureParam_;
+    std::unordered_map<std::string, lir::GlobalVariable*> cellDescs_;
+    int lambdaSerial_ = 0;
 
     // 声明了函数体、需要降级的函数。按模块依赖顺序（被导入者先）。
     std::vector<FunctionDeclaration*> definitions_;
@@ -585,7 +591,7 @@ private:
         if (t.isArray()) return ptr1();
         if (t.isString()) return stringTy();
         // 类实例在 IR 里是托管堆上的指针，指向按 LLVM 规则布局的具名结构体。
-        if (t.isClass()) return ptr1();
+        if (t.isClass() || t.isFunction()) return ptr1();
         if (t.isVar()) return ctx_.varTy();
         if (t.isVoid()) return voidTy();
         if (t.isNull()) return ptr1();
@@ -1288,7 +1294,7 @@ private:
         if (t.isVar()) return ctx_.getZero(ctx_.varTy());
         if (t.isArray()) return nullPtr(ptr1());
         if (t.isNull()) return nullPtr(ptr1());
-        if (t.isClass()) return nullPtr(ptr1());
+        if (t.isClass() || t.isFunction()) return nullPtr(ptr1());
         if (t.isVoid()) return nullptr;
         lir::Type* lt = lirType(t);
         if (lt == f32Ty()) return ctx_.getFpBits(f32Ty(), 0);
@@ -2367,6 +2373,10 @@ private:
                         if (const Node* bad = firstUnsupported(st)) return bad;
                 return nullptr;
             }
+            case NodeKind::LambdaExpr: {
+                auto* lam = static_cast<const LambdaExpr*>(n);
+                return firstUnsupported(lam->fn);
+            }
         }
         return n;
     }
@@ -2437,6 +2447,19 @@ private:
                     if (containsAtomic(m)) return true;
                 return false;
             }
+            case NodeKind::VarDeclarator:
+                return containsAtomic(static_cast<const VarDeclarator*>(n)->initExpr);
+            case NodeKind::ReturnStatement:
+                return containsAtomic(static_cast<const ReturnStatement*>(n)->value);
+            case NodeKind::CallExpr: {
+                auto* c = static_cast<const CallExpr*>(n);
+                if (containsAtomic(c->callee)) return true;
+                for (ExprNode* a : c->arguments())
+                    if (containsAtomic(a)) return true;
+                return false;
+            }
+            case NodeKind::LambdaExpr:
+                return containsAtomic(static_cast<const LambdaExpr*>(n)->fn);
             default:
                 return false;
         }
@@ -2847,10 +2870,11 @@ private:
 
     lir::Type* fnTypeOfDecl(FunctionDeclaration* d) {
         std::vector<lir::Type*> params;
+        if (d->isLambda) params.push_back(ptr1());
         if (needsThis(d)) params.push_back(ptr1());
         for (size_t i = 0; i < d->nparams; ++i)
             params.push_back(d->paramType(i).isVar() ? ptr2() : lirType(d->paramType(i)));
-        return ctx_.fnTy(lirType(d->resultType()), params);
+        return ctx_.fnTy(d->resultType().isVoid() ? voidTy() : lirType(d->resultType()), params);
     }
 
     // ------------------------------------------------------------------
@@ -2918,7 +2942,7 @@ private:
             out.setValue(word);
             return;
         }
-        if (t.isClass() || t.isArray() || t.isNull() || t.isString()) out.set(byteOffset / 8);
+        if (t.isClass() || t.isArray() || t.isNull() || t.isString() || t.isFunction()) out.set(byteOffset / 8);
     }
 
     // 位图字节的 [N x i8] 常量全局。没有引用时返回 nullptr（运行时按空扫描处理）。
@@ -3284,6 +3308,11 @@ private:
         fnMap_[d] = f;
         if (define) setFunctionDebugLoc(f, d->loc());
         std::vector<lir::Argument*> args;
+        if (d->isLambda) {
+            lir::Argument* clo = f->addArgument(ptr1());
+            clo->setName("closure");
+            args.push_back(clo);
+        }
         if (needsThis(d)) {
             lir::Argument* self = f->addArgument(ptr1());
             self->setName("this");
@@ -3313,6 +3342,10 @@ private:
         curRet_ = d->resultType();
         params_.clear();
         locals_.clear();
+        captureLocal_.clear();
+        captureParam_.clear();
+        capturedThis_ = nullptr;
+        closureSlot_ = nullptr;
         stackArrays_.clear();
         cachedFixedArrays_.clear();
         cachedGrowableArrays_.clear();
@@ -3347,8 +3380,15 @@ private:
                 storeValue(thisIt->second, thisSlot_);
         }
         const std::vector<lir::Argument*>& args = fnArgs_[d];
-        for (size_t i = 0; i < args.size(); ++i) {
-            lir::Argument* a = args[i];
+        size_t argBase = 0;
+        if (d->isLambda) {
+            closureSlot_ = entryAlloca(ptr1());
+            storeValue(args[0], closureSlot_);
+            argBase = 1;
+            bindLambdaCaptures(d);
+        }
+        for (size_t i = 0; i < d->nparams; ++i) {
+            lir::Argument* a = args[i + argBase];
             const Type& pt = d->paramType(i);
             if (pt.isVar()) {
                 // var 形参是指向调用者槽的指针，不能改成副本，否则写回失效。
@@ -3359,6 +3399,7 @@ private:
                 params_.push_back(slot);
             }
         }
+        promoteCapturedParams(d);
         // 入口协作点：栈检查 / GC 交帧 / 让出。引用形参已在根槽。
         emitFunctionEnter();
         // 基类构造要在本函数的形参都就位之后调用：它的实参可以引用这些形参。
@@ -3406,11 +3447,327 @@ private:
     // ------------------------------------------------------------------
     // 变量与左值
     // ------------------------------------------------------------------
+    uint64_t cellBytes(const Type& t) {
+        uint64_t n = layout_.allocSizeBytes(lirType(t));
+        return n < 8 ? 8 : n;
+    }
+
+    lir::GlobalVariable* cellDesc(const Type& t) {
+        const std::string key = t.toString();
+        auto it = cellDescs_.find(key);
+        if (it != cellDescs_.end()) return it->second;
+        RefBitmap bm;
+        const uint64_t bytes = cellBytes(t);
+        bm.nbits = static_cast<uint32_t>((bytes + 7) / 8);
+        markRefAt(t, 0, bm);
+        lir::GlobalVariable* g = typeDescGlobal(bm, "cm$cell$" + mangleIdent(key) + "$" +
+                                                       std::to_string(cellDescs_.size()));
+        cellDescs_[key] = g;
+        return g;
+    }
+
+    lir::Value* allocCell(const Type& t) {
+        lir::GlobalVariable* desc = cellDesc(t);
+        return pinHeapRef(callRuntime(allocFn(), {ci(i64Ty(), cellBytes(t)), desc}));
+    }
+
+    lir::Value* cellOfCapture(const Capture& cap) {
+        if (cap.kind == Capture::Local) {
+            if (lir::Value* cell = ensureLocal(cap.decl)) return cell;
+        }
+        if (cap.kind == Capture::Param) {
+            if (cap.fn == curDecl_) {
+                if (cap.paramIndex >= 0 && static_cast<size_t>(cap.paramIndex) < params_.size()) {
+                    if (curDecl_->params[cap.paramIndex].captured)
+                        return loadCell(params_[static_cast<size_t>(cap.paramIndex)]);
+                    return params_[static_cast<size_t>(cap.paramIndex)];
+                }
+            }
+            auto fit = captureParam_.find(cap.fn);
+            if (fit != captureParam_.end()) {
+                auto it = fit->second.find(cap.paramIndex);
+                if (it != fit->second.end()) return loadCell(it->second);
+            }
+        }
+        throw Error("", 0, 0, "内部错误: 无法解析闭包捕获");
+    }
+
+    void bindLambdaCaptures(FunctionDeclaration* d) {
+        lir::Value* clo = loadValue(ptr1(), closureSlot_);
+        lir::Type* ty = closureTy(d);
+        unsigned field = 1;
+        if (d->capturesThis) {
+            thisSlot_ = entryAlloca(ptr1());
+            storeValue(loadValue(ptr1(), gep(clo, ty, {ci(i32Ty(), 0), ci(i32Ty(), field++)})), thisSlot_);
+        }
+        for (uint16_t i = 0; i < d->ncaptures; ++i) {
+            const Capture& cap = d->captures[i];
+            if (cap.kind == Capture::This) continue;
+            lir::Value* cell = loadValue(ptr1(), gep(clo, ty, {ci(i32Ty(), 0), ci(i32Ty(), field++)}));
+            lir::Value* slot = entryAlloca(ptr1());
+            storeValue(cell, slot);
+            if (cap.kind == Capture::Local) captureLocal_[cap.decl] = slot;
+            else captureParam_[cap.fn][cap.paramIndex] = slot;
+        }
+    }
+
+    lir::Value* loadCell(lir::Value* slot) {
+        return loadValue(ptr1(), slot);
+    }
+
+    lir::Type* closureTy(FunctionDeclaration* d) {
+        std::vector<lir::Type*> fields;
+        fields.push_back(ptr0());
+        if (d->capturesThis) fields.push_back(ptr1());
+        for (uint16_t i = 0; i < d->ncaptures; ++i) {
+            if (d->captures[i].kind != Capture::This) fields.push_back(ptr1());
+        }
+        return ctx_.structTy(fields);
+    }
+
+    lir::Value* lowerLambda(LambdaExpr* x) {
+        FunctionDeclaration* d = x->fn;
+        if (!d) throw errorAt(x, "无效的 lambda");
+        lir::Function* fn = calleeOf(d, x->loc());
+        lir::Type* ty = closureTy(d);
+        const uint64_t bytes = layout_.allocSizeBytes(ty);
+        RefBitmap bm;
+        bm.nbits = static_cast<uint32_t>((bytes + 7) / 8);
+        unsigned field = 1;
+        if (d->capturesThis) {
+            markRefAt(Type::object("Object"), layout_.fieldOffsetBytes(ty, field), bm);
+            field++;
+        }
+        for (uint16_t i = 0; i < d->ncaptures; ++i) {
+            if (d->captures[i].kind == Capture::This) continue;
+            markRefAt(Type::object("Object"), layout_.fieldOffsetBytes(ty, field), bm);
+            field++;
+        }
+        lir::GlobalVariable* desc = typeDescGlobal(
+            bm, "cm$clo$" + std::to_string(++lambdaSerial_));
+        lir::Value* clo = pinHeapRef(callRuntime(allocFn(), {ci(i64Ty(), bytes), desc}));
+        storeValue(ctx_.getZero(ty), clo);
+        storeValue(asPtr0(fn), gep(clo, ty, {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        field = 1;
+        if (d->capturesThis) {
+            storeValueTyped(gep(clo, ty, {ci(i32Ty(), 0), ci(i32Ty(), field++)}),
+                            currentThis(x), Type::object("Object"));
+        }
+        for (uint16_t i = 0; i < d->ncaptures; ++i) {
+            const Capture& cap = d->captures[i];
+            if (cap.kind == Capture::This) continue;
+            lir::Value* cell = cellOfCapture(cap);
+            storeValueTyped(gep(clo, ty, {ci(i32Ty(), 0), ci(i32Ty(), field++)}),
+                            cell, Type::object("Object"));
+        }
+        return clo;
+    }
+
+    lir::Value* lowerIndirectCall(CallExpr* c) {
+        lir::Value* clo = lowerExpr(c->callee);
+        if (!clo) throw errorAt(c, "无法调用空的函数值");
+        lir::BasicBlock* ok = addBlock("fnok");
+        lir::Value* isNull = icmp(lir::IPred::EQ, clo, nullPtr(ptr1()));
+        condBrTo(isNull, panicBlock(CM_ERR_NULL_REF), ok);
+        start(ok);
+        const Type& ft = c->callee->semType();
+        lir::Value* fn = loadValue(ptr0(), gep(clo, closureCallTy(), {ci(i32Ty(), 0), ci(i32Ty(), 0)}));
+        std::vector<lir::Value*> ops;
+        ops.push_back(fn);
+        ops.push_back(clo);
+        std::vector<Type> pts = ft.fnParams();
+        for (uint32_t i = 0; i < c->argc; ++i) {
+            ExprNode* a = c->arguments()[i];
+            const Type& pt = pts[i];
+            if (pt.isVar()) ops.push_back(varArgumentAddress(a));
+            else ops.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
+        }
+        lir::Type* ret = ft.fnReturn().isVoid() ? voidTy() : lirType(ft.fnReturn());
+        lir::Value* call = emit(lir::Opcode::Call, ret, ops);
+        noteGcBoundary();
+        refreshAllGrowableCaches();
+        {
+            LocScope callLoc(*this, callLocOf(c));
+            emitExcCheck();
+        }
+        return pinIfHeapRef(call, ft.fnReturn());
+    }
+
+    lir::Type* closureCallTy() {
+        return ctx_.structTy({ptr0()});
+    }
+
+    void promoteCapturedParams(FunctionDeclaration* d) {
+        for (size_t i = 0; i < d->nparams; ++i) {
+            if (!d->params[i].captured) continue;
+            const Type& pt = d->paramType(i);
+            lir::Value* cell = allocCell(pt);
+            lir::Value* cur = pt.isVar() ? loadValue(ctx_.varTy(), params_[i])
+                                         : loadValue(lirType(pt), params_[i]);
+            storeValueTyped(cell, cur, pt);
+            lir::Value* root = entryAlloca(ptr1());
+            storeValue(cell, root);
+            params_[i] = root;
+        }
+    }
+
+    void collectLambdas(const Node* n, std::vector<FunctionDeclaration*>& out) {
+        if (!n) return;
+        if (auto* lam = as<LambdaExpr>(const_cast<Node*>(n))) {
+            out.push_back(lam->fn);
+            collectLambdas(lam->fn, out);
+            return;
+        }
+        switch (n->tag) {
+            case NodeKind::BinaryExpr: {
+                auto* b = static_cast<const BinaryExpr*>(n);
+                collectLambdas(b->left, out);
+                collectLambdas(b->right, out);
+                return;
+            }
+            case NodeKind::UnaryExpr:
+                collectLambdas(static_cast<const UnaryExpr*>(n)->operand, out);
+                return;
+            case NodeKind::PostfixExpr:
+                collectLambdas(static_cast<const PostfixExpr*>(n)->left, out);
+                return;
+            case NodeKind::CallExpr: {
+                auto* c = static_cast<const CallExpr*>(n);
+                collectLambdas(c->callee, out);
+                for (ExprNode* a : c->arguments()) collectLambdas(a, out);
+                return;
+            }
+            case NodeKind::ArrayAccessExpr: {
+                auto* a = static_cast<const ArrayAccessExpr*>(n);
+                collectLambdas(a->array, out);
+                collectLambdas(a->index, out);
+                return;
+            }
+            case NodeKind::MemberAccessExpr:
+                collectLambdas(static_cast<const MemberAccessExpr*>(n)->object, out);
+                return;
+            case NodeKind::TernaryExpr: {
+                auto* t = static_cast<const TernaryExpr*>(n);
+                collectLambdas(t->condition, out);
+                collectLambdas(t->thenExpr, out);
+                collectLambdas(t->elseExpr, out);
+                return;
+            }
+            case NodeKind::VarDeclarator:
+                collectLambdas(static_cast<const VarDeclarator*>(n)->initExpr, out);
+                return;
+            case NodeKind::ReturnStatement:
+                collectLambdas(static_cast<const ReturnStatement*>(n)->value, out);
+                return;
+            case NodeKind::BlockStatement:
+                for (Node* s : static_cast<const BlockStatement*>(n)->body) collectLambdas(s, out);
+                return;
+            case NodeKind::FunctionDeclaration:
+                for (Node* s : static_cast<const FunctionDeclaration*>(n)->body) collectLambdas(s, out);
+                return;
+            case NodeKind::IfStatement: {
+                auto* s = static_cast<const IfStatement*>(n);
+                collectLambdas(s->condition, out);
+                collectLambdas(s->thenBranch, out);
+                collectLambdas(s->elseBranch, out);
+                return;
+            }
+            case NodeKind::WhileStatement: {
+                auto* s = static_cast<const WhileStatement*>(n);
+                collectLambdas(s->condition, out);
+                collectLambdas(s->body, out);
+                return;
+            }
+            case NodeKind::DoWhileStatement: {
+                auto* s = static_cast<const DoWhileStatement*>(n);
+                collectLambdas(s->body, out);
+                collectLambdas(s->condition, out);
+                return;
+            }
+            case NodeKind::ForStatement: {
+                auto* s = static_cast<const ForStatement*>(n);
+                for (ExprNode* e : s->inits()) collectLambdas(e, out);
+                collectLambdas(s->condition, out);
+                for (ExprNode* e : s->updates()) collectLambdas(e, out);
+                collectLambdas(s->body, out);
+                return;
+            }
+            case NodeKind::GoStatement:
+                collectLambdas(static_cast<const GoStatement*>(n)->call, out);
+                return;
+            case NodeKind::AtomicStatement: {
+                auto* s = static_cast<const AtomicStatement*>(n);
+                for (ExprNode* t : s->targets) collectLambdas(t, out);
+                collectLambdas(s->body, out);
+                return;
+            }
+            case NodeKind::RangeForStatement: {
+                auto* s = static_cast<const RangeForStatement*>(n);
+                collectLambdas(s->rangeExpr, out);
+                collectLambdas(s->rangeHi, out);
+                collectLambdas(s->body, out);
+                return;
+            }
+            case NodeKind::SwitchStatement: {
+                auto* s = static_cast<const SwitchStatement*>(n);
+                collectLambdas(s->value, out);
+                for (const SwitchCase& c : s->cases) collectLambdas(c.body, out);
+                return;
+            }
+            case NodeKind::TryStatement: {
+                auto* s = static_cast<const TryStatement*>(n);
+                collectLambdas(s->body, out);
+                for (const auto& c : s->catches) collectLambdas(c.body, out);
+                return;
+            }
+            case NodeKind::DeferStatement:
+                collectLambdas(static_cast<const DeferStatement*>(n)->body, out);
+                return;
+            case NodeKind::ThrowStatement:
+                collectLambdas(static_cast<const ThrowStatement*>(n)->value, out);
+                return;
+            case NodeKind::ArrayLiteralExpr: {
+                auto* a = static_cast<const ArrayLiteralExpr*>(n);
+                for (ExprNode* e : a->elements()) collectLambdas(e, out);
+                return;
+            }
+            case NodeKind::NewExpr: {
+                auto* x = static_cast<const NewExpr*>(n);
+                for (ExprNode* a : x->arguments()) collectLambdas(a, out);
+                return;
+            }
+            case NodeKind::TypeCastExpr:
+                collectLambdas(static_cast<const TypeCastExpr*>(n)->expr, out);
+                return;
+            case NodeKind::AwaitExpr:
+                collectLambdas(static_cast<const AwaitExpr*>(n)->call, out);
+                return;
+            case NodeKind::AwaitGroupStatement: {
+                auto* s = static_cast<const AwaitGroupStatement*>(n);
+                collectLambdas(s->canceller, out);
+                for (const AwaitEntry& e : s->entries) collectLambdas(e.call, out);
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
     lir::Value* ensureLocal(VarDeclarator* d) {
+        auto cap = captureLocal_.find(d);
+        if (cap != captureLocal_.end()) return loadCell(cap->second);
         auto it = locals_.find(d);
-        if (it != locals_.end()) return it->second;
+        if (it != locals_.end()) return d->captured ? loadCell(it->second) : it->second;
         if (stackArrays_.count(d))
             throw errorAt(d->name(), "内部错误: 栈上定长数组不能作为堆引用槽使用");
+        if (d->captured) {
+            lir::Value* cell = allocCell(d->semType());
+            storeValueTyped(cell, zeroVal(d->semType()), d->semType());
+            lir::Value* root = entryAlloca(ptr1());
+            storeValue(cell, root);
+            locals_[d] = root;
+            return cell;
+        }
         lir::Value* slot = entryAlloca(lirType(d->semType()));
         locals_[d] = slot;
         return slot;
@@ -3680,6 +4037,8 @@ private:
                     if (arrayUseEscapes(target, t, ArrayUse::Value)) return true;
                 return arrayUseEscapes(target, s->body, ArrayUse::Value);
             }
+            case NodeKind::LambdaExpr:
+                return arrayUseEscapes(target, static_cast<const LambdaExpr*>(n)->fn, ArrayUse::Value);
             default:
                 return false;
         }
@@ -3852,6 +4211,8 @@ private:
                     if (arrayVarRebound(target, t)) return true;
                 return arrayVarRebound(target, s->body);
             }
+            case NodeKind::LambdaExpr:
+                return arrayVarRebound(target, static_cast<const LambdaExpr*>(n)->fn);
             default:
                 return false;
         }
@@ -4471,10 +4832,25 @@ private:
                     return lv;
                 }
                 case VariableExpr::Binding::Param: {
+                    if (v->paramFn && curDecl_ && v->paramFn != curDecl_) {
+                        auto fit = captureParam_.find(v->paramFn);
+                        if (fit == captureParam_.end() || !fit->second.count(v->paramIndex))
+                            throw errorAt(v, "无法解析被捕获的形参");
+                        lv.addr = loadCell(fit->second[v->paramIndex]);
+                        lv.indirectVar = false;
+                        lv.type = v->semType();
+                        return lv;
+                    }
                     if (v->paramIndex >= params_.size())
                         throw errorAt(v, "形参下标越界");
                     lv.addr = params_[v->paramIndex];
-                    lv.indirectVar = v->semType().isVar();
+                    if (curDecl_ && v->paramIndex < curDecl_->nparams &&
+                        curDecl_->params[v->paramIndex].captured) {
+                        lv.addr = loadCell(lv.addr);
+                        lv.indirectVar = false;
+                    } else {
+                        lv.indirectVar = v->semType().isVar();
+                    }
                     lv.type = v->semType();
                     return lv;
                 }
@@ -4908,6 +5284,7 @@ private:
 
     // this 表达式：从槽里读出当前对象。
     lir::Value* currentThis(ExprNode* at) {
+        if (capturedThis_) return capturedThis_;
         if (!thisSlot_) throw errorAt(at, "this 只能用在实例方法中");
         return loadValue(ptr1(), thisSlot_);
     }
@@ -5136,6 +5513,7 @@ private:
                 return convert(lowerExpr(c->expr), from, to);
             }
             case NodeKind::NewExpr: return lowerNew(static_cast<NewExpr*>(e));
+            case NodeKind::LambdaExpr: return lowerLambda(static_cast<LambdaExpr*>(e));
             case NodeKind::TypeTestExpr: return lowerTypeTest(static_cast<TypeTestExpr*>(e));
             case NodeKind::AwaitExpr:
                 return lowerTaskCall(static_cast<CallExpr*>(static_cast<AwaitExpr*>(e)->call), true);
@@ -5350,7 +5728,7 @@ private:
                 return op == TokEnum::EQ ? isNull
                                          : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
             }
-            else if (isArr(objT) || objT.isClass() || objT.isCptr()) p = obj;
+            else if (isArr(objT) || objT.isClass() || objT.isCptr() || objT.isFunction()) p = obj;
             else throw errorAt(x, "只能把引用类型与 null 比较");
             lir::Value* isNull = icmp(lir::IPred::EQ, p, nullPtr(p->type()));
             return op == TokEnum::EQ ? isNull : binOp(lir::Opcode::Xor, isNull, ci(i1Ty(), 1));
@@ -5388,7 +5766,7 @@ private:
             return icmp(op == TokEnum::EQ ? lir::IPred::EQ : lir::IPred::NE, l, r);
         }
         // 类实例按引用身份比较，等价于指针相等。
-        if (lt.isClass() || rt.isClass() || lt.isCptr() || rt.isCptr()) {
+        if (lt.isClass() || rt.isClass() || lt.isCptr() || rt.isCptr() || lt.isFunction() || rt.isFunction()) {
             if (op != TokEnum::EQ && op != TokEnum::NOT_EQ)
                 throw errorAt(x, "类实例只能比较相等性");
             lir::Value* l = lowerExpr(x->left);
@@ -6812,6 +7190,7 @@ private:
 
     lir::Value* lowerCall(CallExpr* c) {
         FunctionDeclaration* d = c->function;
+        if (c->target == CallExpr::Target::Indirect) return lowerIndirectCall(c);
         if (c->target == CallExpr::Target::Method) {
             auto* member = as<MemberAccessExpr>(c->callee);
             if (!member) throw errorAt(c, "无法解析的方法调用");
@@ -6925,6 +7304,15 @@ private:
     void lowerLocalDecl(VarDeclarator* d) {
         Type t = d->semType();
         if (!typeOk(t)) throw errorAt(d->name(), "局部变量类型暂不支持: " + t.toString());
+
+        if (d->captured) {
+            lir::Value* slot = ensureLocal(d);
+            if (d->initExpr) {
+                lir::Value* v = convert(lowerExpr(d->initExpr), d->initExpr->semType(), t);
+                storeValueTyped(slot, v, t);
+            }
+            return;
+        }
 
         // 定长不逃逸标量数组：元素与 length 进帧，跳过堆上的数组头/数据缓冲。
         if (t.isArray() && canStackAllocateArray(d)) {
@@ -7086,6 +7474,8 @@ private:
         lir::Value* v = nullptr;
         if (r->value && !retT.isVoid())
             v = convert(lowerExpr(r->value), r->value->semType(), retT);
+        else if (r->value && retT.isVoid())
+            lowerExpr(r->value);
         if (anyDefers()) {
             // 返回值先求值、再清理：defer 里改局部变量不影响已经算好的值。
             // 值先落槽，清理后重新读出再返回。
@@ -8101,6 +8491,16 @@ void Generator::build() {
                 predeclare(fn, !bad);
                 // 被导入模块里生成不了的函数只留声明；记下来，供调用点报错。
                 if (bad) bodylessDecls_[fn] = bad;
+                {
+                    std::vector<FunctionDeclaration*> lams;
+                    collectLambdas(fn, lams);
+                    for (FunctionDeclaration* lam : lams) {
+                        const Node* lamBad = firstUnsupported(lam);
+                        if (entryModule && lamBad) throw errorAt(lamBad, unsupportedReason(lamBad));
+                        predeclare(lam, !lamBad);
+                        if (lamBad) bodylessDecls_[lam] = lamBad;
+                    }
+                }
                 if (entryModule && !fn->owner && fn->name().spell() == "main") {
                     mainDecl = fn;
                 }
@@ -8141,6 +8541,14 @@ void Generator::build() {
                     if (entryModule && bad) throw errorAt(bad, unsupportedReason(bad));
                     predeclare(fn, !bad);
                     if (bad) bodylessDecls_[fn] = bad;
+                    std::vector<FunctionDeclaration*> lams;
+                    collectLambdas(fn, lams);
+                    for (FunctionDeclaration* lam : lams) {
+                        const Node* lamBad = firstUnsupported(lam);
+                        if (entryModule && lamBad) throw errorAt(lamBad, unsupportedReason(lamBad));
+                        predeclare(lam, !lamBad);
+                        if (lamBad) bodylessDecls_[lam] = lamBad;
+                    }
                 }
             }
         }

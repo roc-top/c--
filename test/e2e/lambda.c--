@@ -1,0 +1,61 @@
+int apply((int)=>int f, int x) {
+    return f(x);
+}
+
+class Counter {
+    public int n;
+    public Counter(int n) {
+        this.n = n;
+    }
+    public ()=>int getter() {
+        return () => this.n;
+    }
+    public (int)=>void adder() {
+        return (int d) => { this.n = this.n + d; };
+    }
+}
+
+int nest(int base) {
+    (int)=>int inner = (int x) => {
+        (int)=>int nested = (int y) => base + x + y;
+        return nested(1);
+    };
+    return inner(2);
+}
+
+int main() {
+    (int)=>int add1 = (int x) => x + 1;
+    println(add1(3) ~ "");
+
+    int n = 10;
+    (int)=>int addn = (int x) => x + n;
+    println(addn(5) ~ "");
+    n = 20;
+    println(addn(5) ~ "");
+
+    println(apply((int x) => x * 2, 7) ~ "");
+
+    (int, int)=>int add = (a, b) => a + b;
+    println(add(2, 3) ~ "");
+
+    int s = 0;
+    ()=>void bump = () => { s = s + 1; };
+    bump();
+    bump();
+    println(s ~ "");
+
+    println(nest(10) ~ "");
+
+    Counter c = new Counter(7);
+    ()=>int g = c.getter();
+    (int)=>void addn2 = c.adder();
+    println(g() ~ "");
+    addn2(5);
+    println(g() ~ "");
+
+    (int)=>int empty = null;
+    if (empty == null) {
+        println("null");
+    }
+    return 0;
+}

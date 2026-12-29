@@ -142,6 +142,7 @@ const char* tokenName(TokEnum t) {
         case TokEnum::type_double:  return "type_double";
         case TokEnum::type_string:  return "type_string";
         case TokEnum::type_end:     return "type_end";
+        case TokEnum::type_fn:      return "type_fn";
         case TokEnum::KEYWORDS_START: return "KEYWORDS_START";
         case TokEnum::MODULE:       return "MODULE";
         case TokEnum::IMPORT:       return "IMPORT";

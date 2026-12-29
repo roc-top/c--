@@ -304,6 +304,7 @@ Type FunctionDeclaration::paramType(size_t index) const {
 }
 
 Type FunctionDeclaration::resultType() const {
+    if (inferredResult) return *inferredResult;
     return Type::fromToken(resultLoc(), returnDims);
 }
 
@@ -332,6 +333,7 @@ Type Node::inferType(Parser* p, BlockExprNode* b) const {
         NODE(SwitchStatement) NODE(WhileStatement) NODE(DoWhileStatement) NODE(ForStatement) NODE(RangeForStatement)
         NODE(JumpStatement) NODE(ThrowStatement) NODE(DeferStatement) NODE(TryStatement)
         NODE(GoStatement) NODE(AwaitExpr) NODE(AwaitGroupStatement) NODE(AtomicStatement)
+        NODE(LambdaExpr)
 #undef NODE
     }
     return Type::none();
@@ -349,6 +351,7 @@ bool Node::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         NODE(SwitchStatement) NODE(WhileStatement) NODE(DoWhileStatement) NODE(ForStatement) NODE(RangeForStatement)
         NODE(JumpStatement) NODE(ThrowStatement) NODE(DeferStatement) NODE(TryStatement)
         NODE(GoStatement) NODE(AwaitExpr) NODE(AwaitGroupStatement) NODE(AtomicStatement)
+        NODE(LambdaExpr)
 #undef NODE
     }
     return false;

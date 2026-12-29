@@ -128,6 +128,9 @@ Type declaredType(Parser* p, Loc token, int dimensions);
 void checkCallArgs(Parser* p, BlockExprNode* b, FunctionDeclaration* fn,
                    ExprSpan args, Loc at,
                    bool ufcs, const Type& receiver, CallArgName* names = nullptr);
+void applyExpected(ExprNode* e, const Type& expected);
+void noteCapture(Parser* p, BlockExprNode* b, const ResolvedVar& found);
+void noteThisCapture(Parser* p);
 // 把源码顺序的实参绑到形参槽。成功时写入 names[i].slot；names 为空则按位置对应。
 bool bindCallSlots(Parser* p, FunctionDeclaration* fn, ExprSpan args, CallArgName* names,
                    Loc at, bool ufcs, bool report);

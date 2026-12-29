@@ -144,9 +144,46 @@ Type Type::object(const std::string& className, int dimensions) {
     return t;
 }
 
+// 函数类型的参数和返回值。名字是规范拼写，例如 (int,int)=>int。
+struct FnSig {
+    Type ret;
+    std::vector<Type> params;
+};
+
+static std::unordered_map<const std::string*, FnSig>& fnSigs() {
+    static std::unordered_map<const std::string*, FnSig> table;
+    return table;
+}
+
+Type Type::function(const Type& ret, const std::vector<Type>& params) {
+    std::string s = "(";
+    for (size_t i = 0; i < params.size(); ++i) {
+        if (i) s += ",";
+        s += params[i].toString();
+    }
+    s += ")=>";
+    s += ret.toString();
+    Type t;
+    t.kind = TokEnum::type_fn;
+    t.name = s;
+    t.dimensions = 0;
+    fnSigs()[t.name.p] = FnSig{ret, params};
+    return t;
+}
+
 Type Type::fromToken(Loc token, int dimensions) {
     if (!token) {
         return none();
+    }
+    if (token.tokenType() == TokEnum::type_fn) {
+        const std::string* key = internName(token.spell().str());
+        auto it = fnSigs().find(key);
+        if (it == fnSigs().end()) return none();
+        Type t;
+        t.kind = TokEnum::type_fn;
+        t.name = *key;
+        t.dimensions = dimensions;
+        return t;
     }
     if (token.tokenType() >= TokEnum::type_char && token.tokenType() < TokEnum::type_end) {
         return primitive(token.tokenType(), dimensions);
@@ -270,8 +307,19 @@ bool Type::isFloat() const {
 bool Type::isNumeric() const { return isInteger() || isFloat(); }
 bool Type::isClass() const { return kind == TokEnum::IDENTIFIER && dimensions == 0 && !name.empty(); }
 bool Type::isArray() const { return dimensions > 0; }
+bool Type::isFunction() const { return kind == TokEnum::type_fn && dimensions == 0; }
 bool Type::isPrimitive() const {
     return kind >= TokEnum::type_char && kind < TokEnum::type_end;
+}
+Type Type::fnReturn() const {
+    if (!isFunction()) return none();
+    auto it = fnSigs().find(name.p);
+    return it == fnSigs().end() ? none() : it->second.ret;
+}
+std::vector<Type> Type::fnParams() const {
+    if (!isFunction()) return {};
+    auto it = fnSigs().find(name.p);
+    return it == fnSigs().end() ? std::vector<Type>{} : it->second.params;
 }
 
 int Type::integerBits() const {
@@ -435,8 +483,9 @@ bool assignable(Parser* p, const Type& dst, const Type& src) {
     if (dst == src) {
         return true;
     }
-    if (src.isNull()) return dst.isVar() || dst.isClass() || dst.isArray() || dst.isCptr();
+    if (src.isNull()) return dst.isVar() || dst.isClass() || dst.isArray() || dst.isCptr() || dst.isFunction();
     if (dst.isVar() && src.canBoxVar()) return true;
+    if (dst.isFunction() || src.isFunction()) return dst.isFunction() && src.isFunction() && dst == src;
     if (dst.isArray() || src.isArray()) {
         return dst == src;
     }
@@ -461,7 +510,7 @@ bool isConditionType(const Type& type) {
         return false;
     }
     return type.isVar() || type.isNumeric() || type.isBool() || type.isWchar() ||
-           type.isString() || type.isClass();
+           type.isString() || type.isClass() || type.isFunction();
 }
 
 // 能不能用 ~ 接到字符串后面。数值、布尔、wchar、string 可以。

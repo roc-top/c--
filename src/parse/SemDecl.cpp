@@ -199,8 +199,8 @@ bool FunctionDeclaration::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     (void)b;
     // 未使用变量的记录只在单个函数内有效，进入新函数先清空，
     // 避免跨函数累积（大项目里是几十万条）。
-    p->clearUsedVars();
-    owner = enclosingClass(parent);
+    if (!isLambda) p->clearUsedVars();
+    if (!isLambda) owner = enclosingClass(parent);
     if (isConstructor) {
         auto* cls = as<ObjectDeclaration>(parent);
         ObjectDeclaration* base = nullptr;
@@ -286,7 +286,7 @@ bool FunctionDeclaration::semanticAnalysis(Parser* p, BlockExprNode* b) const {
 
     // 函数体里已经报过错时，不再追加「不是所有路径都有 return」这种溢出错误：
     // 前者通常已经解释了原因，再报一次只会增加噪音。
-    if (p->errorCount() == before && !ret.isVoid() && !isBuiltin && !intrinsic &&
+    if (p->errorCount() == before && !isLambda && !ret.isVoid() && !isBuiltin && !intrinsic &&
         blockCanComplete(body)) {
         throw ParseException(p->lexer, name(), "函数 " + name().spell() + " 不是所有路径都有 return");
     }
@@ -344,6 +344,7 @@ bool VarDeclarator::semanticAnalysis(Parser* p, BlockExprNode* b) const {
         require(p, dim->loc(), dt.isInteger(), "数组长度必须是整数表达式");
     }
     if (initExpr) {
+        applyExpected(initExpr, dst);
         if (auto list = as<ArrayLiteralExpr>(initExpr)) {
             if (dst.isVar()) {
                 Type arr = Type::primitive(TokEnum::type_var, 1);

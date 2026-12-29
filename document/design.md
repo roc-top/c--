@@ -134,7 +134,7 @@ x86-64 POSIX 与 AArch64 POSIX 默认由监控线程异步抢占，不依赖循�
 
 - `Node` / `ExprNode` 带 tag；语义结果挂在 `semPtr`。
 - 覆盖类、`go` / `await` / `await {}`、`atomic`、try/catch/defer、switch、数组、`var`、对象字面量等。
-- 显式拒绝 lambda `(…) =>`（诊断：“尚未支持”）。
+- Lambda `(params) => expr` / `(params) => { ... }` 收成嵌套函数。函数类型写作 `(T, U) => R`，签名驻留在旁表里，因为 `Type` 本身仍是 16 字节。
 
 解析入口：`Parser.cpp`。内建符号在 `registerBuiltins` 注入（`print`/`println`、异常类等）。
 
@@ -233,6 +233,7 @@ x86-64 POSIX 与 AArch64 POSIX 默认由监控线程异步抢占，不依赖循�
 3. 循环头 `cm_safepoint()`（当前实现见源码，勿与旧“默认不插”文档混读）。
 4. `go`/`await`/`throw`/`defer`/`atomic` 全部降为对 `cm_*` 的 `Call`。
 5. 类方法调用：加载对象的类描述符，按槽位做间接调用（语言层无 `virtual` 关键字，IR 层仍是显式间接 call）。
+6. Lambda 降成带闭包参数的函数。闭包对象第 0 字是函数指针，后面是捕获的 `this` 和捕获单元指针。被捕获的局部/形参改放到堆单元里，按引用共享。调用函数值时先取第 0 字，再把闭包本身作为第一个实参。
 
 帧大小估计：AS2 alloca 字节和 + 余量（约 1KiB 量级常量，以 Generator 为准），**不是** LLVM stackmap 体系。
 

@@ -441,11 +441,11 @@ ExprNode* Parser::parsePrimary() {
             return pool.make<AwaitExpr>(t, callExpr);
         }
         case TokEnum::L_PAREN:{
+            if (isLambdaStart()) {
+                return parsePostfix(parseLambda());
+            }
             if(isTypeCastStart()){
                 return parseTypeCast();
-            }
-            if (isLambdaStart()) {
-                throw ParseException(lexer, t, "lambda 表达式尚未支持");
             }
             advance();
             ExprNode* expr = parseTernary();
@@ -773,10 +773,55 @@ bool Parser::parseTopLevelDecl() {
         }
         return true;
     }
-    // 检测类型关键字（需要根据实际关键字调整）
-    if (isTypeToken(current->tokenType)) {
+    // 检测类型关键字，或 (T) => R 函数类型
+    if (isTypeToken(current->tokenType) || (match(TokEnum::L_PAREN) && isFunctionTypeAhead())) {
         // 预读判断是函数还是变量声明
-        const int nameAt = skipTypeSuffixAt(1);
+        int nameAt = 1;
+        if (match(TokEnum::L_PAREN)) {
+            lexer->mark();
+            const size_t save = lexer->tell();
+            Token* saved = current;
+            parseFunctionType();
+            nameAt = 0;
+            Token* after = current;
+            lexer->seek(save);
+            current = saved;
+            lexer->unmark();
+            if (!after || after->tokenType != TokEnum::IDENTIFIER) {
+                throw ParseException(lexer, current, "请提供正确的变量(方法)名称");
+            }
+            Token* lookahead = atLook(1);
+            // 函数类型后面的名字在 lookahead 恢复后重新看。
+            // 恢复后 current 仍是 '('，名字要再向前看过整个函数类型。
+            lexer->mark();
+            parseFunctionType();
+            Token* nameTok = current;
+            Token* afterName = atLook(1);
+            lexer->seek(save);
+            current = saved;
+            lexer->unmark();
+            if (afterName && afterName->tokenType == TokEnum::L_PAREN) {
+                if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+                auto f = parseFunctionDeclaration(true, 0, false, EXTERNAL);
+                f->isPublic = SHOW == TokEnum::PUBLIC;
+                if (!ghost()) {
+                    body.push_back(f);
+                    this->pushMethods(f->name(), f, 0);
+                }
+            } else {
+                if (EXTERNAL) throw ParseException(lexer, firstModifier, "extern 只支持函数");
+                auto v = parseVarDeclaration(CONST);
+                for (auto vv : v) {
+                    vv->isPublic = SHOW == TokEnum::PUBLIC;
+                    if (!ghost()) {
+                        this->pushVariable(vv->name(), vv);
+                    }
+                }
+            }
+            (void)nameTok;
+            return true;
+        }
+        nameAt = skipTypeSuffixAt(1);
         Token* lookahead = atLook(nameAt);
         if (lookahead->tokenType != TokEnum::IDENTIFIER) {
             throw ParseException(lexer, current, "请提供正确的变量(方法)名称");
@@ -883,8 +928,39 @@ void Parser::parseClassMember(ObjectDeclaration* o) {
         }
         return;
     }
-    if (!isTypeToken(current->tokenType)) {
+    if (!isTypeToken(current->tokenType) && !(match(TokEnum::L_PAREN) && isFunctionTypeAhead())) {
         throw ParseException(lexer, current, "类成员仅支持方法声明或变量声明");
+    }
+    if (match(TokEnum::L_PAREN)) {
+        lexer->mark();
+        const size_t save = lexer->tell();
+        Token* saved = current;
+        parseFunctionType();
+        Token* nameTok = current;
+        Token* afterName = atLook(1);
+        lexer->seek(save);
+        current = saved;
+        lexer->unmark();
+        if (!nameTok || nameTok->tokenType != TokEnum::IDENTIFIER) {
+            throw ParseException(lexer, current, "无效的方法或变量名称");
+        }
+        if (afterName && afterName->tokenType == TokEnum::L_PAREN) {
+            if (CONST) throw ParseException(lexer, firstModifier, "const 只能修饰变量");
+            auto f = parseFunctionDeclaration(STATIC, o);
+            f->access = access;
+            if (!ghost()) {
+                o->body.push(f, pool);
+                pushMethods(f->name(), f, o);
+            }
+        } else {
+            auto v = parseVarDeclaration(CONST);
+            for (auto vv : v) {
+                vv->isStatic = STATIC;
+                vv->access = access;
+                if (!ghost()) o->pushVariable(vv->name(), vv, lexer, pool);
+            }
+        }
+        return;
     }
     // 预读判断是函数还是变量声明
     const int nameAt = skipTypeSuffixAt(1);
@@ -1285,8 +1361,26 @@ bool Parser::parseStatement(BlockExprNode* b) {
         localConst = true;
         Token* constToken = current;
         advance();
-        if (!isTypeToken(current->tokenType) || atLook(skipTypeSuffixAt(1))->tokenType != TokEnum::IDENTIFIER) {
+        const bool fnType = match(TokEnum::L_PAREN) && isFunctionTypeAhead();
+        if (!fnType && (!isTypeToken(current->tokenType) || atLook(skipTypeSuffixAt(1))->tokenType != TokEnum::IDENTIFIER)) {
             throw ParseException(lexer, constToken, "const 只能修饰变量声明");
+        }
+    }
+    if (match(TokEnum::L_PAREN) && isFunctionTypeAhead()) {
+        lexer->mark();
+        const size_t save = lexer->tell();
+        Token* saved = current;
+        parseFunctionType();
+        Token* nameTok = current;
+        lexer->seek(save);
+        current = saved;
+        lexer->unmark();
+        if (nameTok && nameTok->tokenType == TokEnum::IDENTIFIER) {
+            auto v = parseVarDeclaration(localConst);
+            for (auto vv : v) {
+                b->pushVariable(vv->name(), vv, lexer, pool);
+            }
+            return true;
         }
     }
     if (isTypeToken(current->tokenType)) {
@@ -1331,6 +1425,151 @@ ObjectDeclaration* Parser::parseObjectDeclaration() {
     return o;
 }
 
+Token* Parser::tokenForType(const Type& t, Token* fallback) {
+    if (!t.isFunction()) return fallback;
+    const std::string* spell = internName(t.toString());
+    return pool.make<Token>(spell->c_str(), static_cast<uint32_t>(spell->size()), TokEnum::type_fn);
+}
+
+bool Parser::startsWithType() {
+    return isTypeToken(current->tokenType) || match(TokEnum::L_PAREN);
+}
+
+// 函数类型：(T, U) => R。参数位置只写类型，不写名字。
+Type Parser::parseFunctionType() {
+    consume(TokEnum::L_PAREN, "函数类型需要 '('");
+    std::vector<Type> params;
+    if (!match(TokEnum::R_PAREN)) {
+        do {
+            int dims = 0;
+            Token* spec = parseTypeSpec(dims, false);
+            Type pt = Type::fromToken(spec, dims);
+            if (pt.isNone()) throw ParseException(lexer, spec, "无效的函数类型参数");
+            params.push_back(pt);
+            if (!match(TokEnum::COMMA)) break;
+            advance();
+            if (match(TokEnum::R_PAREN)) break;
+        } while (true);
+    }
+    consume(TokEnum::R_PAREN, "函数类型需要 ')'");
+    consume(TokEnum::GOSE_TO, "函数类型需要 '=>'");
+    int retDims = 0;
+    Token* retTok = parseTypeSpec(retDims, true);
+    Type ret = Type::fromToken(retTok, retDims);
+    if (ret.isNone()) throw ParseException(lexer, retTok, "无效的函数类型返回值");
+    return Type::function(ret, params);
+}
+
+Token* Parser::parseTypeSpec(int& dims, bool allowVoid) {
+    dims = 0;
+    if (match(TokEnum::L_PAREN)) {
+        Type t = parseFunctionType();
+        return tokenForType(t, nullptr);
+    }
+    if (!isTypeToken(current->tokenType)) {
+        throw ParseException(lexer, current, "无效的类型");
+    }
+    if (!allowVoid && match(TokEnum::type_void)) {
+        throw ParseException(lexer, current, "void 不能作为该位置的类型");
+    }
+    Token* type = current;
+    advance();
+    dims = parseTypeSuffix();
+    return type;
+}
+
+bool Parser::isFunctionTypeAhead() {
+    if (!match(TokEnum::L_PAREN)) return false;
+    lexer->mark();
+    const size_t save = lexer->tell();
+    Token* saved = current;
+    bool ok = true;
+    try {
+        parseFunctionType();
+    } catch (...) {
+        ok = false;
+    }
+    lexer->seek(save);
+    current = saved;
+    lexer->unmark();
+    return ok;
+}
+
+// (params) => expr 或 (params) => { ... }
+ExprNode* Parser::parseLambda() {
+    Token* start = current;
+    consume(TokEnum::L_PAREN, "lambda 需要 '('");
+    struct RawParam {
+        Token* type = nullptr;
+        Token* name = nullptr;
+        int dims = 0;
+        bool untyped = false;
+    };
+    std::vector<RawParam> raw;
+    if (!match(TokEnum::R_PAREN)) {
+        do {
+            RawParam item;
+            const bool typed = match(TokEnum::L_PAREN) ||
+                (isTypeToken(current->tokenType) && current->tokenType != TokEnum::IDENTIFIER) ||
+                (match(TokEnum::IDENTIFIER) && atLook(1) && atLook(1)->tokenType == TokEnum::IDENTIFIER);
+            if (typed) {
+                item.type = parseTypeSpec(item.dims, false);
+                item.name = consume(TokEnum::IDENTIFIER, "lambda 参数需要名字");
+                std::vector<ExprNode*> paramDims;
+                parseDeclaratorDims(item.dims, paramDims, false);
+                item.dims = static_cast<int>(paramDims.size());
+            } else {
+                item.name = consume(TokEnum::IDENTIFIER, "lambda 参数需要名字或类型");
+                item.untyped = true;
+                item.type = pool.make<Token>("int", TokEnum::type_int);
+            }
+            raw.push_back(item);
+            if (!match(TokEnum::COMMA)) break;
+            advance();
+            if (match(TokEnum::R_PAREN)) break;
+        } while (true);
+    }
+    consume(TokEnum::R_PAREN, "lambda 需要 ')'");
+    consume(TokEnum::GOSE_TO, "lambda 需要 '=>'");
+
+    const std::string* lambdaName = internName("$lambda" + std::to_string(++lambdaSerial));
+    Token* nameTok = pool.make<Token>(lambdaName->c_str(), static_cast<uint32_t>(lambdaName->size()),
+                                      TokEnum::IDENTIFIER);
+    Token* retTok = pool.make<Token>("void", TokEnum::type_void);
+    auto* fn = pool.make<FunctionDeclaration>(nullptr, retTok, nameTok, false);
+    fn->isLambda = 1;
+    fn->setModule(this->module);
+    for (const RawParam& item : raw) {
+        for (uint16_t i = 0; i < fn->nparams; ++i) {
+            if (*fn->params[i].name == item.name->spell()) {
+                throw ParseException(lexer, item.name, "重复的 lambda 参数名称");
+            }
+        }
+        fn->addParam(pool, item.name->spell(), item.type, item.dims);
+        if (item.untyped) fn->params[fn->nparams - 1].untyped = 1;
+    }
+
+    if (match(TokEnum::L_CURLY)) {
+        consume(TokEnum::L_CURLY, "需要 '{'");
+        while (!match(TokEnum::RESERVED) && !match(TokEnum::R_CURLY)) {
+            try {
+                parseStatement(fn);
+            } catch (const ParseException& e) {
+                sem::emitError(this, e);
+                synchronize();
+                continue;
+            }
+            if (current->tokenType == TokEnum::SEMICOLON) advance();
+        }
+        consume(TokEnum::R_CURLY, "需要 '}'");
+    } else {
+        ExprNode* value = parseTernary();
+        fn->body.push(pool.make<ReturnStatement>(start, value), pool);
+    }
+    fn->seal(pool);
+    return pool.make<LambdaExpr>(start, fn);
+}
+
 // 函数声明解析
 FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode* o, bool constructor, bool external) {
     Token* returnType;
@@ -1340,9 +1579,7 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
         returnType = pool.make<Token>("void", TokEnum::type_void);
         name = consume(TokEnum::IDENTIFIER, "无效的构造函数名称");
     } else {
-        returnType = current;
-        advance(); // 跳过返回类型
-        returnDims = parseTypeSuffix();
+        returnType = parseTypeSpec(returnDims, true);
         name = consume(TokEnum::IDENTIFIER, "无效的函数名称");
         if (auto cls = as<ObjectDeclaration>(o)) {
             if (name->spell() == cls->name().spell()) {
@@ -1359,20 +1596,17 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
     // 解析参数列表
     if (!match(TokEnum::R_PAREN)) {
         do {
-            Token* paramType = lexer->pin(*current);
             if (match(TokEnum::CONST)) {
                 throw ParseException(lexer, current, "const 只能修饰变量声明，不能修饰形参");
             }
-            if (!isTypeToken(current->tokenType)) {
-                throw ParseException(lexer, current, "无效的参数类型");
-            }
-            advance();
-            if (match(TokEnum::L_BRACKET)) {
-                throw ParseException(lexer, current, "数组维度只能写在名称后面，例如 int values[]");
+            int prefixDims = 0;
+            Token* paramType = parseTypeSpec(prefixDims, false);
+            if (prefixDims > 0 && match(TokEnum::IDENTIFIER) == false) {
+                throw ParseException(lexer, current, "无效的参数名称");
             }
             Token* paramName = consume(TokEnum::IDENTIFIER, "无效的参数名称");
             std::vector<ExprNode*> paramDims;
-            parseDeclaratorDims(0, paramDims, false);
+            parseDeclaratorDims(prefixDims, paramDims, false);
             for (uint16_t i = 0; i < res->nparams; ++i) {
                 if (*res->params[i].name == paramName->spell()) {
                     throw ParseException(lexer, paramName, "重复的函数形参名称");
@@ -1426,8 +1660,11 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
 
 // 变量声明解析
 std::vector<VarDeclarator*> Parser::parseVarDeclaration(bool CONST) {
-    Token* type = current;
-    advance(); // 跳过类型token
+    int typeDims = 0;
+    Token* type = parseTypeSpec(typeDims, false);
+    if (typeDims > 0) {
+        throw ParseException(lexer, type, "数组维度只能写在名称后面，例如 int a[]");
+    }
     if (match(TokEnum::L_BRACKET)) {
         throw ParseException(lexer, current, "数组维度只能写在名称后面，例如 int a[]");
     }
@@ -1619,7 +1856,8 @@ Node* Parser::parseForStatement(BlockExprNode* b) {
     ExprNode* condition = nullptr;
     if (match(TokEnum::SEMICOLON)) {
         advance();
-    } else if (isTypeToken(current->tokenType) && atLook(1)->tokenType == TokEnum::IDENTIFIER) {
+    } else if ((isTypeToken(current->tokenType) && atLook(1)->tokenType == TokEnum::IDENTIFIER) ||
+               (match(TokEnum::L_PAREN) && isFunctionTypeAhead())) {
         auto decls = parseVarDeclaration(false);
         for (auto d : decls) {
             scope->varTable.put(d->name().spell(), d);

@@ -116,6 +116,9 @@ private:
 public:
     int errorCount() const { return errorCount_; }
     void addError() { ++errorCount_; }
+    Token* tokenForType(const Type& t, Token* fallback);
+    // 语义分析 lambda 时记下当前嵌套函数，用来登记捕获。
+    std::vector<FunctionDeclaration*> lambdaStack;
     int evalDepth() const { return evalDepth_; }
     void enterEval() { ++evalDepth_; }
     void leaveEval() { --evalDepth_; }
@@ -176,6 +179,12 @@ private:
                                                  BlockExprNode* o = 0, bool constructor = false, bool external = false);
     // 变量声明
     std::vector<VarDeclarator*> parseVarDeclaration(bool CONST = false);
+    Token* parseTypeSpec(int& dims, bool allowVoid);
+    Type parseFunctionType();
+    bool isFunctionTypeAhead();
+    bool startsWithType();
+    ExprNode* parseLambda();
+    int lambdaSerial = 0;
     ReturnStatement* parseReturnStatement();
     // 块语句解析
     BlockStatement* parseBlockStatement(BlockExprNode* b = 0);
@@ -300,9 +309,9 @@ private:
         lexer->unmark();
         return cast;
     }
-    // (参数) => 还没有实现。看到这个形状就报错，避免当成普通括号表达式。
+    // 括号后面是 => 时按 lambda 解析。
     // 括号可以嵌套，最多看 64 个记号。超过就不当成 lambda，交给后面的括号表达式。
-    //   (a, b) => a + b     报「lambda 表达式尚未支持」
+    //   (a, b) => a + b     lambda
     //   (a + b) * c         右括号后面不是 =>，按普通表达式解析
     bool isLambdaStart() {
         if (!current || current->tokenType != TokEnum::L_PAREN) return false;
@@ -326,7 +335,8 @@ private:
     }
     bool isTypeToken(TokEnum token){
         return (token >= TokEnum::type_char && token < TokEnum::type_end) ||
-               (token == TokEnum::IDENTIFIER);
+               (token == TokEnum::IDENTIFIER) ||
+               (token == TokEnum::type_fn);
     }
 };
 

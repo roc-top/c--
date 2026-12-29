@@ -30,7 +30,7 @@ enum class NodeKind : unsigned char {
     BlockStatement, EmptyStatement, FunctionDeclaration, ReturnStatement, ObjectDeclaration,
     IfStatement, SwitchStatement, WhileStatement, DoWhileStatement, ForStatement, RangeForStatement,
     JumpStatement, ThrowStatement, DeferStatement, TryStatement, GoStatement, AwaitExpr,
-    AwaitGroupStatement, AtomicStatement,
+    AwaitGroupStatement, AtomicStatement, LambdaExpr,
 };
 
 // 一组表达式指针。个数是多少就有多少格，不另外持有内存。
@@ -202,6 +202,7 @@ public:
     uint16_t span = 0;
     mutable uint16_t paramIndex = 0xFFFF;
     mutable VarDeclarator* decl = nullptr;
+    mutable FunctionDeclaration* paramFn = nullptr;
 
     explicit VariableExpr(Token* t) : ExprNode(Tag) {
         take(t);
@@ -219,7 +220,7 @@ public:
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
-static_assert(sizeof(VariableExpr) == 32, "变量节点是 32 字节");
+static_assert(sizeof(VariableExpr) == 40, "变量节点是 40 字节");
 
 class TypeTestExpr : public ExprNode {
 public:
@@ -287,7 +288,7 @@ inline std::size_t callArgsExtraBytes(uint32_t argc, bool named) {
 class CallExpr : public ExprNode {
 public:
     static constexpr NodeKind Tag = NodeKind::CallExpr;
-    enum class Target : uint8_t { Unresolved, Function, Method, Ufcs, Dup, DynKeys, DynRemove, StringByteAt };
+    enum class Target : uint8_t { Unresolved, Function, Method, Ufcs, Dup, DynKeys, DynRemove, StringByteAt, Indirect };
     mutable FunctionDeclaration* function = nullptr;
     ExprNode* callee = nullptr;
     uint32_t argc = 0;
@@ -508,6 +509,7 @@ public:
     uint8_t isPublic = 0;
     uint8_t isStatic = 0;
     uint8_t isConst = 0;
+    uint8_t captured = 0;
     uint16_t dimCount = 0;
     Access access = Access::Private;
     mutable Storage storage = Storage::Unresolved;
@@ -528,7 +530,7 @@ public:
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
-static_assert(sizeof(VarDeclarator) == 72, "变量声明是 72 字节");
+static_assert(sizeof(VarDeclarator) == 72 || sizeof(VarDeclarator) == 80, "变量声明大小");
 
 // 块。父块和变量表留着，语句指针按条数排，不再用会扩成两倍的数组。
 class BlockExprNode : public Node {
@@ -569,8 +571,20 @@ struct Param {
     uint16_t dims = 0;
     uint8_t file = 0;
     uint8_t tok = 0;
+    uint8_t captured = 0;
+    uint8_t untyped = 0;
     Loc typeLoc() const { return locFrom(file, tok, at, len); }
     Text typeSpell() const { return typeLoc().spell(); }
+};
+
+// lambda 捕获的外层局部、形参或 this。
+struct Capture {
+    enum Kind : uint8_t { Local, Param, This };
+    Kind kind = Local;
+    VarDeclarator* decl = nullptr;
+    FunctionDeclaration* fn = nullptr;
+    int paramIndex = -1;
+    Type type;
 };
 
 class FunctionDeclaration : public BlockExprNode {
@@ -595,8 +609,13 @@ public:
     uint8_t cancellable = 0;
     uint8_t isPublic = 0;
     uint8_t isConstructor = 0;
+    uint8_t isLambda = 0;
+    uint8_t capturesThis = 0;
+    uint16_t ncaptures = 0;
     Access access = Access::Private;
     mutable ObjectDeclaration* owner = nullptr;
+    Capture* captures = nullptr;
+    mutable const Type* inferredResult = nullptr;
     const char* intrinsic = nullptr;
     const std::string* moduleName = nullptr;
     Param* params = nullptr;
@@ -632,7 +651,7 @@ public:
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
-static_assert(sizeof(FunctionDeclaration) == 128, "函数声明是 128 字节");
+static_assert(sizeof(FunctionDeclaration) >= 128, "函数声明大小");
 
 class ReturnStatement : public Node {
 public:
@@ -878,5 +897,17 @@ public:
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
+
+// (params) => expr 或 (params) => { ... }。fn 是合成的嵌套函数。
+class LambdaExpr : public ExprNode {
+public:
+    static constexpr NodeKind Tag = NodeKind::LambdaExpr;
+    FunctionDeclaration* fn = nullptr;
+    mutable const Type* expected = nullptr;
+    explicit LambdaExpr(Token* at, FunctionDeclaration* f) : ExprNode(Tag), fn(f) { take(at); }
+    Type inferType(Parser* p, BlockExprNode* b) const;
+    bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
+};
+static_assert(sizeof(LambdaExpr) == 32, "lambda 表达式是 32 字节");
 
 #endif

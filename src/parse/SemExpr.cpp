@@ -48,6 +48,7 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
     if (rightList) {
         require(p, opLoc(), op == TokEnum::ASSIGN, "数组字面量只能用于声明初始化或 = 赋值");
     }
+    if (op == TokEnum::ASSIGN && !rightList) applyExpected(right, leftType);
     Type rightType = rightList ? Type::none() : right->keepType(p, b);
 
     if (Token::getAssignment(opKind())) {
@@ -151,7 +152,7 @@ Type BinaryExpr::inferType(Parser* p, BlockExprNode* b) const {
     if (leftType.isNull() || rightType.isNull()) {
         Type other = leftType.isNull() ? rightType : leftType;
         require(p,opLoc(),(op == TokEnum::EQ || op == TokEnum::NOT_EQ) &&
-                (other.isNull() || other.isVar() || other.isClass() || other.isArray() || other.isCptr()),
+                (other.isNull() || other.isVar() || other.isClass() || other.isArray() || other.isCptr() || other.isFunction()),
                 "null 只能与 var 或引用类型进行相等比较");
         return Type::boolean();
     }
@@ -309,11 +310,13 @@ bool BinaryExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
 Type VariableExpr::inferType(Parser* p, BlockExprNode* b) const {
     if (tokenType() == TokEnum::THIS) {
         auto fn = enclosingFunction(b);
+        while (fn && fn->isLambda) fn = enclosingFunction(fn->parent);
         require(p, loc(), fn != nullptr, "this 只能用在方法中");
         require(p, loc(), !fn->isStatic, "静态方法没有 this");
         auto cls = enclosingClass(b);
         require(p, loc(), cls != nullptr, "this 只能用在实例方法中");
         setBinding(Binding::This);
+        noteThisCapture(p);
         return Type::object(cls->name().spell());
     }
     // 名字解析规则只写在 resolveVar 里，这里只负责把结果记到节点上。
@@ -324,11 +327,14 @@ Type VariableExpr::inferType(Parser* p, BlockExprNode* b) const {
             decl = found.decl;
             setBinding(found.kind == ResolvedVar::Kind::Field ? Binding::Field : Binding::Local);
             p->noteVarUsed(found.decl);
+            if (found.kind == ResolvedVar::Kind::Local) noteCapture(p, b, found);
             return found.type;
         case ResolvedVar::Kind::Param:
             decl = nullptr;
             setBinding(Binding::Param);
             paramIndex = static_cast<uint16_t>(found.paramIndex);
+            paramFn = found.fn;
+            noteCapture(p, b, found);
             return found.type;
         case ResolvedVar::Kind::Global:
             decl = found.decl;
@@ -620,8 +626,29 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             throw ParseException(p->lexer, member->memberName(), msg);
         }
     }
+    auto callable = [&](const Type& ft) -> Type {
+        require(p, parenToken(), ft.isFunction(), "只能调用函数或方法");
+        require(p, parenToken(), !hasNamedArgs(), "通过函数值调用时暂不支持命名参数");
+        std::vector<Type> pts = ft.fnParams();
+        require(p, parenToken(), arguments().size() == pts.size(), "参数个数不匹配");
+        for (uint32_t i = 0; i < arguments().size(); ++i) {
+            applyExpected(arguments()[i], pts[i]);
+            Type got = arguments()[i]->keepType(p, b);
+            checkAssignable(p, parenToken(), pts[i], got, "参数");
+        }
+        target = Target::Indirect;
+        function = nullptr;
+        return ft.fnReturn();
+    };
+    if (!as<VariableExpr>(callee) || as<VariableExpr>(callee)->tokenType() == TokEnum::THIS) {
+        return callable(callee->keepType(p, b));
+    }
     auto var = as<VariableExpr>(callee);
-    require(p, parenToken(), var != nullptr, "只能调用函数或方法");
+    Type varType = lookupVariable(p, b, var->loc());
+    if (varType.isFunction()) {
+        var->keepType(p, b);
+        return callable(varType);
+    }
     FunctionDeclaration* fn = lookupFunction(p, var->spell());
     if (!fn) {
         std::string msg = "未声明的函数 " + var->spell();
@@ -1004,4 +1031,190 @@ Type TypeTestExpr::inferType(Parser* p, BlockExprNode* b) const {
 }
 bool TypeTestExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
     keepType(p, b); return true;
+}
+
+void sem::applyExpected(ExprNode* e, const Type& expected) {
+    if (auto* lam = as<LambdaExpr>(e)) {
+        if (expected.isFunction()) lam->expected = internType(expected);
+    }
+}
+
+static FunctionDeclaration* ownerOfLocal(BlockExprNode* b, VarDeclarator* decl) {
+    for (BlockExprNode* cur = b; cur; cur = cur->parent) {
+        if (!decl) break;
+        if (cur->varTable.get(decl->name().spell().data(), decl->name().spell().size()) == decl) {
+            return enclosingFunction(cur);
+        }
+    }
+    return enclosingFunction(b);
+}
+
+static bool lambdaInside(FunctionDeclaration* lam, FunctionDeclaration* owner) {
+    if (!lam || !owner) return false;
+    for (BlockExprNode* cur = lam->parent; cur; cur = cur->parent) {
+        if (cur == owner) return true;
+    }
+    return false;
+}
+
+static void addCapture(Parser* p, FunctionDeclaration* lam, const Capture& cap) {
+    for (uint16_t i = 0; i < lam->ncaptures; ++i) {
+        const Capture& old = lam->captures[i];
+        if (old.kind == cap.kind && old.decl == cap.decl && old.fn == cap.fn &&
+            old.paramIndex == cap.paramIndex) {
+            return;
+        }
+    }
+    Capture* grown = p->pool.array<Capture>(lam->ncaptures + 1);
+    for (uint16_t i = 0; i < lam->ncaptures; ++i) grown[i] = lam->captures[i];
+    grown[lam->ncaptures] = cap;
+    lam->captures = grown;
+    lam->ncaptures = static_cast<uint16_t>(lam->ncaptures + 1);
+    if (cap.kind == Capture::Local && cap.decl) cap.decl->captured = 1;
+    if (cap.kind == Capture::Param && cap.fn) cap.fn->params[cap.paramIndex].captured = 1;
+    if (cap.kind == Capture::This) lam->capturesThis = 1;
+}
+
+void sem::noteCapture(Parser* p, BlockExprNode* b, const ResolvedVar& found) {
+    if (!p || p->lambdaStack.empty()) return;
+    FunctionDeclaration* owner = nullptr;
+    Capture cap;
+    if (found.kind == ResolvedVar::Kind::Local) {
+        owner = ownerOfLocal(b, found.decl);
+        cap.kind = Capture::Local;
+        cap.decl = found.decl;
+        cap.type = found.type;
+    } else if (found.kind == ResolvedVar::Kind::Param) {
+        owner = found.fn;
+        cap.kind = Capture::Param;
+        cap.fn = found.fn;
+        cap.paramIndex = found.paramIndex;
+        cap.type = found.type;
+    } else {
+        return;
+    }
+    for (FunctionDeclaration* lam : p->lambdaStack) {
+        if (lam == owner) continue;
+        if (lambdaInside(lam, owner) || owner == nullptr) addCapture(p, lam, cap);
+    }
+}
+
+void sem::noteThisCapture(Parser* p) {
+    if (!p || p->lambdaStack.empty()) return;
+    Capture cap;
+    cap.kind = Capture::This;
+    for (FunctionDeclaration* lam : p->lambdaStack) addCapture(p, lam, cap);
+}
+
+static Token* tokenOfType(Parser* p, const Type& t) {
+    if (t.isFunction()) return p->tokenForType(t, nullptr);
+    Type bare = t;
+    bare.dimensions = 0;
+    const std::string* spell = internName(bare.toString());
+    TokEnum kind = t.isClass() ? TokEnum::IDENTIFIER : t.kind;
+    return p->pool.make<Token>(spell->c_str(), static_cast<uint32_t>(spell->size()), kind);
+}
+
+static void setParamType(Parser* p, Param& param, const Type& t) {
+    Token* tok = tokenOfType(p, t);
+    At a = locateToken(tok);
+    param.at = a.off;
+    param.len = capLen(a.len);
+    param.dims = static_cast<uint16_t>(t.dimensions < 0 ? 0 : t.dimensions);
+    param.file = a.file;
+    param.tok = a.tok;
+    param.untyped = 0;
+}
+
+static void collectReturnTypes(Parser* p, BlockExprNode* scope, Node* n, std::vector<Type>& out) {
+    if (!n) return;
+    if (auto* r = as<ReturnStatement>(n)) {
+        if (!r->value) out.push_back(Type::voidType());
+        else out.push_back(r->value->semType().isNone() ? r->value->keepType(p, scope) : r->value->semType());
+        return;
+    }
+    if (auto* b = as<BlockStatement>(n)) {
+        for (Node* s : b->body) collectReturnTypes(p, b, s, out);
+        return;
+    }
+    if (auto* f = as<FunctionDeclaration>(n)) {
+        for (Node* s : f->body) collectReturnTypes(p, f, s, out);
+        return;
+    }
+    if (auto* i = as<IfStatement>(n)) {
+        collectReturnTypes(p, scope, i->thenBranch, out);
+        collectReturnTypes(p, scope, i->elseBranch, out);
+        return;
+    }
+    if (auto* w = as<WhileStatement>(n)) { collectReturnTypes(p, scope, w->body, out); return; }
+    if (auto* d = as<DoWhileStatement>(n)) { collectReturnTypes(p, scope, d->body, out); return; }
+    if (auto* f = as<ForStatement>(n)) { collectReturnTypes(p, scope, f->body, out); return; }
+    if (auto* f = as<RangeForStatement>(n)) { collectReturnTypes(p, scope, f->body, out); return; }
+    if (auto* s = as<SwitchStatement>(n)) {
+        for (const SwitchCase& c : s->cases) collectReturnTypes(p, scope, c.body, out);
+        return;
+    }
+    if (auto* t = as<TryStatement>(n)) {
+        collectReturnTypes(p, scope, t->body, out);
+        for (const auto& c : t->catches) collectReturnTypes(p, scope, c.body, out);
+        return;
+    }
+}
+
+Type LambdaExpr::inferType(Parser* p, BlockExprNode* b) const {
+    require(p, loc(), fn != nullptr, "无效的 lambda");
+    fn->parent = b;
+    if (expected && expected->isFunction()) {
+        std::vector<Type> want = expected->fnParams();
+        require(p, loc(), want.size() == fn->nparams, "lambda 参数个数与期望的函数类型不一致");
+        for (size_t i = 0; i < fn->nparams; ++i) {
+            if (fn->params[i].untyped) setParamType(p, fn->params[i], want[i]);
+            else require(p, loc(), fn->paramType(i) == want[i], "lambda 参数类型与期望的函数类型不一致");
+        }
+    } else {
+        for (size_t i = 0; i < fn->nparams; ++i) {
+            require(p, loc(), !fn->params[i].untyped,
+                    "无法推断 lambda 参数类型，请写出类型或放进有函数类型的上下文");
+        }
+    }
+    p->lambdaStack.push_back(fn);
+    fn->semanticAnalysis(p, b);
+    p->lambdaStack.pop_back();
+
+    Type ret = Type::voidType();
+    if (expected && expected->isFunction()) {
+        ret = expected->fnReturn();
+    } else {
+        std::vector<Type> rets;
+        collectReturnTypes(p, fn, fn, rets);
+        bool sawValue = false;
+        for (const Type& t : rets) {
+            if (t.isVoid() || t.isNone()) continue;
+            if (!sawValue) { ret = t; sawValue = true; }
+            else require(p, loc(), assignable(p, ret, t) || assignable(p, t, ret),
+                         "lambda 的返回类型不一致");
+        }
+        if (!sawValue) ret = Type::voidType();
+    }
+    fn->inferredResult = internType(ret);
+    std::vector<Type> rets;
+    collectReturnTypes(p, fn, fn, rets);
+    for (const Type& got : rets) {
+        if (ret.isVoid()) {
+            require(p, loc(), got.isVoid() || got.isNone(), "void lambda 不能返回值");
+        } else {
+            require(p, loc(), !got.isVoid() && !got.isNone(), "非 void lambda 需要返回值");
+            checkAssignable(p, loc(), ret, got, "lambda 返回值");
+        }
+    }
+    if (!ret.isVoid() && blockCanComplete(fn->body)) {
+        require(p, loc(), false, "lambda 不是所有路径都有 return");
+    }
+    std::vector<Type> params;
+    for (size_t i = 0; i < fn->nparams; ++i) params.push_back(fn->paramType(i));
+    return Type::function(ret, params);
+}
+bool LambdaExpr::semanticAnalysis(Parser* p, BlockExprNode* b) const {
+    keepType(p, b);
+    return true;
 }

@@ -174,7 +174,9 @@ jobs:
         run: |
           build-http/c-- document/examples/http_server.c-- -o build-http/http_server
           SERVER=build-http/http_server
-          if [ ! -f "$SERVER" ] && [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
+          # MSYS2 的 test -f 会把 foo 自动解析为 foo.exe，但原生 Python 子进程
+          # 需要显式扩展名，否则会报 FileNotFoundError。
+          if [ -f "$SERVER.exe" ]; then SERVER="$SERVER.exe"; fi
           [ -f "$SERVER" ] || { echo 'server binary missing'; ls -l build-http/; exit 1; }
           echo "SERVER=$SERVER" >> "$GITHUB_ENV"
       - name: Run HTTP probes

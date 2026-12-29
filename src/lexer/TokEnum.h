@@ -54,6 +54,7 @@ enum class TokEnum : uint16_t {
     type_string,                     // string 类型
     type_cptr,                       // 不透明原生地址
     type_end,                        // 哨兵，标记类型关键字的结束
+    type_fn,                         // 函数类型，源码里写成 (T, U) => R，不是关键字
 
     KEYWORDS_START,
     MODULE,                          // module 关键字

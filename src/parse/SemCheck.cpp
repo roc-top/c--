@@ -387,6 +387,9 @@ Type declaredType(Parser* p, Loc token, int dimensions) {
         // void[] 的 isVoid() 为假（它带维数），所以直接看种类。
         throw ParseException(p->lexer, token, "不能声明 void 变量");
     }
+    if (t.isFunction() && dimensions > 0) {
+        throw ParseException(p->lexer, token, "暂不支持函数类型的数组");
+    }
     if (t.isClass() && !hasClass(p, t.name)) {
         throw ParseException(p->lexer, token, "未声明的类型 " + t.name);
     }
@@ -502,6 +505,7 @@ void checkCallArgs(Parser* p, BlockExprNode* b, FunctionDeclaration* fn,
                 checkLiteralInit(p, b, lit, param, at);
                 arg = param;
             } else {
+                applyExpected(a, param);
                 arg = a->keepType(p, b);
             }
         }
