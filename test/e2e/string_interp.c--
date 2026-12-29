@@ -1,0 +1,41 @@
+int hits = 0;
+
+string side(string s) {
+    hits = hits + 1;
+    return s;
+}
+
+int main() {
+    string name = "小明";
+    int n = 3;
+    bool ok = true;
+    wchar ch = '中';
+    var boxed = 7;
+    var obj = {text: "x"};
+
+    println(`你好，${name}`);
+    println(`count=${n}, ok=${ok}, ch=${ch}`);
+    println(`boxed=${boxed}`);
+    println("Hello ${name}");
+    println(`plain`);
+    println(`price=$n`);
+    println(`literal=\${name}`);
+    println(`tick=\``);
+    println(`${side("A")}${side("B")}`);
+    println(`"${name}"`);
+    println(`obj=${obj["text"]}`);
+    println(`nest=${`inner ${n}`}`);
+    println("hello" ` ${name}`);
+    println(`sum=${1 + 2}`);
+    println(`${n > 0 ? "yes" : "no"}`);
+    println(`${"}"}`);
+    println(`${obj["text"]}`);
+
+    if (hits != 2) {
+        return 1;
+    }
+    if (`plain` != "plain") {
+        return 1;
+    }
+    return 0;
+}

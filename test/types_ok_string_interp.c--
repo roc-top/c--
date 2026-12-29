@@ -1,0 +1,8 @@
+int main() {
+    string name = "Ada";
+    string a = `hi ${name}`;
+    string b = `plain`;
+    string c = "no ${name}";
+    string d = `n=${1}` `!`;
+    return a.length + b.length + c.length + d.length > 0 ? 0 : 1;
+}

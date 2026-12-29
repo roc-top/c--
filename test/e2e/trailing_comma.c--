@@ -1,0 +1,17 @@
+int add(
+    int a,
+    int b,
+) {
+    return a + b;
+}
+
+int main() {
+    int xs[] = [1, 2, 3,];
+    println(add(
+        1,
+        b: 2,
+    ) ~ "");
+    println(xs.length ~ "");
+    println(xs[2] ~ "");
+    return 0;
+}

@@ -186,6 +186,9 @@ const char* tokenName(TokEnum t) {
         case TokEnum::NUM_HEX:      return "NUM_HEX";
         case TokEnum::NUM_DOUBLE:   return "NUM_DOUBLE";
         case TokEnum::STR_STRING:   return "STR_STRING";
+        case TokEnum::STR_INTERP_PART: return "STR_INTERP_PART";
+        case TokEnum::INTERP_OPEN:  return "INTERP_OPEN";
+        case TokEnum::INTERP_CLOSE: return "INTERP_CLOSE";
         case TokEnum::ARRAY:        return "ARRAY";
         case TokEnum::NUM_END:      return "NUM_END";
     }

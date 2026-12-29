@@ -419,19 +419,11 @@ ExprNode* Parser::parsePrimary() {
         case TokEnum::NUM_OCTAL:
         case TokEnum::NUM_HEX:
         case TokEnum::NUM_DOUBLE:
-        case TokEnum::STR_STRING:{
             advance();
-            // 相邻字符串字面量在编译期合并为一个字面量。
-            if (current->tokenType == TokEnum::STR_STRING) {
-                std::string text = t->spell();
-                while (current->tokenType == TokEnum::STR_STRING) {
-                    text += current->spell();
-                    advance();
-                }
-                t = pool.make<Token>(lexer->keep(text), static_cast<uint32_t>(text.size()), TokEnum::STR_STRING);
-            }
             return parsePostfix(pool.make<LiteralExpr>(t));
-        }
+        case TokEnum::STR_STRING:
+        case TokEnum::STR_INTERP_PART:
+            return parsePostfix(parseStringExpr());
         case TokEnum::IDENTIFIER:
         case TokEnum::THIS: {
             advance();
@@ -467,6 +459,7 @@ ExprNode* Parser::parsePrimary() {
                 elements.push_back(parseTernary());
                 if (!match(TokEnum::COMMA)) break;
                 advance();
+                if (match(TokEnum::R_BRACKET)) break;
             }
             consume(TokEnum::R_BRACKET, "数组字面量需要匹配的 ']' 符号");
             return pool.makeExtra<ArrayLiteralExpr>(elements.size() * sizeof(ExprNode*),
@@ -508,14 +501,112 @@ ExprNode* Parser::parsePrimary() {
     throw ParseException(lexer, current, "无法处理的token " + current->toString());
 }
 
-// 参数集合
-std::vector<ExprNode*> Parser::parseArguments() {
-    std::vector<ExprNode*> args;
-    if (!match(TokEnum::R_PAREN)) {
-        do {
-            args.push_back(parseTernary());
-        } while (match(TokEnum::COMMA) && (advance(), true));
+Token* Parser::concatOp(Token* at) {
+    if (at && at->text) {
+        return pool.make<Token>(at->text, at->length ? at->length : 1, TokEnum::TILDE);
     }
+    return pool.make<Token>("~", TokEnum::TILDE);
+}
+
+ExprNode* Parser::stringLiteral(Token* t) {
+    Token* lit = t;
+    if (!t || t->tokenType != TokEnum::STR_STRING) {
+        const char* text = t && t->text ? t->text : "";
+        const uint32_t n = t ? t->length : 0;
+        lit = pool.make<Token>(text, n, TokEnum::STR_STRING);
+    }
+    return pool.make<LiteralExpr>(lit);
+}
+
+ExprNode* Parser::parseInterpString() {
+    Token* first = current;
+    consume(TokEnum::STR_INTERP_PART, "插值字符串缺少文本片段");
+    ExprNode* left = stringLiteral(first);
+    if (!match(TokEnum::INTERP_OPEN)) {
+        throw ParseException(lexer, current, "插值字符串缺少 '${'");
+    }
+    while (match(TokEnum::INTERP_OPEN)) {
+        Token* open = current;
+        advance();
+        if (match(TokEnum::INTERP_CLOSE)) {
+            throw ParseException(lexer, current, "插值表达式不能为空");
+        }
+        ExprNode* expr = parseTernary();
+        consume(TokEnum::INTERP_CLOSE, "插值需要匹配的 '}'");
+        left = pool.make<BinaryExpr>(concatOp(open), left, expr);
+        Token* part = consume(TokEnum::STR_INTERP_PART, "插值后需要字符串片段");
+        if (part->length > 0) {
+            left = pool.make<BinaryExpr>(concatOp(part), left, stringLiteral(part));
+        }
+    }
+    return left;
+}
+
+ExprNode* Parser::parseOneString() {
+    if (match(TokEnum::STR_INTERP_PART)) {
+        return parseInterpString();
+    }
+    Token* t = current;
+    consume(TokEnum::STR_STRING, "需要字符串字面量");
+    // 相邻普通字符串字面量在编译期合并为一个字面量。
+    if (current->tokenType == TokEnum::STR_STRING) {
+        std::string text = t->spell();
+        while (current->tokenType == TokEnum::STR_STRING) {
+            text += current->spell();
+            advance();
+        }
+        t = pool.make<Token>(lexer->keep(text), static_cast<uint32_t>(text.size()), TokEnum::STR_STRING);
+    }
+    return pool.make<LiteralExpr>(t);
+}
+
+ExprNode* Parser::parseStringExpr() {
+    ExprNode* left = parseOneString();
+    while (match(TokEnum::STR_STRING) || match(TokEnum::STR_INTERP_PART)) {
+        Token* at = current;
+        ExprNode* right = parseOneString();
+        left = pool.make<BinaryExpr>(concatOp(at), left, right);
+    }
+    return left;
+}
+
+// 参数集合。`name: expr` 是命名实参；命名实参之后不能再写位置实参。
+Parser::ParsedCallArgs Parser::parseArguments() {
+    ParsedCallArgs args;
+    if (match(TokEnum::R_PAREN)) return args;
+    do {
+        CallArgName name;
+        const bool named = match(TokEnum::IDENTIFIER) && atLook(1) &&
+                           atLook(1)->tokenType == TokEnum::COLON;
+        if (named) {
+            Token* id = current;
+            advance();
+            consume(TokEnum::COLON, "命名参数需要 ':'");
+            At a = locateToken(id);
+            name.at = a.off;
+            name.len = capLen(a.len);
+            name.file = a.file;
+            name.tok = a.tok;
+            for (const CallArgName& prev : args.names) {
+                if (prev.named() && prev.spell() == name.spell()) {
+                    throw ParseException(lexer, id, "重复的命名参数 " + name.spell().str());
+                }
+            }
+            args.named = true;
+        } else if (args.named) {
+            Loc at;
+            for (const CallArgName& prev : args.names) {
+                if (prev.named()) at = prev.loc();
+            }
+            if (at) throw ParseException(lexer, at, "命名参数之后不能再写位置参数");
+            throw ParseException(lexer, current, "命名参数之后不能再写位置参数");
+        }
+        args.values.push_back(parseTernary());
+        args.names.push_back(name);
+        if (!match(TokEnum::COMMA)) break;
+        advance();
+        if (match(TokEnum::R_PAREN)) break;
+    } while (true);
     return args;
 }
 // new 对象表达式
@@ -525,18 +616,20 @@ ExprNode* Parser::parseNewExpression() {
     consume(TokEnum::L_PAREN, "new表达式需要 '(' ");
     auto args = parseArguments();
     consume(TokEnum::R_PAREN, "未找到匹配的 ')' 符号");
-    return pool.makeExtra<NewExpr>(args.size() * sizeof(ExprNode*), type,
-                                   args.empty() ? nullptr : args.data(),
-                                   static_cast<uint32_t>(args.size()));
+    const uint32_t n = static_cast<uint32_t>(args.values.size());
+    return pool.makeExtra<NewExpr>(callArgsExtraBytes(n, args.named), type,
+                                   args.values.empty() ? nullptr : args.values.data(), n,
+                                   args.named ? args.names.data() : nullptr);
 }
 // 方法调用
 ExprNode* Parser::parseFunctionCall(ExprNode* callee){
     consume(TokEnum::L_PAREN, "在函数调用中，未匹配的 '(' 符号");
     auto args = parseArguments();
     Token* paren = consume(TokEnum::R_PAREN, "未找到匹配的 ')' 符号");
-    return pool.makeExtra<CallExpr>(args.size() * sizeof(ExprNode*), callee, paren,
-                                    args.empty() ? nullptr : args.data(),
-                                    static_cast<uint32_t>(args.size()));
+    const uint32_t n = static_cast<uint32_t>(args.values.size());
+    return pool.makeExtra<CallExpr>(callArgsExtraBytes(n, args.named), callee, paren,
+                                    args.values.empty() ? nullptr : args.values.data(), n,
+                                    args.named ? args.names.data() : nullptr);
 }
 // 类型记号之后连续的 "[]" 对。
 int Parser::parseTypeSuffix() {
@@ -1286,7 +1379,10 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
                 }
             }
             res->addParam(pool, paramName->spell(), paramType, static_cast<int>(paramDims.size()));
-        } while (match(TokEnum::COMMA) && (advance(), true));
+            if (!match(TokEnum::COMMA)) break;
+            advance();
+            if (match(TokEnum::R_PAREN)) break;
+        } while (true);
     }
     consume(TokEnum::R_PAREN, "函数声明需要 ')' ");
     if (constructor && match(TokEnum::COLON)) {
@@ -1296,7 +1392,8 @@ FunctionDeclaration* Parser::parseFunctionDeclaration(bool STATIC, BlockExprNode
             throw ParseException(lexer, current, "基类初始化只写直接基类的名称");
         }
         consume(TokEnum::L_PAREN, "基类初始化需要 '('");
-        res->setBaseArgs(pool, parseArguments());
+        auto baseArgs = parseArguments();
+        res->setBaseArgs(pool, baseArgs.values, baseArgs.named ? baseArgs.names.data() : nullptr);
         consume(TokEnum::R_PAREN, "基类初始化需要 ')'");
     }
 

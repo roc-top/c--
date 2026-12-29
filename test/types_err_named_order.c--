@@ -1,0 +1,6 @@
+void connect(string host, int timeout) {}
+
+int main() {
+    connect(timeout: 5000, "roc.top");
+    return 0;
+}

@@ -127,7 +127,10 @@ inline bool hasClass(Parser* p, Text name) { return hasClass(p, name.data(), nam
 Type declaredType(Parser* p, Loc token, int dimensions);
 void checkCallArgs(Parser* p, BlockExprNode* b, FunctionDeclaration* fn,
                    ExprSpan args, Loc at,
-                   bool ufcs, const Type& receiver);
+                   bool ufcs, const Type& receiver, CallArgName* names = nullptr);
+// 把源码顺序的实参绑到形参槽。成功时写入 names[i].slot；names 为空则按位置对应。
+bool bindCallSlots(Parser* p, FunctionDeclaration* fn, ExprSpan args, CallArgName* names,
+                   Loc at, bool ufcs, bool report);
 bool isIntegerLiteral(ExprNode* expr);
 i128 wrapTo(i128 v, const Type& t);
 bool fitsType(i128 v, const Type& t);
@@ -148,12 +151,12 @@ Type unifyArrayElements(Parser* p, BlockExprNode* b, ExprSpan elements, Loc at);
 bool blockCanComplete(const StmtList& body);
 bool canComplete(Node* s);
 FunctionDeclaration* resolveConstructor(Parser* p, BlockExprNode* b, ObjectDeclaration* cls,
-                                        ExprSpan args, Loc at);
+                                        ExprSpan args, Loc at, CallArgName* names = nullptr);
 // 在候选重载中按实参选择；ufcs 时 receiver 占第一个形参。
 FunctionDeclaration* resolveOverload(Parser* p, BlockExprNode* b,
                                      const std::vector<FunctionDeclaration*>& candidates,
                                      ExprSpan args, Loc at, bool ufcs, const Type& receiver,
-                                     const std::string& displayName);
+                                     const std::string& displayName, CallArgName* names = nullptr);
 
 }
 

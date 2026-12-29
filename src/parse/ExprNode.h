@@ -2,6 +2,7 @@
 #define parse__ExprNode_h
 
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 #include <string>
 #include <map>
@@ -262,7 +263,27 @@ public:
 };
 static_assert(sizeof(UnaryExpr) == 24, "一元运算节点是 24 字节");
 
+// 命名实参的名字。位置实参的 len 为 0。slot 在语义分析后写成对应的显式形参下标。
+struct CallArgName {
+    uint32_t at = 0;
+    uint16_t len = 0;
+    uint8_t file = 0;
+    uint8_t tok = 0;
+    mutable uint16_t slot = 0;
+    uint16_t pad = 0;
+    bool named() const { return len != 0; }
+    Loc loc() const { return locFrom(file, tok, at, len); }
+    Text spell() const { return loc().spell(); }
+};
+static_assert(sizeof(CallArgName) == 12, "命名实参名字是 12 字节");
+
+inline std::size_t callArgsExtraBytes(uint32_t argc, bool named) {
+    return static_cast<std::size_t>(argc) * sizeof(ExprNode*)
+         + (named ? static_cast<std::size_t>(argc) * sizeof(CallArgName) : 0);
+}
+
 // 调用。实参指针紧挨在节点后面，个数是多少就留多少格。
+// 有命名实参时，名字数组接在实参指针后面。
 class CallExpr : public ExprNode {
 public:
     static constexpr NodeKind Tag = NodeKind::CallExpr;
@@ -272,10 +293,20 @@ public:
     uint32_t argc = 0;
     mutable Target target = Target::Unresolved;
 
-    CallExpr(ExprNode* callee, Token* paren, ExprNode* const* args, uint32_t n);
+    CallExpr(ExprNode* callee, Token* paren, ExprNode* const* args, uint32_t n,
+             const CallArgName* names = nullptr);
     ExprSpan arguments() const {
         return {reinterpret_cast<ExprNode**>(const_cast<CallExpr*>(this) + 1), argc};
     }
+    bool hasNamedArgs() const { return (flags & 2) != 0; }
+    CallArgName* argNames() const {
+        if (!hasNamedArgs()) return nullptr;
+        return reinterpret_cast<CallArgName*>(arguments().end());
+    }
+    uint16_t argSlot(uint32_t i) const {
+        return hasNamedArgs() ? argNames()[i].slot : static_cast<uint16_t>(i);
+    }
+    ExprNode* argumentForSlot(uint32_t slot) const;
     Loc parenToken() const { return loc(); }
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
@@ -427,11 +458,20 @@ public:
     uint16_t padN = 0;
     uint32_t argc = 0;
 
-    NewExpr(Token* name, ExprNode* const* args, uint32_t n);
+    NewExpr(Token* name, ExprNode* const* args, uint32_t n, const CallArgName* names = nullptr);
     Loc constructorName() const { return loc(); }
     ExprSpan arguments() const {
         return {reinterpret_cast<ExprNode**>(const_cast<NewExpr*>(this) + 1), argc};
     }
+    bool hasNamedArgs() const { return (flags & 2) != 0; }
+    CallArgName* argNames() const {
+        if (!hasNamedArgs()) return nullptr;
+        return reinterpret_cast<CallArgName*>(arguments().end());
+    }
+    uint16_t argSlot(uint32_t i) const {
+        return hasNamedArgs() ? argNames()[i].slot : static_cast<uint16_t>(i);
+    }
+    ExprNode* argumentForSlot(uint32_t slot) const;
     Type inferType(Parser* p, BlockExprNode* b) const;
     bool semanticAnalysis(Parser* p, BlockExprNode* b) const;
 };
@@ -569,8 +609,18 @@ public:
     Loc baseInitType() const { return locFrom(baseFile, baseTok, baseAt, baseLen); }
     bool hasBaseInit() const { return baseTok != 0 || baseFile != 0; }
     ExprSpan baseInitArgs() const { return {baseArgs, nbase}; }
+    bool hasNamedBaseArgs() const { return (flags & 2) != 0; }
+    CallArgName* baseArgNames() const {
+        if (!hasNamedBaseArgs() || !baseArgs) return nullptr;
+        return reinterpret_cast<CallArgName*>(baseArgs + nbase);
+    }
+    uint16_t baseArgSlot(uint32_t i) const {
+        return hasNamedBaseArgs() ? baseArgNames()[i].slot : static_cast<uint16_t>(i);
+    }
+    ExprNode* baseArgumentForSlot(uint32_t slot) const;
     void setBase(Token* type);
-    void setBaseArgs(Pool& pool, const std::vector<ExprNode*>& args);
+    void setBaseArgs(Pool& pool, const std::vector<ExprNode*>& args,
+                     const CallArgName* names = nullptr);
     void addParam(Pool& pool, const std::string& paramName, const Token* type, int dims);
     const std::string& module() const {
         static const std::string empty;

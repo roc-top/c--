@@ -219,7 +219,7 @@ bool FunctionDeclaration::semanticAnalysis(Parser* p, BlockExprNode* b) const {
                 require(p, baseAt, baseInitArgs().empty(),
                         "基类 " + base->name().spell() + " 没有声明构造函数，只能写 " + base->name().spell() + "()");
             } else {
-                self->baseCtor = resolveConstructor(p, self, base, baseInitArgs(), baseAt);
+                self->baseCtor = resolveConstructor(p, self, base, baseInitArgs(), baseAt, baseArgNames());
                 checkAccess(p, self, baseAt, base, self->baseCtor->access,
                             "构造函数 " + base->name().spell());
             }

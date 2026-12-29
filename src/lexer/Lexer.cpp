@@ -124,7 +124,9 @@ void initPack() {
     addTok(TokEnum::CHAR, 0); addTok(TokEnum::WCHAR, 0);
     addTok(TokEnum::NUM_DECIMAL, 0); addTok(TokEnum::NUM_BINARY, 0);
     addTok(TokEnum::NUM_OCTAL, 0); addTok(TokEnum::NUM_HEX, 0); addTok(TokEnum::NUM_DOUBLE, 0);
-    addTok(TokEnum::STR_STRING, 0); addTok(TokEnum::ARRAY, 0); addTok(TokEnum::NUM_END, 0);
+    addTok(TokEnum::STR_STRING, 0);
+    addTok(TokEnum::STR_INTERP_PART, 0); addTok(TokEnum::INTERP_OPEN, 2); addTok(TokEnum::INTERP_CLOSE, 1);
+    addTok(TokEnum::ARRAY, 0); addTok(TokEnum::NUM_END, 0);
     // unpackMap/lenMap 只有 256 格；超出时 addTok 会静默丢弃种类，这里直接失败。
     if (nextPack >= 255) throw std::runtime_error("记号种类超过打包表容量 255");
 }
@@ -471,6 +473,10 @@ void Lexer::init() {
         pos = 0;
         marks = 0;
         buf.clear();
+        templates_.clear();
+        exprs_.clear();
+        resumeInterpText_ = false;
+        pendingInterpOpen_ = false;
         next();
         slot.skip = 1;
         buf.push_back(slot);
@@ -657,6 +663,13 @@ Utf8Char Lexer::consumeUtf8() {
 }
 
 Token* Lexer::next() {
+    if (pendingInterpOpen_) {
+        return emitInterpOpen();
+    }
+    if (resumeInterpText_) {
+        resumeInterpText_ = false;
+        return lexInterpText();
+    }
     while (!eof()) {
         switch (source[index]) {
             case ' ':
@@ -698,10 +711,24 @@ Token* Lexer::next() {
                 return add(index++, row, col++, TokEnum::R_BRACKET, "]");
             }
             case '{': {
-                return add(index++, row, col++, TokEnum::L_CURLY, "{");
+                Token* t = add(index++, row, col++, TokEnum::L_CURLY, "{");
+                if (!exprs_.empty()) {
+                    exprs_.back().braceDepth++;
+                }
+                return t;
             }
             case '}': {
-                return add(index++, row, col++, TokEnum::R_CURLY, "}");
+                if (!exprs_.empty() && exprs_.back().braceDepth == 0) {
+                    Token* t = add(index++, row, col++, TokEnum::INTERP_CLOSE, "}");
+                    exprs_.pop_back();
+                    resumeInterpText_ = true;
+                    return t;
+                }
+                Token* t = add(index++, row, col++, TokEnum::R_CURLY, "}");
+                if (!exprs_.empty()) {
+                    exprs_.back().braceDepth--;
+                }
+                return t;
             }
             case '~': {
                 Token* t = add(index++, row, col++, TokEnum::TILDE, "~");
@@ -957,10 +984,29 @@ Token* Lexer::next() {
             case '"': {
                 return lexStringLiteral();
             }
+            case '`': {
+                return beginInterpString();
+            }
             default: {
                 return lexIdentifier();
             }
         }
+    }
+    if (!templates_.empty() || !exprs_.empty()) {
+        int startIndex = index;
+        int startRow = row;
+        int startCol = col;
+        if (!exprs_.empty()) {
+            startIndex = exprs_.back().startIndex;
+            startRow = exprs_.back().startRow;
+            startCol = exprs_.back().startCol;
+        } else {
+            startIndex = templates_.back().startIndex;
+            startRow = templates_.back().startRow;
+            startCol = templates_.back().startCol;
+        }
+        throw LexerException(startIndex, startRow, startCol, source, filePath,
+                             exprs_.empty() ? "插值字符串未正确关闭" : "插值表达式未正确关闭");
     }
     return add(index, row, col, TokEnum::RESERVED, "");
 }
@@ -1046,6 +1092,81 @@ Token* Lexer::lexStringLiteral() {
     }
     advanceByte();
     return add(startIndex, startRow, startCol, TokEnum::STR_STRING, value);
+}
+
+Token* Lexer::beginInterpString() {
+    const int startIndex = index;
+    const int startRow = row;
+    const int startCol = col;
+    advanceByte(); // 跳过开始的 `
+    templates_.push_back(InterpTemplate{startIndex, startRow, startCol, false});
+    return lexInterpText();
+}
+
+Token* Lexer::lexInterpText() {
+    if (templates_.empty()) {
+        throw LexerException(index, row, col, source, filePath, "插值字符串未正确关闭");
+    }
+    std::string value;
+    value.reserve(128);
+    const int startIndex = index;
+    const int startRow = row;
+    const int startCol = col;
+    while (!eof()) {
+        if (source[index] == '`') {
+            advanceByte();
+            const bool interpolating = templates_.back().interpolating;
+            templates_.pop_back();
+            return add(startIndex, startRow, startCol,
+                       interpolating ? TokEnum::STR_INTERP_PART : TokEnum::STR_STRING, value);
+        }
+        if (source[index] == '$' && index + 1 < static_cast<int>(source.length()) &&
+            source[index + 1] == '{') {
+            templates_.back().interpolating = true;
+            pendingInterpOpen_ = true;
+            pendingOpenIndex_ = index;
+            pendingOpenRow_ = row;
+            pendingOpenCol_ = col;
+            return add(startIndex, startRow, startCol, TokEnum::STR_INTERP_PART, value);
+        }
+        if (source[index] == '\\') {
+            value += lexEscape();
+            continue;
+        }
+        if (source[index] == '\n') {
+            value += source[index];
+            row++;
+            col = 1;
+            index++;
+            continue;
+        }
+        if (source[index] == '\r') {
+            value += '\n';
+            if (index + 1 < static_cast<int>(source.length()) && source[index + 1] == '\n') {
+                index++;
+            }
+            row++;
+            col = 1;
+            index++;
+            continue;
+        }
+        Utf8Char ch = consumeUtf8();
+        value += encodeUtf8(ch.cp);
+    }
+    const InterpTemplate& open = templates_.back();
+    throw LexerException(open.startIndex, open.startRow, open.startCol, source, filePath,
+                         "插值字符串未正确关闭");
+}
+
+Token* Lexer::emitInterpOpen() {
+    pendingInterpOpen_ = false;
+    const int startIndex = pendingOpenIndex_;
+    const int startRow = pendingOpenRow_;
+    const int startCol = pendingOpenCol_;
+    advanceByte(); // $
+    advanceByte(); // {
+    exprs_.push_back(InterpExpr{0, startIndex, startRow, startCol});
+    return add(startIndex, startRow, startCol, TokEnum::INTERP_OPEN, "${");
 }
 
 Token* Lexer::lexCharacterLiteral() {
@@ -1163,6 +1284,8 @@ std::string Lexer::lexEscape(bool* unicodeEscape) {
         case '\\': return "\\";
         case '\'': return "'";
         case '\"': return "\"";
+        case '`':  return "`";
+        case '$':  return "$";
         case 'v':  return "\v";
         case 'a':  return "\a";
         default:

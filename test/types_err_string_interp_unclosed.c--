@@ -1,0 +1,4 @@
+int main() {
+    string s = `hello ${name;
+    return 0;
+}

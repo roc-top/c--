@@ -25,6 +25,7 @@ class Point {
 
 int main() {
     Point p = new Point(3, 4);
+    Point named = new Point(y: 4, x: 3);
     println(p.manhattan() ~ "");
     return 0;
 }

@@ -1,0 +1,18 @@
+0
+你好，小明
+count=3, ok=true, ch=中
+boxed=7
+Hello ${name}
+plain
+price=$n
+literal=${name}
+tick=`
+AB
+"小明"
+obj=x
+nest=inner 3
+hello 小明
+sum=3
+yes
+}
+x

@@ -1,0 +1,40 @@
+void Button(
+    string text,
+    int width,
+    int height,
+    bool enabled,
+) {
+    println(text ~ " " ~ width ~ "x" ~ height ~ " " ~ enabled);
+}
+
+class Point {
+    public int x;
+    public int y;
+    public Point(
+        int x,
+        int y,
+    ) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+int sum(int xs[],) {
+    return xs.length;
+}
+
+int main() {
+    Button(
+        "保存",
+        width: 120,
+        height: 40,
+        enabled: true,
+    );
+    Point p = new Point(
+        x: 3,
+        y: 4,
+    );
+    int xs[] = [1, 2, 3,];
+    int nested[][] = [[1, 2,], [3,],];
+    return sum(xs,) + p.x + nested.length > 0 ? 0 : 1;
+}

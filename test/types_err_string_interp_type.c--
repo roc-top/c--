@@ -1,0 +1,7 @@
+class Dog {}
+
+int main() {
+    Dog d = new Dog();
+    string s = `pet=${d}`;
+    return 0;
+}

@@ -75,11 +75,27 @@ void StmtList::seal(Pool& pool) {
     cap = n;
 }
 
-CallExpr::CallExpr(ExprNode* calleeIn, Token* paren, ExprNode* const* args, uint32_t count)
+CallExpr::CallExpr(ExprNode* calleeIn, Token* paren, ExprNode* const* args, uint32_t count,
+                   const CallArgName* names)
         : ExprNode(Tag), callee(calleeIn), argc(count) {
     take(paren);
     auto** slot = reinterpret_cast<ExprNode**>(this + 1);
     for (uint32_t i = 0; i < count; ++i) slot[i] = args ? args[i] : nullptr;
+    if (!names) return;
+    flags = static_cast<uint8_t>(flags | 2);
+    auto* stored = reinterpret_cast<CallArgName*>(slot + count);
+    for (uint32_t i = 0; i < count; ++i) {
+        stored[i] = names[i];
+        stored[i].slot = static_cast<uint16_t>(i);
+    }
+}
+
+ExprNode* CallExpr::argumentForSlot(uint32_t slot) const {
+    if (!hasNamedArgs()) return slot < argc ? arguments()[slot] : nullptr;
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (argNames()[i].slot == slot) return arguments()[i];
+    }
+    return nullptr;
 }
 
 ArrayLiteralExpr::ArrayLiteralExpr(ExprNode* const* elems, uint32_t count)
@@ -94,12 +110,27 @@ ObjectLiteralExpr::ObjectLiteralExpr(const ObjectLitField* fields, uint32_t coun
     for (uint32_t i = 0; i < count; ++i) slot[i] = fields ? fields[i] : ObjectLitField{};
 }
 
-NewExpr::NewExpr(Token* name, ExprNode* const* args, uint32_t count)
+NewExpr::NewExpr(Token* name, ExprNode* const* args, uint32_t count, const CallArgName* names)
         : ExprNode(Tag), argc(count) {
     take(name);
     nameLen = name ? capLen(name->length) : 0;
     auto** slot = reinterpret_cast<ExprNode**>(this + 1);
     for (uint32_t i = 0; i < count; ++i) slot[i] = args ? args[i] : nullptr;
+    if (!names) return;
+    flags = static_cast<uint8_t>(flags | 2);
+    auto* stored = reinterpret_cast<CallArgName*>(slot + count);
+    for (uint32_t i = 0; i < count; ++i) {
+        stored[i] = names[i];
+        stored[i].slot = static_cast<uint16_t>(i);
+    }
+}
+
+ExprNode* NewExpr::argumentForSlot(uint32_t slot) const {
+    if (!hasNamedArgs()) return slot < argc ? arguments()[slot] : nullptr;
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (argNames()[i].slot == slot) return arguments()[i];
+    }
+    return nullptr;
 }
 
 MemberAccessExpr::MemberAccessExpr(ExprNode* obj, Token* op, Token* member)
@@ -144,11 +175,34 @@ void FunctionDeclaration::setBase(Token* type) {
     baseLen = capLen(a.len);
 }
 
-void FunctionDeclaration::setBaseArgs(Pool& pool, const std::vector<ExprNode*>& args) {
+void FunctionDeclaration::setBaseArgs(Pool& pool, const std::vector<ExprNode*>& args,
+                                      const CallArgName* names) {
     nbase = static_cast<uint16_t>(args.size());
     if (!nbase) return;
-    baseArgs = pool.array<ExprNode*>(nbase);
+    if (!names) {
+        baseArgs = pool.array<ExprNode*>(nbase);
+        for (uint16_t i = 0; i < nbase; ++i) baseArgs[i] = args[i];
+        return;
+    }
+    flags = static_cast<uint8_t>(flags | 2);
+    const std::size_t bytes = callArgsExtraBytes(nbase, true);
+    auto* mem = static_cast<char*>(static_cast<void*>(pool.array<char>(bytes)));
+    baseArgs = reinterpret_cast<ExprNode**>(mem);
     for (uint16_t i = 0; i < nbase; ++i) baseArgs[i] = args[i];
+    auto* stored = reinterpret_cast<CallArgName*>(baseArgs + nbase);
+    for (uint16_t i = 0; i < nbase; ++i) {
+        stored[i] = names[i];
+        stored[i].slot = i;
+    }
+}
+
+ExprNode* FunctionDeclaration::baseArgumentForSlot(uint32_t slot) const {
+    if (!hasNamedBaseArgs()) return slot < nbase ? baseArgs[slot] : nullptr;
+    CallArgName* names = baseArgNames();
+    for (uint16_t i = 0; i < nbase; ++i) {
+        if (names[i].slot == slot) return baseArgs[i];
+    }
+    return nullptr;
 }
 
 void FunctionDeclaration::addParam(Pool& pool, const std::string& paramName, const Token* type, int dims) {

@@ -1,0 +1,32 @@
+void connect(string host, int port, int timeout) {
+    println(host ~ ":" ~ port ~ " timeout=" ~ timeout);
+}
+
+int add(int a, int b) {
+    return a + b;
+}
+
+string twice(string s) {
+    return s ~ s;
+}
+
+class Point {
+    public int x;
+    public int y;
+    public Point(int x, int y) {
+        this.x = x;
+        this.y = y;
+    }
+    public int sum(int extra) {
+        return x + y + extra;
+    }
+}
+
+int main() {
+    connect("roc.top", timeout: 5000, port: 443);
+    connect(host: "roc.top", port: 80, timeout: 1000);
+    int n = add(b: 2, a: 1);
+    Point p = new Point(y: 4, x: 3);
+    println("ab".twice());
+    return n + p.sum(extra: 1) > 0 ? 0 : 1;
+}

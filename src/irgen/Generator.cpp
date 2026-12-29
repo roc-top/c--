@@ -3369,11 +3369,9 @@ private:
             std::vector<lir::Value*> ops;
             ops.push_back(bit->second);
             ops.push_back(loadValue(ptr1(), thisSlot_));
-            size_t argIndex = 0;
-            for (ExprNode* arg : d->baseInitArgs()) {
-                ops.push_back(convert(lowerExpr(arg), arg->semType(),
-                                      d->baseCtor->paramType(argIndex++)));
-            }
+            auto bound = lowerBoundArgs(d->nbase, d->baseInitArgs().p, d->baseArgNames(),
+                                        d->baseCtor, 0, false, false);
+            for (lir::Value* v : bound) ops.push_back(v);
             emit(lir::Opcode::Call, voidTy(), ops);
             noteGcBoundary();
             emitExcCheck();
@@ -4777,6 +4775,38 @@ private:
     // new C(args)：
     //   %obj = call ptr addrspace(1) @cm_alloc(i64 <字节数>, ptr null)
     //   字段清零 -> 调用构造函数（this 作为第一个实参）
+    // 按源码顺序求值，再按形参槽返回。命名参数打乱书写顺序时，副作用顺序仍跟源码一致。
+    std::vector<lir::Value*> lowerBoundArgs(uint32_t argc,
+                                            ExprNode* const* sourceArgs,
+                                            const CallArgName* names,
+                                            FunctionDeclaration* d,
+                                            uint32_t paramBase,
+                                            bool pinHeap,
+                                            bool taskVar) {
+        std::vector<lir::Value*> bySlot(argc, nullptr);
+        for (uint32_t i = 0; i < argc; ++i) {
+            ExprNode* a = sourceArgs[i];
+            const uint32_t slot = names ? names[i].slot : i;
+            const Type& pt = d->paramType(slot + paramBase);
+            lir::Value* v = nullptr;
+            if (pt.isVar()) {
+                if (taskVar) {
+                    if (as<VariableExpr>(a) || as<MemberAccessExpr>(a) || as<ArrayAccessExpr>(a))
+                        v = varArgumentAddress(a);
+                    else
+                        v = lowerExpr(a);
+                } else {
+                    v = varArgumentAddress(a);
+                }
+            } else {
+                v = convert(lowerExpr(a), a->semType(), pt);
+                if (pinHeap) v = pinIfHeapRef(v, pt);
+            }
+            bySlot[slot] = v;
+        }
+        return bySlot;
+    }
+
     lir::Value* lowerNew(NewExpr* x) {
         ObjectDeclaration* cls = x->cls;
         if (!cls) throw errorAt(x->constructorName(), "无法解析的类");
@@ -4803,12 +4833,9 @@ private:
             std::vector<lir::Value*> ops;
             ops.push_back(f);
             ops.push_back(obj);
-            for (size_t i = 0; i < x->arguments().size(); ++i) {
-                ExprNode* a = x->arguments()[i];
-                const Type& pt = x->ctor->paramType(i);
-                if (pt.isVar()) ops.push_back(varArgumentAddress(a));
-                else ops.push_back(convert(lowerExpr(a), a->semType(), pt));
-            }
+            auto bound = lowerBoundArgs(x->argc, x->arguments().p, x->argNames(),
+                                        x->ctor, 0, false, false);
+            for (lir::Value* v : bound) ops.push_back(v);
             emit(lir::Opcode::Call, voidTy(), ops);
             noteGcBoundary();
             emitExcCheck();
@@ -4996,12 +5023,8 @@ private:
 
         std::vector<lir::Value*> argVals;
         argVals.push_back(recv);
-        for (uint32_t i = 0; i < c->argc; ++i) {
-            ExprNode* a = c->arguments()[i];
-            const Type& pt = d->paramType(i);
-            if (pt.isVar()) argVals.push_back(varArgumentAddress(a));
-            else argVals.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
-        }
+        auto bound = lowerBoundArgs(c->argc, c->arguments().p, c->argNames(), d, 0, true, false);
+        for (lir::Value* v : bound) argVals.push_back(v);
 
         auto impls = virtualImpls(d);
         auto emitCall = [&](FunctionDeclaration* target) -> lir::Value* {
@@ -6139,14 +6162,23 @@ private:
             params.push_back(ptr0());
             args.push_back(addSpaceCast(buf, ptr0()));
         }
-        for (size_t i = 0; i < c->arguments().size(); ++i) {
+        std::vector<ExprNode*> boundIntrinsic(c->argc, nullptr);
+        for (uint32_t i = 0; i < c->argc; ++i) boundIntrinsic[c->argSlot(i)] = c->arguments()[i];
+        std::vector<lir::Value*> loweredIntrinsic(c->argc, nullptr);
+        for (uint32_t i = 0; i < c->argc; ++i) {
+            ExprNode* a = c->arguments()[i];
+            Type pt = (c->argSlot(i) < d->nparams) ? d->paramType(c->argSlot(i)) : Type::integer64();
+            if (pt.isVar()) loweredIntrinsic[c->argSlot(i)] = varArgumentAddress(a);
+            else loweredIntrinsic[c->argSlot(i)] = convert(lowerExpr(a), a->semType(), pt);
+        }
+        for (size_t i = 0; i < boundIntrinsic.size(); ++i) {
             Type pt = (i < d->nparams) ? d->paramType(i) : Type::integer64();
             if (pt.isVar()) {
                 params.push_back(ptr0());
-                args.push_back(asPtr0(varArgumentAddress(c->arguments()[i])));
+                args.push_back(asPtr0(loweredIntrinsic[i]));
                 continue;
             }
-            lir::Value* v = convert(lowerExpr(c->arguments()[i]), c->arguments()[i]->semType(), pt);
+            lir::Value* v = loweredIntrinsic[i];
             if (isStr(pt)) {
                 params.push_back(ptr0());
                 params.push_back(i64Ty());
@@ -6488,20 +6520,26 @@ private:
             if (!member) throw errorAt(c, "无法解析协程接收者");
             lir::Value* recv = lowerExpr(member->object);
             if (isRef(member->object->semType())) nullCheckExpr(recv, member->object);
-            if (needsThis(d)) {
-                fields.push_back({Type::object(d->owner->name().spell().str()), recv, false});
+            auto appendBoundTaskArgs = [&](uint32_t paramBase) {
+                std::vector<TaskLaunchField> bound(c->argc);
                 for (uint32_t i = 0; i < c->argc; ++i) {
                     ExprNode* arg = c->arguments()[i];
-                    Type pt = d->paramType(i);
+                    const uint32_t slot = c->argSlot(i);
+                    Type pt = d->paramType(slot + paramBase);
                     if (pt.isVar()) {
                         if (as<VariableExpr>(arg) || as<MemberAccessExpr>(arg) || as<ArrayAccessExpr>(arg))
-                            fields.push_back({pt, varArgumentAddress(arg), true});
+                            bound[slot] = {pt, varArgumentAddress(arg), true};
                         else
-                            fields.push_back({pt, lowerExpr(arg), false});
+                            bound[slot] = {pt, lowerExpr(arg), false};
                     } else {
-                        fields.push_back({pt, convert(lowerExpr(arg), arg->semType(), pt), false});
+                        bound[slot] = {pt, convert(lowerExpr(arg), arg->semType(), pt), false};
                     }
                 }
+                for (const TaskLaunchField& field : bound) fields.push_back(field);
+            };
+            if (needsThis(d)) {
+                fields.push_back({Type::object(d->owner->name().spell().str()), recv, false});
+                appendBoundTaskArgs(0);
             } else {
                 Type recvType = d->paramType(0);
                 if (recvType.isVar()) {
@@ -6510,32 +6548,24 @@ private:
                 } else {
                     fields.push_back({recvType, convert(recv, member->object->semType(), recvType), false});
                 }
-                for (uint32_t i = 0; i < c->argc; ++i) {
-                    ExprNode* arg = c->arguments()[i];
-                    Type pt = d->paramType(i + 1);
-                    if (pt.isVar()) {
-                        if (as<VariableExpr>(arg) || as<MemberAccessExpr>(arg) || as<ArrayAccessExpr>(arg))
-                            fields.push_back({pt, varArgumentAddress(arg), true});
-                        else
-                            fields.push_back({pt, lowerExpr(arg), false});
-                    } else {
-                        fields.push_back({pt, convert(lowerExpr(arg), arg->semType(), pt), false});
-                    }
-                }
+                appendBoundTaskArgs(1);
             }
         } else {
+            std::vector<TaskLaunchField> bound(c->argc);
             for (uint32_t i = 0; i < c->argc; ++i) {
                 ExprNode* arg = c->arguments()[i];
-                Type pt = d->paramType(i);
+                const uint32_t slot = c->argSlot(i);
+                Type pt = d->paramType(slot);
                 if (pt.isVar()) {
                     if (as<VariableExpr>(arg) || as<MemberAccessExpr>(arg) || as<ArrayAccessExpr>(arg))
-                        fields.push_back({pt, varArgumentAddress(arg), true});
+                        bound[slot] = {pt, varArgumentAddress(arg), true};
                     else
-                        fields.push_back({pt, lowerExpr(arg), false});
+                        bound[slot] = {pt, lowerExpr(arg), false};
                 } else {
-                    fields.push_back({pt, convert(lowerExpr(arg), arg->semType(), pt), false});
+                    bound[slot] = {pt, convert(lowerExpr(arg), arg->semType(), pt), false};
                 }
             }
+            for (const TaskLaunchField& field : bound) fields.push_back(field);
         }
 
         // 纯标量参数的 await/await 组：参数记录放父任务栈，runtime 会复制到
@@ -6701,11 +6731,9 @@ private:
             auto* m = as<MemberAccessExpr>(c->callee);
             values.push_back(pinIfHeapRef(convert(lowerExpr(m->object), m->object->semType(), d->paramType(0)), d->paramType(0)));
         }
-        for (size_t i = 0; i < c->argc; ++i) {
-            auto* a = c->arguments()[i];
-            Type pt = d->paramType(i + base);
-            values.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
-        }
+        auto bound = lowerBoundArgs(c->argc, c->arguments().p, c->argNames(), d,
+                                    static_cast<uint32_t>(base), true, false);
+        for (lir::Value* v : bound) values.push_back(v);
         return emitForeignCall(d, values, c->parenToken());
     }
 
@@ -6845,13 +6873,10 @@ private:
                 convert(lowerExpr(member->object), member->object->semType(), pt), pt));
             argBase = 1;
         }
-        for (uint32_t i = 0; i < c->argc; ++i) {
-            ExprNode* a = c->arguments()[i];
-            argExprs.push_back(a);
-            Type pt = d->paramType(i + argBase);
-            if (pt.isVar()) args.push_back(varArgumentAddress(a));
-            else args.push_back(pinIfHeapRef(convert(lowerExpr(a), a->semType(), pt), pt));
-        }
+        auto bound = lowerBoundArgs(c->argc, c->arguments().p, c->argNames(), d,
+                                    static_cast<uint32_t>(argBase), true, false);
+        for (uint32_t i = 0; i < c->argc; ++i) argExprs.push_back(c->argumentForSlot(i));
+        for (lir::Value* v : bound) args.push_back(v);
         if (copyTo) {
             LocScope callLoc(*this, callLocOf(c));
             if (d == stdArrayCopyRange_) {

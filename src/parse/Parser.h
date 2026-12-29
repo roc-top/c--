@@ -208,10 +208,21 @@ private:
     ExprNode* parseBinOp(int minPrec = 0);
     // 一般性表达式
     ExprNode* parsePrimary();
+    // 普通字符串、反引号插值，以及它们的相邻拼接。
+    ExprNode* parseStringExpr();
+    ExprNode* parseOneString();
+    ExprNode* parseInterpString();
+    ExprNode* stringLiteral(Token* t);
+    Token* concatOp(Token* at);
 
     // 具体表达式类型
-    // 参数集合
-    std::vector<ExprNode*> parseArguments();
+    // 参数集合。位置实参在前，命名实参在后。
+    struct ParsedCallArgs {
+        std::vector<ExprNode*> values;
+        std::vector<CallArgName> names;
+        bool named = false;
+    };
+    ParsedCallArgs parseArguments();
     // new 对象表达式
     ExprNode* parseNewExpression();
     // 方法调用
@@ -273,6 +284,7 @@ private:
                         case TokEnum::IDENTIFIER: case TokEnum::THIS: case TokEnum::NEW: case TokEnum::AWAIT:
                         case TokEnum::L_PAREN: case TokEnum::NOT: case TokEnum::TILDE:
                         case TokEnum::CHAR: case TokEnum::WCHAR: case TokEnum::STR_STRING:
+                        case TokEnum::STR_INTERP_PART:
                         case TokEnum::NUM_DECIMAL: case TokEnum::NUM_BINARY:
                         case TokEnum::NUM_OCTAL: case TokEnum::NUM_HEX: case TokEnum::NUM_DOUBLE:
                             cast = true;

@@ -33,6 +33,52 @@ double max(double a, double b) {
 }
 ```
 
+### 命名参数
+
+调用时可以用形参名指定实参：`connect("roc.top", timeout: 5000)`。位置参数必须写在命名参数前面。每个形参只能传一次；未知名字、重复名字、缺少参数都是编译错误。
+
+```cpp
+void connect(string host, int port, int timeout) {
+    println(host ~ ":" ~ port ~ " timeout=" ~ timeout);
+}
+
+int main() {
+    connect("roc.top", timeout: 5000, port: 443);
+    connect(host: "roc.top", port: 80, timeout: 1000);
+    return 0;
+}
+```
+
+- 方法、构造函数、基类初始化和 UFCS 使用同一套规则。UFCS 的接收者仍占第一个形参，不能再用名字指定它。
+- 重载仍按参数个数和类型选择，不靠形参名区分。名字只用来把实参对上已选定函数的形参。
+- 实参按源码从左到右求值，每个表达式只执行一次；传入函数时再按形参顺序排列。
+- 公开函数的形参名属于调用约定。改名后，使用该名字的调用需要一起改。
+
+### 尾随逗号
+
+函数声明、调用、构造和数组字面量允许在最后一项后面再写一个逗号。单项、多项都可以。连续逗号、只有逗号的列表仍然报错。
+
+```cpp
+void Button(
+    string text,
+    int width,
+    int height,
+    bool enabled,
+) {
+}
+
+int main() {
+    Button(
+        "保存",
+        width: 120,
+        height: 40,
+        enabled: true,
+    );
+    int xs[] = [1, 2, 3,];
+    return xs.length > 0 ? 0 : 1;
+}
+```
+
 ### 调用约定上的小限制
 
 普通函数调用没有特别的参数个数硬上限；但通过 `go` / `await` 启动的调用（含实例方法的隐藏 `this`）最多 **32** 个参数。实例方法若要 `go`，显式参数最多 31 个。详见 [并发](07-concurrency.md)。

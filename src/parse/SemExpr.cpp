@@ -511,7 +511,7 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
                                    name, true, cands);
             require(p, member->memberName(), !cands.empty(), "实例方法 " + name + " 需要通过对象调用");
             method = resolveOverload(p, b, cands, arguments(), parenToken(), false, Type::none(),
-                                     cls->spell() + "::" + name);
+                                     cls->spell() + "::" + name, argNames());
             checkAccess(p, b, member->memberName(), ownerOfMethod(method),
                         method->access, "方法 " + cls->spell() + "::" + name);
             target = Target::Function;
@@ -526,6 +526,12 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
         }
         if (recv.isVar() && name == "remove") {
             require(p, parenToken(), arguments().size() == 1, "remove 需要一个字符串键");
+            if (hasNamedArgs()) {
+                require(p, argNames()[0].named() ? argNames()[0].loc() : parenToken(),
+                        !argNames()[0].named() || argNames()[0].spell() == "key",
+                        "remove 的命名参数只能是 key");
+                argNames()[0].slot = 0;
+            }
             Type kt = arguments()[0]->keepType(p, b);
             require(p, parenToken(), kt.isString(), "remove 的键必须是 string");
             target = Target::DynRemove;
@@ -538,6 +544,12 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
         }
         if (recv.isString() && name == "byteAt") {
             require(p, parenToken(), arguments().size() == 1, "byteAt 需要一个下标");
+            if (hasNamedArgs()) {
+                require(p, argNames()[0].named() ? argNames()[0].loc() : parenToken(),
+                        !argNames()[0].named() || argNames()[0].spell() == "index",
+                        "byteAt 的命名参数只能是 index");
+                argNames()[0].slot = 0;
+            }
             Type idx = arguments()[0]->keepType(p, b);
             require(p, arguments().empty() ? parenToken() : exprToken(arguments()[0]),
                     idx.isInteger(), "byteAt 的下标必须是整数");
@@ -552,7 +564,7 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             require(p, member->memberName(), !cands.empty(),
                     "静态方法 " + name + " 需要通过类名调用(类名::方法)");
             method = resolveOverload(p, b, cands, arguments(), parenToken(), false, Type::none(),
-                                     recv.name + "." + name);
+                                     recv.name + "." + name, argNames());
             checkAccess(p, b, member->memberName(), ownerOfMethod(method), method->access,
                         "方法 " + recv.name + "." + name);
             target = Target::Method;
@@ -572,7 +584,7 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
             auto it = p->overloads.find(name);
             if (it != p->overloads.end()) cands = it->second;
             else cands.push_back(fn);
-            fn = resolveOverload(p, b, cands, arguments(), parenToken(), true, recv, name);
+            fn = resolveOverload(p, b, cands, arguments(), parenToken(), true, recv, name, argNames());
             target = Target::Ufcs;
             function = fn;
             return fn->resultType();
@@ -626,7 +638,7 @@ Type CallExpr::inferType(Parser* p, BlockExprNode* b) const {
     if (it != p->overloads.end()) cands = it->second;
     else cands.push_back(fn);
     fn = resolveOverload(p, b, cands, arguments(), parenToken(), false, Type::none(),
-                         var->spell().str());
+                         var->spell().str(), argNames());
     target = Target::Function;
     function = fn;
     return fn->resultType();
@@ -828,7 +840,7 @@ Type NewExpr::inferType(Parser* p, BlockExprNode* b) const {
             "未声明的类 " + constructorName().spell());
     ObjectDeclaration* found = p->classTable.find(constructorName().spell())->second;
     cls = found;
-    ctor = resolveConstructor(p, b, found, arguments(), constructorName());
+    ctor = resolveConstructor(p, b, found, arguments(), constructorName(), argNames());
     if (ctor) {
         require(p, constructorName(), !ctor->isStatic, "构造方法 " + constructorName().spell() + " 不能是静态方法");
         checkAccess(p, b, constructorName(), found, ctor->access, "构造方法 " + constructorName().spell());
@@ -837,6 +849,12 @@ Type NewExpr::inferType(Parser* p, BlockExprNode* b) const {
         require(p, constructorName(), arguments().size() <= 1,
                 constructorName().spell() + " 最多接受一个 message 参数");
         if (arguments().size() == 1) {
+            if (hasNamedArgs()) {
+                require(p, argNames()[0].named() ? argNames()[0].loc() : constructorName(),
+                        !argNames()[0].named() || argNames()[0].spell() == "message",
+                        constructorName().spell() + " 的命名参数只能是 message");
+                argNames()[0].slot = 0;
+            }
             checkAssignable(p, constructorName(), Type::str(), arguments()[0]->keepType(p, b), "异常 message");
         }
     } else {

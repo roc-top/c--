@@ -112,6 +112,9 @@ enum class TokEnum : uint16_t {
     NUM_HEX,                         // 16进制
     NUM_DOUBLE,                      // 小数
     STR_STRING,                      // 字符串
+    STR_INTERP_PART,                 // 反引号插值字符串的文本片段
+    INTERP_OPEN,                     // ${
+    INTERP_CLOSE,                    // 插值结束的 }
     ARRAY,                           // 数组
     NUM_END,
 };

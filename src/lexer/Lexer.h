@@ -120,9 +120,32 @@ private:
     void freeTokens();
     Token* next();
     Token* lexStringLiteral();
+    Token* beginInterpString();
+    Token* lexInterpText();
+    Token* emitInterpOpen();
     Token* lexCharacterLiteral();
     Token* lexIdentifier();
     std::string lexEscape(bool* unicodeEscape = nullptr);
+    // 反引号字符串可以嵌套：外层 `${ ... }` 里还能再写反引号。
+    struct InterpTemplate {
+        int startIndex = 0;
+        int startRow = 1;
+        int startCol = 1;
+        bool interpolating = false;
+    };
+    struct InterpExpr {
+        int braceDepth = 0;
+        int startIndex = 0;
+        int startRow = 1;
+        int startCol = 1;
+    };
+    std::vector<InterpTemplate> templates_;
+    std::vector<InterpExpr> exprs_;
+    bool resumeInterpText_ = false;
+    bool pendingInterpOpen_ = false;
+    int pendingOpenIndex_ = 0;
+    int pendingOpenRow_ = 1;
+    int pendingOpenCol_ = 1;
     /**
      * 尝试解析数字。
      * 如果出现 12.33.4 会被解析成 12.33  . 4 三个 token。

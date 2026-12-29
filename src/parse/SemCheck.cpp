@@ -401,24 +401,102 @@ Type declaredType(Parser* p, Loc token, int dimensions) {
 //   自由函数 f(a, b)     写成 f(1, 2)
 //   方法   o.m(a)        接收者是 o，实参从 a 开始
 //   UFCS   o.f(a)        实际是 f(o, a)，o 的类型去对第一个形参
-void checkCallArgs(Parser* p, BlockExprNode* b, FunctionDeclaration* fn,
-                          ExprSpan args, Loc at,
-                          bool ufcs, const Type& receiver) {
+static bool sameParamName(const Param& param, Text name) {
+    return param.name && param.name->size() == name.size() &&
+           (name.empty() || std::memcmp(param.name->data(), name.data(), name.size()) == 0);
+}
+
+static ExprNode* argForExplicitSlot(ExprSpan args, CallArgName* names, uint32_t slot) {
+    if (!names) return slot < args.size() ? args[slot] : nullptr;
+    for (uint32_t i = 0; i < args.size(); ++i) {
+        if (names[i].slot == slot) return args[i];
+    }
+    return nullptr;
+}
+
+bool bindCallSlots(Parser* p, FunctionDeclaration* fn, ExprSpan args, CallArgName* names,
+                   Loc at, bool ufcs, bool report) {
     const size_t expected = fn->nparams;
     const size_t given = args.size() + (ufcs ? 1 : 0);
     if (expected != given) {
+        if (!report) return false;
         std::ostringstream oss;
         oss << "函数 " << fn->name().spell() << " 需要 " << expected << " 个参数，实际 " << given << " 个";
         throw ParseException(p->lexer, at, oss.str());
     }
-    size_t ai = 0;
+    const uint32_t explicitCount = static_cast<uint32_t>(args.size());
+    if (!names) return true;
+
+    std::vector<char> filled(explicitCount, 0);
+    bool sawNamed = false;
+    uint32_t nextPos = 0;
+    const uint32_t paramBase = ufcs ? 1 : 0;
+    for (uint32_t i = 0; i < explicitCount; ++i) {
+        if (names[i].named()) {
+            sawNamed = true;
+            Text want = names[i].spell();
+            int found = -1;
+            for (uint16_t pidx = 0; pidx < fn->nparams; ++pidx) {
+                if (sameParamName(fn->params[pidx], want)) {
+                    found = static_cast<int>(pidx);
+                    break;
+                }
+            }
+            if (found < 0) {
+                if (!report) return false;
+                throw ParseException(p->lexer, names[i].loc(),
+                                     "函数 " + fn->name().spell().str() + " 没有参数 " + want.str());
+            }
+            if (ufcs && found == 0) {
+                if (!report) return false;
+                throw ParseException(p->lexer, names[i].loc(),
+                                     "UFCS 调用不能用命名参数指定接收者 " + want.str());
+            }
+            const uint32_t slot = static_cast<uint32_t>(found) - paramBase;
+            if (filled[slot]) {
+                if (!report) return false;
+                throw ParseException(p->lexer, names[i].loc(),
+                                     "参数 " + want.str() + " 已经传入");
+            }
+            filled[slot] = 1;
+            names[i].slot = static_cast<uint16_t>(slot);
+        } else {
+            if (sawNamed) {
+                if (!report) return false;
+                throw ParseException(p->lexer, at, "命名参数之后不能再写位置参数");
+            }
+            if (nextPos >= explicitCount || filled[nextPos]) {
+                if (!report) return false;
+                throw ParseException(p->lexer, at, "位置参数无法对应到剩余形参");
+            }
+            filled[nextPos] = 1;
+            names[i].slot = static_cast<uint16_t>(nextPos);
+            ++nextPos;
+        }
+    }
+    for (uint32_t slot = 0; slot < explicitCount; ++slot) {
+        if (filled[slot]) continue;
+        if (!report) return false;
+        const uint32_t pidx = slot + paramBase;
+        const std::string missing = fn->params[pidx].name ? *fn->params[pidx].name : std::to_string(pidx);
+        throw ParseException(p->lexer, at, "缺少参数 " + missing);
+    }
+    return true;
+}
+
+void checkCallArgs(Parser* p, BlockExprNode* b, FunctionDeclaration* fn,
+                          ExprSpan args, Loc at,
+                          bool ufcs, const Type& receiver, CallArgName* names) {
+    bindCallSlots(p, fn, args, names, at, ufcs, true);
+    const size_t expected = fn->nparams;
     for (size_t i = 0; i < expected; ++i) {
         Type param = fn->paramType(i);
         Type arg;
         if (ufcs && i == 0) {
             arg = receiver;
         } else {
-            ExprNode* a = args[ai++];
+            const uint32_t slot = static_cast<uint32_t>(ufcs ? i - 1 : i);
+            ExprNode* a = argForExplicitSlot(args, names, slot);
             if (auto* lit = as<ArrayLiteralExpr>(a)) {
                 require(p, at, param.isArray(), "数组字面量只能用于数组参数");
                 checkLiteralInit(p, b, lit, param, at);
@@ -843,19 +921,31 @@ static int argRank(Parser* p, const Type& param, const Type& arg) {
 //   new C(d)     C(Animal) 和 C(Dog)，实参是 Dog 时选更近的 C(Dog)
 //   new C(1)     C(int) 和 C(double) 都只是「能赋」，没有一个全面更好，就报错
 static FunctionDeclaration* chooseConstructor(Parser* p, BlockExprNode* b, ObjectDeclaration* cls,
-                                              ExprSpan args, Loc at) {
-    std::vector<Type> argTypes;
+                                              ExprSpan args, Loc at, CallArgName* names) {
+    std::vector<Type> sourceTypes;
     for (ExprNode* a : args) {
         if (auto* lit = as<ArrayLiteralExpr>(a)) {
             // 重载决议阶段尚不知形参数组类型；先按元素统一出字面量类型。
-            argTypes.push_back(lit->keepType(p, b));
+            sourceTypes.push_back(lit->keepType(p, b));
         } else {
-            argTypes.push_back(a->keepType(p, b));
+            sourceTypes.push_back(a->keepType(p, b));
         }
     }
     std::vector<std::pair<FunctionDeclaration*, std::vector<int>>> candidates;
+    std::vector<CallArgName> scratch;
     for (FunctionDeclaration* ctor : cls->ctors) {
         if (ctor->nparams != args.size()) continue;
+        CallArgName* bound = names;
+        if (names) {
+            scratch.assign(names, names + args.size());
+            bound = scratch.data();
+        }
+        if (!bindCallSlots(p, ctor, args, bound, at, false, false)) continue;
+        std::vector<Type> argTypes(args.size());
+        for (uint32_t i = 0; i < args.size(); ++i) {
+            const uint16_t slot = bound ? bound[i].slot : static_cast<uint16_t>(i);
+            argTypes[slot] = sourceTypes[i];
+        }
         std::vector<int> ranks;
         bool ok = true;
         for (size_t i = 0; ok && i < args.size(); ++i) {
@@ -867,7 +957,7 @@ static FunctionDeclaration* chooseConstructor(Parser* p, BlockExprNode* b, Objec
     }
     if (candidates.empty()) {
         std::string shown;
-        for (size_t i = 0; i < argTypes.size(); ++i) shown += (i ? ", " : "") + argTypes[i].toString();
+        for (size_t i = 0; i < sourceTypes.size(); ++i) shown += (i ? ", " : "") + sourceTypes[i].toString();
         throw ParseException(p->lexer, at, cls->name().spell() + " 没有匹配的构造方法(" + shown + ")");
     }
     for (size_t i = 0; i < candidates.size(); ++i) {
@@ -881,7 +971,10 @@ static FunctionDeclaration* chooseConstructor(Parser* p, BlockExprNode* b, Objec
             }
             best = noWorse && better;
         }
-        if (best) return candidates[i].first;
+        if (best) {
+            bindCallSlots(p, candidates[i].first, args, names, at, false, true);
+            return candidates[i].first;
+        }
     }
     throw ParseException(p->lexer, at, "无法唯一选择 " + cls->name().spell() + " 的构造方法，需要对实参显式转换");
 }
@@ -891,34 +984,51 @@ static FunctionDeclaration* chooseConstructor(Parser* p, BlockExprNode* b, Objec
 //   只有一个            直接按这个检查实参
 //   多个                交给 chooseConstructor
 FunctionDeclaration* resolveConstructor(Parser* p, BlockExprNode* b, ObjectDeclaration* cls,
-                                              ExprSpan args, Loc at) {
+                                              ExprSpan args, Loc at, CallArgName* names) {
     if (cls->ctors.empty()) return nullptr;
     if (cls->ctors.size() == 1) {
-        checkCallArgs(p, b, cls->ctors[0], args, at, false, Type::none());
+        checkCallArgs(p, b, cls->ctors[0], args, at, false, Type::none(), names);
         return cls->ctors[0];
     }
-    return chooseConstructor(p, b, cls, args, at);
+    return chooseConstructor(p, b, cls, args, at, names);
 }
 
 FunctionDeclaration* resolveOverload(Parser* p, BlockExprNode* b,
                                      const std::vector<FunctionDeclaration*>& candidates,
                                      ExprSpan args, Loc at, bool ufcs, const Type& receiver,
-                                     const std::string& displayName) {
+                                     const std::string& displayName, CallArgName* names) {
     if (candidates.empty()) return nullptr;
     if (candidates.size() == 1) {
-        checkCallArgs(p, b, candidates[0], args, at, ufcs, receiver);
+        checkCallArgs(p, b, candidates[0], args, at, ufcs, receiver, names);
         return candidates[0];
     }
-    std::vector<Type> argTypes;
-    argTypes.reserve(args.size() + (ufcs ? 1 : 0));
-    if (ufcs) argTypes.push_back(receiver);
+    std::vector<Type> sourceTypes;
+    sourceTypes.reserve(args.size());
     for (ExprNode* a : args) {
-        if (auto* lit = as<ArrayLiteralExpr>(a)) argTypes.push_back(lit->keepType(p, b));
-        else argTypes.push_back(a->keepType(p, b));
+        if (auto* lit = as<ArrayLiteralExpr>(a)) sourceTypes.push_back(lit->keepType(p, b));
+        else sourceTypes.push_back(a->keepType(p, b));
     }
     std::vector<std::pair<FunctionDeclaration*, std::vector<int>>> ok;
+    std::vector<CallArgName> scratch;
+    const size_t explicitCount = args.size();
+    const size_t paramCount = explicitCount + (ufcs ? 1 : 0);
     for (FunctionDeclaration* fn : candidates) {
-        if (fn->nparams != argTypes.size()) continue;
+        if (fn->nparams != paramCount) continue;
+        CallArgName* bound = names;
+        if (names) {
+            scratch.assign(names, names + explicitCount);
+            bound = scratch.data();
+        }
+        if (!bindCallSlots(p, fn, args, bound, at, ufcs, false)) continue;
+        std::vector<Type> argTypes;
+        argTypes.reserve(paramCount);
+        if (ufcs) argTypes.push_back(receiver);
+        std::vector<Type> explicitTypes(explicitCount);
+        for (uint32_t i = 0; i < explicitCount; ++i) {
+            const uint16_t slot = bound ? bound[i].slot : static_cast<uint16_t>(i);
+            explicitTypes[slot] = sourceTypes[i];
+        }
+        for (Type t : explicitTypes) argTypes.push_back(t);
         std::vector<int> ranks;
         bool good = true;
         for (size_t i = 0; good && i < argTypes.size(); ++i) {
@@ -930,8 +1040,8 @@ FunctionDeclaration* resolveOverload(Parser* p, BlockExprNode* b,
     }
     if (ok.empty()) {
         std::string shown;
-        for (size_t i = ufcs ? 1 : 0; i < argTypes.size(); ++i)
-            shown += (shown.empty() ? "" : ", ") + argTypes[i].toString();
+        for (size_t i = 0; i < sourceTypes.size(); ++i)
+            shown += (shown.empty() ? "" : ", ") + sourceTypes[i].toString();
         throw ParseException(p->lexer, at, displayName + " 没有匹配的重载(" + shown + ")");
     }
     for (size_t i = 0; i < ok.size(); ++i) {
@@ -939,7 +1049,7 @@ FunctionDeclaration* resolveOverload(Parser* p, BlockExprNode* b,
         for (size_t j = 0; best && j < ok.size(); ++j) {
             if (i == j) continue;
             bool noWorse = true, better = false;
-            for (size_t k = 0; k < argTypes.size(); ++k) {
+            for (size_t k = 0; k < paramCount; ++k) {
                 if (ok[i].second[k] > ok[j].second[k]) noWorse = false;
                 if (ok[i].second[k] < ok[j].second[k]) better = true;
             }
@@ -947,7 +1057,7 @@ FunctionDeclaration* resolveOverload(Parser* p, BlockExprNode* b,
         }
         if (best) {
             // 字面量实参按选定形参再定型。
-            checkCallArgs(p, b, ok[i].first, args, at, ufcs, receiver);
+            checkCallArgs(p, b, ok[i].first, args, at, ufcs, receiver, names);
             return ok[i].first;
         }
     }
